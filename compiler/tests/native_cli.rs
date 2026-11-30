@@ -286,7 +286,7 @@ fn managed_build_run_and_doctor_report_real_admission() {
         "target:",
         "sysroot:",
         "LLAM: 3.0.0",
-        "public ABI: 2.4",
+        "public ABI: 2.7",
         "managed compiler ABI: 1.0",
         "SDK producer: sha256:",
         "image verifier: sha256:",

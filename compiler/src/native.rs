@@ -9,7 +9,7 @@ pub use doctor::{Doctor, diagnose};
 
 use crate::{codegen, mono, source::Span, symbol::Interner};
 pub use sdk::prepare as prepare_sdk;
-pub use sdk::{LLAM_RELEASE, LLAM_REVISION, LLVM_VERSION};
+pub use sdk::{LLAM_PUBLIC_ABI, LLAM_RELEASE, LLAM_REVISION, LLVM_VERSION};
 use std::{
     fmt,
     path::{Path, PathBuf},

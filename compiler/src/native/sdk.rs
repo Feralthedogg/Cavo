@@ -6,6 +6,7 @@ use crate::external::{
 use std::{collections::BTreeMap, ffi::OsString, io::Read};
 
 pub const LLAM_RELEASE: &str = "3.0.0";
+pub const LLAM_PUBLIC_ABI: &str = "2.7";
 pub const LLAM_SDK_DIRECTORY: &str = "llam-3.0.0-b4ef68d2";
 pub const LLAM_REVISION: &str = "b4ef68d219fe91df5dbf1a2a452b5aa0ca1b6b56";
 pub const LLVM_VERSION: &str = "23.1.2";

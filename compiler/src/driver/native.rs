@@ -285,7 +285,11 @@ fn print_doctor(
         backend::LLAM_RELEASE,
         backend::LLAM_REVISION
     )?;
-    writeln!(output, "public ABI: 2.4\nmanaged compiler ABI: 1.0 / LLPM2")?;
+    writeln!(
+        output,
+        "public ABI: {}\nmanaged compiler ABI: 1.0 / LLPM2",
+        backend::LLAM_PUBLIC_ABI
+    )?;
     if let Some(sdk) = &report.sdk {
         writeln!(output, "SDK: {}", sdk.display())?;
     }
