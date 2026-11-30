@@ -112,13 +112,13 @@ fn object_file(
     if let Some(sdk) = sdk {
         let machine = scratch.file("program.mir");
         let labelled = scratch.file("labelled.mir");
-        let mut args = machine_arguments(input, &machine);
+        let mut args = machine_arguments(tools, input, &machine);
         args.extend([
             format!("-{}", optimization.llvm()).into(),
             "-stop-after=unpack-mi-bundles".into(),
         ]);
         tools.invoke("llc", args, true)?;
-        let mut args = machine_arguments(&machine, &labelled);
+        let mut args = machine_arguments(tools, &machine, &labelled);
         args.extend([
             format!("-load={}", sdk.plugin().display()).into(),
             format!("-{}", optimization.llvm()).into(),
@@ -126,7 +126,7 @@ fn object_file(
             "-verify-machineinstrs".into(),
         ]);
         tools.invoke("llc", args, true)?;
-        let mut args = machine_arguments(&labelled, output);
+        let mut args = machine_arguments(tools, &labelled, output);
         args.extend([
             "-start-after=unpack-mi-bundles".into(),
             format!("-{}", optimization.llvm()).into(),
@@ -136,7 +136,7 @@ fn object_file(
         tools.invoke("llc", args, true)?;
         run_verifier(sdk, output, Some("--verify-object-if-managed"))?;
     } else {
-        let mut args = machine_arguments(input, output);
+        let mut args = machine_arguments(tools, input, output);
         args.extend([
             format!("-{}", optimization.llvm()).into(),
             "-filetype=obj".into(),
@@ -146,20 +146,19 @@ fn object_file(
     Ok(())
 }
 
-fn machine_arguments(input: &Path, output: &Path) -> Vec<OsString> {
+fn machine_arguments(tools: &Tools, input: &Path, output: &Path) -> Vec<OsString> {
     // The SDK proves register provenance for immutable guard bindings, not
     // arbitrary spill memory. Keep its selector/allocator profile explicit
     // while retaining the selected O0/O2 IR and machine optimization levels.
     let mut arguments = [
         "--enable-new-pm=0",
         "-relocation-model=pic",
-        "-fast-isel=false",
-        "-global-isel=false",
         "-optimize-regalloc=true",
         "-regalloc=greedy",
     ]
     .map(OsString::from)
     .to_vec();
+    arguments.extend(tools.selector.arguments().map(OsString::from));
     arguments.extend([
         input.as_os_str().into(),
         "-o".into(),

@@ -100,6 +100,22 @@ fn sdk() -> Option<PathBuf> {
 }
 
 #[test]
+fn managed_native_build_qualifies_alternate_instruction_selectors() {
+    if llvm().is_none() || sdk().is_none() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut selectors = vec!["--isel=fast"];
+    if cfg!(target_arch = "aarch64") {
+        selectors.push("--isel=global");
+    }
+    for selector in selectors {
+        let binary = fixture.build(&["build", "--runtime=llam", selector, "app.cavo"]);
+        assert_eq!(Command::new(binary).status().unwrap().code(), Some(42));
+    }
+}
+
+#[test]
 fn native_build_run_and_owned_paths_work_at_debug_and_release() {
     if llvm().is_none() {
         return;

@@ -9,6 +9,7 @@ pub(super) struct Tools {
     pub target: String,
     pub system_flags: Vec<OsString>,
     pub sanitizer: Sanitizer,
+    pub selector: InstructionSelector,
 }
 
 impl Tools {
@@ -74,6 +75,7 @@ impl Tools {
             target,
             system_flags,
             sanitizer: options.sanitizer,
+            selector: InstructionSelector::Dag,
         })
     }
     pub fn path(&self, name: &str) -> PathBuf {

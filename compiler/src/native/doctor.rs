@@ -17,7 +17,17 @@ pub struct Doctor {
 /// Tool/SDK checks are read-only. The optional admission probe creates only a
 /// uniquely owned scratch directory and removes it after the child has exited.
 pub fn diagnose(options: &Options, root: &Path, probe: bool) -> Result<Doctor, Error> {
-    let tools = Tools::discover(options)?;
+    diagnose_with_selector(options, root, probe, InstructionSelector::Dag)
+}
+
+pub(crate) fn diagnose_with_selector(
+    options: &Options,
+    root: &Path,
+    probe: bool,
+    selector: InstructionSelector,
+) -> Result<Doctor, Error> {
+    let mut tools = Tools::discover(options)?;
+    tools.selector = selector;
     let sdk = if options.runtime == Runtime::Llam {
         Some(sdk::Sdk::load(options)?)
     } else {

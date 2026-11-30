@@ -17,6 +17,7 @@ pub(super) struct Options {
 
 pub(super) struct Native {
     pub backend: crate::native::Options,
+    pub selector: crate::native::InstructionSelector,
     pub output: Option<PathBuf>,
     pub source: Option<PathBuf>,
     pub build: Option<PathBuf>,
@@ -31,6 +32,7 @@ impl Default for Native {
                 optimization: crate::native::Optimization::O0,
                 ..crate::native::Options::default()
             },
+            selector: crate::native::InstructionSelector::Dag,
             output: None,
             source: None,
             build: None,
@@ -310,7 +312,7 @@ fn native_option<'a>(
     options: &mut Native,
     arguments: &mut std::slice::Iter<'a, OsString>,
 ) -> Result<bool, Error> {
-    if backend_option(text, &mut options.backend, arguments)? {
+    if backend_option(text, options, arguments)? {
         options.specified = true;
         options.backend_specified = true;
         return Ok(true);
@@ -328,15 +330,19 @@ fn native_option<'a>(
 
 fn backend_option<'a>(
     text: &str,
-    options: &mut crate::native::Options,
+    native: &mut Native,
     arguments: &mut std::slice::Iter<'a, OsString>,
 ) -> Result<bool, Error> {
-    use crate::native::{Optimization, Runtime, Sanitizer};
+    use crate::native::{InstructionSelector, Optimization, Runtime, Sanitizer};
+    let options = &mut native.backend;
     match text {
         "--llvm-bin" => native_path(&mut options.llvm_bin, arguments.next(), "--llvm-bin")?,
         "--llam-sdk" => native_path(&mut options.llam_sdk, arguments.next(), "--llam-sdk")?,
         "-O0" => options.optimization = Optimization::O0,
         "-O2" | "--release" => options.optimization = Optimization::O2,
+        "--isel=dag" => native.selector = InstructionSelector::Dag,
+        "--isel=fast" => native.selector = InstructionSelector::Fast,
+        "--isel=global" => native.selector = InstructionSelector::Global,
         "--runtime=llam" => options.runtime = Runtime::Llam,
         "--runtime=none" => options.runtime = Runtime::None,
         "--sanitize=undefined" => options.sanitizer = Sanitizer::Undefined,

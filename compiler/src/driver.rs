@@ -42,6 +42,7 @@ clean  Remove only unchanged native outputs confirmed by ownership records.
 --module FILE           Load and independently recheck a module capsule.
 --manifest-path FILE    Resolve the package's declared sources and pinned dependencies.
 --sanitize=undefined    Report undefined behavior in C runtime support (Linux/macOS).
+--isel=dag|fast|global   Select LLVM instruction selection for native builds.
 --locked                Require an exact Cavo.lock match.
 --offline               Use local sources and already cached pinned Git dependencies.
 --grammar               Print the frozen Cavo 0.1 EBNF.

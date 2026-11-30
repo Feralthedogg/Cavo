@@ -5,6 +5,7 @@ mod pipeline;
 mod scratch;
 mod sdk;
 mod tools;
+pub(crate) use doctor::diagnose_with_selector;
 pub use doctor::{Doctor, diagnose};
 
 use crate::{codegen, mono, source::Span, symbol::Interner};
@@ -25,6 +26,24 @@ pub enum Runtime {
 pub enum OutputKind {
     Object,
     Executable,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum InstructionSelector {
+    #[default]
+    Dag,
+    Fast,
+    Global,
+}
+
+impl InstructionSelector {
+    fn arguments(self) -> [&'static str; 2] {
+        match self {
+            Self::Dag => ["-fast-isel=false", "-global-isel=false"],
+            Self::Fast => ["-fast-isel=true", "-global-isel=false"],
+            Self::Global => ["-fast-isel=false", "-global-isel=true"],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -144,6 +163,11 @@ impl Compiler {
             options: options.clone(),
         })
     }
+    pub(crate) fn with_selector(mut self, selector: InstructionSelector) -> Self {
+        self.tools.selector = selector;
+        self
+    }
+
     pub fn target(&self) -> &str {
         &self.tools.target
     }
