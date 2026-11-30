@@ -72,12 +72,15 @@ prepare_llvm() {
         Linux-x86_64)
             asset=LLVM-23.1.2-Linux-X64.tar.zst
             digest=6382de1c1a210ce5a5cc49d18bc8444d137742e7cbf9b19f4ae602bb1ab52534 ;;
+        Linux-aarch64|Linux-arm64)
+            asset=LLVM-23.1.2-Linux-ARM64.tar.zst
+            digest=143308c82f8e21707be7fdc135d5e0ddd9a46a377ca9f38befc716fd842cb59b ;;
         Darwin-arm64)
             prepare_macos_llvm
             CAVO_LLVM_BIN="$(brew --cellar)/llvm/23.1.2/bin"
             export CAVO_LLVM_BIN
             return ;;
-        *) printf '%s\n' 'This qualification script supports Linux x86_64 and macOS ARM64.' >&2; return 1 ;;
+        *) printf '%s\n' 'This qualification script supports Linux x86_64 and ARM64, and macOS ARM64.' >&2; return 1 ;;
     esac
     prefix="$root/target/cavo-ci/llvm-23.1.2"
     if [[ ! -d $prefix ]]; then
