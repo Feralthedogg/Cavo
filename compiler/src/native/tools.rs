@@ -24,7 +24,7 @@ impl Tools {
                     "LLVM 23.1.2 tools are missing; pass --llvm-bin /path/to/llvm/bin",
                 )
             })?;
-        for name in ["clang", "opt", "llc", "llvm-objdump"] {
+        for name in ["clang", "opt", "llc"] {
             let output = run(
                 &bin.join(executable(name)),
                 [OsString::from("--version")],

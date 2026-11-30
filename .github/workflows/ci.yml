@@ -81,7 +81,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Feralthedogg/LLAM
-          ref: f0ea03c87be4a880b88a3b03bec48334762eb3d4 # 3.0.0
+          ref: ee21d407d0be909d982edd8e726e570adefe6cef # 3.0.0 / ABI 2.7
           path: target/cavo-ci/llam
           persist-credentials: false
           clean: false

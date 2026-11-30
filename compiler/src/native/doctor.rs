@@ -58,11 +58,9 @@ pub fn diagnose(options: &Options, root: &Path, probe: bool) -> Result<Doctor, E
         producer: sdk
             .as_ref()
             .and_then(|sdk| sdk.identities.get("lib/llam/llam_managed_pass.so").cloned()),
-        verifier: sdk.as_ref().and_then(|sdk| {
-            sdk.identities
-                .get("libexec/llam/managed_verify.py")
-                .cloned()
-        }),
+        verifier: sdk
+            .as_ref()
+            .and_then(|sdk| sdk.identities.get(sdk::NATIVE_VERIFIER).cloned()),
         effective_policy,
         probed: probe && options.runtime == Runtime::Llam,
     })

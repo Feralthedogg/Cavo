@@ -165,9 +165,8 @@ impl Compiler {
 
 /// Checks a sealed managed image without resealing or modifying it.
 pub fn verify_image(image: &Path, options: &Options) -> Result<u64, Error> {
-    let tools = Tools::discover(options)?;
     let sdk = sdk::Sdk::load(options)?;
-    pipeline::check_image(&tools, &sdk, image)
+    pipeline::check_image(&sdk, image)
 }
 
 fn managed_frames(program: &mut mono::Program, symbols: &Interner) -> Result<(), Error> {

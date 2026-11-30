@@ -6,14 +6,16 @@ use crate::external::{
 use std::{collections::BTreeMap, ffi::OsString, io::Read};
 
 pub const LLAM_RELEASE: &str = "3.0.0";
-pub const LLAM_REVISION: &str = "f0ea03c87be4a880b88a3b03bec48334762eb3d4";
+pub const LLAM_SDK_DIRECTORY: &str = "llam-3.0.0-ee21d407";
+pub const LLAM_REVISION: &str = "ee21d407d0be909d982edd8e726e570adefe6cef";
 pub const LLVM_VERSION: &str = "23.1.2";
+pub(super) const NATIVE_VERIFIER: &str = "bin/llam-managed-verify";
 
-const SOURCE_FILES: [(&str, &str, &str); 5] = [
+const SOURCE_FILES: [(&str, &str, &str); 6] = [
     (
         "include/llam/runtime.h",
         "include/llam/runtime.h",
-        "sha256:e80d6bdda69b51a954836c8367b596cbf14894394afbcbf2baa316f06dc69cbc",
+        "sha256:fbb633ee565928ad4a15c5383ddb0ea54bba04312f4eb9cba9a0bb22b4a36d7a",
     ),
     (
         "include/llam/managed.h",
@@ -23,22 +25,29 @@ const SOURCE_FILES: [(&str, &str, &str); 5] = [
     (
         "include/llam/io.h",
         "include/llam/io.h",
-        "sha256:560823e0e50729256292e6b9f888c2b425a672ac33a7aef2bf4fc59b1014d5d3",
+        "sha256:54d23502c8f8777e1c396d3341a066296c245d718912ff5bd7f4450ccad034db",
     ),
     (
         "include/llam/platform.h",
         "include/llam/platform.h",
-        "sha256:3574ac17008ed65a6fa7b90e0280c10a5b600033e5327f63221994e73703cdf7",
+        "sha256:39d71cf88c52cafa4ab9060d15ddd83ae6fa6eb3f0ec6fad15bebd0fa909dacb",
     ),
     (
         "tools/preempt/managed_verify.py",
         "libexec/llam/managed_verify.py",
-        "sha256:076b634f4e29004efff10a410eea45d10fd2c0b2d04577b192a33d9f6f8de68e",
+        "sha256:dcf2d8effe77072c2f7d2ae6cca2e4a0f1ccc2331eb95b97993dce7d741da376",
+    ),
+    // Keep the independent reference decoder usable by SDK mutation tests.
+    (
+        "tools/preempt/managed_runtime_contracts.def",
+        "libexec/llam/managed_runtime_contracts.def",
+        "sha256:b1fd9106912898c42462b09ffe558f5b62b0037062c3271781aafaa91cb68344",
     ),
 ];
-const BINARY_FILES: [(&str, &str); 2] = [
+const BINARY_FILES: [(&str, &str); 3] = [
     ("libllam_runtime.a", "lib/libllam_runtime.a"),
     ("llam_managed_pass.so", "lib/llam/llam_managed_pass.so"),
+    ("llam-managed-verify", NATIVE_VERIFIER),
 ];
 
 pub(super) struct Sdk {
@@ -51,7 +60,7 @@ impl Sdk {
             .llam_sdk
             .clone()
             .or_else(|| std::env::var_os("CAVO_LLAM_SDK").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("target/cavo-native-sdk/llam-3.0.0"));
+            .unwrap_or_else(|| PathBuf::from("target/cavo-native-sdk").join(LLAM_SDK_DIRECTORY));
         Self::at(&root)
     }
     fn at(root: &Path) -> Result<Self, Error> {
@@ -105,7 +114,7 @@ impl Sdk {
         self.root.join("lib/libllam_runtime.a")
     }
     pub fn verifier(&self) -> PathBuf {
-        self.root.join("libexec/llam/managed_verify.py")
+        self.root.join(NATIVE_VERIFIER)
     }
 }
 
@@ -176,6 +185,8 @@ pub fn prepare(source: &Path, build: &Path, destination: &Path) -> Result<(), Er
             &mut identities,
         )?;
     }
+    #[cfg(unix)]
+    make_verifier_executable(&scratch.path)?;
     install(
         &scratch.path,
         "LICENSE",
@@ -240,7 +251,25 @@ fn source_identity(source: &Path, build: &Path) -> Result<(), Error> {
             "the existing LLAM build must use this source, required managed tooling and async preemption",
         ));
     }
+    let stamp = read(&build.join("llam_managed_pass.so.llvm-version"), 128)?;
+    if stamp.as_slice().strip_suffix(b"\n").unwrap_or(&stamp) != LLVM_VERSION.as_bytes() {
+        return Err(failure(
+            "E-LLAM-SDK",
+            format!("LLAM producer must be built with LLVM {LLVM_VERSION}"),
+        ));
+    }
     Ok(())
+}
+
+#[cfg(unix)]
+fn make_verifier_executable(root: &Path) -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::set_permissions(
+        root.join(NATIVE_VERIFIER),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .map_err(|error| failure("E-LLAM-SDK", error.to_string()))
 }
 
 fn install(

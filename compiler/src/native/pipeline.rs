@@ -44,7 +44,7 @@ pub(super) fn build(
         });
         link(tools, sdk, &scratch, &object, &result)?;
         if let Some(sdk) = sdk {
-            verify(tools, sdk, &result)?;
+            seal_image(sdk, &result)?;
         }
         result
     };
@@ -134,6 +134,7 @@ fn object_file(
             "-filetype=obj".into(),
         ]);
         tools.invoke("llc", args, true)?;
+        run_verifier(sdk, output, Some("--verify-object-if-managed"))?;
     } else {
         let mut args = machine_arguments(input, output);
         args.extend([
@@ -226,44 +227,21 @@ fn platform_link_flags(target: &str) -> Vec<OsString> {
     }
 }
 
-fn verify(tools: &Tools, sdk: &sdk::Sdk, image: &Path) -> Result<(), Error> {
-    let mut seal = verifier_arguments(tools, sdk, image);
-    seal.push("--seal".into());
-    let report = tools::run(Path::new("python3"), seal, false)?;
-    managed_entry_count(&report)?;
-    if tools.target.contains("apple") {
-        tools::run(
-            Path::new("/usr/bin/codesign"),
-            [
-                "--force".into(),
-                "--sign".into(),
-                "-".into(),
-                image.as_os_str().into(),
-            ],
-            false,
-        )?;
-    }
-    check_image(tools, sdk, image)?;
-    Ok(())
+fn seal_image(sdk: &sdk::Sdk, image: &Path) -> Result<(), Error> {
+    managed_entry_count(&run_verifier(sdk, image, Some("--seal-and-verify"))?).map(|_| ())
 }
 
-fn verifier_arguments(tools: &Tools, sdk: &sdk::Sdk, image: &Path) -> Vec<OsString> {
-    vec![
-        sdk.verifier().into_os_string(),
-        image.as_os_str().into(),
-        "--objdump".into(),
-        tools.path("llvm-objdump").into_os_string(),
-    ]
+pub(super) fn check_image(sdk: &sdk::Sdk, image: &Path) -> Result<u64, Error> {
+    managed_entry_count(&run_verifier(sdk, image, None)?)
 }
 
-pub(super) fn check_image(tools: &Tools, sdk: &sdk::Sdk, image: &Path) -> Result<u64, Error> {
-    let report = tools::run(
-        Path::new("python3"),
-        verifier_arguments(tools, sdk, image),
-        false,
-    )
-    .map_err(|error| failure("E-LLAM-VERIFY", error.message))?;
-    managed_entry_count(&report)
+fn run_verifier(sdk: &sdk::Sdk, input: &Path, mode: Option<&str>) -> Result<String, Error> {
+    let arguments = mode
+        .into_iter()
+        .map(OsString::from)
+        .chain([input.as_os_str().to_owned()]);
+    tools::run(&sdk.verifier(), arguments, false)
+        .map_err(|error| failure("E-LLAM-VERIFY", error.message))
 }
 
 fn managed_entry_count(report: &str) -> Result<u64, Error> {

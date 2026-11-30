@@ -6,8 +6,8 @@
 #if LLAM_VERSION_MAJOR != 3 || LLAM_VERSION_MINOR != 0 || LLAM_VERSION_PATCH != 0
 #error Cavo requires the pinned LLAM 3.0.0 runtime SDK
 #endif
-#if LLAM_ABI_VERSION_MAJOR != 2 || LLAM_ABI_VERSION_MINOR != 4
-#error Cavo requires LLAM public ABI 2.4
+#if LLAM_ABI_VERSION_MAJOR != 2 || LLAM_ABI_VERSION_MINOR != 7
+#error Cavo requires LLAM public ABI 2.7
 #endif
 
 static int run_managed(cavo_result *result)
@@ -16,7 +16,7 @@ static int run_managed(cavo_result *result)
     llam_preempt_opts_t preemption;
     llam_runtime_t *runtime = NULL;
     if (llam_abi_version() != LLAM_ABI_VERSION) {
-        fputs("cavoite / E-RUNTIME-ABI\nLoaded LLAM library does not match public ABI 2.4.\n", stderr);
+        fputs("cavoite / E-RUNTIME-ABI\nLoaded LLAM library does not match public ABI 2.7.\n", stderr);
         return 125;
     }
     if (llam_runtime_opts_init(&options, sizeof options) != 0 ||
