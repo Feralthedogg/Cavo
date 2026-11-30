@@ -27,7 +27,7 @@ Usage: cavoite [check|parse|lex] [--emit=ast|hir|mir|mono|local|tokens|interface
 check  Check types, ownership, regions, contracts, effects and scoped tasks (default).
 parse  Parse the language grammar and dump AST.
 lex    Dump tokens with original UTF-8 byte spans.
-build  Emit native code using pinned LLVM 23.1.2 and LLAM 3.0.0.
+build  Emit native code using pinned LLVM and LLAM 3.0.0.
 run    Build and run; propagate the program's exit status.
 doctor Check tools, SDK identities and required asynchronous runtime admission.
 clean  Remove only unchanged native outputs confirmed by ownership records.

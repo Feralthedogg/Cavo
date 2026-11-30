@@ -66,7 +66,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, windows-2022]
     env:
       CAVO_NATIVE_REQUIRED: "1"
       CAVO_MANAGED_REQUIRED: "1"
@@ -79,6 +79,10 @@ jobs:
           clean: false
       - name: Checkout pinned LLAM release
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: "false"
         with:
           repository: Feralthedogg/LLAM
           ref: 40818558ead2ce3d743b4a67f2adb3b38b6ab0a8 # 3.0.0 / ABI 2.7
@@ -93,12 +97,15 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install 1.95.0 --profile minimal
       - name: Prepare LLVM and the required LLAM SDK
+        if: runner.os != 'Windows'
         shell: bash
         run: bash .github/scripts/native-check.sh prepare
       - name: Test native code generation at O0 and O2
+        if: runner.os != 'Windows'
         shell: bash
         run: bash .github/scripts/native-check.sh check
       - name: Test Cavo under ASan and TSan on LLAM fibers
+        if: runner.os != 'Windows'
         timeout-minutes: 10
         shell: bash
         run: bash .github/scripts/native-check.sh check-sanitizers
@@ -107,3 +114,21 @@ jobs:
         env:
           CAVO_LINK_OPTIMIZATION_REQUIRED: "1"
         run: cargo test --workspace --locked --offline --test native_cli managed_link_optimizations_keep_qualified_images
+      - name: Install the UCRT64 LLVM toolchain
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-lld
+            mingw-w64-ucrt-x86_64-llvm
+      - name: Build, admit and run managed PE code
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: bash .github/scripts/native-check.sh check-windows

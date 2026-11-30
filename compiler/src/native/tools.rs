@@ -24,7 +24,9 @@ impl Tools {
             .ok_or_else(|| {
                 failure(
                     "E-LLVM-TOOLS",
-                    "LLVM 23.1.2 tools are missing; pass --llvm-bin /path/to/llvm/bin",
+                    format!(
+                        "LLVM {LLVM_VERSION} tools are missing; pass --llvm-bin /path/to/llvm/bin"
+                    ),
                 )
             })?;
         for name in ["clang", "opt", "llc"] {

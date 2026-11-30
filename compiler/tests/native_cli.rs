@@ -82,7 +82,8 @@ fn llvm() -> Option<PathBuf> {
         });
     assert!(
         path.is_some() || !required,
-        "native CLI tests require LLVM 23.1.2"
+        "native CLI tests require LLVM {}",
+        native::LLVM_VERSION,
     );
     path
 }
@@ -372,7 +373,7 @@ fn managed_build_run_and_doctor_report_real_admission() {
     let report = String::from_utf8(result.stdout).unwrap();
     for expected in [
         "Rust:",
-        "LLVM: 23.1.2",
+        &format!("LLVM: {}", native::LLVM_VERSION),
         "target:",
         "sysroot:",
         "LLAM: 3.0.0",

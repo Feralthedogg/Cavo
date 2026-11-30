@@ -157,6 +157,25 @@ check_sanitizers() {
         managed_native_sanitizers_execute_cooperative_tasks
 }
 
+check_windows() {
+    local source="$root/target/cavo-ci/llam" build="$root/target/cavo-ci/llam-build"
+    [[ $(git -C "$source" rev-parse HEAD) == 40818558ead2ce3d743b4a67f2adb3b38b6ab0a8 ]]
+    export CAVO_LLVM_BIN
+    CAVO_LLVM_BIN=$(cygpath -am /ucrt64/bin)
+    [[ $("$CAVO_LLVM_BIN/llvm-config.exe" --version) == 23.1.6 ]]
+    cmake -S "$source" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=clang++ \
+        -DLLVM_DIR="$(cygpath -am /ucrt64/lib/cmake/llvm)" \
+        -DLLAM_MANAGED_TOOLING=required -DLLAM_PREEMPT_TOOLING=off \
+        -DLLAM_EXPERIMENTAL_ASYNC_PREEMPT=ON
+    cmake --build "$build" --target llam_runtime llam_managed_pass llam_managed_verify --parallel 4
+    cargo build --workspace --locked --offline
+    export CAVO_LLAM_SDK
+    CAVO_LLAM_SDK=$(cygpath -am "$root/target/cavo-native-sdk/llam-3.0.0-40818558")
+    target/debug/cavoite.exe sdk --llam-source "$source" --llam-build "$build" -o "$CAVO_LLAM_SDK"
+    cargo test --workspace --locked --offline --test native_cli managed_build_run_and_doctor_report_real_admission
+}
+
 case "${1:-}" in
     prepare) prepare_llvm; prepare_sdk ;;
     check)
@@ -164,6 +183,7 @@ case "${1:-}" in
         cargo test --workspace --release --locked --offline
         smoke ;;
     check-sanitizers) check_sanitizers ;;
+    check-windows) check_windows ;;
     smoke) smoke ;;
-    *) printf 'Usage: %s prepare|check|check-sanitizers|smoke\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s prepare|check|check-sanitizers|check-windows|smoke\n' "$0" >&2; exit 2 ;;
 esac

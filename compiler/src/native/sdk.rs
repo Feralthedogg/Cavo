@@ -9,8 +9,27 @@ pub const LLAM_RELEASE: &str = "3.0.0";
 pub const LLAM_PUBLIC_ABI: &str = "2.7";
 pub const LLAM_SDK_DIRECTORY: &str = "llam-3.0.0-40818558";
 pub const LLAM_REVISION: &str = "40818558ead2ce3d743b4a67f2adb3b38b6ab0a8";
-pub const LLVM_VERSION: &str = "23.1.2";
-pub(super) const NATIVE_VERIFIER: &str = "bin/llam-managed-verify";
+pub const LLVM_VERSION: &str = if cfg!(windows) { "23.1.6" } else { "23.1.2" };
+const PLUGIN_FILE: &str = if cfg!(windows) {
+    "llam_managed_pass.dll"
+} else {
+    "llam_managed_pass.so"
+};
+const VERIFIER_FILE: &str = if cfg!(windows) {
+    "llam-managed-verify.exe"
+} else {
+    "llam-managed-verify"
+};
+pub(super) const NATIVE_PLUGIN: &str = if cfg!(windows) {
+    "lib/llam/llam_managed_pass.dll"
+} else {
+    "lib/llam/llam_managed_pass.so"
+};
+pub(super) const NATIVE_VERIFIER: &str = if cfg!(windows) {
+    "bin/llam-managed-verify.exe"
+} else {
+    "bin/llam-managed-verify"
+};
 
 const SOURCE_FILES: [(&str, &str, &str); 6] = [
     (
@@ -47,8 +66,8 @@ const SOURCE_FILES: [(&str, &str, &str); 6] = [
 ];
 const BINARY_FILES: [(&str, &str); 3] = [
     ("libllam_runtime.a", RUNTIME_LIBRARY),
-    ("llam_managed_pass.so", "lib/llam/llam_managed_pass.so"),
-    ("llam-managed-verify", NATIVE_VERIFIER),
+    (PLUGIN_FILE, NATIVE_PLUGIN),
+    (VERIFIER_FILE, NATIVE_VERIFIER),
 ];
 const RUNTIME_LIBRARY: &str = "lib/libllam_runtime.a";
 
@@ -127,7 +146,7 @@ impl Sdk {
         Ok(Self { root, identities })
     }
     pub fn plugin(&self) -> PathBuf {
-        self.root.join("lib/llam/llam_managed_pass.so")
+        self.root.join(NATIVE_PLUGIN)
     }
     pub fn library(&self, sanitizer: Sanitizer) -> Result<PathBuf, Error> {
         let path = SANITIZER_LIBRARIES
@@ -368,7 +387,7 @@ fn source_identity(source: &Path, build: &Path) -> Result<(), Error> {
             "the existing LLAM build must use this source, required managed tooling and async preemption",
         ));
     }
-    let stamp = read(&build.join("llam_managed_pass.so.llvm-version"), 128)?;
+    let stamp = read(&build.join(format!("{PLUGIN_FILE}.llvm-version")), 128)?;
     if stamp.as_slice().strip_suffix(b"\n").unwrap_or(&stamp) != LLVM_VERSION.as_bytes() {
         return Err(failure(
             "E-LLAM-SDK",

@@ -67,7 +67,7 @@ pub(crate) fn diagnose_with_selector(
         sdk: sdk.as_ref().map(|sdk| sdk.root.clone()),
         producer: sdk
             .as_ref()
-            .and_then(|sdk| sdk.identities.get("lib/llam/llam_managed_pass.so").cloned()),
+            .and_then(|sdk| sdk.identities.get(sdk::NATIVE_PLUGIN).cloned()),
         verifier: sdk
             .as_ref()
             .and_then(|sdk| sdk.identities.get(sdk::NATIVE_VERIFIER).cloned()),

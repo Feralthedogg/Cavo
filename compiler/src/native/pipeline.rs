@@ -261,6 +261,17 @@ fn platform_link_flags(target: &str) -> Vec<OsString> {
         ]
         .map(OsString::from)
         .to_vec()
+    } else if target.contains("windows") && target.contains("gnu") {
+        [
+            "-fuse-ld=lld",
+            "-Wl,--build-id",
+            "-lws2_32",
+            "-lmswsock",
+            "-lsynchronization",
+            "-ladvapi32",
+        ]
+        .map(OsString::from)
+        .to_vec()
     } else {
         vec!["-Wl,--build-id".into()]
     }
