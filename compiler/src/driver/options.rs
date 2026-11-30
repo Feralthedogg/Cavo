@@ -21,6 +21,8 @@ pub(super) struct Native {
     pub output: Option<PathBuf>,
     pub source: Option<PathBuf>,
     pub build: Option<PathBuf>,
+    pub address_build: Option<PathBuf>,
+    pub thread_build: Option<PathBuf>,
     pub probe: bool,
     specified: bool,
     backend_specified: bool,
@@ -36,6 +38,8 @@ impl Default for Native {
             output: None,
             source: None,
             build: None,
+            address_build: None,
+            thread_build: None,
             probe: true,
             specified: false,
             backend_specified: false,
@@ -321,6 +325,8 @@ fn native_option<'a>(
         "-o" | "--output" => native_path(&mut options.output, arguments.next(), "--output")?,
         "--llam-source" => native_path(&mut options.source, arguments.next(), "--llam-source")?,
         "--llam-build" => native_path(&mut options.build, arguments.next(), "--llam-build")?,
+        "--llam-asan-build" => native_path(&mut options.address_build, arguments.next(), text)?,
+        "--llam-tsan-build" => native_path(&mut options.thread_build, arguments.next(), text)?,
         "--no-probe" => options.probe = false,
         _ => return Ok(false),
     }
@@ -346,6 +352,8 @@ fn backend_option<'a>(
         "--runtime=llam" => options.runtime = Runtime::Llam,
         "--runtime=none" => options.runtime = Runtime::None,
         "--sanitize=undefined" => options.sanitizer = Sanitizer::Undefined,
+        "--sanitize=address" => options.sanitizer = Sanitizer::Address,
+        "--sanitize=thread" => options.sanitizer = Sanitizer::Thread,
         _ => return Ok(false),
     }
     Ok(true)
@@ -367,9 +375,7 @@ fn validate_native(options: &Options) -> Result<(), Error> {
     if options.native.backend.sanitizer != crate::native::Sanitizer::None
         && options.emit != Emit::None
     {
-        return Err(Error::message(
-            "--sanitize=undefined requires an executable build",
-        ));
+        return Err(Error::message("--sanitize requires an executable build"));
     }
     if options.manifest.is_none() && (options.locked || options.offline) {
         return Err(Error::message("--locked/--offline require --manifest-path"));
@@ -384,12 +390,19 @@ fn validate_native(options: &Options) -> Result<(), Error> {
             "run requires an executable, not an emission mode",
         ));
     }
-    if options.native.source.is_some() || options.native.build.is_some() || !options.native.probe {
+    if sdk_inputs(&options.native) || !options.native.probe {
         return Err(Error::message(
             "SDK preparation paths require sdk; --no-probe requires doctor",
         ));
     }
     Ok(())
+}
+
+fn sdk_inputs(native: &Native) -> bool {
+    native.source.is_some()
+        || native.build.is_some()
+        || native.address_build.is_some()
+        || native.thread_build.is_some()
 }
 
 fn validate_tool(options: &Options) -> Result<(), Error> {
@@ -408,8 +421,7 @@ fn validate_tool(options: &Options) -> Result<(), Error> {
     match options.mode {
         Mode::Doctor
             if options.native.output.is_none()
-                && options.native.source.is_none()
-                && options.native.build.is_none()
+                && !sdk_inputs(&options.native)
                 && options.native.backend.sanitizer == crate::native::Sanitizer::None =>
         {
             Ok(())

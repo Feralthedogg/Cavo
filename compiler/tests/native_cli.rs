@@ -116,6 +116,35 @@ fn managed_native_build_qualifies_alternate_instruction_selectors() {
 }
 
 #[test]
+fn managed_native_sanitizers_execute_cooperative_tasks() {
+    let Some(sdk) = std::env::var_os("CAVO_FIBER_SANITIZER_SDK") else {
+        return;
+    };
+    let fixture = Fixture::new();
+    for flags in ["--sanitize=address", "--sanitize=thread"] {
+        for optimization in ["-O0", "-O2"] {
+            let result = fixture
+                .command()
+                .env("CAVO_LLAM_SDK", &sdk)
+                .env(
+                    "ASAN_OPTIONS",
+                    "halt_on_error=1:detect_stack_use_after_return=1",
+                )
+                .env("TSAN_OPTIONS", "halt_on_error=1")
+                .args(["run", flags, optimization, "app.cavo"])
+                .output()
+                .unwrap();
+            assert_eq!(
+                result.status.code(),
+                Some(42),
+                "{flags} {optimization}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+}
+
+#[test]
 fn native_build_run_and_owned_paths_work_at_debug_and_release() {
     if llvm().is_none() {
         return;

@@ -98,3 +98,7 @@ jobs:
       - name: Test native code generation at O0 and O2
         shell: bash
         run: bash .github/scripts/native-check.sh check
+      - name: Test Cavo under ASan and TSan on LLAM fibers
+        timeout-minutes: 10
+        shell: bash
+        run: bash .github/scripts/native-check.sh check-sanitizers

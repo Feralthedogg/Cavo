@@ -10,6 +10,7 @@ pub use doctor::{Doctor, diagnose};
 
 use crate::{codegen, mono, source::Span, symbol::Interner};
 pub use sdk::prepare as prepare_sdk;
+pub(crate) use sdk::prepare_with_sanitizers as prepare_sdk_with_sanitizers;
 pub use sdk::{LLAM_PUBLIC_ABI, LLAM_RELEASE, LLAM_REVISION, LLVM_VERSION};
 use std::{
     fmt,
@@ -51,6 +52,8 @@ pub enum Sanitizer {
     #[default]
     None,
     Undefined,
+    Address,
+    Thread,
 }
 
 impl Sanitizer {
@@ -62,7 +65,13 @@ impl Sanitizer {
                 "-fsanitize-minimal-runtime",
                 "-fno-sanitize-recover=all",
             ],
+            Self::Address => &["-fsanitize=address", "-fno-omit-frame-pointer"],
+            Self::Thread => &["-fsanitize=thread", "-fno-omit-frame-pointer"],
         }
+    }
+
+    pub(crate) fn uses_fibers(self) -> bool {
+        matches!(self, Self::Address | Self::Thread)
     }
 }
 

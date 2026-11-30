@@ -46,9 +46,23 @@ const SOURCE_FILES: [(&str, &str, &str); 6] = [
     ),
 ];
 const BINARY_FILES: [(&str, &str); 3] = [
-    ("libllam_runtime.a", "lib/libllam_runtime.a"),
+    ("libllam_runtime.a", RUNTIME_LIBRARY),
     ("llam_managed_pass.so", "lib/llam/llam_managed_pass.so"),
     ("llam-managed-verify", NATIVE_VERIFIER),
+];
+const RUNTIME_LIBRARY: &str = "lib/libllam_runtime.a";
+
+const SANITIZER_LIBRARIES: [(Sanitizer, &str, &str); 2] = [
+    (
+        Sanitizer::Address,
+        "lib/libllam_runtime_asan.a",
+        "sanitizer_start_switch_fiber",
+    ),
+    (
+        Sanitizer::Thread,
+        "lib/libllam_runtime_tsan.a",
+        "tsan_switch_to_fiber",
+    ),
 ];
 
 pub(super) struct Sdk {
@@ -62,7 +76,11 @@ impl Sdk {
             .clone()
             .or_else(|| std::env::var_os("CAVO_LLAM_SDK").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("target/cavo-native-sdk").join(LLAM_SDK_DIRECTORY));
-        Self::at(&root)
+        let sdk = Self::at(&root)?;
+        if options.sanitizer.uses_fibers() {
+            sdk.library(options.sanitizer)?;
+        }
+        Ok(sdk)
     }
     fn at(root: &Path) -> Result<Self, Error> {
         let root = root.canonicalize().map_err(|error| {
@@ -111,8 +129,21 @@ impl Sdk {
     pub fn plugin(&self) -> PathBuf {
         self.root.join("lib/llam/llam_managed_pass.so")
     }
-    pub fn library(&self) -> PathBuf {
-        self.root.join("lib/libllam_runtime.a")
+    pub fn library(&self, sanitizer: Sanitizer) -> Result<PathBuf, Error> {
+        let path = SANITIZER_LIBRARIES
+            .iter()
+            .find(|&&(kind, _, _)| kind == sanitizer)
+            .map_or(RUNTIME_LIBRARY, |&(_, path, _)| path);
+        if !self.identities.contains_key(path) {
+            return Err(failure(
+                "E-LLAM-SDK",
+                format!(
+                    "{} has no {path}; prepare an SDK with the matching instrumented LLAM build",
+                    self.root.display()
+                ),
+            ));
+        }
+        Ok(self.root.join(path))
     }
     pub fn verifier(&self) -> PathBuf {
         self.root.join(NATIVE_VERIFIER)
@@ -132,7 +163,14 @@ fn validate_files(root: &Path, files: &BTreeMap<String, Json>) -> Result<(), Err
         .iter()
         .map(|(_, path, _)| *path)
         .chain(BINARY_FILES.iter().map(|(_, path)| *path))
-        .chain(["LICENSE"]);
+        .chain(["LICENSE"])
+        .chain(
+            SANITIZER_LIBRARIES
+                .iter()
+                .map(|&(_, path, _)| path)
+                .filter(|path| files.contains_key(*path)),
+        );
+    let mut validated = 0;
     for path in paths {
         let Some(Json::String(expected)) = files.get(path) else {
             return Err(failure(
@@ -146,8 +184,9 @@ fn validate_files(root: &Path, files: &BTreeMap<String, Json>) -> Result<(), Err
                 format!("SDK file changed after preparation: {path}"),
             ));
         }
+        validated += 1;
     }
-    if files.len() != SOURCE_FILES.len() + BINARY_FILES.len() + 1 {
+    if files.len() != validated {
         return Err(failure("E-LLAM-SDK", "unexpected SDK file identity"));
     }
     Ok(())
@@ -156,8 +195,20 @@ fn validate_files(root: &Path, files: &BTreeMap<String, Json>) -> Result<(), Err
 /// Prepare once from an existing qualified build of the exact release source.
 /// The sibling checkout/build remain read-only; the resulting SDK is relocatable.
 pub fn prepare(source: &Path, build: &Path, destination: &Path) -> Result<(), Error> {
+    prepare_with_sanitizers(source, build, destination, &[])
+}
+
+pub(crate) fn prepare_with_sanitizers(
+    source: &Path,
+    build: &Path,
+    destination: &Path,
+    sanitized_builds: &[(Sanitizer, &Path)],
+) -> Result<(), Error> {
     if destination.exists() {
-        Sdk::at(destination)?;
+        let sdk = Sdk::at(destination)?;
+        for &(kind, _) in sanitized_builds {
+            sdk.library(kind)?;
+        }
         return Ok(());
     }
     source_identity(source, build)?;
@@ -186,6 +237,9 @@ pub fn prepare(source: &Path, build: &Path, destination: &Path) -> Result<(), Er
             &mut identities,
         )?;
     }
+    for &(kind, build) in sanitized_builds {
+        install_sanitizer_archive(source, build, kind, &scratch.path, &mut identities)?;
+    }
     #[cfg(unix)]
     make_verifier_executable(&scratch.path)?;
     install(
@@ -194,6 +248,15 @@ pub fn prepare(source: &Path, build: &Path, destination: &Path) -> Result<(), Er
         &read(&source.join("LICENSE"), 1024 * 1024)?,
         &mut identities,
     )?;
+    write_manifest(&scratch, &identities)?;
+    Sdk::at(&scratch.path)?;
+    std::fs::rename(&scratch.path, destination).map_err(|e| failure("E-LLAM-SDK", e.to_string()))
+}
+
+fn write_manifest(
+    scratch: &scratch::Scratch,
+    identities: &BTreeMap<String, String>,
+) -> Result<(), Error> {
     let files = identities
         .iter()
         .map(|(path, digest)| format!("{}:{}", json::quote(path), json::quote(digest)))
@@ -208,8 +271,72 @@ pub fn prepare(source: &Path, build: &Path, destination: &Path) -> Result<(), Er
             json::quote(LLVM_VERSION)
         ),
     )?;
-    Sdk::at(&scratch.path)?;
-    std::fs::rename(&scratch.path, destination).map_err(|e| failure("E-LLAM-SDK", e.to_string()))
+    Ok(())
+}
+
+fn install_sanitizer_archive(
+    source: &Path,
+    build: &Path,
+    sanitizer: Sanitizer,
+    root: &Path,
+    identities: &mut BTreeMap<String, String>,
+) -> Result<(), Error> {
+    let (_, output, hook) = SANITIZER_LIBRARIES
+        .iter()
+        .copied()
+        .find(|&(kind, _, _)| kind == sanitizer)
+        .ok_or_else(|| failure("E-LLAM-SDK", "unknown sanitizer archive"))?;
+    let cache = build_cache(source, build)?;
+    let flags = cache_value(&cache, "CMAKE_C_FLAGS:").unwrap_or_default();
+    if !flags
+        .split_ascii_whitespace()
+        .any(|flag| flag == sanitizer.flags()[0])
+    {
+        return Err(failure(
+            "E-LLAM-SDK",
+            format!("{output} requires {}", sanitizer.flags()[0]),
+        ));
+    }
+    let clang = cache_value(&cache, "CMAKE_C_COMPILER:")
+        .map(Path::new)
+        .ok_or_else(|| failure("E-LLAM-SDK", "missing sanitizer Clang toolchain"))?;
+    let archive = build.join("libllam_runtime.a");
+    install(
+        root,
+        output,
+        &read(&archive, 128 * 1024 * 1024)?,
+        identities,
+    )?;
+    check_sanitizer_archive(clang, &root.join(output), hook)
+}
+
+fn check_sanitizer_archive(clang: &Path, archive: &Path, hook: &str) -> Result<(), Error> {
+    let compiler = tools::run(clang, [OsString::from("--version")], false)?;
+    if !compiler
+        .split_ascii_whitespace()
+        .any(|word| word == LLVM_VERSION)
+    {
+        return Err(failure(
+            "E-LLAM-SDK",
+            format!("sanitizer archive requires Clang {LLVM_VERSION}"),
+        ));
+    }
+    let nm = clang.with_file_name("llvm-nm");
+    let symbols = tools::run(
+        &nm,
+        ["--undefined-only".into(), archive.as_os_str().into()],
+        false,
+    )?;
+    if !symbols
+        .split_ascii_whitespace()
+        .any(|symbol| symbol.trim_start_matches('_') == hook)
+    {
+        return Err(failure(
+            "E-LLAM-SDK",
+            format!("{} is missing the {hook} fiber hook", archive.display()),
+        ));
+    }
+    Ok(())
 }
 
 fn source_identity(source: &Path, build: &Path) -> Result<(), Error> {
@@ -228,21 +355,10 @@ fn source_identity(source: &Path, build: &Path) -> Result<(), Error> {
             "LLAM source inputs differ from the pinned release; checkout changes were preserved",
         ));
     }
-    let cache = read(&build.join("CMakeCache.txt"), 1024 * 1024)?;
-    let cache = std::str::from_utf8(&cache)
-        .map_err(|_| failure("E-LLAM-SDK", "build configuration is not UTF-8"))?;
-    let source = source
-        .canonicalize()
-        .map_err(|e| failure("E-LLAM-SDK", e.to_string()))?;
-    let from = cache
+    let cache = build_cache(source, build)?;
+    if !cache
         .lines()
-        .find_map(|line| line.strip_prefix("CMAKE_HOME_DIRECTORY:INTERNAL="))
-        .map(PathBuf::from)
-        .and_then(|path| path.canonicalize().ok());
-    if from.as_deref() != Some(source.as_path())
-        || !cache
-            .lines()
-            .any(|line| line == "LLAM_MANAGED_TOOLING:STRING=required")
+        .any(|line| line == "LLAM_MANAGED_TOOLING:STRING=required")
         || !cache
             .lines()
             .any(|line| line == "LLAM_EXPERIMENTAL_ASYNC_PREEMPT:BOOL=ON")
@@ -260,6 +376,30 @@ fn source_identity(source: &Path, build: &Path) -> Result<(), Error> {
         ));
     }
     Ok(())
+}
+
+fn build_cache(source: &Path, build: &Path) -> Result<String, Error> {
+    let cache = String::from_utf8(read(&build.join("CMakeCache.txt"), 1024 * 1024)?)
+        .map_err(|_| failure("E-LLAM-SDK", "build configuration is not UTF-8"))?;
+    let source = source
+        .canonicalize()
+        .map_err(|e| failure("E-LLAM-SDK", e.to_string()))?;
+    let from = cache_value(&cache, "CMAKE_HOME_DIRECTORY:")
+        .and_then(|path| Path::new(path).canonicalize().ok());
+    if from.as_deref() != Some(source.as_path()) {
+        return Err(failure(
+            "E-LLAM-SDK",
+            "LLAM library must be built from the selected source checkout",
+        ));
+    }
+    Ok(cache)
+}
+
+fn cache_value<'a>(cache: &'a str, key: &str) -> Option<&'a str> {
+    cache
+        .lines()
+        .filter_map(|line| line.strip_prefix(key))
+        .find_map(|line| line.split_once('=').map(|(_, value)| value))
 }
 
 #[cfg(unix)]

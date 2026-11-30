@@ -212,10 +212,24 @@ fn prepare(
         .output
         .clone()
         .unwrap_or_else(|| root.join("target/cavo-native-sdk/llam-3.0.0"));
-    match backend::prepare_sdk(
+    let sanitized_builds = [
+        (
+            backend::Sanitizer::Address,
+            options.native.address_build.as_deref(),
+        ),
+        (
+            backend::Sanitizer::Thread,
+            options.native.thread_build.as_deref(),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(kind, path)| path.map(|path| (kind, path)))
+    .collect::<Vec<_>>();
+    match backend::prepare_sdk_with_sanitizers(
         options.native.source.as_deref().expect("validated source"),
         options.native.build.as_deref().expect("validated build"),
         &destination,
+        &sanitized_builds,
     ) {
         Ok(()) => {
             writeln!(

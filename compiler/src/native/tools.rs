@@ -58,7 +58,7 @@ impl Tools {
         {
             return Err(failure(
                 "E-NATIVE-SANITIZER",
-                "undefined behavior diagnostics require the Linux or macOS compiler-rt",
+                "sanitizer diagnostics require the Linux or macOS compiler-rt",
             ));
         }
         let mut system_flags = Vec::new();

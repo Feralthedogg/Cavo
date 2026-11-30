@@ -137,12 +137,33 @@ smoke() {
     fi
 }
 
+check_sanitizers() {
+    local source="$root/target/cavo-ci/llam" build="$root/target/cavo-ci/llam-build"
+    local prefix="$root/target/cavo-ci" name sanitized
+    for name in address thread; do
+        sanitized="$prefix/llam-$name"
+        cmake -S "$source" -B "$sanitized" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$CAVO_LLVM_BIN/clang" \
+            -DCMAKE_C_FLAGS="-fsanitize=$name -fno-omit-frame-pointer" \
+            -DLLAM_MANAGED_TOOLING=off -DLLAM_PREEMPT_TOOLING=off \
+            -DLLAM_EXPERIMENTAL_ASYNC_PREEMPT=ON
+        cmake --build "$sanitized" --target llam_runtime --parallel 4
+    done
+    export CAVO_FIBER_SANITIZER_SDK="$prefix/llam-fiber-sanitizers-sdk"
+    target/debug/cavoite sdk --llam-source "$source" --llam-build "$build" \
+        --llam-asan-build "$prefix/llam-address" --llam-tsan-build "$prefix/llam-thread" \
+        -o "$CAVO_FIBER_SANITIZER_SDK"
+    cargo test --workspace --locked --offline --test native_cli \
+        managed_native_sanitizers_execute_cooperative_tasks
+}
+
 case "${1:-}" in
     prepare) prepare_llvm; prepare_sdk ;;
     check)
         cargo test --workspace --locked --offline
         cargo test --workspace --release --locked --offline
         smoke ;;
+    check-sanitizers) check_sanitizers ;;
     smoke) smoke ;;
-    *) printf 'Usage: %s prepare|check|smoke\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s prepare|check|check-sanitizers|smoke\n' "$0" >&2; exit 2 ;;
 esac

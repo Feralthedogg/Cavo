@@ -9,6 +9,11 @@
 #if LLAM_ABI_VERSION_MAJOR != 2 || LLAM_ABI_VERSION_MINOR != 7
 #error Cavo requires LLAM public ABI 2.7
 #endif
+#if defined(CAVO_WITH_SANITIZER_FIBERS)
+#define CAVO_PREEMPT_POLICY LLAM_PREEMPT_POLICY_COOPERATIVE
+#else
+#define CAVO_PREEMPT_POLICY LLAM_PREEMPT_POLICY_ASYNC_REQUIRED
+#endif
 
 static int run_managed(cavo_result *result)
 {
@@ -24,10 +29,10 @@ static int run_managed(cavo_result *result)
         perror("cavoite / E-RUNTIME-OPTIONS");
         return 125;
     }
-    preemption.policy = LLAM_PREEMPT_POLICY_ASYNC_REQUIRED;
+    preemption.policy = CAVO_PREEMPT_POLICY;
     if (llam_runtime_create_managed(&options, sizeof options, &preemption,
                                     sizeof preemption, &runtime) != 0) {
-        perror("cavoite / E-RUNTIME-START: required asynchronous profile unavailable");
+        perror("cavoite / E-RUNTIME-START: selected runtime policy unavailable");
         return 125;
     }
     llam_task_t *task = llam_runtime_spawn_ex(runtime, cavo_program_entry, result, NULL, 0);
@@ -44,9 +49,10 @@ static int run_managed(cavo_result *result)
     }
     llam_preempt_info_t info;
     if (llam_runtime_preempt_info_ex(runtime, &info, sizeof info) != 0 ||
-        info.effective_policy != LLAM_PREEMPT_POLICY_ASYNC_REQUIRED ||
-        info.reason != LLAM_PREEMPT_REASON_NONE || info.registered_entries == 0) {
-        fputs("cavoite / E-RUNTIME-POLICY\nRequired asynchronous admission was not established.\n", stderr);
+        info.effective_policy != CAVO_PREEMPT_POLICY ||
+        (CAVO_PREEMPT_POLICY == LLAM_PREEMPT_POLICY_ASYNC_REQUIRED &&
+         (info.reason != LLAM_PREEMPT_REASON_NONE || info.registered_entries == 0))) {
+        fputs("cavoite / E-RUNTIME-POLICY\nThe selected LLAM policy was not established.\n", stderr);
         cavo_rt_abort();
     }
     if (getenv("CAVO_RUNTIME_STATS") != NULL) {

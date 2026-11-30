@@ -31,9 +31,11 @@ pub(super) fn build(
     let scratch = scratch::Scratch::new(&parent)?;
     let input = scratch.write("program.ll", &artifact.llvm_ir)?;
     let optimized = scratch.file("optimized.ll");
-    optimize(tools, sdk, &input, &optimized, optimization)?;
+    let admission = sdk.filter(|_| !tools.sanitizer.uses_fibers());
+    optimize(tools, admission, &input, &optimized, optimization)?;
     let object = scratch.file("program.o");
-    object_file(tools, sdk, &scratch, &optimized, &object, optimization)?;
+    let input = instrument_ir(tools, &scratch, optimized)?;
+    object_file(tools, admission, &scratch, &input, &object, optimization)?;
     let result = if kind == OutputKind::Object {
         object
     } else {
@@ -43,7 +45,7 @@ pub(super) fn build(
             "program"
         });
         link(tools, sdk, &scratch, &object, &result)?;
-        if let Some(sdk) = sdk {
+        if let Some(sdk) = admission {
             seal_image(sdk, &result)?;
         }
         result
@@ -57,6 +59,31 @@ pub(super) fn build(
             ),
         )
     })
+}
+
+fn instrument_ir(
+    tools: &Tools,
+    scratch: &scratch::Scratch,
+    input: PathBuf,
+) -> Result<PathBuf, Error> {
+    let (attribute, passes) = match tools.sanitizer {
+        Sanitizer::Address => ("sanitize_address", "asan<use-after-scope>"),
+        Sanitizer::Thread => ("sanitize_thread", "tsan-module,function(tsan)"),
+        _ => return Ok(input),
+    };
+    let output = scratch.file("instrumented.bc");
+    tools.invoke(
+        "opt",
+        vec![
+            format!("--force-attribute={attribute}").into(),
+            format!("-passes=forceattrs,{passes},verify").into(),
+            input.into_os_string(),
+            "-o".into(),
+            output.as_os_str().into(),
+        ],
+        false,
+    )?;
+    Ok(output)
 }
 
 fn optimize(
@@ -193,6 +220,9 @@ fn link(
             "-I".into(),
             sdk.root.join("include").into_os_string(),
         ]);
+        if tools.sanitizer.uses_fibers() {
+            args.push("-DCAVO_WITH_SANITIZER_FIBERS".into());
+        }
     }
     args.extend([
         support.into_os_string(),
@@ -200,7 +230,7 @@ fn link(
         object.as_os_str().into(),
     ]);
     if let Some(sdk) = sdk {
-        args.push(sdk.library().into_os_string());
+        args.push(sdk.library(tools.sanitizer)?.into_os_string());
         args.extend(platform_link_flags(&tools.target));
     }
     args.extend(["-o".into(), output.as_os_str().into()]);
