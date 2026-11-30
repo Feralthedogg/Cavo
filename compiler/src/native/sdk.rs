@@ -6,8 +6,8 @@ use crate::external::{
 use std::{collections::BTreeMap, ffi::OsString, io::Read};
 
 pub const LLAM_RELEASE: &str = "3.0.0";
-pub const LLAM_SDK_DIRECTORY: &str = "llam-3.0.0-ee21d407";
-pub const LLAM_REVISION: &str = "ee21d407d0be909d982edd8e726e570adefe6cef";
+pub const LLAM_SDK_DIRECTORY: &str = "llam-3.0.0-f2117e0b";
+pub const LLAM_REVISION: &str = "f2117e0b5ab5082b86bbedeb100776a51eec2bc7";
 pub const LLVM_VERSION: &str = "23.1.2";
 pub(super) const NATIVE_VERIFIER: &str = "bin/llam-managed-verify";
 
@@ -20,7 +20,7 @@ const SOURCE_FILES: [(&str, &str, &str); 6] = [
     (
         "include/llam/managed.h",
         "include/llam/managed.h",
-        "sha256:7a71b485e1546b0f29f1df3af55f5483d7478d87ded9d851f5f0491389d7e773",
+        "sha256:df746d92b2cb4b74030556e2f5fe32e2b3357f42f3955782b0d8cc29063745ea",
     ),
     (
         "include/llam/io.h",
@@ -35,7 +35,7 @@ const SOURCE_FILES: [(&str, &str, &str); 6] = [
     (
         "tools/preempt/managed_verify.py",
         "libexec/llam/managed_verify.py",
-        "sha256:dcf2d8effe77072c2f7d2ae6cca2e4a0f1ccc2331eb95b97993dce7d741da376",
+        "sha256:b8a877aac02c68c1af919e3ee55031b6e4dc562ec4bafa0c3b1d40a2daaee675",
     ),
     // Keep the independent reference decoder usable by SDK mutation tests.
     (
