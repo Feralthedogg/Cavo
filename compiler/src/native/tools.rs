@@ -10,6 +10,7 @@ pub(super) struct Tools {
     pub system_flags: Vec<OsString>,
     pub sanitizer: Sanitizer,
     pub selector: InstructionSelector,
+    pub linker: Option<linker::Linker>,
 }
 
 impl Tools {
@@ -76,10 +77,17 @@ impl Tools {
             system_flags,
             sanitizer: options.sanitizer,
             selector: InstructionSelector::Dag,
+            linker: None,
         })
     }
     pub fn path(&self, name: &str) -> PathBuf {
         self.bin.join(executable(name))
+    }
+
+    pub fn ir_pipeline(&self) -> &'static str {
+        self.linker
+            .as_ref()
+            .map_or("default", |linker| linker.options.lto.pipeline())
     }
     pub fn invoke(
         &self,

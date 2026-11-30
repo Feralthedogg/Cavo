@@ -102,3 +102,8 @@ jobs:
         timeout-minutes: 10
         shell: bash
         run: bash .github/scripts/native-check.sh check-sanitizers
+      - name: Qualify full and ThinLTO and safe link folding
+        if: runner.os == 'Linux'
+        env:
+          CAVO_LINK_OPTIMIZATION_REQUIRED: "1"
+        run: cargo test --workspace --locked --offline --test native_cli managed_link_optimizations_keep_qualified_images

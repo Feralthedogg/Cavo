@@ -1,3 +1,4 @@
+use cavo_compiler::native;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -112,6 +113,34 @@ fn managed_native_build_qualifies_alternate_instruction_selectors() {
     for selector in selectors {
         let binary = fixture.build(&["build", "--runtime=llam", selector, "app.cavo"]);
         assert_eq!(Command::new(binary).status().unwrap().code(), Some(42));
+    }
+}
+
+#[test]
+fn managed_link_optimizations_keep_qualified_images() {
+    if std::env::var_os("CAVO_LINK_OPTIMIZATION_REQUIRED").is_none() {
+        return;
+    }
+    assert!(llvm().is_some());
+    let options = native::Options {
+        llam_sdk: Some(sdk().expect("the link optimization test needs the qualified LLAM SDK")),
+        ..native::Options::default()
+    };
+    let fixture = Fixture::new();
+    for flags in [
+        &["-O0", "--lto=full"][..],
+        &["-O2", "--lto=full", "--icf=safe"],
+        &["-O2", "--lto=thin", "--icf=safe"],
+        &["-O2", "--icf=safe"],
+    ] {
+        let args = ["build"]
+            .into_iter()
+            .chain(flags.iter().copied())
+            .chain(["app.cavo"])
+            .collect::<Vec<_>>();
+        let image = fixture.build(&args);
+        assert!(native::verify_image(&image, &options).unwrap() > 0);
+        assert_eq!(Command::new(image).status().unwrap().code(), Some(42));
     }
 }
 
@@ -377,6 +406,8 @@ fn native_option_validation_does_not_silently_enable_other_profiles() {
         vec!["build", "--offline", "app.cavo"],
         vec!["build", "--runtime=cooperative", "app.cavo"],
         vec!["build", "--lto", "app.cavo"],
+        vec!["build", "--lto=thin", "--emit=obj", "app.cavo"],
+        vec!["build", "--icf=all", "app.cavo"],
         vec!["build", "-fsanitize=address", "app.cavo"],
         vec!["sdk", "--llam-source", ".", "--llam-build", ".", "-O0"],
         vec![

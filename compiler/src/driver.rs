@@ -45,6 +45,8 @@ clean  Remove only unchanged native outputs confirmed by ownership records.
 --sanitize=undefined    Report undefined behavior in C runtime support (Linux/macOS).
 --sanitize=address|thread  Instrument code and select cooperative LLAM (Linux/macOS).
 --isel=dag|fast|global   Select LLVM instruction selection for native builds.
+--lto=full|thin         Optimize native executable links with matching LLD.
+--icf=safe              Enable safe identical code folding with matching LLD.
 --locked                Require an exact Cavo.lock match.
 --offline               Use local sources and already cached pinned Git dependencies.
 --grammar               Print the frozen Cavo 0.1 EBNF.

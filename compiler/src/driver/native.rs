@@ -72,8 +72,9 @@ fn invocation(
 ) -> Result<Invocation, backend::Error> {
     let root = project_root(options, package)
         .map_err(|message| native_error("E-NATIVE-PROJECT", message))?;
-    let compiler =
-        backend::Compiler::new(&settings(options, &root))?.with_selector(options.native.selector);
+    let compiler = backend::Compiler::new(&settings(options, &root))?
+        .with_selector(options.native.selector)
+        .with_link_optimization(options.native.link)?;
     let store =
         outputs::Store::open(&root).map_err(|message| native_error("E-NATIVE-OUTPUT", message))?;
     let path = output_path(options, package, &compiler, &store)

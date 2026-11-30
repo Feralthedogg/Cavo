@@ -99,7 +99,12 @@ fn optimize(
         output.into()
     };
     let args = vec![
-        format!("-passes=verify,default<{}>,verify", optimization.llvm()).into(),
+        format!(
+            "-passes=verify,{}<{}>,verify",
+            tools.ir_pipeline(),
+            optimization.llvm()
+        )
+        .into(),
         "-S".into(),
         input.as_os_str().into(),
         "-o".into(),
@@ -214,6 +219,10 @@ fn link(
     ];
     args.extend(tools.system_flags.iter().cloned());
     args.extend(tools.sanitizer.flags().iter().map(OsString::from));
+    if let Some(linker) = &tools.linker {
+        linker.add_c_flags(&mut args);
+        linker.add_link_flags(&mut args);
+    }
     if let Some(sdk) = sdk {
         args.extend([
             "-DCAVO_WITH_LLAM".into(),

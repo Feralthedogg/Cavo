@@ -18,6 +18,7 @@ pub(super) struct Options {
 pub(super) struct Native {
     pub backend: crate::native::Options,
     pub selector: crate::native::InstructionSelector,
+    pub link: crate::native::LinkOptimization,
     pub output: Option<PathBuf>,
     pub source: Option<PathBuf>,
     pub build: Option<PathBuf>,
@@ -35,6 +36,7 @@ impl Default for Native {
                 ..crate::native::Options::default()
             },
             selector: crate::native::InstructionSelector::Dag,
+            link: crate::native::LinkOptimization::default(),
             output: None,
             source: None,
             build: None,
@@ -339,7 +341,7 @@ fn backend_option<'a>(
     native: &mut Native,
     arguments: &mut std::slice::Iter<'a, OsString>,
 ) -> Result<bool, Error> {
-    use crate::native::{InstructionSelector, Optimization, Runtime, Sanitizer};
+    use crate::native::{InstructionSelector, Lto, Optimization, Runtime, Sanitizer};
     let options = &mut native.backend;
     match text {
         "--llvm-bin" => native_path(&mut options.llvm_bin, arguments.next(), "--llvm-bin")?,
@@ -349,6 +351,9 @@ fn backend_option<'a>(
         "--isel=dag" => native.selector = InstructionSelector::Dag,
         "--isel=fast" => native.selector = InstructionSelector::Fast,
         "--isel=global" => native.selector = InstructionSelector::Global,
+        "--lto=full" => native.link.lto = Lto::Full,
+        "--lto=thin" => native.link.lto = Lto::Thin,
+        "--icf=safe" => native.link.safe_icf = true,
         "--runtime=llam" => options.runtime = Runtime::Llam,
         "--runtime=none" => options.runtime = Runtime::None,
         "--sanitize=undefined" => options.sanitizer = Sanitizer::Undefined,
@@ -372,6 +377,11 @@ fn native_path(
 }
 
 fn validate_native(options: &Options) -> Result<(), Error> {
+    if options.native.link.enabled() && options.emit != Emit::None {
+        return Err(Error::message(
+            "link optimizations require executable output",
+        ));
+    }
     if options.native.backend.sanitizer != crate::native::Sanitizer::None
         && options.emit != Emit::None
     {
@@ -421,6 +431,7 @@ fn validate_tool(options: &Options) -> Result<(), Error> {
     match options.mode {
         Mode::Doctor
             if options.native.output.is_none()
+                && !options.native.link.enabled()
                 && !sdk_inputs(&options.native)
                 && options.native.backend.sanitizer == crate::native::Sanitizer::None =>
         {

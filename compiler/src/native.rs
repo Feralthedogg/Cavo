@@ -1,6 +1,8 @@
 //! External LLVM tools keep the compiler itself free of unsafe LLVM FFI.
 //! Managed objects retain LLAM's IR/machine passes and final-image admission.
 mod doctor;
+mod linker;
+pub(crate) use linker::{LinkOptimization, Lto};
 mod pipeline;
 mod scratch;
 mod sdk;
@@ -175,6 +177,14 @@ impl Compiler {
     pub(crate) fn with_selector(mut self, selector: InstructionSelector) -> Self {
         self.tools.selector = selector;
         self
+    }
+
+    pub(crate) fn with_link_optimization(
+        mut self,
+        options: LinkOptimization,
+    ) -> Result<Self, Error> {
+        self.tools.linker = linker::Linker::resolve(&self.tools.bin, &self.tools.target, options)?;
+        Ok(self)
     }
 
     pub fn target(&self) -> &str {
