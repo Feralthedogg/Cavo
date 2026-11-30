@@ -388,10 +388,17 @@ fn source_identity(source: &Path, build: &Path) -> Result<(), Error> {
         ));
     }
     let stamp = read(&build.join(format!("{PLUGIN_FILE}.llvm-version")), 128)?;
-    if stamp.as_slice().strip_suffix(b"\n").unwrap_or(&stamp) != LLVM_VERSION.as_bytes() {
+    let version = stamp
+        .strip_suffix(b"\r\n")
+        .or_else(|| stamp.strip_suffix(b"\n"))
+        .unwrap_or(&stamp);
+    if version != LLVM_VERSION.as_bytes() {
         return Err(failure(
             "E-LLAM-SDK",
-            format!("LLAM producer must be built with LLVM {LLVM_VERSION}"),
+            format!(
+                "LLAM producer requires LLVM {LLVM_VERSION}. The build stamp is {:?}.",
+                String::from_utf8_lossy(version)
+            ),
         ));
     }
     Ok(())

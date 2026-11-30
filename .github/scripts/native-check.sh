@@ -157,6 +157,37 @@ check_sanitizers() {
         managed_native_sanitizers_execute_cooperative_tasks
 }
 
+build_lld() (
+    local work="$root/target/cavo-ci/lld" archive
+    mkdir -p -- "$work/source"
+    archive=$(mktemp "$work/llvm-source.XXXXXX")
+    trap 'rm -f -- "$archive"' EXIT
+    curl --fail --location --retry 3 \
+        https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.2/llvm-project-23.1.2.src.tar.xz \
+        --output "$archive"
+    printf '%s  %s\n' c98bbef08a2b4c2613cd50e9aa9ae7b69b1fe6c16b2c40373bc0ab6116fdf78a "$archive" | shasum -a 256 --check
+    tar -xJf "$archive" -C "$work/source" --strip-components=1 \
+        llvm-project-23.1.2.src/lld llvm-project-23.1.2.src/cmake llvm-project-23.1.2.src/third-party
+    cmake -S "$work/source/lld" -B "$work/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER="$CAVO_LLVM_BIN/clang" -DCMAKE_CXX_COMPILER="$CAVO_LLVM_BIN/clang++" \
+        -DLLVM_DIR="$CAVO_LLVM_BIN/../lib/cmake/llvm" -DLLVM_INCLUDE_TESTS=OFF
+    cmake --build "$work/build" --target lld --parallel 4
+    if [[ ! -x $work/build/bin/ld.lld ]]; then
+        ln -s lld "$work/build/bin/ld.lld"
+    fi
+    "$work/build/bin/ld.lld" --version
+)
+
+check_link_optimization() {
+    if ! "$CAVO_LLVM_BIN/ld.lld" --version 2>/dev/null | grep -Eq '\b23\.1\.2\b' &&
+       ! ld.lld --version 2>/dev/null | grep -Eq '\b23\.1\.2\b'; then
+        build_lld
+        export PATH="$root/target/cavo-ci/lld/build/bin:$PATH"
+    fi
+    CAVO_LINK_OPTIMIZATION_REQUIRED=1 \
+        cargo test --workspace --locked --offline --test native_cli managed_link_optimizations_keep_qualified_images
+}
+
 check_windows() {
     local source="$root/target/cavo-ci/llam" build="$root/target/cavo-ci/llam-build"
     [[ $(git -C "$source" rev-parse HEAD) == 40818558ead2ce3d743b4a67f2adb3b38b6ab0a8 ]]
@@ -183,7 +214,8 @@ case "${1:-}" in
         cargo test --workspace --release --locked --offline
         smoke ;;
     check-sanitizers) check_sanitizers ;;
+    check-link-optimization) check_link_optimization ;;
     check-windows) check_windows ;;
     smoke) smoke ;;
-    *) printf 'Usage: %s prepare|check|check-sanitizers|check-windows|smoke\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s prepare|check|check-sanitizers|check-link-optimization|check-windows|smoke\n' "$0" >&2; exit 2 ;;
 esac
