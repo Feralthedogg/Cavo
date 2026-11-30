@@ -93,7 +93,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential ca-certificates curl cmake ninja-build python3 zstd liburing-dev libffi-dev libedit-dev libxml2-dev zlib1g-dev libzstd-dev
+          sudo apt-get install -y --no-install-recommends build-essential ca-certificates curl cmake ninja-build python3 zstd liburing-dev libffi-dev libedit-dev libxml2-dev liblzma-dev zlib1g-dev libzstd-dev
       - name: Install Rust
         run: rustup toolchain install 1.95.0 --profile minimal
       - name: Prepare LLVM and the required LLAM SDK

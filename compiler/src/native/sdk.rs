@@ -102,7 +102,7 @@ impl Sdk {
         Ok(sdk)
     }
     fn at(root: &Path) -> Result<Self, Error> {
-        let root = root.canonicalize().map_err(|error| {
+        let root = tools::canonical_path(root).map_err(|error| {
             failure(
                 "E-LLAM-SDK",
                 format!(

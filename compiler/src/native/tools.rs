@@ -123,6 +123,45 @@ fn executable(name: &str) -> OsString {
     }
 }
 
+pub(super) fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
+    let canonical = path.canonicalize()?;
+    #[cfg(windows)]
+    if let Some(conventional) = conventional_windows_path(&canonical)
+        && conventional
+            .canonicalize()
+            .is_ok_and(|resolved| resolved == canonical)
+    {
+        // Clang's quoted include lookup uses the syntactic source directory.
+        return Ok(conventional);
+    }
+    Ok(canonical)
+}
+
+#[cfg(windows)]
+fn conventional_windows_path(path: &Path) -> Option<PathBuf> {
+    use std::path::{Component, Prefix};
+    let mut parts = path.components();
+    let Component::Prefix(prefix) = parts.next()? else {
+        return None;
+    };
+    let root = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => OsString::from(format!("{}:\\", char::from(drive))),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut root = OsString::from(r"\\");
+            root.push(server);
+            root.push(r"\");
+            root.push(share);
+            root.push(r"\");
+            root
+        }
+        _ => return None,
+    };
+    if parts.next()? != Component::RootDir {
+        return None;
+    }
+    Some(PathBuf::from(root).join(parts.as_path()))
+}
+
 pub(super) fn run(
     program: &Path,
     arguments: impl IntoIterator<Item = OsString>,

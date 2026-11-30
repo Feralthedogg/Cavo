@@ -21,8 +21,7 @@ pub(super) fn build(
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let parent = parent
-        .canonicalize()
+    let parent = tools::canonical_path(parent)
         .map_err(|error| failure("E-NATIVE-OUTPUT", error.to_string()))?;
     let name = output
         .file_name()
