@@ -8,6 +8,7 @@ pub(super) struct Tools {
     pub bin: PathBuf,
     pub target: String,
     pub system_flags: Vec<OsString>,
+    pub sanitizer: Sanitizer,
 }
 
 impl Tools {
@@ -50,6 +51,15 @@ impl Tools {
         )?
         .trim()
         .to_owned();
+        if options.sanitizer != Sanitizer::None
+            && !target.contains("apple")
+            && !target.contains("linux")
+        {
+            return Err(failure(
+                "E-NATIVE-SANITIZER",
+                "undefined behavior diagnostics require the Linux or macOS compiler-rt",
+            ));
+        }
         let mut system_flags = Vec::new();
         if target.contains("apple") {
             let sdk = run(
@@ -63,6 +73,7 @@ impl Tools {
             bin,
             target,
             system_flags,
+            sanitizer: options.sanitizer,
         })
     }
     pub fn path(&self, name: &str) -> PathBuf {

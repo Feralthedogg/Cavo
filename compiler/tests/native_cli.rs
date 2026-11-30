@@ -128,6 +128,22 @@ fn native_build_run_and_owned_paths_work_at_debug_and_release() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn native_cli_runs_with_fatal_ubsan_support() {
+    if llvm().is_none() || sdk().is_none() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let result = fixture.run(&["run", "--sanitize=undefined", "app.cavo"]);
+    assert_eq!(
+        result.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 #[test]
 fn requested_ir_and_objects_are_the_only_retained_codegen_files() {
     if llvm().is_none() {

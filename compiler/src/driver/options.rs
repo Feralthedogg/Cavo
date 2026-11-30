@@ -331,7 +331,7 @@ fn backend_option<'a>(
     options: &mut crate::native::Options,
     arguments: &mut std::slice::Iter<'a, OsString>,
 ) -> Result<bool, Error> {
-    use crate::native::{Optimization, Runtime};
+    use crate::native::{Optimization, Runtime, Sanitizer};
     match text {
         "--llvm-bin" => native_path(&mut options.llvm_bin, arguments.next(), "--llvm-bin")?,
         "--llam-sdk" => native_path(&mut options.llam_sdk, arguments.next(), "--llam-sdk")?,
@@ -339,6 +339,7 @@ fn backend_option<'a>(
         "-O2" | "--release" => options.optimization = Optimization::O2,
         "--runtime=llam" => options.runtime = Runtime::Llam,
         "--runtime=none" => options.runtime = Runtime::None,
+        "--sanitize=undefined" => options.sanitizer = Sanitizer::Undefined,
         _ => return Ok(false),
     }
     Ok(true)
@@ -357,6 +358,13 @@ fn native_path(
 }
 
 fn validate_native(options: &Options) -> Result<(), Error> {
+    if options.native.backend.sanitizer != crate::native::Sanitizer::None
+        && options.emit != Emit::None
+    {
+        return Err(Error::message(
+            "--sanitize=undefined requires an executable build",
+        ));
+    }
     if options.manifest.is_none() && (options.locked || options.offline) {
         return Err(Error::message("--locked/--offline require --manifest-path"));
     }
@@ -395,7 +403,8 @@ fn validate_tool(options: &Options) -> Result<(), Error> {
         Mode::Doctor
             if options.native.output.is_none()
                 && options.native.source.is_none()
-                && options.native.build.is_none() =>
+                && options.native.build.is_none()
+                && options.native.backend.sanitizer == crate::native::Sanitizer::None =>
         {
             Ok(())
         }

@@ -187,6 +187,7 @@ fn link(
         "-fno-crash-diagnostics".into(),
     ];
     args.extend(tools.system_flags.iter().cloned());
+    args.extend(tools.sanitizer.flags().iter().map(OsString::from));
     if let Some(sdk) = sdk {
         args.extend([
             "-DCAVO_WITH_LLAM".into(),

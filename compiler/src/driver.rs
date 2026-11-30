@@ -41,6 +41,7 @@ clean  Remove only unchanged native outputs confirmed by ownership records.
 --emit=module           Emit a checked frontend module capsule; no native object code.
 --module FILE           Load and independently recheck a module capsule.
 --manifest-path FILE    Resolve the package's declared sources and pinned dependencies.
+--sanitize=undefined    Report undefined behavior in C runtime support (Linux/macOS).
 --locked                Require an exact Cavo.lock match.
 --offline               Use local sources and already cached pinned Git dependencies.
 --grammar               Print the frozen Cavo 0.1 EBNF.

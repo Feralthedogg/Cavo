@@ -27,6 +27,26 @@ pub enum OutputKind {
     Executable,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sanitizer {
+    #[default]
+    None,
+    Undefined,
+}
+
+impl Sanitizer {
+    fn flags(self) -> &'static [&'static str] {
+        match self {
+            Self::None => &[],
+            Self::Undefined => &[
+                "-fsanitize=undefined",
+                "-fsanitize-minimal-runtime",
+                "-fno-sanitize-recover=all",
+            ],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Optimization {
     O0,
@@ -53,6 +73,7 @@ pub struct Options {
     pub llam_sdk: Option<PathBuf>,
     pub runtime: Runtime,
     pub optimization: Optimization,
+    pub sanitizer: Sanitizer,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -61,6 +82,7 @@ impl Default for Options {
             llam_sdk: None,
             runtime: Runtime::Llam,
             optimization: Optimization::O2,
+            sanitizer: Sanitizer::None,
         }
     }
 }
