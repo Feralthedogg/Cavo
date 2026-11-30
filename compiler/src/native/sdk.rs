@@ -7,8 +7,8 @@ use std::{collections::BTreeMap, ffi::OsString, io::Read};
 
 pub const LLAM_RELEASE: &str = "3.0.0";
 pub const LLAM_PUBLIC_ABI: &str = "2.7";
-pub const LLAM_SDK_DIRECTORY: &str = "llam-3.0.0-02ba0840";
-pub const LLAM_REVISION: &str = "02ba08400fab06c14fec062514cbc83733861899";
+pub const LLAM_SDK_DIRECTORY: &str = "llam-3.0.0-40818558";
+pub const LLAM_REVISION: &str = "40818558ead2ce3d743b4a67f2adb3b38b6ab0a8";
 pub const LLVM_VERSION: &str = "23.1.2";
 pub(super) const NATIVE_VERIFIER: &str = "bin/llam-managed-verify";
 
@@ -21,7 +21,7 @@ const SOURCE_FILES: [(&str, &str, &str); 6] = [
     (
         "include/llam/managed.h",
         "include/llam/managed.h",
-        "sha256:df746d92b2cb4b74030556e2f5fe32e2b3357f42f3955782b0d8cc29063745ea",
+        "sha256:33f26d2fecc7f6432e541942363be3f1ad8764c5ff9c2cfe9747f88b975b24a2",
     ),
     (
         "include/llam/io.h",
@@ -36,7 +36,7 @@ const SOURCE_FILES: [(&str, &str, &str); 6] = [
     (
         "tools/preempt/managed_verify.py",
         "libexec/llam/managed_verify.py",
-        "sha256:ec503373a78da75ea4fdba0e23b448564f74d93edb70410859b6ca43e8deb994",
+        "sha256:aa7707e648e012b38db13dc1908054a7008472ecc49c1ee5dadc9b9ef4988d32",
     ),
     // Keep the independent reference decoder usable by SDK mutation tests.
     (

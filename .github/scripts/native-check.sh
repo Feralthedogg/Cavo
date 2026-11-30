@@ -104,7 +104,7 @@ prepare_llvm() {
 
 prepare_sdk() {
     local source="$root/target/cavo-ci/llam" build="$root/target/cavo-ci/llam-build"
-    [[ $(git -C "$source" rev-parse HEAD) == 02ba08400fab06c14fec062514cbc83733861899 ]]
+    [[ $(git -C "$source" rev-parse HEAD) == 40818558ead2ce3d743b4a67f2adb3b38b6ab0a8 ]]
     cmake -S "$source" -B "$build" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_C_COMPILER="$CAVO_LLVM_BIN/clang" \
@@ -115,7 +115,7 @@ prepare_sdk() {
         -DLLAM_EXPERIMENTAL_ASYNC_PREEMPT=ON
     cmake --build "$build" --target llam_runtime llam_managed_pass llam_managed_verify --parallel 4
     cargo build --workspace --locked --offline
-    export CAVO_LLAM_SDK="$root/target/cavo-native-sdk/llam-3.0.0-02ba0840"
+    export CAVO_LLAM_SDK="$root/target/cavo-native-sdk/llam-3.0.0-40818558"
     target/debug/cavoite sdk --llam-source "$source" --llam-build "$build" -o "$CAVO_LLAM_SDK"
     if [[ -n ${GITHUB_ENV:-} ]]; then
         printf 'CAVO_LLVM_BIN=%s\nCAVO_LLAM_SDK=%s\n' "$CAVO_LLVM_BIN" "$CAVO_LLAM_SDK" >> "$GITHUB_ENV"
