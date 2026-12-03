@@ -107,7 +107,7 @@ prepare_llvm() {
 
 prepare_sdk() {
     local source="$root/target/cavo-ci/llam" build="$root/target/cavo-ci/llam-build"
-    [[ $(git -C "$source" rev-parse HEAD) == c9a6a79bb210da17bbaaa39f9f569abbb0ab4cc7 ]]
+    [[ $(git -C "$source" rev-parse HEAD) == 9c849133fb8648e1937f32bdbafe3ee8635fb3fd ]]
     cmake -S "$source" -B "$build" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_C_COMPILER="$CAVO_LLVM_BIN/clang" \
@@ -118,7 +118,7 @@ prepare_sdk() {
         -DLLAM_EXPERIMENTAL_ASYNC_PREEMPT=ON
     cmake --build "$build" --target llam_runtime llam_runtime_shared llam_managed_pass llam_managed_verify --parallel 4
     cargo build --workspace --locked --offline
-    export CAVO_LLAM_SDK="$root/target/cavo-native-sdk/llam-3.0.1-c9a6a79b"
+    export CAVO_LLAM_SDK="$root/target/cavo-native-sdk/llam-3.0.1-9c849133"
     export CAVO_SHARED_LIBRARY_SDK="$CAVO_LLAM_SDK"
     target/debug/cavoite sdk --llam-source "$source" --llam-build "$build" -o "$CAVO_LLAM_SDK"
     if [[ -n ${GITHUB_ENV:-} ]]; then
@@ -192,7 +192,7 @@ check_link_optimization() {
 
 check_windows() {
     local source="$root/target/cavo-ci/llam" build="$root/target/cavo-ci/llam-build"
-    [[ $(git -C "$source" rev-parse HEAD) == c9a6a79bb210da17bbaaa39f9f569abbb0ab4cc7 ]]
+    [[ $(git -C "$source" rev-parse HEAD) == 9c849133fb8648e1937f32bdbafe3ee8635fb3fd ]]
     export CAVO_LLVM_BIN
     CAVO_LLVM_BIN=$(cygpath -am /ucrt64/bin)
     [[ $("$CAVO_LLVM_BIN/llvm-config.exe" --version) == 23.1.6 ]]
@@ -204,7 +204,7 @@ check_windows() {
     cmake --build "$build" --target llam_runtime llam_runtime_shared llam_managed_pass llam_managed_verify --parallel 4
     cargo build --workspace --locked --offline
     export CAVO_LLAM_SDK
-    CAVO_LLAM_SDK=$(cygpath -am "$root/target/cavo-native-sdk/llam-3.0.1-c9a6a79b")
+    CAVO_LLAM_SDK=$(cygpath -am "$root/target/cavo-native-sdk/llam-3.0.1-9c849133")
     target/debug/cavoite.exe sdk --llam-source "$source" --llam-build "$build" -o "$CAVO_LLAM_SDK"
     cargo test --workspace --locked --offline --test native_cli managed_build_run_and_doctor_report_real_admission
     CAVO_SHARED_LIBRARY_SDK="$CAVO_LLAM_SDK" \
