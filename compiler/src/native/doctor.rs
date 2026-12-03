@@ -101,10 +101,10 @@ fn admission_probe(
     pipeline::build(
         tools,
         Some(sdk),
-        artifact,
+        &artifact.llvm_ir,
         OutputKind::Executable,
         &executable,
-        optimization,
+        (optimization, None),
     )?;
     let result = Command::new(executable)
         .output()

@@ -85,7 +85,7 @@ jobs:
           GIT_CONFIG_VALUE_0: "false"
         with:
           repository: Feralthedogg/LLAM
-          ref: 40818558ead2ce3d743b4a67f2adb3b38b6ab0a8 # 3.0.0 / ABI 2.7
+          ref: 6cda9f84200a2787accdc5c33cdcbfa792793aae # 3.0.1 / ABI 2.7
           path: target/cavo-ci/llam
           persist-credentials: false
           clean: false

@@ -107,7 +107,7 @@ prepare_llvm() {
 
 prepare_sdk() {
     local source="$root/target/cavo-ci/llam" build="$root/target/cavo-ci/llam-build"
-    [[ $(git -C "$source" rev-parse HEAD) == 40818558ead2ce3d743b4a67f2adb3b38b6ab0a8 ]]
+    [[ $(git -C "$source" rev-parse HEAD) == 6cda9f84200a2787accdc5c33cdcbfa792793aae ]]
     cmake -S "$source" -B "$build" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_C_COMPILER="$CAVO_LLVM_BIN/clang" \
@@ -116,18 +116,20 @@ prepare_sdk() {
         -DLLVM_DIR="$CAVO_LLVM_BIN/../lib/cmake/llvm" \
         -DLLAM_MANAGED_TOOLING=required -DLLAM_PREEMPT_TOOLING=off \
         -DLLAM_EXPERIMENTAL_ASYNC_PREEMPT=ON
-    cmake --build "$build" --target llam_runtime llam_managed_pass llam_managed_verify --parallel 4
+    cmake --build "$build" --target llam_runtime llam_runtime_shared llam_managed_pass llam_managed_verify --parallel 4
     cargo build --workspace --locked --offline
-    export CAVO_LLAM_SDK="$root/target/cavo-native-sdk/llam-3.0.0-40818558"
+    export CAVO_LLAM_SDK="$root/target/cavo-native-sdk/llam-3.0.1-6cda9f84"
+    export CAVO_SHARED_LIBRARY_SDK="$CAVO_LLAM_SDK"
     target/debug/cavoite sdk --llam-source "$source" --llam-build "$build" -o "$CAVO_LLAM_SDK"
     if [[ -n ${GITHUB_ENV:-} ]]; then
-        printf 'CAVO_LLVM_BIN=%s\nCAVO_LLAM_SDK=%s\n' "$CAVO_LLVM_BIN" "$CAVO_LLAM_SDK" >> "$GITHUB_ENV"
+        printf 'CAVO_LLVM_BIN=%s\nCAVO_LLAM_SDK=%s\nCAVO_SHARED_LIBRARY_SDK=%s\n' \
+            "$CAVO_LLVM_BIN" "$CAVO_LLAM_SDK" "$CAVO_SHARED_LIBRARY_SDK" >> "$GITHUB_ENV"
     fi
 }
 
 smoke() {
     : "${CAVO_LLVM_BIN:?Set CAVO_LLVM_BIN to the LLVM 23.1.2 bin directory}"
-    : "${CAVO_LLAM_SDK:?Set CAVO_LLAM_SDK to the prepared LLAM 3.0.0 SDK}"
+    : "${CAVO_LLAM_SDK:?Set CAVO_LLAM_SDK to the prepared LLAM 3.0.1 SDK}"
     target/debug/cavoite doctor
     local status=0
     target/debug/cavoite run examples/native/basic.cavo || status=$?
@@ -154,7 +156,7 @@ check_sanitizers() {
         --llam-asan-build "$prefix/llam-address" --llam-tsan-build "$prefix/llam-thread" \
         -o "$CAVO_FIBER_SANITIZER_SDK"
     cargo test --workspace --locked --offline --test native_cli \
-        managed_native_sanitizers_execute_cooperative_tasks
+        managed_native_sanitizers_execute_admitted_tasks
 }
 
 build_lld() (
@@ -190,7 +192,7 @@ check_link_optimization() {
 
 check_windows() {
     local source="$root/target/cavo-ci/llam" build="$root/target/cavo-ci/llam-build"
-    [[ $(git -C "$source" rev-parse HEAD) == 40818558ead2ce3d743b4a67f2adb3b38b6ab0a8 ]]
+    [[ $(git -C "$source" rev-parse HEAD) == 6cda9f84200a2787accdc5c33cdcbfa792793aae ]]
     export CAVO_LLVM_BIN
     CAVO_LLVM_BIN=$(cygpath -am /ucrt64/bin)
     [[ $("$CAVO_LLVM_BIN/llvm-config.exe" --version) == 23.1.6 ]]
@@ -199,12 +201,14 @@ check_windows() {
         -DLLVM_DIR="$(cygpath -am /ucrt64/lib/cmake/llvm)" \
         -DLLAM_MANAGED_TOOLING=required -DLLAM_PREEMPT_TOOLING=off \
         -DLLAM_EXPERIMENTAL_ASYNC_PREEMPT=ON
-    cmake --build "$build" --target llam_runtime llam_managed_pass llam_managed_verify --parallel 4
+    cmake --build "$build" --target llam_runtime llam_runtime_shared llam_managed_pass llam_managed_verify --parallel 4
     cargo build --workspace --locked --offline
     export CAVO_LLAM_SDK
-    CAVO_LLAM_SDK=$(cygpath -am "$root/target/cavo-native-sdk/llam-3.0.0-40818558")
+    CAVO_LLAM_SDK=$(cygpath -am "$root/target/cavo-native-sdk/llam-3.0.1-6cda9f84")
     target/debug/cavoite.exe sdk --llam-source "$source" --llam-build "$build" -o "$CAVO_LLAM_SDK"
     cargo test --workspace --locked --offline --test native_cli managed_build_run_and_doctor_report_real_admission
+    CAVO_SHARED_LIBRARY_SDK="$CAVO_LLAM_SDK" \
+        cargo test --workspace --locked --offline --test native_cli separately_sealed_cavo_images_use_a_typed_managed_call
 }
 
 case "${1:-}" in

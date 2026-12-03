@@ -4,10 +4,10 @@ use std::ffi::OsString;
 pub(super) fn build(
     tools: &Tools,
     sdk: Option<&sdk::Sdk>,
-    artifact: codegen::Artifact,
+    ir: &str,
     kind: OutputKind,
     output: &Path,
-    optimization: Optimization,
+    (optimization, exports): (Optimization, Option<&[String]>),
 ) -> Result<(), Error> {
     if std::fs::symlink_metadata(output)
         .is_ok_and(|metadata| !metadata.is_file() || metadata.file_type().is_symlink())
@@ -28,23 +28,27 @@ pub(super) fn build(
         .ok_or_else(|| failure("E-NATIVE-OUTPUT", "native output needs a file name"))?;
     let output = parent.join(name);
     let scratch = scratch::Scratch::new(&parent)?;
-    let input = scratch.write("program.ll", &artifact.llvm_ir)?;
+    let input = scratch.write("program.ll", ir)?;
     let optimized = scratch.file("optimized.ll");
-    let admission = sdk.filter(|_| !tools.sanitizer.uses_fibers());
-    optimize(tools, admission, &input, &optimized, optimization)?;
+    optimize(tools, &input, &optimized, optimization)?;
     let object = scratch.file("program.o");
     let input = instrument_ir(tools, &scratch, optimized)?;
-    object_file(tools, admission, &scratch, &input, &object, optimization)?;
+    let input = qualify_ir(tools, sdk, &scratch, input)?;
+    object_file(tools, sdk, &scratch, &input, &object, optimization)?;
     let result = if kind == OutputKind::Object {
         object
     } else {
-        let result = scratch.file(if cfg!(windows) {
-            "program.exe"
+        let result = if exports.is_some() {
+            scratch.path.join(name)
         } else {
-            "program"
-        });
-        link(tools, sdk, &scratch, &object, &result)?;
-        if let Some(sdk) = admission {
+            scratch.file(if cfg!(windows) {
+                "program.exe"
+            } else {
+                "program"
+            })
+        };
+        link(tools, sdk, &scratch, &object, &result, exports)?;
+        if let Some(sdk) = sdk {
             seal_image(sdk, &result)?;
         }
         result
@@ -70,33 +74,33 @@ fn instrument_ir(
         Sanitizer::Thread => ("sanitize_thread", "tsan-module,function(tsan)"),
         _ => return Ok(input),
     };
-    let output = scratch.file("instrumented.bc");
-    tools.invoke(
-        "opt",
-        vec![
-            format!("--force-attribute={attribute}").into(),
-            format!("-passes=forceattrs,{passes},verify").into(),
-            input.into_os_string(),
-            "-o".into(),
-            output.as_os_str().into(),
-        ],
-        false,
-    )?;
+    let output = scratch.file("instrumented.ll");
+    let mut arguments = vec![
+        format!("--force-attribute={attribute}").into(),
+        format!("-passes=forceattrs,{passes},verify").into(),
+        "-S".into(),
+    ];
+    if tools.sanitizer == Sanitizer::Address {
+        arguments.push("-asan-stack-dynamic-alloca=false".into());
+    } else {
+        // Cavo propagates panic and cancellation through its status ABI.
+        arguments.push("-tsan-handle-cxx-exceptions=false".into());
+    }
+    arguments.extend([
+        input.into_os_string(),
+        "-o".into(),
+        output.as_os_str().into(),
+    ]);
+    tools.invoke("opt", arguments, false)?;
     Ok(output)
 }
 
 fn optimize(
     tools: &Tools,
-    sdk: Option<&sdk::Sdk>,
     input: &Path,
     output: &Path,
     optimization: Optimization,
 ) -> Result<(), Error> {
-    let optimized = if sdk.is_some() {
-        output.with_extension("pre.ll")
-    } else {
-        output.into()
-    };
     let args = vec![
         format!(
             "-passes=verify,{}<{}>,verify",
@@ -107,29 +111,35 @@ fn optimize(
         "-S".into(),
         input.as_os_str().into(),
         "-o".into(),
-        optimized.as_os_str().into(),
+        output.as_os_str().into(),
     ];
     tools.invoke("opt", args, false)?;
-    if let Some(sdk) = sdk {
-        // Loading the plugin only for its named pass avoids the automatic
-        // OptimizerLast hook and qualifies the module exactly once at O0/O2.
-        tools.invoke(
-            "opt",
-            vec![
-                format!("-load-pass-plugin={}", sdk.plugin().display()).into(),
-                // Normalize unreachable guard-leave tails produced for fatal
-                // foreign calls. O0 codegen otherwise retains those tails and
-                // violates the SDK's noreturn-boundary certificate shape.
-                "-passes=llam-managed,simplifycfg,verify".into(),
-                "-S".into(),
-                optimized.into_os_string(),
-                "-o".into(),
-                output.as_os_str().into(),
-            ],
-            true,
-        )?;
-    }
     Ok(())
+}
+
+fn qualify_ir(
+    tools: &Tools,
+    sdk: Option<&sdk::Sdk>,
+    scratch: &scratch::Scratch,
+    input: PathBuf,
+) -> Result<PathBuf, Error> {
+    let Some(sdk) = sdk else { return Ok(input) };
+    let output = scratch.file("qualified.ll");
+    // The named pass sees the instructions added by the optimizer and by
+    // compiler-rt. SimplifyCFG removes unreachable tails of fatal guards.
+    tools.invoke(
+        "opt",
+        vec![
+            format!("-load-pass-plugin={}", sdk.plugin().display()).into(),
+            "-passes=llam-managed,simplifycfg,verify".into(),
+            "-S".into(),
+            input.into_os_string(),
+            "-o".into(),
+            output.as_os_str().into(),
+        ],
+        true,
+    )?;
+    Ok(output)
 }
 
 fn object_file(
@@ -204,10 +214,10 @@ fn link(
     scratch: &scratch::Scratch,
     object: &Path,
     output: &Path,
+    exports: Option<&[String]>,
 ) -> Result<(), Error> {
     scratch.write("cavo.h", include_str!("../../runtime/cavo.h"))?;
     let support = scratch.write("support.c", include_str!("../../runtime/support.c"))?;
-    let host = scratch.write("host.c", include_str!("../../runtime/host.c"))?;
     let mut args = vec![
         "-std=c11".into(),
         "-O2".into(),
@@ -228,17 +238,24 @@ fn link(
             "-I".into(),
             sdk.root.join("include").into_os_string(),
         ]);
-        if tools.sanitizer.uses_fibers() {
-            args.push("-DCAVO_WITH_SANITIZER_FIBERS".into());
-        }
     }
-    args.extend([
-        support.into_os_string(),
-        host.into_os_string(),
-        object.as_os_str().into(),
-    ]);
+    args.push(support.into_os_string());
+    if let Some(exports) = exports {
+        managed::link_exports(tools, scratch, output, exports, &mut args)?;
+    } else {
+        args.push(
+            scratch
+                .write("host.c", include_str!("../../runtime/host.c"))?
+                .into_os_string(),
+        );
+    }
+    args.push(object.as_os_str().into());
     if let Some(sdk) = sdk {
-        args.push(sdk.library(tools.sanitizer)?.into_os_string());
+        if exports.is_some() || !tools.managed_libraries.is_empty() {
+            managed::link_libraries(tools, sdk, &mut args)?;
+        } else {
+            args.push(sdk.library(tools.sanitizer)?.into_os_string());
+        }
         args.extend(platform_link_flags(&tools.target));
     }
     args.extend(["-o".into(), output.as_os_str().into()]);

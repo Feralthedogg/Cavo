@@ -5,10 +5,10 @@ use crate::external::{
 };
 use std::{collections::BTreeMap, ffi::OsString, io::Read};
 
-pub const LLAM_RELEASE: &str = "3.0.0";
+pub const LLAM_RELEASE: &str = "3.0.1";
 pub const LLAM_PUBLIC_ABI: &str = "2.7";
-pub const LLAM_SDK_DIRECTORY: &str = "llam-3.0.0-40818558";
-pub const LLAM_REVISION: &str = "40818558ead2ce3d743b4a67f2adb3b38b6ab0a8";
+pub const LLAM_SDK_DIRECTORY: &str = "llam-3.0.1-6cda9f84";
+pub const LLAM_REVISION: &str = "6cda9f84200a2787accdc5c33cdcbfa792793aae";
 pub const LLVM_VERSION: &str = if cfg!(windows) { "23.1.6" } else { "23.1.2" };
 const PLUGIN_FILE: &str = if cfg!(windows) {
     "llam_managed_pass.dll"
@@ -35,7 +35,7 @@ const SOURCE_FILES: [(&str, &str, &str); 6] = [
     (
         "include/llam/runtime.h",
         "include/llam/runtime.h",
-        "sha256:fbb633ee565928ad4a15c5383ddb0ea54bba04312f4eb9cba9a0bb22b4a36d7a",
+        "sha256:7995c6653d6df18414b012ba0e08dd638d94b70b632b65dca7ec8b32d42db4df",
     ),
     (
         "include/llam/managed.h",
@@ -55,7 +55,7 @@ const SOURCE_FILES: [(&str, &str, &str); 6] = [
     (
         "tools/preempt/managed_verify.py",
         "libexec/llam/managed_verify.py",
-        "sha256:aa7707e648e012b38db13dc1908054a7008472ecc49c1ee5dadc9b9ef4988d32",
+        "sha256:bd8ebec2154f99b209aa1a82e9b5418db5b6aff39ba5618c0322b547884be305",
     ),
     // Keep the independent reference decoder usable by SDK mutation tests.
     (
@@ -70,6 +70,13 @@ const BINARY_FILES: [(&str, &str); 3] = [
     (VERIFIER_FILE, NATIVE_VERIFIER),
 ];
 const RUNTIME_LIBRARY: &str = "lib/libllam_runtime.a";
+const SHARED_LIBRARY: (&str, &str) = if cfg!(target_os = "macos") {
+    ("libllam_runtime.2.dylib", "lib/libllam_runtime.2.dylib")
+} else if cfg!(windows) {
+    ("libllam_runtime.dll", "bin/libllam_runtime.dll")
+} else {
+    ("libllam_runtime.so.2", "lib/libllam_runtime.so.2")
+};
 
 const SANITIZER_LIBRARIES: [(Sanitizer, &str, &str); 2] = [
     (
@@ -167,6 +174,15 @@ impl Sdk {
     pub fn verifier(&self) -> PathBuf {
         self.root.join(NATIVE_VERIFIER)
     }
+    pub fn shared_library(&self) -> Result<PathBuf, Error> {
+        if !self.identities.contains_key(SHARED_LIBRARY.1) {
+            return Err(failure(
+                "E-LLAM-SDK",
+                "managed shared images need an SDK prepared with the llam_runtime_shared target",
+            ));
+        }
+        Ok(self.root.join(SHARED_LIBRARY.1))
+    }
 }
 
 fn validate_files(root: &Path, files: &BTreeMap<String, Json>) -> Result<(), Error> {
@@ -187,6 +203,7 @@ fn validate_files(root: &Path, files: &BTreeMap<String, Json>) -> Result<(), Err
             SANITIZER_LIBRARIES
                 .iter()
                 .map(|&(_, path, _)| path)
+                .chain([SHARED_LIBRARY.1])
                 .filter(|path| files.contains_key(*path)),
         );
     let mut validated = 0;
@@ -249,6 +266,15 @@ pub(crate) fn prepare_with_sanitizers(
         install(&scratch.path, output, &bytes, &mut identities)?;
     }
     for (input, output) in BINARY_FILES {
+        install(
+            &scratch.path,
+            output,
+            &read(&build.join(input), 128 * 1024 * 1024)?,
+            &mut identities,
+        )?;
+    }
+    if build.join(SHARED_LIBRARY.0).is_file() {
+        let (input, output) = SHARED_LIBRARY;
         install(
             &scratch.path,
             output,
@@ -453,7 +479,7 @@ fn install(
     Ok(())
 }
 
-fn read(path: &Path, limit: usize) -> Result<Vec<u8>, Error> {
+pub(super) fn read(path: &Path, limit: usize) -> Result<Vec<u8>, Error> {
     let file = std::fs::File::open(path)
         .map_err(|e| failure("E-LLAM-SDK", format!("{}: {e}", path.display())))?;
     let mut bytes = Vec::new();

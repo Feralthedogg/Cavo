@@ -146,7 +146,7 @@ fn managed_link_optimizations_keep_qualified_images() {
 }
 
 #[test]
-fn managed_native_sanitizers_execute_cooperative_tasks() {
+fn managed_native_sanitizers_execute_admitted_tasks() {
     let Some(sdk) = std::env::var_os("CAVO_FIBER_SANITIZER_SDK") else {
         return;
     };
@@ -172,6 +172,91 @@ fn managed_native_sanitizers_execute_cooperative_tasks() {
             );
         }
     }
+}
+
+#[test]
+fn separately_sealed_cavo_images_use_a_typed_managed_call() {
+    let Some(sdk) = std::env::var_os("CAVO_SHARED_LIBRARY_SDK") else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let library_name = format!("managed-provider.{}", std::env::consts::DLL_EXTENSION);
+    fs::write(
+        fixture.0.join("provider.cavo"),
+        "extern \"C\" { i32 increment(i32 value) { return value + 1; } }",
+    )
+    .unwrap();
+    let result = fixture
+        .command()
+        .env("CAVO_LLAM_SDK", &sdk)
+        .args([
+            "build",
+            "--release",
+            "--emit=shared",
+            "-o",
+            &library_name,
+            "provider.cavo",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let source = "extern \"C\" { i32 increment(i32 value); } i32 main() { return increment(41); }";
+    fs::write(fixture.0.join("app.cavo"), source).unwrap();
+    let summary = managed_summary(source, &fixture.0.join(&library_name));
+    let digest = cavo_compiler::external::Summaries::digest(&summary).to_string();
+    fs::write(fixture.0.join("provider.cavosum"), summary).unwrap();
+    let result = fixture
+        .command()
+        .env("CAVO_LLAM_SDK", &sdk)
+        .args([
+            "run",
+            "--release",
+            "--link-managed",
+            &library_name,
+            "--summary",
+            "provider.cavosum",
+            "--trust-summary",
+            &digest,
+            "app.cavo",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        result.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+fn managed_summary(source: &str, library: &Path) -> String {
+    use cavo_compiler::{
+        Compilation,
+        external::{digest::sha256, interface},
+    };
+    let mut compilation = Compilation::default();
+    let file = compilation.sources.add("app.cavo", source.into()).unwrap();
+    compilation.parse(file);
+    let program = compilation.check_types().expect("checked managed import");
+    let interface =
+        interface::interfaces(&program, &compilation.symbols, &compilation.sources).unwrap();
+    let external = interface
+        .iter()
+        .find(|function| function.abi == "C")
+        .unwrap();
+    let library = sha256(&fs::read(library).unwrap());
+    format!(
+        r#"{{"schema":1,"id":"test-managed-library","version":"1","artifact":"{library}",
+        "functions":[{{"name":"{}","abi":"C","signature":"{}","returns":[],
+        "effects":{{"no_retain":true,"no_free":true,"no_callback":true,"no_unwind":true,
+        "no_suspend":true,"no_block":true,"no_allocate":true,"preserves_validity":true,"reads":[],"writes":[]}}}}]}}"#,
+        external.name, external.signature
+    )
 }
 
 #[test]
@@ -376,7 +461,7 @@ fn managed_build_run_and_doctor_report_real_admission() {
         &format!("LLVM: {}", native::LLVM_VERSION),
         "target:",
         "sysroot:",
-        "LLAM: 3.0.0",
+        &format!("LLAM: {}", native::LLAM_RELEASE),
         "public ABI: 2.7",
         "managed compiler ABI: 1.0",
         "SDK producer: sha256:",

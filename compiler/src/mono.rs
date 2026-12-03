@@ -81,6 +81,7 @@ pub struct Program {
     pub drop_instances: Vec<DropInstance>,
     pub layouts: layout::Table,
     pub analysis: mir::Analysis,
+    pub(crate) external: Vec<SummaryReport>,
 }
 #[derive(Clone, Debug)]
 pub struct Error {
@@ -209,6 +210,7 @@ fn finish(
         drop_instances,
         layouts,
         analysis,
+        external: context.external.to_vec(),
     })
 }
 

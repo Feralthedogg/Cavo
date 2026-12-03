@@ -7,6 +7,7 @@ mod cleanup;
 mod control;
 mod intrinsics;
 mod ir;
+mod managed_abi;
 mod module;
 mod place;
 mod value;
@@ -48,6 +49,42 @@ pub fn emit(
     symbols: &Interner,
     triple: &str,
 ) -> Result<Artifact, Error> {
+    emit_linked(program, symbols, triple, &[])
+}
+
+pub(crate) fn emit_linked(
+    program: &mut mono::Program,
+    symbols: &Interner,
+    triple: &str,
+    libraries: &[crate::external::Digest],
+) -> Result<Artifact, Error> {
+    let span = validate(program, !libraries.is_empty())?;
+    let entry = entry(program, symbols, span)?;
+    let mut module = Module::new(program, symbols, triple, span)?;
+    module.managed_libraries = libraries.to_vec();
+    module.functions()?;
+    module.glue()?;
+    module.entry(entry)?;
+    Ok(Artifact {
+        llvm_ir: module.finish()?,
+        entry,
+    })
+}
+
+pub(crate) fn emit_shared(
+    program: &mut mono::Program,
+    symbols: &Interner,
+    triple: &str,
+) -> Result<(String, Vec<String>), Error> {
+    let span = validate(program, false)?;
+    let mut module = Module::new(program, symbols, triple, span)?;
+    module.functions()?;
+    module.glue()?;
+    let exports = managed_abi::exports(&mut module)?;
+    Ok((module.finish()?, exports))
+}
+
+fn validate(program: &mut mono::Program, linked_managed: bool) -> Result<Span, Error> {
     let span = program
         .hir
         .definitions
@@ -76,19 +113,11 @@ pub fn emit(
         .contracts
         .validate_for(&program.mir, &program.hir)
         .map_err(validate)?;
-    coverage(program)?;
-    let entry = entry(program, symbols, span)?;
-    let mut module = Module::new(program, symbols, triple, span)?;
-    module.functions()?;
-    module.glue()?;
-    module.entry(entry)?;
-    Ok(Artifact {
-        llvm_ir: module.finish()?,
-        entry,
-    })
+    coverage(program, linked_managed)?;
+    Ok(span)
 }
 
-fn coverage(program: &mono::Program) -> Result<(), Error> {
+fn coverage(program: &mono::Program, linked_managed: bool) -> Result<(), Error> {
     let mut diagnostics = Vec::new();
     program.analysis.diagnostics(&mut diagnostics);
     if let Some(diagnostic) = diagnostics.into_iter().next() {
@@ -125,7 +154,13 @@ fn coverage(program: &mono::Program) -> Result<(), Error> {
         }
     }
     for function in &program.analysis.effects.functions {
-        if !function.unknown.is_empty() {
+        // A managed link checks every direct import against the provider's
+        // seal and its typed summary in foreign_call. Keep all other MIR gaps.
+        if function
+            .unknown
+            .iter()
+            .any(|kind| !linked_managed || *kind != mir::effects::Unknown::ExternalCall)
+        {
             return Err(Error {
                 code: "E-CODEGEN-COVERAGE",
                 span: program.hir.definitions[function.definition].span,

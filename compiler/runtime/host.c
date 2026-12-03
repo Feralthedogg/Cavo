@@ -3,16 +3,11 @@
 #include <stdlib.h>
 #if defined(CAVO_WITH_LLAM)
 #include <llam/managed.h>
-#if LLAM_VERSION_MAJOR != 3 || LLAM_VERSION_MINOR != 0 || LLAM_VERSION_PATCH != 0
-#error Cavo requires the pinned LLAM 3.0.0 runtime SDK
+#if LLAM_VERSION_MAJOR != 3 || LLAM_VERSION_MINOR != 0 || LLAM_VERSION_PATCH != 1
+#error Cavo requires the pinned LLAM 3.0.1 runtime SDK
 #endif
 #if LLAM_ABI_VERSION_MAJOR != 2 || LLAM_ABI_VERSION_MINOR != 7
 #error Cavo requires LLAM public ABI 2.7
-#endif
-#if defined(CAVO_WITH_SANITIZER_FIBERS)
-#define CAVO_PREEMPT_POLICY LLAM_PREEMPT_POLICY_COOPERATIVE
-#else
-#define CAVO_PREEMPT_POLICY LLAM_PREEMPT_POLICY_ASYNC_REQUIRED
 #endif
 
 static int run_managed(cavo_result *result)
@@ -29,7 +24,7 @@ static int run_managed(cavo_result *result)
         perror("cavoite / E-RUNTIME-OPTIONS");
         return 125;
     }
-    preemption.policy = CAVO_PREEMPT_POLICY;
+    preemption.policy = LLAM_PREEMPT_POLICY_ASYNC_REQUIRED;
     if (llam_runtime_create_managed(&options, sizeof options, &preemption,
                                     sizeof preemption, &runtime) != 0) {
         perror("cavoite / E-RUNTIME-START: selected runtime policy unavailable");
@@ -49,9 +44,8 @@ static int run_managed(cavo_result *result)
     }
     llam_preempt_info_t info;
     if (llam_runtime_preempt_info_ex(runtime, &info, sizeof info) != 0 ||
-        info.effective_policy != CAVO_PREEMPT_POLICY ||
-        (CAVO_PREEMPT_POLICY == LLAM_PREEMPT_POLICY_ASYNC_REQUIRED &&
-         (info.reason != LLAM_PREEMPT_REASON_NONE || info.registered_entries == 0))) {
+        info.effective_policy != LLAM_PREEMPT_POLICY_ASYNC_REQUIRED ||
+        info.reason != LLAM_PREEMPT_REASON_NONE || info.registered_entries == 0) {
         fputs("cavoite / E-RUNTIME-POLICY\nThe selected LLAM policy was not established.\n", stderr);
         cavo_rt_abort();
     }

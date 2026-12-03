@@ -2,6 +2,7 @@
 //! Managed objects retain LLAM's IR/machine passes and final-image admission.
 mod doctor;
 mod linker;
+mod managed;
 pub(crate) use linker::{LinkOptimization, Lto};
 mod pipeline;
 mod scratch;
@@ -11,6 +12,7 @@ pub(crate) use doctor::diagnose_with_selector;
 pub use doctor::{Doctor, diagnose};
 
 use crate::{codegen, mono, source::Span, symbol::Interner};
+pub(crate) use sdk::LLAM_SDK_DIRECTORY;
 pub use sdk::prepare as prepare_sdk;
 pub(crate) use sdk::prepare_with_sanitizers as prepare_sdk_with_sanitizers;
 pub use sdk::{LLAM_PUBLIC_ABI, LLAM_RELEASE, LLAM_REVISION, LLVM_VERSION};
@@ -29,6 +31,7 @@ pub enum Runtime {
 pub enum OutputKind {
     Object,
     Executable,
+    Shared,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -186,6 +189,18 @@ impl Compiler {
         self.tools.linker = linker::Linker::resolve(&self.tools.bin, &self.tools.target, options)?;
         Ok(self)
     }
+    pub(crate) fn with_managed_libraries(mut self, libraries: &[PathBuf]) -> Result<Self, Error> {
+        self.tools.managed_libraries = managed::paths(libraries)?;
+        Ok(self)
+    }
+
+    pub(crate) fn managed_loader_path(&self) -> Result<Option<std::ffi::OsString>, Error> {
+        if !cfg!(windows) || self.tools.managed_libraries.is_empty() {
+            return Ok(None);
+        }
+        let sdk = sdk::Sdk::load(&self.options)?;
+        managed::loader_path(&self.tools.managed_libraries, &sdk.shared_library()?).map(Some)
+    }
 
     pub fn target(&self) -> &str {
         &self.tools.target
@@ -204,22 +219,35 @@ impl Compiler {
         kind: OutputKind,
         output: &Path,
     ) -> Result<Build, Error> {
-        let artifact = codegen::emit(program, symbols, &self.tools.target)?;
-        if self.options.runtime == Runtime::Llam {
-            managed_frames(program, symbols)?;
-        }
         let sdk = if self.options.runtime == Runtime::Llam {
+            managed_frames(program, symbols)?;
             Some(sdk::Sdk::load(&self.options)?)
         } else {
             None
         };
+        let (ir, exports) = if kind == OutputKind::Shared {
+            let sdk = sdk
+                .as_ref()
+                .ok_or_else(|| failure("E-MANAGED-LIBRARY", "shared output requires LLAM"))?;
+            sdk.shared_library()?;
+            let (ir, exports) = codegen::emit_shared(program, symbols, &self.tools.target)?;
+            (ir, Some(exports))
+        } else {
+            let libraries = managed::verify(
+                &self.tools.managed_libraries,
+                sdk.as_ref(),
+                &program.external,
+            )?;
+            let artifact = codegen::emit_linked(program, symbols, &self.tools.target, &libraries)?;
+            (artifact.llvm_ir, None)
+        };
         pipeline::build(
             &self.tools,
             sdk.as_ref(),
-            artifact,
+            &ir,
             kind,
             output,
-            self.options.optimization,
+            (self.options.optimization, exports.as_deref()),
         )?;
         Ok(Build {
             target: self.tools.target.clone(),

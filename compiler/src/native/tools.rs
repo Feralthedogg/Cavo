@@ -11,6 +11,7 @@ pub(super) struct Tools {
     pub sanitizer: Sanitizer,
     pub selector: InstructionSelector,
     pub linker: Option<linker::Linker>,
+    pub managed_libraries: Vec<PathBuf>,
 }
 
 impl Tools {
@@ -80,6 +81,7 @@ impl Tools {
             sanitizer: options.sanitizer,
             selector: InstructionSelector::Dag,
             linker: None,
+            managed_libraries: Vec::new(),
         })
     }
     pub fn path(&self, name: &str) -> PathBuf {
