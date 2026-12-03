@@ -7,8 +7,8 @@ use std::{collections::BTreeMap, ffi::OsString, io::Read};
 
 pub const LLAM_RELEASE: &str = "3.0.1";
 pub const LLAM_PUBLIC_ABI: &str = "2.7";
-pub const LLAM_SDK_DIRECTORY: &str = "llam-3.0.1-6cda9f84";
-pub const LLAM_REVISION: &str = "6cda9f84200a2787accdc5c33cdcbfa792793aae";
+pub const LLAM_SDK_DIRECTORY: &str = "llam-3.0.1-bcf30c96";
+pub const LLAM_REVISION: &str = "bcf30c96e65101558e0faac53a18281e1690fc9a";
 pub const LLVM_VERSION: &str = if cfg!(windows) { "23.1.6" } else { "23.1.2" };
 const PLUGIN_FILE: &str = if cfg!(windows) {
     "llam_managed_pass.dll"

@@ -32,7 +32,7 @@ pub(super) fn build(
     let optimized = scratch.file("optimized.ll");
     optimize(tools, &input, &optimized, optimization)?;
     let object = scratch.file("program.o");
-    let input = instrument_ir(tools, &scratch, optimized)?;
+    let input = instrument_ir(tools, sdk, &scratch, optimized)?;
     let input = qualify_ir(tools, sdk, &scratch, input)?;
     object_file(tools, sdk, &scratch, &input, &object, optimization)?;
     let result = if kind == OutputKind::Object {
@@ -66,6 +66,7 @@ pub(super) fn build(
 
 fn instrument_ir(
     tools: &Tools,
+    sdk: Option<&sdk::Sdk>,
     scratch: &scratch::Scratch,
     input: PathBuf,
 ) -> Result<PathBuf, Error> {
@@ -75,9 +76,14 @@ fn instrument_ir(
         _ => return Ok(input),
     };
     let output = scratch.file("instrumented.ll");
+    let prepare = if sdk.is_some() {
+        "llam-managed-abi,"
+    } else {
+        ""
+    };
     let mut arguments = vec![
         format!("--force-attribute={attribute}").into(),
-        format!("-passes=forceattrs,{passes},verify").into(),
+        format!("-passes={prepare}forceattrs,{passes},verify").into(),
         "-S".into(),
     ];
     if tools.sanitizer == Sanitizer::Address {
@@ -85,6 +91,9 @@ fn instrument_ir(
     } else {
         // Cavo propagates panic and cancellation through its status ABI.
         arguments.push("-tsan-handle-cxx-exceptions=false".into());
+    }
+    if let Some(sdk) = sdk {
+        arguments.push(format!("-load-pass-plugin={}", sdk.plugin().display()).into());
     }
     arguments.extend([
         input.into_os_string(),
@@ -153,13 +162,13 @@ fn object_file(
     if let Some(sdk) = sdk {
         let machine = scratch.file("program.mir");
         let labelled = scratch.file("labelled.mir");
-        let mut args = machine_arguments(tools, input, &machine);
+        let mut args = machine_arguments(tools, input, &machine, true);
         args.extend([
             format!("-{}", optimization.llvm()).into(),
             "-stop-after=unpack-mi-bundles".into(),
         ]);
         tools.invoke("llc", args, true)?;
-        let mut args = machine_arguments(tools, &machine, &labelled);
+        let mut args = machine_arguments(tools, &machine, &labelled, true);
         args.extend([
             format!("-load={}", sdk.plugin().display()).into(),
             format!("-{}", optimization.llvm()).into(),
@@ -167,7 +176,7 @@ fn object_file(
             "-verify-machineinstrs".into(),
         ]);
         tools.invoke("llc", args, true)?;
-        let mut args = machine_arguments(tools, &labelled, output);
+        let mut args = machine_arguments(tools, &labelled, output, true);
         args.extend([
             "-start-after=unpack-mi-bundles".into(),
             format!("-{}", optimization.llvm()).into(),
@@ -177,7 +186,7 @@ fn object_file(
         tools.invoke("llc", args, true)?;
         run_verifier(sdk, output, Some("--verify-object-if-managed"))?;
     } else {
-        let mut args = machine_arguments(tools, input, output);
+        let mut args = machine_arguments(tools, input, output, false);
         args.extend([
             format!("-{}", optimization.llvm()).into(),
             "-filetype=obj".into(),
@@ -187,7 +196,7 @@ fn object_file(
     Ok(())
 }
 
-fn machine_arguments(tools: &Tools, input: &Path, output: &Path) -> Vec<OsString> {
+fn machine_arguments(tools: &Tools, input: &Path, output: &Path, managed: bool) -> Vec<OsString> {
     // The SDK proves register provenance for immutable guard bindings, not
     // arbitrary spill memory. Keep its selector/allocator profile explicit
     // while retaining the selected O0/O2 IR and machine optimization levels.
@@ -199,6 +208,11 @@ fn machine_arguments(tools: &Tools, input: &Path, output: &Path) -> Vec<OsString
     ]
     .map(OsString::from)
     .to_vec();
+    if managed && tools.target.contains("windows") {
+        // LLAM certifies the fatal call as the terminator of the block. Keep
+        // LLVM from emitting an additional debugger trap after it on COFF.
+        arguments.push("--no-trap-after-noreturn".into());
+    }
     arguments.extend(tools.selector.arguments().map(OsString::from));
     arguments.extend([
         input.as_os_str().into(),
