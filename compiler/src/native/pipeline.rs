@@ -162,13 +162,13 @@ fn object_file(
     if let Some(sdk) = sdk {
         let machine = scratch.file("program.mir");
         let labelled = scratch.file("labelled.mir");
-        let mut args = machine_arguments(tools, input, &machine, true);
+        let mut args = machine_arguments(tools, input, &machine);
         args.extend([
             format!("-{}", optimization.llvm()).into(),
             "-stop-after=unpack-mi-bundles".into(),
         ]);
         tools.invoke("llc", args, true)?;
-        let mut args = machine_arguments(tools, &machine, &labelled, true);
+        let mut args = machine_arguments(tools, &machine, &labelled);
         args.extend([
             format!("-load={}", sdk.plugin().display()).into(),
             format!("-{}", optimization.llvm()).into(),
@@ -176,7 +176,7 @@ fn object_file(
             "-verify-machineinstrs".into(),
         ]);
         tools.invoke("llc", args, true)?;
-        let mut args = machine_arguments(tools, &labelled, output, true);
+        let mut args = machine_arguments(tools, &labelled, output);
         args.extend([
             "-start-after=unpack-mi-bundles".into(),
             format!("-{}", optimization.llvm()).into(),
@@ -186,7 +186,7 @@ fn object_file(
         tools.invoke("llc", args, true)?;
         run_verifier(sdk, output, Some("--verify-object-if-managed"))?;
     } else {
-        let mut args = machine_arguments(tools, input, output, false);
+        let mut args = machine_arguments(tools, input, output);
         args.extend([
             format!("-{}", optimization.llvm()).into(),
             "-filetype=obj".into(),
@@ -196,7 +196,7 @@ fn object_file(
     Ok(())
 }
 
-fn machine_arguments(tools: &Tools, input: &Path, output: &Path, managed: bool) -> Vec<OsString> {
+fn machine_arguments(tools: &Tools, input: &Path, output: &Path) -> Vec<OsString> {
     // The SDK proves register provenance for immutable guard bindings, not
     // arbitrary spill memory. Keep its selector/allocator profile explicit
     // while retaining the selected O0/O2 IR and machine optimization levels.
@@ -208,11 +208,6 @@ fn machine_arguments(tools: &Tools, input: &Path, output: &Path, managed: bool) 
     ]
     .map(OsString::from)
     .to_vec();
-    if managed && tools.target.contains("windows") {
-        // LLAM certifies the fatal call as the terminator of the block. Keep
-        // LLVM from emitting an additional debugger trap after it on COFF.
-        arguments.push("--no-trap-after-noreturn".into());
-    }
     arguments.extend(tools.selector.arguments().map(OsString::from));
     arguments.extend([
         input.as_os_str().into(),

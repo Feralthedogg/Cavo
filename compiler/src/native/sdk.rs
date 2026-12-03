@@ -7,8 +7,8 @@ use std::{collections::BTreeMap, ffi::OsString, io::Read};
 
 pub const LLAM_RELEASE: &str = "3.0.1";
 pub const LLAM_PUBLIC_ABI: &str = "2.7";
-pub const LLAM_SDK_DIRECTORY: &str = "llam-3.0.1-bcf30c96";
-pub const LLAM_REVISION: &str = "bcf30c96e65101558e0faac53a18281e1690fc9a";
+pub const LLAM_SDK_DIRECTORY: &str = "llam-3.0.1-c9a6a79b";
+pub const LLAM_REVISION: &str = "c9a6a79bb210da17bbaaa39f9f569abbb0ab4cc7";
 pub const LLVM_VERSION: &str = if cfg!(windows) { "23.1.6" } else { "23.1.2" };
 const PLUGIN_FILE: &str = if cfg!(windows) {
     "llam_managed_pass.dll"
@@ -55,7 +55,7 @@ const SOURCE_FILES: [(&str, &str, &str); 6] = [
     (
         "tools/preempt/managed_verify.py",
         "libexec/llam/managed_verify.py",
-        "sha256:bd8ebec2154f99b209aa1a82e9b5418db5b6aff39ba5618c0322b547884be305",
+        "sha256:9330776cf4dee8654ea35685780827bbda051ac00074b9a8ec077cd9fe02f111",
     ),
     // Keep the independent reference decoder usable by SDK mutation tests.
     (
