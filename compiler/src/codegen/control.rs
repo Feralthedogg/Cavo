@@ -139,17 +139,11 @@ impl Emitter<'_, '_> {
             if self.module.program.hir.definitions[*definition]
                 .foreign_abi
                 .is_some()
+                && !self.module.has_body(*definition)
             {
                 return self.foreign_call(*definition, arguments, destination, labels);
             }
-            if !self
-                .module
-                .program
-                .mir
-                .functions
-                .iter()
-                .any(|body| body.definition == *definition)
-            {
+            if !self.module.has_body(*definition) {
                 return Err(self.error("this declaration has no linked native implementation; rebuild the package source graph instead of an interface-only capsule"));
             }
         }
@@ -237,7 +231,21 @@ impl Emitter<'_, '_> {
             &name,
             format!("declare {output} {name}({})", signature.join(", ")),
         )?;
-        let call = format!("call {output} {name}({})", values.join(", "));
+        let callee = if managed_abi::matches_import(self.module, definition) {
+            managed_abi::check_signature(self.module, definition)?;
+            self.module.declare(
+                "@__llam_managed_import",
+                "declare ptr @__llam_managed_import(ptr)".into(),
+            )?;
+            self.ir
+                .temp(format!("call ptr @__llam_managed_import(ptr {name})"))
+        } else {
+            if !self.module.managed_libraries.is_empty() {
+                return Err(self.error("foreign call does not name a trusted typed managed export"));
+            }
+            name
+        };
+        let call = format!("call {output} {callee}({})", values.join(", "));
         if result == TyId::VOID {
             self.ir.line(call);
         } else {

@@ -1,3 +1,4 @@
+use cavo_compiler::native;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -81,7 +82,8 @@ fn llvm() -> Option<PathBuf> {
         });
     assert!(
         path.is_some() || !required,
-        "native CLI tests require LLVM 23.1.2"
+        "native CLI tests require LLVM {}",
+        native::LLVM_VERSION,
     );
     path
 }
@@ -97,6 +99,164 @@ fn sdk() -> Option<PathBuf> {
         "required LLAM SDK missing"
     );
     path
+}
+
+#[test]
+fn managed_native_build_qualifies_alternate_instruction_selectors() {
+    if llvm().is_none() || sdk().is_none() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut selectors = vec!["--isel=fast"];
+    if cfg!(target_arch = "aarch64") {
+        selectors.push("--isel=global");
+    }
+    for selector in selectors {
+        let binary = fixture.build(&["build", "--runtime=llam", selector, "app.cavo"]);
+        assert_eq!(Command::new(binary).status().unwrap().code(), Some(42));
+    }
+}
+
+#[test]
+fn managed_link_optimizations_keep_qualified_images() {
+    if std::env::var_os("CAVO_LINK_OPTIMIZATION_REQUIRED").is_none() {
+        return;
+    }
+    assert!(llvm().is_some());
+    let options = native::Options {
+        llam_sdk: Some(sdk().expect("the link optimization test needs the qualified LLAM SDK")),
+        ..native::Options::default()
+    };
+    let fixture = Fixture::new();
+    for flags in [
+        &["-O0", "--lto=full"][..],
+        &["-O2", "--lto=full", "--icf=safe"],
+        &["-O2", "--lto=thin", "--icf=safe"],
+        &["-O2", "--icf=safe"],
+    ] {
+        let args = ["build"]
+            .into_iter()
+            .chain(flags.iter().copied())
+            .chain(["app.cavo"])
+            .collect::<Vec<_>>();
+        let image = fixture.build(&args);
+        assert!(native::verify_image(&image, &options).unwrap() > 0);
+        assert_eq!(Command::new(image).status().unwrap().code(), Some(42));
+    }
+}
+
+#[test]
+fn managed_native_sanitizers_execute_admitted_tasks() {
+    let Some(sdk) = std::env::var_os("CAVO_FIBER_SANITIZER_SDK") else {
+        return;
+    };
+    let fixture = Fixture::new();
+    for flags in ["--sanitize=address", "--sanitize=thread"] {
+        for optimization in ["-O0", "-O2"] {
+            let result = fixture
+                .command()
+                .env("CAVO_LLAM_SDK", &sdk)
+                .env(
+                    "ASAN_OPTIONS",
+                    "halt_on_error=1:detect_stack_use_after_return=1",
+                )
+                .env("TSAN_OPTIONS", "halt_on_error=1")
+                .args(["run", flags, optimization, "app.cavo"])
+                .output()
+                .unwrap();
+            assert_eq!(
+                result.status.code(),
+                Some(42),
+                "{flags} {optimization}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn separately_sealed_cavo_images_use_a_typed_managed_call() {
+    let Some(sdk) = std::env::var_os("CAVO_SHARED_LIBRARY_SDK") else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let library_name = format!("managed-provider.{}", std::env::consts::DLL_EXTENSION);
+    fs::write(
+        fixture.0.join("provider.cavo"),
+        "extern \"C\" { i32 increment(i32 value) { return value + 1; } }",
+    )
+    .unwrap();
+    let result = fixture
+        .command()
+        .env("CAVO_LLAM_SDK", &sdk)
+        .args([
+            "build",
+            "--release",
+            "--emit=shared",
+            "-o",
+            &library_name,
+            "provider.cavo",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let source = "extern \"C\" { i32 increment(i32 value); } i32 main() { return increment(41); }";
+    fs::write(fixture.0.join("app.cavo"), source).unwrap();
+    let summary = managed_summary(source, &fixture.0.join(&library_name));
+    let digest = cavo_compiler::external::Summaries::digest(&summary).to_string();
+    fs::write(fixture.0.join("provider.cavosum"), summary).unwrap();
+    let result = fixture
+        .command()
+        .env("CAVO_LLAM_SDK", &sdk)
+        .args([
+            "run",
+            "--release",
+            "--link-managed",
+            &library_name,
+            "--summary",
+            "provider.cavosum",
+            "--trust-summary",
+            &digest,
+            "app.cavo",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        result.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+fn managed_summary(source: &str, library: &Path) -> String {
+    use cavo_compiler::{
+        Compilation,
+        external::{digest::sha256, interface},
+    };
+    let mut compilation = Compilation::default();
+    let file = compilation.sources.add("app.cavo", source.into()).unwrap();
+    compilation.parse(file);
+    let program = compilation.check_types().expect("checked managed import");
+    let interface =
+        interface::interfaces(&program, &compilation.symbols, &compilation.sources).unwrap();
+    let external = interface
+        .iter()
+        .find(|function| function.abi == "C")
+        .unwrap();
+    let library = sha256(&fs::read(library).unwrap());
+    format!(
+        r#"{{"schema":1,"id":"test-managed-library","version":"1","artifact":"{library}",
+        "functions":[{{"name":"{}","abi":"C","signature":"{}","returns":[],
+        "effects":{{"no_retain":true,"no_free":true,"no_callback":true,"no_unwind":true,
+        "no_suspend":true,"no_block":true,"no_allocate":true,"preserves_validity":true,"reads":[],"writes":[]}}}}]}}"#,
+        external.name, external.signature
+    )
 }
 
 #[test]
@@ -126,6 +286,22 @@ fn native_build_run_and_owned_paths_work_at_debug_and_release() {
         };
         assert_eq!(fixture.run(&args).status.code(), Some(42));
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn native_cli_runs_with_fatal_ubsan_support() {
+    if llvm().is_none() || sdk().is_none() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let result = fixture.run(&["run", "--sanitize=undefined", "app.cavo"]);
+    assert_eq!(
+        result.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
 }
 
 #[test]
@@ -282,11 +458,11 @@ fn managed_build_run_and_doctor_report_real_admission() {
     let report = String::from_utf8(result.stdout).unwrap();
     for expected in [
         "Rust:",
-        "LLVM: 23.1.2",
+        &format!("LLVM: {}", native::LLVM_VERSION),
         "target:",
         "sysroot:",
-        "LLAM: 3.0.0",
-        "public ABI: 2.4",
+        &format!("LLAM: {}", native::LLAM_RELEASE),
+        "public ABI: 2.7",
         "managed compiler ABI: 1.0",
         "SDK producer: sha256:",
         "image verifier: sha256:",
@@ -316,6 +492,8 @@ fn native_option_validation_does_not_silently_enable_other_profiles() {
         vec!["build", "--offline", "app.cavo"],
         vec!["build", "--runtime=cooperative", "app.cavo"],
         vec!["build", "--lto", "app.cavo"],
+        vec!["build", "--lto=thin", "--emit=obj", "app.cavo"],
+        vec!["build", "--icf=all", "app.cavo"],
         vec!["build", "-fsanitize=address", "app.cavo"],
         vec!["sdk", "--llam-source", ".", "--llam-build", ".", "-O0"],
         vec![

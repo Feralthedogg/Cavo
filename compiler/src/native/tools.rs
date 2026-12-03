@@ -8,6 +8,10 @@ pub(super) struct Tools {
     pub bin: PathBuf,
     pub target: String,
     pub system_flags: Vec<OsString>,
+    pub sanitizer: Sanitizer,
+    pub selector: InstructionSelector,
+    pub linker: Option<linker::Linker>,
+    pub managed_libraries: Vec<PathBuf>,
 }
 
 impl Tools {
@@ -21,10 +25,12 @@ impl Tools {
             .ok_or_else(|| {
                 failure(
                     "E-LLVM-TOOLS",
-                    "LLVM 23.1.2 tools are missing; pass --llvm-bin /path/to/llvm/bin",
+                    format!(
+                        "LLVM {LLVM_VERSION} tools are missing; pass --llvm-bin /path/to/llvm/bin"
+                    ),
                 )
             })?;
-        for name in ["clang", "opt", "llc", "llvm-objdump"] {
+        for name in ["clang", "opt", "llc"] {
             let output = run(
                 &bin.join(executable(name)),
                 [OsString::from("--version")],
@@ -50,6 +56,15 @@ impl Tools {
         )?
         .trim()
         .to_owned();
+        if options.sanitizer != Sanitizer::None
+            && !target.contains("apple")
+            && !target.contains("linux")
+        {
+            return Err(failure(
+                "E-NATIVE-SANITIZER",
+                "sanitizer diagnostics require the Linux or macOS compiler-rt",
+            ));
+        }
         let mut system_flags = Vec::new();
         if target.contains("apple") {
             let sdk = run(
@@ -63,10 +78,20 @@ impl Tools {
             bin,
             target,
             system_flags,
+            sanitizer: options.sanitizer,
+            selector: InstructionSelector::Dag,
+            linker: None,
+            managed_libraries: Vec::new(),
         })
     }
     pub fn path(&self, name: &str) -> PathBuf {
         self.bin.join(executable(name))
+    }
+
+    pub fn ir_pipeline(&self) -> &'static str {
+        self.linker
+            .as_ref()
+            .map_or("default", |linker| linker.options.lto.pipeline())
     }
     pub fn invoke(
         &self,
@@ -98,6 +123,45 @@ fn executable(name: &str) -> OsString {
     } else {
         name.into()
     }
+}
+
+pub(super) fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
+    let canonical = path.canonicalize()?;
+    #[cfg(windows)]
+    if let Some(conventional) = conventional_windows_path(&canonical)
+        && conventional
+            .canonicalize()
+            .is_ok_and(|resolved| resolved == canonical)
+    {
+        // Clang's quoted include lookup uses the syntactic source directory.
+        return Ok(conventional);
+    }
+    Ok(canonical)
+}
+
+#[cfg(windows)]
+fn conventional_windows_path(path: &Path) -> Option<PathBuf> {
+    use std::path::{Component, Prefix};
+    let mut parts = path.components();
+    let Component::Prefix(prefix) = parts.next()? else {
+        return None;
+    };
+    let root = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => OsString::from(format!("{}:\\", char::from(drive))),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut root = OsString::from(r"\\");
+            root.push(server);
+            root.push(r"\");
+            root.push(share);
+            root.push(r"\");
+            root
+        }
+        _ => return None,
+    };
+    if parts.next()? != Component::RootDir {
+        return None;
+    }
+    Some(PathBuf::from(root).join(parts.as_path()))
 }
 
 pub(super) fn run(

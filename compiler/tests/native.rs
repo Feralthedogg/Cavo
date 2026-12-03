@@ -274,6 +274,7 @@ fn scoped_borrows_require_runtime_barrier() {
         llam_sdk: Some(managed_sdk().expect("required LLAM SDK")),
         runtime: Runtime::Llam,
         optimization: native::Optimization::O2,
+        sanitizer: native::Sanitizer::None,
     };
     let fixture = Fixture::new();
     let mut compilation = scoped_program();
@@ -316,6 +317,7 @@ fn incompatible_sdk_profile_is_rejected_before_any_output_is_published() {
         llam_sdk: Some(sdk),
         runtime: Runtime::Llam,
         optimization: native::Optimization::O2,
+        sanitizer: native::Sanitizer::None,
     };
     let error = native::build(
         &mut program,
@@ -418,6 +420,7 @@ fn qualified_llam_runs_the_generated_entry_without_a_compatibility_fallback() {
         llvm_bin: Some(llvm_bin),
         llam_sdk: Some(llam_sdk),
         optimization: native::Optimization::O2,
+        sanitizer: native::Sanitizer::None,
     };
     native::build(
         &mut program,

@@ -18,21 +18,23 @@ Usage: cavoite [check|parse|lex] [--emit=ast|hir|mir|mono|local|tokens|interface
        cavoite lock --manifest-path Cavo.toml [--offline]
        cavoite summary-id FILE
        cavoite build|run [--release|-O0|-O2] [--llvm-bin DIR] [--llam-sdk DIR] [-o FILE] FILE...
-       cavoite build [--emit=llvm-ir|obj] [--runtime=llam|none] FILE...
+       cavoite build [--emit=llvm-ir|obj|shared] [--runtime=llam|none] FILE...
        cavoite doctor [--llvm-bin DIR] [--llam-sdk DIR] [--no-probe]
        cavoite sdk --llam-source DIR --llam-build DIR [-o PREFIX]
+                   [--llam-asan-build DIR] [--llam-tsan-build DIR]
        cavoite clean [--manifest-path Cavo.toml]
 
 check  Check types, ownership, regions, contracts, effects and scoped tasks (default).
 parse  Parse the language grammar and dump AST.
 lex    Dump tokens with original UTF-8 byte spans.
-build  Emit native code using pinned LLVM 23.1.2 and LLAM 3.0.0.
+build  Emit native code using pinned LLVM and LLAM 3.0.1.
 run    Build and run; propagate the program's exit status.
 doctor Check tools, SDK identities and required asynchronous runtime admission.
 clean  Remove only unchanged native outputs confirmed by ownership records.
 
 --summary FILE          Load a versioned external summary without trusting it.
 --trust-summary DIGEST  Pin a reviewed document's sha256 identity as an assumption.
+--link-managed FILE     Link a sealed DLL or shared library named by a trusted summary.
 --emit=interface        Emit declaration fingerprints; type checking only.
 --emit=local            Dump CFG, findings and external assumption dependencies.
 --emit=mir              Lower and verify MIR with explicit cleanup paths.
@@ -41,6 +43,11 @@ clean  Remove only unchanged native outputs confirmed by ownership records.
 --emit=module           Emit a checked frontend module capsule; no native object code.
 --module FILE           Load and independently recheck a module capsule.
 --manifest-path FILE    Resolve the package's declared sources and pinned dependencies.
+--sanitize=undefined    Report undefined behavior in C runtime support (Linux/macOS).
+--sanitize=address|thread  Instrument and qualify async-required code (Linux/macOS).
+--isel=dag|fast|global   Select LLVM instruction selection for native builds.
+--lto=full|thin         Optimize native executable links with matching LLD.
+--icf=safe              Enable safe identical code folding with matching LLD.
 --locked                Require an exact Cavo.lock match.
 --offline               Use local sources and already cached pinned Git dependencies.
 --grammar               Print the frozen Cavo 0.1 EBNF.
@@ -87,6 +94,7 @@ enum Emit {
     Contracts,
     LlvmIr,
     Object,
+    Shared,
 }
 
 pub fn main_entry() -> ExitCode {

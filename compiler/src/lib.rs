@@ -154,6 +154,28 @@ impl Compilation {
         self.specialize(input, roots)
     }
 
+    pub(crate) fn check_managed_library(&mut self) -> Option<mono::Program> {
+        let mut input = self.prepare_input()?;
+        self.build_mir(&mut input.program, &input.summaries)?;
+        let roots = mono::default_roots(&input.program)
+            .into_iter()
+            .filter(|key| {
+                input.program.definitions[key.definition]
+                    .foreign_abi
+                    .as_deref()
+                    == Some("C")
+            })
+            .collect::<Vec<_>>();
+        if roots.is_empty() {
+            self.frontend_error(
+                "E-NATIVE-SHARED",
+                "a managed library needs an extern C function body".into(),
+            );
+            return None;
+        }
+        self.specialize(input, roots)
+    }
+
     /// Instantiate only the executable entry's reachable graph.
     pub fn check_executable(&mut self) -> Option<mono::Program> {
         let mut input = self.prepare_input()?;

@@ -17,9 +17,14 @@ pub(super) struct Options {
 
 pub(super) struct Native {
     pub backend: crate::native::Options,
+    pub selector: crate::native::InstructionSelector,
+    pub link: crate::native::LinkOptimization,
+    pub managed_libraries: Vec<PathBuf>,
     pub output: Option<PathBuf>,
     pub source: Option<PathBuf>,
     pub build: Option<PathBuf>,
+    pub address_build: Option<PathBuf>,
+    pub thread_build: Option<PathBuf>,
     pub probe: bool,
     specified: bool,
     backend_specified: bool,
@@ -31,9 +36,14 @@ impl Default for Native {
                 optimization: crate::native::Optimization::O0,
                 ..crate::native::Options::default()
             },
+            selector: crate::native::InstructionSelector::Dag,
+            link: crate::native::LinkOptimization::default(),
+            managed_libraries: Vec::new(),
             output: None,
             source: None,
             build: None,
+            address_build: None,
+            thread_build: None,
             probe: true,
             specified: false,
             backend_specified: false,
@@ -184,6 +194,7 @@ fn emission(text: &str) -> Result<Emit, Error> {
         "--emit=contracts" => Emit::Contracts,
         "--emit=llvm-ir" => Emit::LlvmIr,
         "--emit=obj" => Emit::Object,
+        "--emit=shared" => Emit::Shared,
         _ => return Err(Error::Message(format!("unsupported option {text:?}"))),
     })
 }
@@ -274,7 +285,7 @@ fn validate_lock(options: &Options) -> Result<(), Error> {
 }
 
 fn validate_emission(options: &Options) -> Result<(), Error> {
-    if matches!(options.emit, Emit::LlvmIr | Emit::Object) {
+    if matches!(options.emit, Emit::LlvmIr | Emit::Object | Emit::Shared) {
         return Err(Error::message("native emission requires build mode"));
     }
     if options.mode != Mode::Check {
@@ -310,7 +321,7 @@ fn native_option<'a>(
     options: &mut Native,
     arguments: &mut std::slice::Iter<'a, OsString>,
 ) -> Result<bool, Error> {
-    if backend_option(text, &mut options.backend, arguments)? {
+    if backend_option(text, options, arguments)? {
         options.specified = true;
         options.backend_specified = true;
         return Ok(true);
@@ -319,6 +330,8 @@ fn native_option<'a>(
         "-o" | "--output" => native_path(&mut options.output, arguments.next(), "--output")?,
         "--llam-source" => native_path(&mut options.source, arguments.next(), "--llam-source")?,
         "--llam-build" => native_path(&mut options.build, arguments.next(), "--llam-build")?,
+        "--llam-asan-build" => native_path(&mut options.address_build, arguments.next(), text)?,
+        "--llam-tsan-build" => native_path(&mut options.thread_build, arguments.next(), text)?,
         "--no-probe" => options.probe = false,
         _ => return Ok(false),
     }
@@ -328,17 +341,32 @@ fn native_option<'a>(
 
 fn backend_option<'a>(
     text: &str,
-    options: &mut crate::native::Options,
+    native: &mut Native,
     arguments: &mut std::slice::Iter<'a, OsString>,
 ) -> Result<bool, Error> {
-    use crate::native::{Optimization, Runtime};
+    use crate::native::{InstructionSelector, Lto, Optimization, Runtime, Sanitizer};
+    let options = &mut native.backend;
     match text {
         "--llvm-bin" => native_path(&mut options.llvm_bin, arguments.next(), "--llvm-bin")?,
         "--llam-sdk" => native_path(&mut options.llam_sdk, arguments.next(), "--llam-sdk")?,
+        "--link-managed" => native.managed_libraries.push(PathBuf::from(
+            arguments
+                .next()
+                .ok_or_else(|| Error::message("--link-managed requires a path"))?,
+        )),
         "-O0" => options.optimization = Optimization::O0,
         "-O2" | "--release" => options.optimization = Optimization::O2,
+        "--isel=dag" => native.selector = InstructionSelector::Dag,
+        "--isel=fast" => native.selector = InstructionSelector::Fast,
+        "--isel=global" => native.selector = InstructionSelector::Global,
+        "--lto=full" => native.link.lto = Lto::Full,
+        "--lto=thin" => native.link.lto = Lto::Thin,
+        "--icf=safe" => native.link.safe_icf = true,
         "--runtime=llam" => options.runtime = Runtime::Llam,
         "--runtime=none" => options.runtime = Runtime::None,
+        "--sanitize=undefined" => options.sanitizer = Sanitizer::Undefined,
+        "--sanitize=address" => options.sanitizer = Sanitizer::Address,
+        "--sanitize=thread" => options.sanitizer = Sanitizer::Thread,
         _ => return Ok(false),
     }
     Ok(true)
@@ -357,12 +385,40 @@ fn native_path(
 }
 
 fn validate_native(options: &Options) -> Result<(), Error> {
+    let managed_link = !options.native.managed_libraries.is_empty();
+    if (managed_link || options.emit == Emit::Shared)
+        && (options.native.backend.runtime != crate::native::Runtime::Llam
+            || options.native.backend.sanitizer != crate::native::Sanitizer::None
+            || options.native.link.enabled())
+    {
+        return Err(Error::message(
+            "managed shared images require an ordinary LLAM build",
+        ));
+    }
+    if managed_link && options.emit != Emit::None {
+        return Err(Error::message(
+            "--link-managed requires an executable build",
+        ));
+    }
+    if options.native.link.enabled() && options.emit != Emit::None {
+        return Err(Error::message(
+            "link optimizations require executable output",
+        ));
+    }
+    if options.native.backend.sanitizer != crate::native::Sanitizer::None
+        && options.emit != Emit::None
+    {
+        return Err(Error::message("--sanitize requires an executable build"));
+    }
     if options.manifest.is_none() && (options.locked || options.offline) {
         return Err(Error::message("--locked/--offline require --manifest-path"));
     }
-    if !matches!(options.emit, Emit::None | Emit::LlvmIr | Emit::Object) {
+    if !matches!(
+        options.emit,
+        Emit::None | Emit::LlvmIr | Emit::Object | Emit::Shared
+    ) {
         return Err(Error::message(
-            "build/run support --emit=llvm-ir or --emit=obj; use check for frontend dumps",
+            "build supports --emit=llvm-ir, --emit=obj or --emit=shared; use check for frontend dumps",
         ));
     }
     if options.mode == Mode::Run && options.emit != Emit::None {
@@ -370,12 +426,19 @@ fn validate_native(options: &Options) -> Result<(), Error> {
             "run requires an executable, not an emission mode",
         ));
     }
-    if options.native.source.is_some() || options.native.build.is_some() || !options.native.probe {
+    if sdk_inputs(&options.native) || !options.native.probe {
         return Err(Error::message(
             "SDK preparation paths require sdk; --no-probe requires doctor",
         ));
     }
     Ok(())
+}
+
+fn sdk_inputs(native: &Native) -> bool {
+    native.source.is_some()
+        || native.build.is_some()
+        || native.address_build.is_some()
+        || native.thread_build.is_some()
 }
 
 fn validate_tool(options: &Options) -> Result<(), Error> {
@@ -394,8 +457,9 @@ fn validate_tool(options: &Options) -> Result<(), Error> {
     match options.mode {
         Mode::Doctor
             if options.native.output.is_none()
-                && options.native.source.is_none()
-                && options.native.build.is_none() =>
+                && !options.native.link.enabled()
+                && !sdk_inputs(&options.native)
+                && options.native.backend.sanitizer == crate::native::Sanitizer::None =>
         {
             Ok(())
         }

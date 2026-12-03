@@ -17,7 +17,17 @@ pub struct Doctor {
 /// Tool/SDK checks are read-only. The optional admission probe creates only a
 /// uniquely owned scratch directory and removes it after the child has exited.
 pub fn diagnose(options: &Options, root: &Path, probe: bool) -> Result<Doctor, Error> {
-    let tools = Tools::discover(options)?;
+    diagnose_with_selector(options, root, probe, InstructionSelector::Dag)
+}
+
+pub(crate) fn diagnose_with_selector(
+    options: &Options,
+    root: &Path,
+    probe: bool,
+    selector: InstructionSelector,
+) -> Result<Doctor, Error> {
+    let mut tools = Tools::discover(options)?;
+    tools.selector = selector;
     let sdk = if options.runtime == Runtime::Llam {
         Some(sdk::Sdk::load(options)?)
     } else {
@@ -57,12 +67,10 @@ pub fn diagnose(options: &Options, root: &Path, probe: bool) -> Result<Doctor, E
         sdk: sdk.as_ref().map(|sdk| sdk.root.clone()),
         producer: sdk
             .as_ref()
-            .and_then(|sdk| sdk.identities.get("lib/llam/llam_managed_pass.so").cloned()),
-        verifier: sdk.as_ref().and_then(|sdk| {
-            sdk.identities
-                .get("libexec/llam/managed_verify.py")
-                .cloned()
-        }),
+            .and_then(|sdk| sdk.identities.get(sdk::NATIVE_PLUGIN).cloned()),
+        verifier: sdk
+            .as_ref()
+            .and_then(|sdk| sdk.identities.get(sdk::NATIVE_VERIFIER).cloned()),
         effective_policy,
         probed: probe && options.runtime == Runtime::Llam,
     })
@@ -93,10 +101,10 @@ fn admission_probe(
     pipeline::build(
         tools,
         Some(sdk),
-        artifact,
+        &artifact.llvm_ir,
         OutputKind::Executable,
         &executable,
-        optimization,
+        (optimization, None),
     )?;
     let result = Command::new(executable)
         .output()

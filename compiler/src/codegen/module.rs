@@ -10,6 +10,8 @@ pub(super) struct Module<'a> {
     pub strings: BTreeMap<Vec<u8>, String>,
     pub annotations: BTreeSet<(String, String)>,
     pub span: Span,
+    pub managed_libraries: Vec<crate::external::Digest>,
+    definitions: BTreeSet<hir::DefId>,
 }
 
 impl<'a> Module<'a> {
@@ -40,6 +42,13 @@ impl<'a> Module<'a> {
             declarations: BTreeMap::new(),
             strings: BTreeMap::new(),
             annotations: BTreeSet::new(),
+            managed_libraries: Vec::new(),
+            definitions: program
+                .mir
+                .functions
+                .iter()
+                .map(|body| body.definition)
+                .collect(),
         })
     }
 
@@ -91,11 +100,15 @@ impl<'a> Module<'a> {
 
     pub fn function(&self, id: hir::DefId) -> String {
         let definition = &self.program.hir.definitions[id];
-        if definition.foreign_abi.is_some() {
+        if definition.foreign_abi.is_some() && !self.has_body(id) {
             format!("@{}", quote(self.symbols.get(definition.name)))
         } else {
             format!("@__cavo_f_{}", id.0)
         }
+    }
+
+    pub fn has_body(&self, id: hir::DefId) -> bool {
+        self.definitions.contains(&id)
     }
 
     pub fn layout(&self, ty: TyId) -> Result<&layout::Layout, Error> {
@@ -164,14 +177,16 @@ impl<'a> Module<'a> {
         for declaration in self.declarations.values() {
             let _ = writeln!(self.output, "{declaration}");
         }
+        // Match Clang's annotation storage. ASan must leave these compiler
+        // records in their original form for the managed effect pass.
+        let mut annotation_strings = BTreeMap::new();
         let mut annotations = Vec::new();
         for (name, annotation) in &self.annotations {
             let bytes = format!("{annotation}\0").into_bytes();
-            let index = self.strings.len();
-            let text = self
-                .strings
+            let index = annotation_strings.len();
+            let text = annotation_strings
                 .entry(bytes)
-                .or_insert_with(|| format!("@__cavo_string_{index}"));
+                .or_insert_with(|| format!("@__cavo_annotation_{index}"));
             annotations.push(format!("{{ ptr, ptr, ptr, i32, ptr }} {{ ptr @{name}, ptr {text}, ptr null, i32 0, ptr null }}"));
         }
         if !annotations.is_empty() {
@@ -182,14 +197,18 @@ impl<'a> Module<'a> {
                 annotations.join(", ")
             );
         }
-        for (bytes, name) in &self.strings {
+        for ((bytes, name), section) in self.strings.iter().map(|entry| (entry, "")).chain(
+            annotation_strings
+                .iter()
+                .map(|entry| (entry, ", section \"llvm.metadata\"")),
+        ) {
             let mut encoded = String::new();
             for byte in bytes {
                 let _ = write!(encoded, "\\{byte:02X}");
             }
             let _ = writeln!(
                 self.output,
-                "{name} = private unnamed_addr constant [{} x i8] c\"{encoded}\", align 1",
+                "{name} = private unnamed_addr constant [{} x i8] c\"{encoded}\"{section}, align 1",
                 bytes.len()
             );
         }

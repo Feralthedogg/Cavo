@@ -35,7 +35,11 @@ pub(super) fn compile(
     output: &mut dyn Write,
     error: &mut dyn Write,
 ) -> io::Result<u8> {
-    let program = compilation.check_executable();
+    let program = if options.emit == Emit::Shared {
+        compilation.check_managed_library()
+    } else {
+        compilation.check_executable()
+    };
     if emit_diagnostics(compilation, error)? {
         return Ok(1);
     }
@@ -57,7 +61,15 @@ pub(super) fn compile(
     if options.mode == Mode::Run {
         // Inherit terminal streams without unbounded buffering. The owning
         // invocation keeps the output lock until the child has exited.
-        return match Command::new(&invocation.path).status() {
+        let mut command = Command::new(&invocation.path);
+        match invocation.compiler.managed_loader_path() {
+            Ok(Some(path)) => {
+                command.env("PATH", path);
+            }
+            Ok(None) => {}
+            Err(problem) => return report(problem, Some(compilation), error),
+        }
+        return match command.status() {
             Ok(status) => Ok(status_code(status)),
             Err(problem) => simple_error("E-NATIVE-RUN", &problem.to_string(), error),
         };
@@ -72,7 +84,10 @@ fn invocation(
 ) -> Result<Invocation, backend::Error> {
     let root = project_root(options, package)
         .map_err(|message| native_error("E-NATIVE-PROJECT", message))?;
-    let compiler = backend::Compiler::new(&settings(options, &root))?;
+    let compiler = backend::Compiler::new(&settings(options, &root))?
+        .with_selector(options.native.selector)
+        .with_link_optimization(options.native.link)?
+        .with_managed_libraries(&options.native.managed_libraries)?;
     let store =
         outputs::Store::open(&root).map_err(|message| native_error("E-NATIVE-OUTPUT", message))?;
     let path = output_path(options, package, &compiler, &store)
@@ -95,10 +110,10 @@ fn emit_artifact(
         outputs::atomic_text(&invocation.path, &text)
             .map_err(|message| native_error("E-NATIVE-OUTPUT", message))?;
     } else {
-        let kind = if emit == Emit::Object {
-            backend::OutputKind::Object
-        } else {
-            backend::OutputKind::Executable
+        let kind = match emit {
+            Emit::Object => backend::OutputKind::Object,
+            Emit::Shared => backend::OutputKind::Shared,
+            _ => backend::OutputKind::Executable,
         };
         invocation
             .compiler
@@ -153,7 +168,10 @@ fn project_root(
 fn settings(options: &options::Options, root: &Path) -> backend::Options {
     let mut settings = options.native.backend.clone();
     if settings.llam_sdk.is_none() && std::env::var_os("CAVO_LLAM_SDK").is_none() {
-        settings.llam_sdk = Some(root.join("target/cavo-native-sdk/llam-3.0.0"));
+        settings.llam_sdk = Some(
+            root.join("target/cavo-native-sdk")
+                .join(backend::LLAM_SDK_DIRECTORY),
+        );
     }
     settings
 }
@@ -189,6 +207,7 @@ fn output_path(
     let extension = match options.emit {
         Emit::LlvmIr => Some("ll"),
         Emit::Object => Some(if cfg!(windows) { "obj" } else { "o" }),
+        Emit::Shared => Some(std::env::consts::DLL_EXTENSION),
         _ if cfg!(windows) => Some("exe"),
         _ => None,
     };
@@ -206,15 +225,28 @@ fn prepare(
     output: &mut dyn Write,
     error: &mut dyn Write,
 ) -> io::Result<u8> {
-    let destination = options
-        .native
-        .output
-        .clone()
-        .unwrap_or_else(|| root.join("target/cavo-native-sdk/llam-3.0.0"));
-    match backend::prepare_sdk(
+    let destination = options.native.output.clone().unwrap_or_else(|| {
+        root.join("target/cavo-native-sdk")
+            .join(backend::LLAM_SDK_DIRECTORY)
+    });
+    let sanitized_builds = [
+        (
+            backend::Sanitizer::Address,
+            options.native.address_build.as_deref(),
+        ),
+        (
+            backend::Sanitizer::Thread,
+            options.native.thread_build.as_deref(),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(kind, path)| path.map(|path| (kind, path)))
+    .collect::<Vec<_>>();
+    match backend::prepare_sdk_with_sanitizers(
         options.native.source.as_deref().expect("validated source"),
         options.native.build.as_deref().expect("validated build"),
         &destination,
+        &sanitized_builds,
     ) {
         Ok(()) => {
             writeln!(
@@ -244,10 +276,11 @@ fn doctor(
     } else {
         None
     };
-    match backend::diagnose(
+    match backend::diagnose_with_selector(
         &settings,
         store.as_ref().map_or(root, |store| store.root.as_path()),
         options.native.probe,
+        options.native.selector,
     ) {
         Ok(report) => {
             print_doctor(&report, settings.runtime, output)?;
@@ -285,7 +318,11 @@ fn print_doctor(
         backend::LLAM_RELEASE,
         backend::LLAM_REVISION
     )?;
-    writeln!(output, "public ABI: 2.4\nmanaged compiler ABI: 1.0 / LLPM2")?;
+    writeln!(
+        output,
+        "public ABI: {}\nmanaged compiler ABI: 1.0 / LLPM2",
+        backend::LLAM_PUBLIC_ABI
+    )?;
     if let Some(sdk) = &report.sdk {
         writeln!(output, "SDK: {}", sdk.display())?;
     }

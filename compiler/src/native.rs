@@ -1,15 +1,21 @@
 //! External LLVM tools keep the compiler itself free of unsafe LLVM FFI.
 //! Managed objects retain LLAM's IR/machine passes and final-image admission.
 mod doctor;
+mod linker;
+mod managed;
+pub(crate) use linker::{LinkOptimization, Lto};
 mod pipeline;
 mod scratch;
 mod sdk;
 mod tools;
+pub(crate) use doctor::diagnose_with_selector;
 pub use doctor::{Doctor, diagnose};
 
 use crate::{codegen, mono, source::Span, symbol::Interner};
+pub(crate) use sdk::LLAM_SDK_DIRECTORY;
 pub use sdk::prepare as prepare_sdk;
-pub use sdk::{LLAM_RELEASE, LLAM_REVISION, LLVM_VERSION};
+pub(crate) use sdk::prepare_with_sanitizers as prepare_sdk_with_sanitizers;
+pub use sdk::{LLAM_PUBLIC_ABI, LLAM_RELEASE, LLAM_REVISION, LLVM_VERSION};
 use std::{
     fmt,
     path::{Path, PathBuf},
@@ -25,6 +31,53 @@ pub enum Runtime {
 pub enum OutputKind {
     Object,
     Executable,
+    Shared,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum InstructionSelector {
+    #[default]
+    Dag,
+    Fast,
+    Global,
+}
+
+impl InstructionSelector {
+    fn arguments(self) -> [&'static str; 2] {
+        match self {
+            Self::Dag => ["-fast-isel=false", "-global-isel=false"],
+            Self::Fast => ["-fast-isel=true", "-global-isel=false"],
+            Self::Global => ["-fast-isel=false", "-global-isel=true"],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sanitizer {
+    #[default]
+    None,
+    Undefined,
+    Address,
+    Thread,
+}
+
+impl Sanitizer {
+    fn flags(self) -> &'static [&'static str] {
+        match self {
+            Self::None => &[],
+            Self::Undefined => &[
+                "-fsanitize=undefined",
+                "-fsanitize-minimal-runtime",
+                "-fno-sanitize-recover=all",
+            ],
+            Self::Address => &["-fsanitize=address", "-fno-omit-frame-pointer"],
+            Self::Thread => &["-fsanitize=thread", "-fno-omit-frame-pointer"],
+        }
+    }
+
+    pub(crate) fn uses_fibers(self) -> bool {
+        matches!(self, Self::Address | Self::Thread)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +106,7 @@ pub struct Options {
     pub llam_sdk: Option<PathBuf>,
     pub runtime: Runtime,
     pub optimization: Optimization,
+    pub sanitizer: Sanitizer,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -61,6 +115,7 @@ impl Default for Options {
             llam_sdk: None,
             runtime: Runtime::Llam,
             optimization: Optimization::O2,
+            sanitizer: Sanitizer::None,
         }
     }
 }
@@ -122,6 +177,31 @@ impl Compiler {
             options: options.clone(),
         })
     }
+    pub(crate) fn with_selector(mut self, selector: InstructionSelector) -> Self {
+        self.tools.selector = selector;
+        self
+    }
+
+    pub(crate) fn with_link_optimization(
+        mut self,
+        options: LinkOptimization,
+    ) -> Result<Self, Error> {
+        self.tools.linker = linker::Linker::resolve(&self.tools.bin, &self.tools.target, options)?;
+        Ok(self)
+    }
+    pub(crate) fn with_managed_libraries(mut self, libraries: &[PathBuf]) -> Result<Self, Error> {
+        self.tools.managed_libraries = managed::paths(libraries)?;
+        Ok(self)
+    }
+
+    pub(crate) fn managed_loader_path(&self) -> Result<Option<std::ffi::OsString>, Error> {
+        if !cfg!(windows) || self.tools.managed_libraries.is_empty() {
+            return Ok(None);
+        }
+        let sdk = sdk::Sdk::load(&self.options)?;
+        managed::loader_path(&self.tools.managed_libraries, &sdk.shared_library()?).map(Some)
+    }
+
     pub fn target(&self) -> &str {
         &self.tools.target
     }
@@ -139,22 +219,35 @@ impl Compiler {
         kind: OutputKind,
         output: &Path,
     ) -> Result<Build, Error> {
-        let artifact = codegen::emit(program, symbols, &self.tools.target)?;
-        if self.options.runtime == Runtime::Llam {
-            managed_frames(program, symbols)?;
-        }
         let sdk = if self.options.runtime == Runtime::Llam {
+            managed_frames(program, symbols)?;
             Some(sdk::Sdk::load(&self.options)?)
         } else {
             None
         };
+        let (ir, exports) = if kind == OutputKind::Shared {
+            let sdk = sdk
+                .as_ref()
+                .ok_or_else(|| failure("E-MANAGED-LIBRARY", "shared output requires LLAM"))?;
+            sdk.shared_library()?;
+            let (ir, exports) = codegen::emit_shared(program, symbols, &self.tools.target)?;
+            (ir, Some(exports))
+        } else {
+            let libraries = managed::verify(
+                &self.tools.managed_libraries,
+                sdk.as_ref(),
+                &program.external,
+            )?;
+            let artifact = codegen::emit_linked(program, symbols, &self.tools.target, &libraries)?;
+            (artifact.llvm_ir, None)
+        };
         pipeline::build(
             &self.tools,
             sdk.as_ref(),
-            artifact,
+            &ir,
             kind,
             output,
-            self.options.optimization,
+            (self.options.optimization, exports.as_deref()),
         )?;
         Ok(Build {
             target: self.tools.target.clone(),
@@ -165,9 +258,8 @@ impl Compiler {
 
 /// Checks a sealed managed image without resealing or modifying it.
 pub fn verify_image(image: &Path, options: &Options) -> Result<u64, Error> {
-    let tools = Tools::discover(options)?;
     let sdk = sdk::Sdk::load(options)?;
-    pipeline::check_image(&tools, &sdk, image)
+    pipeline::check_image(&sdk, image)
 }
 
 fn managed_frames(program: &mut mono::Program, symbols: &Interner) -> Result<(), Error> {
