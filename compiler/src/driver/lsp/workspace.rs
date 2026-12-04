@@ -8,6 +8,8 @@ use crate::{
 };
 use std::{
     fmt::Write as _,
+    fs,
+    io::Read as _,
     path::{Path, PathBuf},
 };
 
@@ -226,6 +228,23 @@ pub(super) fn standard_source(uri: &str) -> Option<&'static str> {
                 .map(|&(_, name, source)| (name, source)),
         )
         .find_map(|(name, source)| (bundled_path(name) == Some(path)).then_some(source))
+}
+
+pub(super) fn disk_matches(source: &SourceFile) -> bool {
+    let expected = source.text().as_bytes();
+    if !fs::metadata(&source.path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == expected.len() as u64)
+    {
+        return false;
+    }
+    let Ok(file) = fs::File::open(&source.path) else {
+        return false;
+    };
+    let mut bytes = Vec::with_capacity(expected.len());
+    file.take(expected.len() as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_ok()
+        && bytes == expected
 }
 
 type Inputs = (Compilation, SourceMap, BTreeMap<FileId, Origin>);

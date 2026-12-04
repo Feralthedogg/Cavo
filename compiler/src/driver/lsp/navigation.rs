@@ -1,9 +1,9 @@
-use super::{FileId, Span, quote, range, workspace::Workspace};
+use super::{FileId, SourceFile, Span, quote, range, workspace::Workspace};
 use crate::{
     hir::{self, DefId, ExprKind},
     types::{Ty, TyId},
 };
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 
 pub(super) struct Target {
     pub reference: Span,
@@ -11,6 +11,22 @@ pub(super) struct Target {
     pub id: Option<DefId>,
     pub callable: Option<DefId>,
     pub ty: TyId,
+}
+
+pub(super) struct Definition<'a> {
+    pub(super) uri: Cow<'a, str>,
+    pub(super) source: Option<&'a SourceFile>,
+    selection: String,
+}
+
+impl Definition<'_> {
+    pub(super) fn reply(&self) -> String {
+        format!(
+            r#"{{"uri":{},"range":{}}}"#,
+            quote(&self.uri),
+            self.selection
+        )
+    }
 }
 
 impl Workspace {
@@ -135,17 +151,27 @@ impl Workspace {
         }
     }
 
-    pub fn navigate(&self, id: FileId, offset: u32, definition: bool) -> Option<String> {
-        let (view, target) = self.target_at(Span::new(id, offset, offset))?;
-        let program = view.program.as_ref()?;
-        if definition {
-            let definition = target.definition?;
-            let (uri, range) = self
-                .project(view, definition)
-                .map(|(uri, source, span)| (uri.to_owned(), range(source, span)))
-                .or_else(|| view.standard_location(definition))?;
-            return Some(format!(r#"{{"uri":{},"range":{range}}}"#, quote(&uri)));
+    pub(super) fn definition(&self, cursor: Span) -> Option<Definition<'_>> {
+        let (view, target) = self.target_at(cursor)?;
+        let definition = target.definition?;
+        if let Some((uri, source, span)) = self.project(view, definition) {
+            return Some(Definition {
+                uri: uri.into(),
+                source: Some(source),
+                selection: range(source, span),
+            });
         }
+        let (uri, selection) = view.standard_location(definition)?;
+        Some(Definition {
+            uri: uri.into(),
+            source: None,
+            selection,
+        })
+    }
+
+    pub(super) fn hover(&self, cursor: Span) -> Option<String> {
+        let (view, target) = self.target_at(cursor)?;
+        let program = view.program.as_ref()?;
         let (_, source, span) = self.project(view, target.reference)?;
         let range = range(source, span);
         let symbols = &view.compilation.symbols;

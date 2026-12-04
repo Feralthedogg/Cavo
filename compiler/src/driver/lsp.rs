@@ -246,6 +246,9 @@ impl Server {
     }
 
     fn point_query(&mut self, uri: &str, at: Position, method: &str, params: &Json) -> String {
+        if method == "textDocument/definition" {
+            return self.definition(uri, at).unwrap_or_else(|| "null".into());
+        }
         let query = self.offsets(uri, at, at).and_then(|span| {
             let workspace = self.workspace.as_ref()?;
             match method {
@@ -260,10 +263,27 @@ impl Server {
                     );
                     Some(workspace.references(span, declaration))
                 }
-                _ => workspace.navigate(span.file, span.start, method == "textDocument/definition"),
+                _ => workspace.hover(span),
             }
         });
         query.unwrap_or_else(|| "null".into())
+    }
+
+    fn definition(&mut self, uri: &str, at: Position) -> Option<String> {
+        let cursor = self.offsets(uri, at, at)?;
+        let workspace = self.workspace.as_ref()?;
+        let target = workspace.definition(cursor)?;
+        // Disk notifications can be delayed or absent. Check only an unopened
+        // definition target. Open buffers are authoritative, including unsaved edits.
+        let stale = target.source.is_some_and(|source| {
+            !self.documents.contains_key(target.uri.as_ref()) && !workspace::disk_matches(source)
+        });
+        if !stale {
+            return Some(target.reply());
+        }
+        self.set_workspace(Workspace::load_live(&workspace.anchor, &self.documents));
+        let cursor = self.offsets(uri, at, at)?;
+        Some(self.workspace.as_ref()?.definition(cursor)?.reply())
     }
 
     fn rename(&mut self, params: &Json) -> Option<String> {

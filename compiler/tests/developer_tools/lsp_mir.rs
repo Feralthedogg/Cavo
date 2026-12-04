@@ -59,6 +59,56 @@ i32 guarded(&sync::Mutex<i32> gate) {
 ";
 
 #[test]
+fn lsp_definition_refreshes_an_unopened_dependency_without_a_file_event() {
+    let fixture = Fixture::new();
+    let main = "module app; import dep::math;\ni32 main() { return math::value(); }";
+    let library = "module math;\n @effects(pure, bounded) pub i32 value() { return 7; }\n";
+    for (name, text) in [
+        (
+            "app/Cavo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndep = { path = \"../lib\" }\n",
+        ),
+        ("app/src/main.cavo", main),
+        (
+            "lib/Cavo.toml",
+            "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n",
+        ),
+        ("lib/src/math.cavo", library),
+    ] {
+        let path = fixture.0.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let main_uri = fixture_uri(&fixture.0.join("app/src/main.cavo"));
+    let dependency = fixture.0.join("lib/src/math.cavo");
+    let dependency_uri = fixture_uri(&dependency);
+    let mut editor = Editor::new(&fixture);
+    editor.open(&main_uri, main);
+    assert_eq!(editor.diagnostics(1), "[]");
+
+    let query = |editor: &mut Editor, id, line| {
+        editor.send(&format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{main_uri}"}},"position":{{"line":1,"character":26}}}}}}"#));
+        loop {
+            let reply = editor.reply();
+            if reply.contains(&format!(r#""id":{id},"result""#)) {
+                assert!(reply.contains(&dependency_uri), "{reply}");
+                assert!(
+                    reply.contains(&format!(r#""line":{line},"character""#)),
+                    "{reply}"
+                );
+                break;
+            }
+        }
+    };
+    query(&mut editor, 2, 1);
+    // Replace one byte. A length check alone cannot detect the line move.
+    fs::write(&dependency, library.replacen("\n @", "\n\n@", 1)).unwrap();
+    query(&mut editor, 3, 2);
+    editor.open(&dependency_uri, &format!("\n\n{library}"));
+    query(&mut editor, 4, 3);
+}
+
+#[test]
 fn lsp_idle_matches_full_borrow_and_effect_diagnostics_after_edits() {
     let (_exclusive, fixture, uri) = project();
     let mut editor = Editor::new(&fixture);
