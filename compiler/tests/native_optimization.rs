@@ -69,6 +69,15 @@ fn cancellation_reads_retain_every_mir_checkpoint_and_the_loop_interval() {
         loops
     );
     assert_eq!(ir.matches("call void @llam_yield()").count(), loops);
+
+    let arm = codegen::emit(&mut program, &compilation.symbols, "arm64-apple-darwin")
+        .unwrap()
+        .llvm_ir;
+    assert_eq!(
+        arm.matches("call void @llam_task_safepoint()").count(),
+        loops
+    );
+    assert!(!arm.contains("call void @llam_yield()"));
 }
 
 #[test]

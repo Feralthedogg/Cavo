@@ -9,6 +9,7 @@ pub(super) struct Module<'a> {
     pub local_glue: BTreeSet<mir::drop::GlueId>,
     pub runtime: Runtime,
     pub windows: bool,
+    pub linux_x86_64: bool,
     pub hardware_fma: bool,
     pub io: bool,
     pub c_abi: crate::c_abi::Interface,
@@ -84,6 +85,8 @@ impl<'a> Module<'a> {
             local_glue: BTreeSet::new(),
             runtime,
             windows: triple.contains("windows"),
+            linux_x86_64: triple.starts_with("x86_64-")
+                && triple.split('-').any(|part| part == "linux"),
             hardware_fma: matches!(triple.split('-').next(), Some("aarch64" | "arm64")),
             io: false,
             c_abi: crate::c_abi::Interface::collect(

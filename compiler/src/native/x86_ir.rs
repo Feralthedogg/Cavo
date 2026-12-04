@@ -2,22 +2,13 @@ mod bit_tests;
 mod comparisons;
 mod count_zeros;
 mod floating;
+mod lane_flags;
 mod shuffles;
 
 use std::{collections::BTreeSet, fmt::Write as _};
 
 pub(super) fn legalize(ir: &str) -> Option<String> {
-    if !(ir.contains(" = shl ")
-        || ir.contains(" = ashr ")
-        || ir.contains(" = lshr ")
-        || ir.contains(" = fcmp ")
-        || ir.contains("<2 x i32> ")
-        || ir.contains(shuffles::BYTE_SHUFFLE)
-        || ir.contains("@llvm.ctlz.")
-        || ir.contains("@llvm.cttz.")
-        || ir.contains("@llvm.vector.reduce.")
-        || ir.contains(" = bitcast <") && ir.contains(" x i1> "))
-    {
+    if !needs_legalization(ir) {
         return None;
     }
     let mut prefix = "cavo.x86".to_owned();
@@ -40,6 +31,9 @@ pub(super) fn legalize(ir: &str) -> Option<String> {
             changed = true;
         } else if let Some(reduction) = Reduction::parse(line) {
             reduction.write(&mut output, &format!("%{prefix}.{index}"));
+            changed = true;
+        } else if let Some(flag) = lane_flags::Extract::parse(line) {
+            flag.write(&mut output, &format!("%{prefix}.{index}"));
             changed = true;
         } else if let Some(operation) = LaneOperation::parse(line) {
             operation.write(&mut output, &format!("%{prefix}.{index}"));
@@ -74,6 +68,20 @@ pub(super) fn legalize(ir: &str) -> Option<String> {
         count_zeros::declare(&mut output, ir, bits);
     }
     changed.then_some(output)
+}
+
+fn needs_legalization(ir: &str) -> bool {
+    ir.contains(" = shl ")
+        || ir.contains(" = ashr ")
+        || ir.contains(" = lshr ")
+        || ir.contains(" = fcmp ")
+        || ir.contains("<2 x i32> ")
+        || ir.contains(shuffles::BYTE_SHUFFLE)
+        || ir.contains("@llvm.ctlz.")
+        || ir.contains("@llvm.cttz.")
+        || ir.contains("@llvm.vector.reduce.")
+        || ir.contains(" x i1> ")
+            && (ir.contains(" = extractelement <") || ir.contains(" = bitcast <"))
 }
 
 struct Mask<'a> {

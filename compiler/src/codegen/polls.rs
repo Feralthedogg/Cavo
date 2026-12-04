@@ -18,11 +18,7 @@ impl Emitter<'_, '_> {
         ));
         self.ir.start(&check);
         if reason == mir::PollReason::Loop {
-            let managed_runtime = self.module.runtime == Runtime::Llam;
-            let counter = self.poll_budget(&labels[0], managed_runtime);
-            if managed_runtime {
-                self.schedule_loop(&counter)?;
-            }
+            self.poll_loop(&labels[0])?;
         }
         let cancelled = if self.module.supervised_poll_abi() {
             self.module
@@ -93,14 +89,32 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    fn poll_budget(&mut self, normal: &str, managed: bool) -> String {
+    fn poll_loop(&mut self, normal: &str) -> Result<(), Error> {
+        let llam = self.module.runtime == Runtime::Llam;
+        let handoff = llam && self.module.linux_x86_64;
+        let counter = self.poll_budget(normal, handoff);
+        if llam {
+            self.module.declare(
+                "llam_task_safepoint",
+                "declare void @llam_task_safepoint()".into(),
+            )?;
+            if handoff {
+                self.schedule_loop(&counter)?;
+            } else {
+                self.ir.line("call void @llam_task_safepoint()".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_budget(&mut self, normal: &str, handoff: bool) -> String {
         // Every loop site has a bounded interval. Storage and initialization
         // live in the function entry, never on a backedge or in a callee.
         let counter = self.ir.alloca(2, 2);
         let _ = writeln!(self.ir.allocations, "  store i16 0, ptr {counter}, align 2");
         let old = self.ir.temp(format!("load i16, ptr {counter}, align 2"));
         let incremented = self.ir.temp(format!("add i16 {old}, 1"));
-        let (next, poll) = if managed {
+        let (next, poll) = if handoff {
             (
                 incremented,
                 self.ir.temp(format!("and i16 {old}, {LOOP_POLL_MASK}")),
@@ -123,10 +137,6 @@ impl Emitter<'_, '_> {
     }
 
     fn schedule_loop(&mut self, counter: &str) -> Result<(), Error> {
-        self.module.declare(
-            "llam_task_safepoint",
-            "declare void @llam_task_safepoint()".into(),
-        )?;
         self.module
             .declare("llam_yield", "declare void @llam_yield()".into())?;
         // Give a spinning task's peers a bounded opportunity to run even
