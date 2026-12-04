@@ -19,5 +19,19 @@ i32 main() {
     if (!math::is_nan(math::sqrt(-1.0)) || !math::is_infinite(math::exp(1000.0))) { return 10; }
     if (!match (num::parse_f32("1.25e2")) { Result::Ok(x) => x == 125.0, _ => false }) { return 11; }
     if (!match (num::parse_f64("1.2x")) { Result::Err(num::FloatParseError::Invalid(3)) => true, _ => false }) { return 12; }
+    u32 bit_number = 0;
+    while (bit_number < 128) {
+        u128 wide = 1u128 << (bit_number as u128);
+        if (bit::leading_zeros(wide) != 127 - bit_number || bit::trailing_zeros(wide) != bit_number) {
+            return 13;
+        }
+        if (bit_number < 64) {
+            u64 word = 1u64 << (bit_number as u64);
+            if (bit::leading_zeros(word) != 63 - bit_number || bit::trailing_zeros(word) != bit_number) {
+                return 14;
+            }
+        }
+        bit_number += 1;
+    }
     return 0;
 }

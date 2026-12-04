@@ -1,5 +1,6 @@
 mod bit_tests;
 mod comparisons;
+mod count_zeros;
 mod floating;
 mod shuffles;
 
@@ -12,6 +13,8 @@ pub(super) fn legalize(ir: &str) -> Option<String> {
         || ir.contains(" = fcmp ")
         || ir.contains("<2 x i32> ")
         || ir.contains(shuffles::BYTE_SHUFFLE)
+        || ir.contains("@llvm.ctlz.")
+        || ir.contains("@llvm.cttz.")
         || ir.contains("@llvm.vector.reduce.")
         || ir.contains(" = bitcast <") && ir.contains(" x i1> "))
     {
@@ -24,10 +27,14 @@ pub(super) fn legalize(ir: &str) -> Option<String> {
     let mut output = String::with_capacity(ir.len());
     let mut changed = false;
     let mut fp_intrinsics = BTreeSet::new();
-    let mut preceding = ["", ""];
-    for (index, line) in ir.split_inclusive('\n').enumerate() {
-        let previous = preceding;
-        preceding = [previous[1], line];
+    let mut popcounts = BTreeSet::new();
+    let mut bit_definitions = bit_tests::Definitions::default();
+    let mut lines = ir.split_inclusive('\n').enumerate();
+    while let Some((index, line)) = lines.next() {
+        if line.starts_with("define ") {
+            bit_definitions =
+                bit_tests::Definitions::in_function(lines.clone().map(|(_, line)| line));
+        }
         if let Some(mask) = Mask::parse(line) {
             mask.write(&mut output, &format!("%{prefix}.{index}"));
             changed = true;
@@ -40,8 +47,11 @@ pub(super) fn legalize(ir: &str) -> Option<String> {
         } else if let Some(shuffle) = shuffles::ByteShuffle::parse(line) {
             shuffle.write(&mut output, &format!("%{prefix}.{index}"));
             changed = true;
-        } else if let Some(test) = bit_tests::Test::parse(previous, line) {
+        } else if let Some(test) = bit_definitions.test(line) {
             test.write(&mut output, &format!("%{prefix}.{index}"));
+            changed = true;
+        } else if let Some(count) = count_zeros::Count::parse(line) {
+            count.write(&mut output, &format!("%{prefix}.{index}"), &mut popcounts);
             changed = true;
         } else if let Some(comparison) = comparisons::IntegerPair::parse(line) {
             comparison.write(&mut output, &format!("%{prefix}.{index}"));
@@ -59,6 +69,9 @@ pub(super) fn legalize(ir: &str) -> Option<String> {
     }
     for intrinsic in fp_intrinsics {
         intrinsic.declare(&mut output, ir);
+    }
+    for bits in popcounts {
+        count_zeros::declare(&mut output, ir, bits);
     }
     changed.then_some(output)
 }
@@ -342,7 +355,33 @@ fn write_result(output: &mut String, result: &str, instruction: &str, metadata: 
 
 #[cfg(test)]
 mod tests {
-    use super::packing_multiplier;
+    use super::{legalize, packing_multiplier};
+
+    #[test]
+    fn bit_test_follows_shift_through_truncation() {
+        let ir = "\
+define i8 @contains(i64 %word, i64 %index) {
+  %shifted = lshr i64 %word, %index
+  %byte = trunc i64 %shifted to i8
+  br label %test
+
+test:
+  %bit = and i8 %byte, 1
+  ret i8 %bit
+}
+define i8 @mask(i8 %byte) {
+  %bit = and i8 %byte, 1
+  ret i8 %bit
+}
+";
+        let legalized = legalize(ir).unwrap();
+        let (contains, mask) = legalized.split_once("define i8 @mask").unwrap();
+        assert!(contains.contains(" = sub i64 63, %index"));
+        assert!(contains.contains(" = shl i64 %word, %cavo.x86."));
+        assert!(contains.contains("%bit = zext i1 %cavo.x86."));
+        assert!(contains.contains(".set to i8"));
+        assert!(mask.contains("%bit = and i8 %byte, 1"));
+    }
 
     #[test]
     fn packed_flags_preserve_each_lane_bit() {
