@@ -62,6 +62,13 @@ fn cancellation_reads_retain_every_mir_checkpoint_and_the_loop_interval() {
         ir.matches("call void @llam_task_safepoint()").count(),
         loops
     );
+    assert_eq!(
+        ir.lines()
+            .filter(|line| line.contains("icmp eq i16") && line.ends_with(", 64512"))
+            .count(),
+        loops
+    );
+    assert_eq!(ir.matches("call void @llam_yield()").count(), loops);
 }
 
 #[test]

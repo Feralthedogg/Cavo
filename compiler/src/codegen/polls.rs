@@ -1,5 +1,8 @@
 use super::{body::Emitter, *};
 
+const LOOP_POLL_MASK: u16 = 1023;
+const LOOP_HANDOFF_TICK: u16 = !LOOP_POLL_MASK;
+
 impl Emitter<'_, '_> {
     pub(super) fn poll(&mut self, reason: mir::PollReason, labels: &[String]) -> Result<(), Error> {
         let check = self.ir.fresh(match reason {
@@ -15,16 +18,10 @@ impl Emitter<'_, '_> {
         ));
         self.ir.start(&check);
         if reason == mir::PollReason::Loop {
-            self.poll_budget(&labels[0]);
-            if self.module.runtime == Runtime::Llam {
-                self.module.declare(
-                    "llam_task_safepoint",
-                    "declare void @llam_task_safepoint()".into(),
-                )?;
-                // Repeated native bridges can leave too few capture opportunities
-                // for a runnable peer. Give LLAM a scheduling point outside the
-                // bridge, then observe any cancellation requested while yielded.
-                self.ir.line("call void @llam_task_safepoint()".into());
+            let managed_runtime = self.module.runtime == Runtime::Llam;
+            let counter = self.poll_budget(&labels[0], managed_runtime);
+            if managed_runtime {
+                self.schedule_loop(&counter)?;
             }
         }
         let cancelled = if self.module.supervised_poll_abi() {
@@ -96,20 +93,59 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    fn poll_budget(&mut self, normal: &str) {
+    fn poll_budget(&mut self, normal: &str, managed: bool) -> String {
         // Every loop site has a bounded interval. Storage and initialization
         // live in the function entry, never on a backedge or in a callee.
         let counter = self.ir.alloca(2, 2);
         let _ = writeln!(self.ir.allocations, "  store i16 0, ptr {counter}, align 2");
         let old = self.ir.temp(format!("load i16, ptr {counter}, align 2"));
         let incremented = self.ir.temp(format!("add i16 {old}, 1"));
-        let budget = self.ir.temp(format!("and i16 {incremented}, 1023"));
+        let (next, poll) = if managed {
+            (
+                incremented,
+                self.ir.temp(format!("and i16 {old}, {LOOP_POLL_MASK}")),
+            )
+        } else {
+            (
+                self.ir
+                    .temp(format!("and i16 {incremented}, {LOOP_POLL_MASK}")),
+                old.clone(),
+            )
+        };
         self.ir
-            .line(format!("store i16 {budget}, ptr {counter}, align 2"));
-        let due = self.ir.temp(format!("icmp eq i16 {old}, 0"));
+            .line(format!("store i16 {next}, ptr {counter}, align 2"));
+        let due = self.ir.temp(format!("icmp eq i16 {poll}, 0"));
         let check = self.ir.fresh("poll_due");
         self.ir
             .line(format!("br i1 {due}, label %{check}, label %{normal}"));
         self.ir.start(&check);
+        old
+    }
+
+    fn schedule_loop(&mut self, counter: &str) -> Result<(), Error> {
+        self.module.declare(
+            "llam_task_safepoint",
+            "declare void @llam_task_safepoint()".into(),
+        )?;
+        self.module
+            .declare("llam_yield", "declare void @llam_yield()".into())?;
+        // Give a spinning task's peers a bounded opportunity to run even
+        // when the runtime's pressure-aware safepoint keeps it active.
+        let handoff = self.ir.fresh("poll_yield");
+        let safepoint = self.ir.fresh("poll_safepoint");
+        let observe = self.ir.fresh("poll_observe_cancel");
+        let due = self
+            .ir
+            .temp(format!("icmp eq i16 {counter}, {LOOP_HANDOFF_TICK}"));
+        self.ir
+            .line(format!("br i1 {due}, label %{handoff}, label %{safepoint}"));
+        self.ir.start(&handoff);
+        self.ir.line("call void @llam_yield()".into());
+        self.ir.line(format!("br label %{observe}"));
+        self.ir.start(&safepoint);
+        self.ir.line("call void @llam_task_safepoint()".into());
+        self.ir.line(format!("br label %{observe}"));
+        self.ir.start(&observe);
+        Ok(())
     }
 }

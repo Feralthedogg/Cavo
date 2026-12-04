@@ -264,11 +264,11 @@ check_x86_multi() {
 }
 
 check_compiler_debug() {
-    python3 -B "$root/.github/scripts/bounded.py" --seconds 4500 -- cargo test --workspace --locked --offline
+    python3 -B "$root/.github/scripts/bounded.py" --seconds 4500 -- cargo test --workspace --locked --offline --no-fail-fast
 }
 
 check_compiler_release() {
-    python3 -B "$root/.github/scripts/bounded.py" --seconds 2400 -- cargo test --workspace --release --locked --offline
+    python3 -B "$root/.github/scripts/bounded.py" --seconds 2400 -- cargo test --workspace --release --locked --offline --no-fail-fast
     python3 -B "$root/.github/scripts/bounded.py" --seconds 120 -- \
         python3 -B "$root/.github/scripts/frontend-corpus.py" --compiler target/release/cavoite
     python3 -B "$root/.github/scripts/bounded.py" --seconds 60 -- bash "$root/.github/scripts/native-check.sh" smoke
