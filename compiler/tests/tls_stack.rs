@@ -8,7 +8,7 @@ mod support;
 
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
@@ -273,10 +273,16 @@ fn accept(listener: &TcpListener) -> TcpStream {
 
 fn check_handshake_deadline(binary: &Path, ca: &Path) {
     let silent = listener();
-    let url = format!("https://localhost:{}/", silent.local_addr().unwrap().port());
+    // Use the address the peer bound so DNS and IPv6 fallback cannot consume
+    // the budget before the TLS handshake begins.
+    let url = format!("https://{}/", silent.local_addr().unwrap());
     let mut child = client(binary, &url, ca, "deadline");
-    let _hold_open = accept(&silent);
+    let mut peer = accept(&silent);
     let end = Instant::now() + Duration::from_secs(2);
+    let mut record = [0];
+    peer.read_exact(&mut record)
+        .expect("expected a TLS ClientHello");
+    assert_eq!(record, [22]); // TLS handshake record.
     assert!(child.wait().success());
     assert!(Instant::now() < end);
 }

@@ -201,7 +201,7 @@ check_arm64() {
 }
 
 check_pinned_llam() {
-    local build="$root/target/cavo-ci/llam-build" scheduler="" case_name x86_multi=0
+    local build="$root/target/cavo-ci/llam-build" scheduler="" case_name x86_cpus=0
     local -a targets=(test_api_usability test_multi_runtime_core)
     case "$(uname -s)-$(uname -m)" in
         Darwin-arm64)
@@ -212,9 +212,9 @@ check_pinned_llam() {
             targets+=("$scheduler") ;;
         Linux-x86_64)
             targets+=(test_async_preempt_linux_x86_64)
-            if (( $(nproc) >= 6 )); then
+            x86_cpus=$(nproc)
+            if (( x86_cpus >= 4 )); then
                 targets+=(test_async_preempt_multi_linux_x86_64)
-                x86_multi=1
             fi ;;
     esac
     cmake --build "$build" --parallel 4 --target "${targets[@]}"
@@ -234,16 +234,33 @@ check_pinned_llam() {
         fi
     elif [[ $(uname -s)-$(uname -m) == Linux-x86_64 ]]; then
         run_llam_test "$build/test_async_preempt_linux_x86_64"
-        if (( x86_multi )); then
-            run_llam_test "$build/test_async_preempt_multi_linux_x86_64"
+        if (( x86_cpus >= 4 )); then
+            check_x86_multi "$build/test_async_preempt_multi_linux_x86_64" "$x86_cpus"
         else
-            printf '%s\n' 'NOT_RUN: test_async_preempt_multi_linux_x86_64 requires at least six CPUs.'
+            printf '%s\n' 'NOT_RUN: test_async_preempt_multi_linux_x86_64 needs at least four CPUs.'
         fi
     fi
 }
 
 run_llam_test() {
     python3 -B "$root/.github/scripts/bounded.py" --seconds 60 -- "$@"
+}
+
+check_x86_multi() {
+    local output status=0
+    if (( $2 >= 6 )); then
+        run_llam_test "$1"
+        return
+    fi
+    output=$(run_llam_test "$1" 2>&1) || status=$?
+    printf '%s\n' "$output"
+    # The pinned suite prints this after its last four-CPU case. Accept a
+    # resource skip only when it reaches the six-CPU offlining case.
+    if [[ $status == 77 && $output == *'malformed/zero/overflow resource config rejected before activation'* ]]; then
+        printf '%s\n' 'NOT_RUN: dynamic idle-domain offlining needs six CPUs.'
+        return
+    fi
+    return "$status"
 }
 
 check_compiler() {
