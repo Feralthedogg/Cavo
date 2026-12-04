@@ -1,0 +1,507 @@
+module std::collections;
+import std::io;
+import std::iter;
+
+@intrinsic(sys_hash_seed) @effects(write_memory, ffi) @bounded
+i32 hash_seed(&mut u64 first, &mut u64 second);
+
+pub struct InsertError<K, V> { pub K key; pub V value; }
+
+enum Bucket { Empty, Deleted, Entry(usize) }
+impl Copy for Bucket {}
+
+struct Entry<K, V> { u64 hash; K key; V value; }
+enum Row<K, V> { Free(Option<usize>), Live(Entry<K, V>) }
+
+enum Search { Missing, Found(usize, usize) }
+
+pub struct HashMap<K, V> {
+    Vec<Bucket> buckets;
+    Vec<Row<K, V>> rows;
+    Option<usize> free;
+    usize count;
+    usize occupied;
+    u64 first_seed;
+    u64 second_seed;
+}
+
+impl<K: Hash, V> HashMap<K, V> {
+    @effects(free_memory, drop(K), drop(V), poll, cancel)
+    pub Self with_seed(u64 first, u64 second) {
+        return Self {
+            buckets: Vec::new(), rows: Vec::new(), free: none,
+            count: 0, occupied: 0, first_seed: first, second_seed: second,
+        };
+    }
+
+    @effects(write_memory, ffi, poll, cancel, free_memory, drop(K), drop(V))
+    pub Result<Self, io::Error> new() {
+        u64 first = 0;
+        u64 second = 0;
+        i32 code = hash_seed(&mut first, &mut second);
+        if (code != 0) { return Result::Err(io::Error { code, written: 0 }); }
+        return Result::Ok(Self::with_seed(first, second));
+    }
+
+    @effects() @bounded
+    pub usize len(&self) { return self.count; }
+
+    @effects() @bounded
+    pub bool is_empty(&self) { return self.count == 0; }
+
+    @effects(*)
+    pub Option<&'a V> get<'a>(&'a self, &K key) {
+        u64 hash = key_hash(key, self.first_seed, self.second_seed);
+        return self.value_at(self.search(key, hash));
+    }
+
+    @effects() @bounded
+    Option<&'a V> value_at<'a>(&'a self, Search found) {
+        return match (found) {
+            Search::Found(_, row) => match (self.rows.as_slice()[row]) {
+                Row::Live(ref entry) => some(&entry.value),
+                Row::Free(_) => none,
+            },
+            Search::Missing => none,
+        };
+    }
+
+    @effects(*)
+    pub Option<&'a mut V> get_mut<'a>(&'a mut self, &K key) {
+        u64 hash = key_hash(key, self.first_seed, self.second_seed);
+        return match (self.search(key, hash)) {
+            Search::Found(_, row) => match (self.rows.as_mut_slice()[row]) {
+                Row::Live(ref mut entry) => some(&mut entry.value),
+                Row::Free(_) => none,
+            },
+            Search::Missing => none,
+        };
+    }
+
+    @effects(*)
+    pub bool contains_key(&self, &K key) { return self.get(key).is_some(); }
+
+    @effects(write_memory, free_memory, poll, cancel, drop(K), drop(V))
+    pub void clear(&mut self) {
+        auto empty = Self::with_seed(self.first_seed, self.second_seed);
+        // Publish the empty map before running destructors on its old rows.
+        auto discarded = mem::replace(self, move empty);
+    }
+
+    @must_use @effects(*)
+    pub Result<Option<V>, InsertError<K, V>> insert(&mut self, K key, V value) {
+        u64 hash = key_hash(&key, self.first_seed, self.second_seed);
+        auto found = self.search(&key, hash);
+        return match (self.insert_hashed(move key, move value, hash, move found)) {
+            Result::Ok(old) => Result::Ok(move old),
+            Result::Err(failed) => match (move failed.value) {
+                Row::Live(entry) => Result::Err(InsertError { key: move entry.key, value: move entry.value }),
+                Row::Free(_) => { panic("failed HashMap insertion must return the input entry"); Result::Ok(none) }
+            }
+        };
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel, drop(K), drop(V))
+    Result<Option<V>, AllocFailed<Row<K, V>>> insert_hashed(&mut self, K key, V value, u64 hash, Search found) {
+        auto next = Row::Live(Entry { hash, key: move key, value: move value });
+        match (found) {
+            Search::Found(_, row) => {
+                auto old = mem::replace(&mut self.rows.as_mut_slice()[row], move next);
+                return Result::Ok(take_value(move old));
+            },
+            Search::Missing => {},
+        };
+        if (self.prepare().is_err()) {
+            return Result::Err(AllocFailed { value: move next });
+        }
+        usize position = match (vacant(self.buckets.as_slice(), hash)) {
+            Option::Some(index) => index,
+            Option::None => { return Result::Err(AllocFailed { value: move next }); }
+        };
+        bool empty = is_empty(self.buckets.as_slice()[position]);
+        usize row = match (self.free) {
+            Option::Some(row) => {
+                auto next_free = match (self.rows.as_slice()[row]) {
+                    Row::Free(link) => link,
+                    Row::Live(_) => { return Result::Err(AllocFailed { value: move next }); }
+                };
+                auto old = mem::replace(&mut self.rows.as_mut_slice()[row], move next);
+                self.free = next_free;
+                row
+            },
+            Option::None => {
+                usize index = self.rows.len();
+                self.rows.push(move next)?;
+                index
+            },
+        };
+        // The index is published only after its row owns both operands.
+        if (empty) { self.occupied += 1; }
+        self.buckets.as_mut_slice()[position] = Bucket::Entry(row);
+        self.count += 1;
+        return Result::Ok(none);
+    }
+
+    @must_use @effects(*)
+    pub Option<V> remove(&mut self, &K key) {
+        u64 hash = key_hash(key, self.first_seed, self.second_seed);
+        return match (self.search(key, hash)) {
+            Search::Found(position, row) => {
+                auto old = mem::replace(&mut self.rows.as_mut_slice()[row], Row::Free(self.free));
+                self.free = some(row);
+                self.buckets.as_mut_slice()[position] = Bucket::Deleted;
+                self.count -= 1;
+                take_value(move old)
+            },
+            Search::Missing => none,
+        };
+    }
+
+    @effects() @bounded
+    pub Entries<'a, K, V> entries<'a>(&'a self) {
+        return Entries { rows: self.rows.as_slice(), index: 0 };
+    }
+
+    // Start at zero and keep the map unchanged for the traversal.
+    @effects(write_memory, poll, cancel)
+    pub Option<EntryRef<'a, K, V>> next_entry<'a>(&'a self, &mut usize index) {
+        return entry_from(self.rows.as_slice(), index);
+    }
+
+    // Moves the entries into a sortable buffer in no specified order.
+    @effects(alloc, write_memory, free_memory, poll, cancel, drop(K), drop(V))
+    pub Result<Vec<OwnedEntry<K, V>>, AllocError> into_entries(move self) {
+        Vec<OwnedEntry<K, V>> entries = Vec::<OwnedEntry<K, V>>::with_capacity(self.count)?;
+        while (true) {
+            match (self.rows.pop()) {
+                Option::Some(Row::Live(entry)) => {
+                    match (entries.push(OwnedEntry { key: move entry.key, value: move entry.value })) {
+                        Result::Ok(_) => {},
+                        Result::Err(_) => { return Result::Err(AllocError {}); }
+                    };
+                },
+                Option::Some(Row::Free(_)) => {},
+                Option::None => { return Result::Ok(move entries); }
+            };
+        }
+        return Result::Ok(move entries);
+    }
+
+    @effects(*)
+    Search search(&self, &K key, u64 hash) {
+        return self.find(key, hash, equal_key::<K>);
+    }
+
+    @effects(E, write_memory, poll, cancel)
+    Search find<Q, effect E>(&self, &Q query, u64 hash, fn(&Q, &K) -> bool @effects(E) matches) {
+        auto buckets = self.buckets.as_slice();
+        usize capacity = slice::len(buckets);
+        if (capacity == 0) { return Search::Missing; }
+        usize position = (hash % (capacity as u64)) as usize;
+        for (usize probed = 0; probed < capacity; probed += 1) {
+            match (buckets[position]) {
+                Bucket::Empty => { return Search::Missing; },
+                Bucket::Deleted => {},
+                Bucket::Entry(row) => {
+                    match (self.rows.as_slice()[row]) {
+                        Row::Live(ref entry) => {
+                            if (entry.hash == hash && matches(query, &entry.key)) {
+                                return Search::Found(position, row);
+                            }
+                        },
+                        Row::Free(_) => { return Search::Missing; }
+                    };
+                },
+            };
+            position = (position + 1) % capacity;
+        }
+        return Search::Missing;
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<void, AllocError> prepare(&mut self) {
+        usize capacity = self.buckets.len();
+        if (capacity == 0) {
+            self.rebuild(8)?;
+        } else if (self.occupied >= capacity - capacity / 4) {
+            if (self.count >= capacity - capacity / 4) {
+                if (capacity > usize::MAX / 2) { return Result::Err(AllocError {}); }
+                self.rebuild(capacity * 2)?;
+            } else {
+                self.rebuild(capacity)?;
+            }
+        }
+        return if (self.free.is_none()) { self.rows.reserve(1) } else { Result::Ok(()) };
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<void, AllocError> rebuild(&mut self, usize capacity) {
+        Vec<Bucket> buckets = Vec::<Bucket>::with_capacity(capacity)?;
+        for (usize index = 0; index < capacity; index += 1) {
+            if (buckets.push(Bucket::Empty).is_err()) { return Result::Err(AllocError {}); }
+        }
+        auto rows = self.rows.as_slice();
+        for (usize row = 0; row < slice::len(rows); row += 1) {
+            match (rows[row]) {
+                Row::Live(ref entry) => {
+                    usize position = match (vacant(buckets.as_slice(), entry.hash)) {
+                        Option::Some(index) => index,
+                        Option::None => { return Result::Err(AllocError {}); }
+                    };
+                    buckets.as_mut_slice()[position] = Bucket::Entry(row);
+                },
+                Row::Free(_) => {},
+            };
+        }
+        // An interrupted rebuild leaves the original index and every row intact.
+        auto old = mem::replace(&mut self.buckets, move buckets);
+        self.occupied = self.count;
+        return Result::Ok(());
+    }
+}
+
+impl<V> HashMap<String, V> {
+    // Looks up a UTF-8 key without allocating an owned String.
+    @effects(write_memory, poll, cancel)
+    pub Option<&'a V> get_str<'a>(&'a self, &str key) {
+        if (self.is_empty()) { return none; }
+        u64 hash = text_hash(std::str::as_bytes(key), self.first_seed, self.second_seed);
+        return self.value_at(self.find(key, hash, equal_text));
+    }
+
+    // Uses the same key identity as insert, with a concrete effect row.
+    @must_use @effects(alloc, write_memory, free_memory, poll, cancel, drop(V))
+    pub Result<Option<V>, AllocError> insert_string(&mut self, String key, V value) {
+        u64 hash = text_hash(key.as_bytes(), self.first_seed, self.second_seed);
+        auto found = self.find(key.as_str(), hash, equal_text);
+        return match (self.insert_hashed(move key, move value, hash, move found)) {
+            Result::Ok(old) => Result::Ok(move old),
+            Result::Err(_) => Result::Err(AllocError {})
+        };
+    }
+}
+
+impl PartialEq for Vec<u8> {
+    @effects(write_memory, poll, cancel)
+    bool eq(&self, &Self other) { return slice::eq_bytes(self.as_slice(), other.as_slice()); }
+}
+impl Eq for Vec<u8> {}
+
+impl Hash for Vec<u8> {
+    @effects(*)
+    void hash<H: Hasher>(&self, &mut H state) {
+        state.write_u64(self.len() as u64);
+        auto bytes = self.as_slice();
+        for (usize i = 0; i < self.len(); i += 1) { state.write_u64(bytes[i] as u64); }
+    }
+}
+
+impl<V> HashMap<Vec<u8>, V> {
+    @effects(write_memory, poll, cancel)
+    pub Option<&'a V> get_bytes<'a>(&'a self, &[u8] key) {
+        if (self.is_empty()) { return none; }
+        u64 hash = text_hash(key, self.first_seed, self.second_seed);
+        return self.value_at(self.find(key, hash, equal_bytes));
+    }
+
+    @must_use @effects(alloc, write_memory, free_memory, poll, cancel, drop(V))
+    pub Result<Option<V>, AllocError> insert_bytes(&mut self, Vec<u8> key, V value) {
+        u64 hash = text_hash(key.as_slice(), self.first_seed, self.second_seed);
+        auto found = self.find(key.as_slice(), hash, equal_bytes);
+        return match (self.insert_hashed(move key, move value, hash, move found)) {
+            Result::Ok(old) => Result::Ok(move old),
+            Result::Err(_) => Result::Err(AllocError {})
+        };
+    }
+}
+
+@effects(write_memory, poll, cancel)
+bool equal_bytes(&[u8] query, &Vec<u8> key) { return slice::eq_bytes(query, key.as_slice()); }
+
+@effects(*)
+bool equal_key<K: Eq>(&K query, &K key) {
+    return std::prelude::PartialEq::eq(query, key);
+}
+
+@effects(write_memory, poll, cancel)
+bool equal_text(&str query, &String key) {
+    return slice::eq_bytes(std::str::as_bytes(query), key.as_bytes());
+}
+
+@effects(write_memory, free_memory, poll, cancel, drop(K), drop(V))
+Option<V> take_value<K, V>(Row<K, V> row) {
+    return match (move row) {
+        Row::Live(entry) => some(move entry.value),
+        Row::Free(_) => none,
+    };
+}
+
+@effects() @bounded
+bool is_empty(Bucket bucket) {
+    return match (bucket) { Bucket::Empty => true, _ => false };
+}
+
+@effects(write_memory, poll, cancel)
+Option<usize> vacant(&[Bucket] buckets, u64 hash) {
+    usize capacity = slice::len(buckets);
+    usize position = (hash % (capacity as u64)) as usize;
+    for (usize probed = 0; probed < capacity; probed += 1) {
+        match (buckets[position]) {
+            Bucket::Entry(_) => { position = (position + 1) % capacity; },
+            _ => { return some(position); }
+        };
+    }
+    return none;
+}
+
+pub struct EntryRef<'a, K, V> { pub &'a K key; pub &'a V value; }
+pub struct Entries<'a, K, V> { &'a [Row<K, V>] rows; usize index; }
+
+impl<'a, K: Hash, V> iter::IntoIterator for &'a HashMap<K, V> {
+    type Iter = Entries<'a, K, V>;
+
+    @effects() @bounded
+    Entries<'a, K, V> into_iter(move self) { return self.entries(); }
+}
+
+impl<'a, K, V> iter::Iterator for Entries<'a, K, V> {
+    type Item = EntryRef<'a, K, V>;
+
+    @effects(write_memory, poll, cancel)
+    Option<Self::Item> next(&mut self) {
+        return entry_from(self.rows, &mut self.index);
+    }
+}
+
+@effects(write_memory, poll, cancel)
+Option<EntryRef<'a, K, V>> entry_from<'a, K, V>(&'a [Row<K, V>] rows, &mut usize cursor) {
+    while (*cursor < slice::len(rows)) {
+        usize index = *cursor;
+        *cursor += 1;
+        match (rows[index]) {
+            Row::Live(ref entry) => { return some(EntryRef { key: &entry.key, value: &entry.value }); },
+            Row::Free(_) => {},
+        };
+    }
+    return none;
+}
+
+pub struct OwnedEntry<K, V> { pub K key; pub V value; }
+pub struct IntoEntries<K, V> { iter::VecIter<Row<K, V>> rows; }
+
+impl<K, V> iter::IntoIterator for HashMap<K, V> {
+    type Iter = IntoEntries<K, V>;
+
+    @effects(write_memory, free_memory, ffi, poll, cancel)
+    IntoEntries<K, V> into_iter(move self) {
+        auto rows = self.rows.into_iter();
+        return IntoEntries { rows: move rows };
+    }
+}
+
+impl<K, V> iter::Iterator for IntoEntries<K, V> {
+    type Item = OwnedEntry<K, V>;
+
+    @effects(write_memory, free_memory, ffi, poll, cancel)
+    Option<Self::Item> next(&mut self) {
+        while (true) {
+            match (self.rows.next()) {
+                Option::Some(Row::Live(entry)) => {
+                    return some(OwnedEntry { key: move entry.key, value: move entry.value });
+                },
+                Option::Some(Row::Free(_)) => {},
+                Option::None => { return none; },
+            };
+        }
+        return none;
+    }
+}
+
+struct SipState { u64 a; u64 b; u64 c; u64 d; }
+impl Copy for SipState {}
+struct KeyHasher { SipState state; u64 length; }
+
+@effects(*)
+u64 key_hash<K: Hash>(&K key, u64 first, u64 second) {
+    auto state = seeded_hasher(first, second);
+    std::prelude::Hash::hash(key, &mut state);
+    return state.finish();
+}
+
+// Feed exactly the words supplied by String::hash, with a concrete hasher.
+@effects(write_memory, poll, cancel)
+u64 text_hash(&[u8] bytes, u64 first, u64 second) {
+    auto state = seeded_hasher(first, second);
+    usize length = slice::len(bytes);
+    state.write_u64(length as u64);
+    for (usize index = 0; index < length; index += 1) {
+        state.write_u64(bytes[index] as u64);
+    }
+    return state.finish();
+}
+
+@effects() @bounded
+KeyHasher seeded_hasher(u64 first, u64 second) {
+    return KeyHasher { state: SipState {
+        a: first ^ 0x736f6d6570736575,
+        b: second ^ 0x646f72616e646f6d,
+        c: first ^ 0x6c7967656e657261,
+        d: second ^ 0x7465646279746573,
+    }, length: 0 };
+}
+
+@effects() @bounded
+u64 add_word(u64 a, u64 b) {
+    // Each partial sum fits in u64. The final shift drops the carry past bit 63.
+    const u64 LIMB = 0xffffffff;
+    u64 low = (a & LIMB) + (b & LIMB);
+    u64 high = (a >> 32) + (b >> 32) + (low >> 32);
+    return (high << 32) | (low & LIMB);
+}
+
+@effects() @bounded
+u64 rotate(u64 word, u64 count) {
+    return (word << count) | (word >> (64 - count));
+}
+
+@effects(write_memory) @bounded
+void sip_round(&mut SipState state) {
+    state.a = add_word(state.a, state.b);
+    state.b = rotate(state.b, 13) ^ state.a;
+    state.a = rotate(state.a, 32);
+    state.c = add_word(state.c, state.d);
+    state.d = rotate(state.d, 16) ^ state.c;
+    state.a = add_word(state.a, state.d);
+    state.d = rotate(state.d, 21) ^ state.a;
+    state.c = add_word(state.c, state.b);
+    state.b = rotate(state.b, 17) ^ state.c;
+    state.c = rotate(state.c, 32);
+}
+
+@effects(write_memory) @bounded
+void absorb(&mut SipState state, u64 word) {
+    state.d ^= word;
+    sip_round(state);
+    sip_round(state);
+    state.a ^= word;
+}
+
+impl Hasher for KeyHasher {
+    @effects(write_memory) @bounded
+    void write_u64(&mut self, u64 word) {
+        absorb(&mut self.state, word);
+        self.length = (self.length + 8) & 255;
+    }
+
+    @effects(write_memory) @bounded
+    u64 finish(&self) {
+        auto state = self.state;
+        absorb(&mut state, self.length << 56);
+        state.c ^= 255;
+        sip_round(&mut state);
+        sip_round(&mut state);
+        sip_round(&mut state);
+        sip_round(&mut state);
+        return state.a ^ state.b ^ state.c ^ state.d;
+    }
+}

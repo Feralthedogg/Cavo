@@ -1,0 +1,41 @@
+module std::db;
+
+impl From<AllocError> for DbError {
+    @effects() @bounded DbError from(AllocError value) { return DbError::Capacity; }
+}
+impl<T> From<AllocFailed<T>> for DbError {
+    @effects(write_memory, free_memory, drop(T)) @bounded DbError from(AllocFailed<T> failure) { return DbError::Capacity; }
+}
+
+impl From<std::io::Error> for DbError {
+    @effects() @bounded DbError from(std::io::Error error) { return DbError::Io { code: error.code }; }
+}
+
+impl DbError {
+    // Renders into fixed storage: describing an allocation failure must not allocate.
+    @effects(write_memory, poll, cancel)
+    pub fmt::Buffer<N> describe<const usize N>(&self) {
+        &str message = match (*self) {
+            DbError::Capacity => "allocation failed; the database is unchanged",
+            DbError::Conflict { version: 0 } => "conflict: another transaction is committing the same key",
+            DbError::Conflict { version } => { return f"conflict: the key was rewritten at version {version}".format::<N>(); },
+            DbError::Busy => "every reader slot is in use",
+            DbError::Nested => "transact cannot be nested on one task",
+            DbError::Invalid => "invalid database layout",
+            DbError::Timeout => "the deadline expired",
+            DbError::Closed => "the service is closed",
+            DbError::Failed => "a worker task failed",
+            DbError::Exhausted => "the runtime admitted no further executor, supervisor or task",
+            DbError::Io { code } => { return f"persistent storage I/O failed with code {code}".format::<N>(); },
+            DbError::Corrupt => "invalid or corrupted persistent database format",
+            DbError::Locked => "another database handle holds the directory lock",
+            DbError::TooLarge => "transaction exceeds the persistent record size limit",
+            DbError::Uncertain => "the durable result is unknown; reopen the database to recover",
+            DbError::NotUtf8 => "the value is not UTF-8; use the byte API",
+            DbError::Serialization { .. } => "serializable transaction observed a superseded snapshot"
+        };
+        auto out = fmt::buffer::<N>();
+        bool added = out.push(message);
+        return move out;
+    }
+}

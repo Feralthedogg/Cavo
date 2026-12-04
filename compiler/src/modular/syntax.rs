@@ -10,16 +10,28 @@ use crate::{
     types::{Ty, TyId},
 };
 
+pub(crate) enum RowBound {
+    Top,
+    Explicit(crate::types::EffectRowId),
+    Implied,
+}
+
+pub(crate) struct DeclaredRow<'a> {
+    pub(crate) bound: RowBound,
+    pub(crate) frame: Vec<&'a [Token]>,
+}
+
 pub(crate) fn collect(
     program: &mut hir::Program,
     names: &BTreeMap<hir::DefId, Vec<Symbol>>,
+    rows: &BTreeMap<hir::DefId, Result<DeclaredRow<'_>, ()>>,
     symbols: &Interner,
     sources: &SourceMap,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for index in 0..program.definitions.len() {
         let id = hir::DefId(index as u32);
-        let item = program.definitions[index].clone();
+        let item = &program.definitions[index];
         if item.kind != hir::DefinitionKind::Function
             || program.contracts.intrinsics.contains_key(&id)
         {
@@ -29,25 +41,52 @@ pub(crate) fn collect(
             .attributes
             .iter()
             .any(|a| is_contract_attribute(symbols.get(a.name)));
-        if item.visibility != Visibility::Public && !declared {
+        let boundary = item.visibility != Visibility::Private || item.foreign_abi.is_some();
+        if !boundary && !declared {
             continue;
         }
+        let row = match rows.get(&id) {
+            Some(Ok(row)) => Some(row),
+            Some(Err(())) => continue,
+            None => None,
+        };
+        let span = item.span;
         match parse(
             program,
             id,
             names.get(&id).map(Vec::as_slice).unwrap_or(&[]),
+            row,
             symbols,
             sources,
         ) {
             Ok(contract) => {
+                if boundary && !contract.explicit && !inherits_contract(program, id) {
+                    report(diagnostics, Diagnostic::error("E-EFFECT-DECL",
+                        "this API boundary requires an explicit effect upper bound", span)
+                        .primary_label("the callable's effects must be part of its declaration")
+                        .help("add @effects(...); use @effects() for no source effects or @effects(*) for the full conservative bound"));
+                }
                 program.modular.functions.insert(id, contract);
             }
             Err(message) => report(
                 diagnostics,
-                Diagnostic::error("E-EFFECT-DECL", message, item.span),
+                Diagnostic::error("E-EFFECT-DECL", message, span),
             ),
         }
     }
+    language_drop_contracts(program, diagnostics);
+    inherit_method_contracts(program, diagnostics);
+}
+
+fn inherits_contract(program: &hir::Program, id: hir::DefId) -> bool {
+    program
+        .implementations
+        .iter()
+        .flat_map(|i| &i.methods)
+        .any(|m| m.implementation == id && m.declaration.is_some())
+}
+
+fn inherit_method_contracts(program: &mut hir::Program, diagnostics: &mut Vec<Diagnostic>) {
     let methods: Vec<_> = program
         .implementations
         .iter()
@@ -55,30 +94,141 @@ pub(crate) fn collect(
         .filter_map(|m| m.declaration.map(|d| (m.implementation, d)))
         .collect();
     for (implementation, declaration) in methods {
-        if let Some(contract) = program.modular.functions.get(&declaration).cloned() {
-            if let Some(own) = program.modular.functions.get(&implementation) {
-                if !own.explicit {
-                    program.modular.functions.insert(implementation, contract);
-                } else if !refines(own, &contract) {
-                    report(
-                        diagnostics,
-                        Diagnostic::error(
-                            "E-EFFECT-REFINE",
-                            "implementation effect bound exceeds the trait declaration",
-                            own.span,
-                        ),
-                    );
-                }
-            } else {
-                program.modular.functions.insert(implementation, contract);
-            }
-        }
+        inherit_method_contract(program, implementation, declaration, diagnostics);
     }
 }
 
-fn refines(own: &Contract, inherited: &Contract) -> bool {
-    own.upper.is_subset(&inherited.upper)
-        && (!inherited.bounded || own.bounded)
+fn inherit_method_contract(
+    program: &mut hir::Program,
+    implementation: hir::DefId,
+    declaration: hir::DefId,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(mut inherited) = program.modular.functions.get(&declaration).cloned() else {
+        return;
+    };
+    if let Some(row) = inherited.row {
+        let arguments = program
+            .modular
+            .method_arguments
+            .get(&implementation)
+            .cloned()
+            .unwrap_or_else(|| program.types.generic_arguments(implementation));
+        match program
+            .types
+            .substitute_effect_row(row, declaration, &arguments)
+        {
+            Ok(row) => {
+                inherited.row = Some(row);
+                inherited.upper = program.types.effect_upper(row);
+            }
+            Err(error) => {
+                report(
+                    diagnostics,
+                    Diagnostic::error("E-EFFECT-REFINE", error.to_string(), inherited.span),
+                );
+                return;
+            }
+        }
+    }
+    let Some(own) = program.modular.functions.get_mut(&implementation) else {
+        program.modular.functions.insert(implementation, inherited);
+        return;
+    };
+    if !own.explicit {
+        *own = inherited;
+        return;
+    }
+    inherit_guarantees(own, &inherited);
+    if !refines(own, &inherited, &program.types) {
+        report(
+            diagnostics,
+            Diagnostic::error(
+                "E-EFFECT-REFINE",
+                "implementation effect bound exceeds the trait declaration",
+                own.span,
+            ),
+        );
+    }
+}
+
+fn inherit_guarantees(own: &mut Contract, inherited: &Contract) {
+    // These are obligations on the implementation body, independently checked
+    // by modular/effect analysis. Inheritance itself supplies no proof.
+    own.bounded |= inherited.bounded;
+    own.pure |= inherited.pure;
+    own.no_retain |= inherited.no_retain;
+    own.no_callback |= inherited.no_callback;
+    own.no_free |= inherited.no_free;
+    own.affinity |= inherited.affinity;
+    if own.reads.is_none() {
+        own.reads.clone_from(&inherited.reads);
+    }
+    if own.writes.is_none() {
+        own.writes.clone_from(&inherited.writes);
+    }
+    if own.returns.is_none() {
+        own.returns.clone_from(&inherited.returns);
+    }
+    if own.normal.is_empty() {
+        own.normal.clone_from(&inherited.normal);
+    }
+    if own.panic.is_empty() {
+        own.panic.clone_from(&inherited.panic);
+    }
+    if own.cancel.is_empty() {
+        own.cancel.clone_from(&inherited.cancel);
+    }
+}
+
+fn language_drop_contracts(program: &mut hir::Program, diagnostics: &mut Vec<Diagnostic>) {
+    let methods: Vec<_> = program
+        .traits
+        .iter()
+        .filter(|item| item.language_item == Some(hir::traits::LanguageItem::Drop))
+        .flat_map(|item| item.methods.iter().map(|method| method.definition))
+        .collect();
+    let permitted = BTreeSet::from([Effect::MemoryWrite, Effect::MemoryFree, Effect::Ffi]);
+    for method in methods {
+        let span = program.definitions[method].span;
+        let mut contract = program
+            .modular
+            .functions
+            .remove(&method)
+            .unwrap_or_else(|| Contract::conservative(span));
+        if contract.explicit && !contract.upper.is_subset(&permitted) {
+            report(
+                diagnostics,
+                Diagnostic::error(
+                    "E-EFFECT-DECL",
+                    "Drop cannot declare effects beyond bounded nosuspend, nocancel, nopanic and noalloc cleanup",
+                    span,
+                ),
+            );
+        }
+        if !contract.explicit {
+            contract.upper = permitted.clone();
+        }
+        // This bound comes from the checked language role, irrespective of
+        // visibility. Impl inference can never replace the declaration contract.
+        contract.bounded = true;
+        program.modular.functions.insert(method, contract);
+    }
+}
+
+fn refines(own: &Contract, inherited: &Contract, types: &crate::types::TypeContext) -> bool {
+    types.callable_row_refines(
+        &crate::types::CallableEffects {
+            upper: own.upper.clone(),
+            row: own.row,
+            ..Default::default()
+        },
+        &crate::types::CallableEffects {
+            upper: inherited.upper.clone(),
+            row: inherited.row,
+            ..Default::default()
+        },
+    ) && (!inherited.bounded || own.bounded)
         && (!inherited.pure || own.pure)
         && (!inherited.no_callback || own.no_callback)
         && (!inherited.no_retain || own.no_retain)
@@ -120,7 +270,7 @@ fn stores_refine(own: &[ReferenceStore], inherited: &[ReferenceStore]) -> bool {
     })
 }
 
-fn is_contract_attribute(name: &str) -> bool {
+pub(crate) fn is_contract_attribute(name: &str) -> bool {
     matches!(
         name,
         "effects"
@@ -131,6 +281,10 @@ fn is_contract_attribute(name: &str) -> bool {
             | "nopreempt"
             | "pure"
             | "thread_bound"
+            | "bounded"
+            | "no_free"
+            | "no_retain"
+            | "no_callback"
     )
 }
 
@@ -138,43 +292,63 @@ fn parse(
     program: &mut hir::Program,
     definition: hir::DefId,
     names: &[Symbol],
+    declared: Option<&DeclaredRow<'_>>,
     symbols: &Interner,
     sources: &SourceMap,
 ) -> Result<Contract, String> {
     let item = program.definitions[definition].clone();
     let mut contract = Contract::conservative(item.span);
+    let finite = if let Some(declared) = declared {
+        contract.explicit = true;
+        if let RowBound::Explicit(row) = declared.bound {
+            contract.upper = program.types.effect_upper(row);
+            if !program.types.effect_row(row).terms.is_empty() {
+                contract.row = Some(row);
+            }
+        }
+        let finite = matches!(declared.bound, RowBound::Explicit(_));
+        let upper = contract.upper.clone();
+        for part in &declared.frame {
+            clause(
+                program,
+                definition,
+                names,
+                &mut contract,
+                part,
+                symbols,
+                sources,
+            )?;
+            if finite && contract.upper != upper {
+                return Err("effect qualifier contradicts the explicit row".into());
+            }
+        }
+        finite
+    } else {
+        false
+    };
+    let row = contract.upper.clone();
+    let mut qualifiers = BTreeSet::new();
     for attribute in &item.attributes {
         let name = symbols.get(attribute.name);
-        if name == "effects" {
-            contract.explicit = true;
-            let parts = chunks(&attribute.arguments)?;
-            let positive = parts.iter().any(|part| {
-                part.first().is_some_and(|token|
-                matches!(token.kind, T::Ident(name) if effect(symbols.get(name)).is_some()))
-            });
-            if positive || parts.is_empty() {
-                contract.upper.clear();
-            }
-            for part in parts {
-                clause(
-                    program,
-                    definition,
-                    names,
-                    &mut contract,
-                    part,
-                    symbols,
-                    sources,
-                )?;
-            }
-        } else if is_contract_attribute(name) {
-            contract.explicit = true;
-            qualifier(&mut contract, name)?;
+        if name == "effects" || !is_contract_attribute(name) {
+            continue;
+        }
+        if !qualifiers.insert(name) {
+            return Err(format!("duplicate @{name} guarantee"));
+        }
+        if !attribute.arguments.is_empty() {
+            return Err(format!("@{name} takes no arguments"));
+        }
+        contract.explicit = true;
+        qualifier(&mut contract, name)?;
+        if finite && contract.upper != row {
+            return Err(format!("@{name} contradicts the explicit effect row"));
         }
     }
     Ok(contract)
 }
 
-fn chunks(tokens: &[Token]) -> Result<Vec<&[Token]>, String> {
+pub(crate) fn chunks(tokens: &[Token]) -> Result<Vec<&[Token]>, String> {
     let mut depth = 0usize;
     let mut start = 0;
     let mut output = Vec::new();
@@ -225,10 +399,6 @@ fn clause(
     };
     let name = symbols.get(*name);
     if tokens.len() == 1 {
-        if let Some(effect) = effect(name) {
-            contract.upper.insert(effect);
-            return Ok(());
-        }
         return qualifier(contract, name);
     }
     if tokens.get(1).is_none_or(|t| t.kind != T::LeftParen)
@@ -332,23 +502,6 @@ fn qualifier(contract: &mut Contract, name: &str) -> Result<(), String> {
         contract.upper.remove(effect);
     }
     Ok(())
-}
-
-pub(crate) fn effect(name: &str) -> Option<Effect> {
-    Some(match name {
-        "poll" => Effect::Poll,
-        "async_preempt" => Effect::AsyncPreempt,
-        "park" => Effect::Park,
-        "cancel" => Effect::Cancel,
-        "panic" => Effect::Panic,
-        "alloc" => Effect::Allocate,
-        "ffi" => Effect::Ffi,
-        "block" => Effect::Block,
-        "thread" => Effect::Thread,
-        "write_memory" => Effect::MemoryWrite,
-        "free_memory" => Effect::MemoryFree,
-        _ => return None,
-    })
 }
 
 fn store(

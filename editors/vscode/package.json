@@ -1,0 +1,82 @@
+{
+  "name": "cavo",
+  "displayName": "Cavo",
+  "description": "Syntax highlighting and cavoite language support for Cavo.",
+  "version": "0.2.2",
+  "publisher": "feralthedogg",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.91.0"
+  },
+  "categories": ["Programming Languages"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Feralthedogg/Cavo.git",
+    "directory": "editors/vscode"
+  },
+  "main": "./src/extension.js",
+  "extensionKind": ["workspace"],
+  "activationEvents": ["workspaceContains:Cavo.toml"],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Cavo starts the configured cavoite executable in trusted workspaces."
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "cavo",
+        "aliases": ["Cavo"],
+        "extensions": [".cavo"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "cavo",
+        "scopeName": "source.cavo",
+        "path": "./syntaxes/cavo.tmLanguage.json",
+        "embeddedLanguages": {
+          "meta.embedded.expression.cavo": "cavo"
+        }
+      }
+    ],
+    "commands": [
+      {
+        "command": "cavo.restartLanguageServer",
+        "category": "Cavo",
+        "title": "Restart Language Server"
+      },
+      {
+        "command": "cavo.runTests",
+        "category": "Cavo",
+        "title": "Run Project Tests"
+      }
+    ],
+    "configuration": {
+      "title": "Cavo",
+      "properties": {
+        "cavo.server.path": {
+          "type": "string",
+          "default": "cavoite",
+          "scope": "machine",
+          "description": "Absolute path to cavoite or its executable name on PATH."
+        }
+      }
+    },
+    "configurationDefaults": {
+      "[cavo]": {
+        "editor.insertSpaces": true,
+        "editor.tabSize": 4
+      }
+    }
+  },
+  "scripts": {
+    "package": "npm exec --yes --package=@vscode/vsce@4.1.1 -- vsce package"
+  },
+  "dependencies": {
+    "vscode-languageclient": "12.0.0"
+  }
+}

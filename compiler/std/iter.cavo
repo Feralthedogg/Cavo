@@ -1,0 +1,75 @@
+module std::iter;
+
+pub trait Iterator {
+    type Item;
+    @effects(*) Option<Self::Item> next(&mut self);
+}
+
+pub trait IntoIterator {
+    type Iter;
+    @effects(*) Self::Iter into_iter(move self);
+}
+
+pub struct SliceIter<'a, T> {
+    &'a [T] values;
+    usize index;
+}
+
+@effects() @bounded
+pub SliceIter<'a, T> borrowed<'a, T>(&'a [T] values) {
+    return SliceIter { values, index: 0 };
+}
+
+impl<'a, T> IntoIterator for &'a Vec<T> {
+    type Iter = SliceIter<'a, T>;
+
+    @effects() @bounded
+    SliceIter<'a, T> into_iter(move self) {
+        return borrowed(self.as_slice());
+    }
+}
+
+impl<'a, T> Iterator for SliceIter<'a, T> {
+    type Item = &'a T;
+
+    @effects(write_memory) @bounded
+    Option<Self::Item> next(&mut self) {
+        usize index = self.index;
+        if (index >= slice::len(self.values)) { return none; }
+        self.index = index + 1;
+        return some(&self.values[index]);
+    }
+}
+
+pub struct VecIter<T> { Vec<T> values; usize front; }
+
+@intrinsic(vector_iter_next) @effects(write_memory) @bounded
+Option<T> take_iteration<T>(&mut Vec<T> values, &mut usize front);
+
+@intrinsic(vector_clear_iter) @effects(write_memory, free_memory, drop(T)) @bounded
+void clear_iteration<T>(&mut Vec<T> values, usize reversed_prefix);
+
+impl<T> Iterator for VecIter<T> {
+    type Item = T;
+
+    @effects(write_memory, free_memory, poll, cancel, drop(T))
+    Option<T> next(&mut self) {
+        return take_iteration(&mut self.values, &mut self.front);
+    }
+}
+
+impl<T> Drop for VecIter<T> {
+    @effects(write_memory, free_memory, ffi) @bounded
+    void drop(&mut self) {
+        clear_iteration(&mut self.values, self.front);
+    }
+}
+
+impl<T> IntoIterator for Vec<T> {
+    type Iter = VecIter<T>;
+
+    @effects(write_memory, free_memory, ffi, poll, cancel)
+    VecIter<T> into_iter(move self) {
+        return VecIter { values: move self, front: 0 };
+    }
+}

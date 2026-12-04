@@ -1,9 +1,12 @@
 //! Compiler-owned output records. Names, age and ignore rules never authorize
 //! deletion: clean checks an exact ordinary path and its recorded content hash.
-use crate::external::{
-    Digest,
-    digest::sha256,
-    json::{self, Json},
+use crate::{
+    artifact::{atomic_bytes, ordinary_or_missing, reserve_text},
+    external::{
+        Digest,
+        digest::sha256,
+        json::{self, Json},
+    },
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -18,10 +21,26 @@ pub(super) struct Store {
 }
 pub(super) struct Clean {
     pub removed: usize,
+    pub cached: usize,
     pub preserved: Vec<(PathBuf, String)>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct BuildReceipt {
+    pub input: Option<Digest>,
+    pub link: Option<Digest>,
+}
+
 impl Store {
+    pub(super) fn cache_directory(&self, name: &str) -> Result<PathBuf, String> {
+        if !matches!(name, "incremental" | "deps") {
+            return Err("invalid native cache directory".into());
+        }
+        let path = self.root.join(name);
+        directory(&path)?;
+        Ok(path)
+    }
+
     pub fn open(project: &Path) -> Result<Self, String> {
         let project = project.canonicalize().map_err(|error| error.to_string())?;
         let target = project.join("target");
@@ -106,6 +125,27 @@ impl Store {
     }
 
     pub fn record(&self, path: &Path) -> Result<(), String> {
+        self.record_build(path, BuildReceipt::default())
+    }
+
+    /// The caller previously opened this default output through `output`,
+    /// which checked its content and ownership while holding the same lock.
+    pub fn build_receipt(&self, path: &Path) -> Option<BuildReceipt> {
+        let metadata = fs::symlink_metadata(path).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                return None;
+            }
+        }
+        Some(read_record(&self.record_path(path).ok()?).ok()?.2)
+    }
+
+    pub fn record_build(&self, path: &Path, receipt: BuildReceipt) -> Result<(), String> {
         let parent = path
             .parent()
             .ok_or("output has no parent")?
@@ -121,11 +161,18 @@ impl Store {
         let record = self.record_path(&path)?;
         directory(record.parent().expect("ownership directory"))?;
         ordinary_or_missing(&record)?;
-        let text = format!(
-            "{{\"schema\":1,\"tool\":\"cavoite\",\"path\":{},\"sha256\":{}}}\n",
+        let mut text = format!(
+            "{{\"schema\":1,\"tool\":\"cavoite\",\"path\":{},\"sha256\":{}",
             json::quote(&relative),
             json::quote(&digest.to_string())
         );
+        for (field, value) in [("input", receipt.input), ("link", receipt.link)] {
+            if let Some(key) = value {
+                use std::fmt::Write as _;
+                let _ = write!(text, ",\"{field}\":{}", json::quote(&key.to_string()));
+            }
+        }
+        text.push_str("}\n");
         atomic_text(&record, &text)
     }
 
@@ -160,18 +207,22 @@ impl Store {
     }
 
     pub fn clean(&self) -> Result<Clean, String> {
-        let directory = self.root.join(".ownership");
-        if !directory.exists() {
-            return Ok(Clean {
-                removed: 0,
-                preserved: Vec::new(),
-            });
-        }
-        ordinary_directory(&directory)?;
         let mut result = Clean {
             removed: 0,
+            cached: 0,
             preserved: Vec::new(),
         };
+        self.clean_outputs(&mut result)?;
+        super::incremental::cleanup::clean(&self.root, &mut result);
+        Ok(result)
+    }
+
+    fn clean_outputs(&self, result: &mut Clean) -> Result<(), String> {
+        let directory = self.root.join(".ownership");
+        match fs::symlink_metadata(&directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            _ => ordinary_directory(&directory)?,
+        }
         for (index, entry) in fs::read_dir(&directory)
             .map_err(|error| error.to_string())?
             .enumerate()
@@ -189,11 +240,11 @@ impl Store {
                 Err(message) => result.preserved.push((path, message)),
             }
         }
-        Ok(result)
+        Ok(())
     }
 
     fn clean_record(&self, record: &Path) -> Result<bool, String> {
-        let (relative, expected) = read_record(record)?;
+        let (relative, expected, _) = read_record(record)?;
         let path = self.root.join(&relative);
         if self.relative(&path)? != relative || self.record_path(&path)? != record {
             return Err("ownership path/key mismatch".into());
@@ -235,14 +286,6 @@ fn record_name(path: &Path) -> bool {
                 && name.ends_with(".json")
                 && name[..64].bytes().all(|byte| byte.is_ascii_hexdigit())
         })
-}
-fn ordinary_or_missing(path: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => Ok(()),
-        Ok(_) => Err(format!("{} must be an ordinary file", path.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.to_string()),
-    }
 }
 fn ordinary_directory(path: &Path) -> Result<(), String> {
     let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
@@ -292,7 +335,7 @@ fn file_hash(path: &Path) -> Result<Digest, String> {
     }
     Ok(sha256(&bytes))
 }
-fn read_record(path: &Path) -> Result<(String, Digest), String> {
+fn read_record(path: &Path) -> Result<(String, Digest, BuildReceipt), String> {
     ordinary_or_missing(path)?;
     let file = File::open(path).map_err(|error| error.to_string())?;
     let mut text = String::new();
@@ -313,20 +356,65 @@ fn read_record(path: &Path) -> Result<(String, Digest), String> {
     let Some(Json::String(digest)) = record.remove("sha256") else {
         return Err("missing owned hash".into());
     };
+    let receipt = BuildReceipt {
+        input: read_key(record.remove("input"))?,
+        link: read_key(record.remove("link"))?,
+    };
     if !record.is_empty() {
         return Err("unknown ownership record field".into());
     }
-    Ok((path, Digest::parse(&digest).ok_or("invalid owned hash")?))
+    Ok((
+        path,
+        Digest::parse(&digest).ok_or("invalid owned hash")?,
+        receipt,
+    ))
+}
+
+fn read_key(value: Option<Json>) -> Result<Option<Digest>, String> {
+    match value {
+        Some(Json::String(value)) => Digest::parse(&value)
+            .map(Some)
+            .ok_or("invalid build hash".into()),
+        None => Ok(None),
+        _ => Err("invalid build hash".into()),
+    }
 }
 
 pub(super) fn atomic_text(path: &Path, text: &str) -> Result<(), String> {
+    atomic_bytes(path, text.as_bytes())
+}
+
+pub(super) fn canonical_explicit(path: &Path) -> Result<PathBuf, String> {
     ordinary_or_missing(path)?;
-    let (mut file, temporary) = reserve_text(path.parent().ok_or("output has no parent")?)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let name = path.file_name().ok_or("output has no file name")?;
+    Ok(parent.join(name))
+}
+
+pub(super) fn publish_executable(source: &Path, destination: &Path) -> Result<(), String> {
+    ordinary_or_missing(destination)?;
+    let source_meta = fs::symlink_metadata(source).map_err(|error| error.to_string())?;
+    if !source_meta.is_file() || source_meta.file_type().is_symlink() {
+        return Err(format!("{} must be an ordinary file", source.display()));
+    }
+    if same_file(source, destination, &source_meta)? {
+        return Ok(());
+    }
+    let parent = destination.parent().ok_or("output has no parent")?;
+    let (mut temporary_file, temporary) = reserve_text(parent)?;
     let result = (|| {
-        file.write_all(text.as_bytes())
+        let mut input = File::open(source).map_err(|error| error.to_string())?;
+        std::io::copy(&mut input, &mut temporary_file).map_err(|error| error.to_string())?;
+        temporary_file
+            .set_permissions(source_meta.permissions())
             .map_err(|error| error.to_string())?;
-        drop(file);
-        fs::rename(&temporary, path).map_err(|error| error.to_string())
+        drop(temporary_file);
+        fs::rename(&temporary, destination).map_err(|error| error.to_string())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
@@ -334,20 +422,36 @@ pub(super) fn atomic_text(path: &Path, text: &str) -> Result<(), String> {
     result
 }
 
-fn reserve_text(parent: &Path) -> Result<(File, PathBuf), String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    for _ in 0..100 {
-        let path = parent.join(format!(
-            ".cavo-write-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => return Ok((file, path)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.to_string()),
+fn same_file(
+    source: &Path,
+    destination: &Path,
+    source_meta: &fs::Metadata,
+) -> Result<bool, String> {
+    let dest_meta = match fs::symlink_metadata(destination) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.to_string()),
+    };
+    if dest_meta.len() != source_meta.len() || dest_meta.permissions() != source_meta.permissions()
+    {
+        return Ok(false);
+    }
+    let mut left = File::open(source).map_err(|error| error.to_string())?;
+    let mut right = File::open(destination).map_err(|error| error.to_string())?;
+    let mut left_buf = [0u8; 64 * 1024];
+    let mut right_buf = [0u8; 64 * 1024];
+    loop {
+        let count = left
+            .read(&mut left_buf)
+            .map_err(|error| error.to_string())?;
+        if count == 0 {
+            return Ok(true);
+        }
+        right
+            .read_exact(&mut right_buf[..count])
+            .map_err(|error| error.to_string())?;
+        if left_buf[..count] != right_buf[..count] {
+            return Ok(false);
         }
     }
-    Err("could not reserve an atomic output file".into())
 }

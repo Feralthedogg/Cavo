@@ -80,7 +80,7 @@ fn descriptor<'a>(
     let mut bounds = Vec::new();
     for bound in &definition.bounds {
         let mut body = Encoder::new(program, symbols, sources);
-        body.number(u64::from(bound.parameter));
+        body.bound_subject(bound.subject)?;
         body.token(&qualified(program, symbols, bound.trait_ref.definition));
         body.number(bound.trait_ref.arguments.len() as u64);
         for &argument in &bound.trait_ref.arguments {

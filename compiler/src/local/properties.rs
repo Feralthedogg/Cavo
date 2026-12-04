@@ -25,11 +25,36 @@ impl std::ops::Deref for Properties {
 impl Properties {
     pub fn compute(program: &mut hir::Program) -> Self {
         let structural = Structural::compute(program);
-        let count = program.types.values().len();
-        let copies = (0..count)
-            .map(|index| hir::traits::is_copy(program, TyId(index as u32)))
-            .collect();
-        Self { structural, copies }
+        let mut properties = Self {
+            structural,
+            copies: Vec::new(),
+        };
+        properties.sync_copies(program);
+        properties
+    }
+    pub fn covers(&self, program: &hir::Program) -> bool {
+        self.structural.covers(program) && self.copies.len() >= program.types.values().len()
+    }
+    pub fn sync(&mut self, program: &mut hir::Program) {
+        if self.structural.covers(program) && self.copies.len() >= program.types.values().len() {
+            return;
+        }
+        let had_same_items = self.structural.covers_items(program);
+        self.structural.sync(program);
+        if !had_same_items {
+            self.copies.clear();
+        }
+        self.sync_copies(program);
+    }
+    fn sync_copies(&mut self, program: &mut hir::Program) {
+        while self.copies.len() < program.types.values().len() {
+            let index = self.copies.len();
+            self.copies
+                .push(hir::traits::is_copy(program, TyId(index as u32)));
+        }
+        if !self.structural.covers(program) {
+            self.structural.sync(program);
+        }
     }
     pub fn get(&self, ty: TyId) -> Property {
         let shape = self.structural.get(ty);
@@ -42,5 +67,8 @@ impl Properties {
     pub fn carries_origins(&self, ty: TyId) -> bool {
         let shape = self.structural.get(ty);
         shape.references || shape.raw_pointers
+    }
+    pub fn raw_pointers(&self, ty: TyId) -> bool {
+        self.structural.get(ty).raw_pointers
     }
 }

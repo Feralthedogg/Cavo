@@ -103,6 +103,9 @@ impl Printer<'_> {
 
     fn statement(&self, out: &mut String, statement: &Statement) -> fmt::Result {
         match &statement.kind {
+            StatementKind::EndDeferCapture(local) => {
+                write!(out, "end_defer_capture(_{})", local.0)?
+            }
             StatementKind::RegistryStart(registry) => {
                 write!(out, "registry_start _{}", registry.0)?
             }
@@ -151,6 +154,7 @@ impl Printer<'_> {
                     hir::Constant::Bool(value) => write!(out, "{value}")?,
                     hir::Constant::Char(value) => write!(out, "{value:?}")?,
                     hir::Constant::String(value) => write!(out, "{value:?}")?,
+                    hir::Constant::LinkedText(slot) => write!(out, "linked-text({slot})")?,
                     hir::Constant::Null => out.push_str("null"),
                 }
                 write!(out, ": {}", self.ty(*ty))
@@ -184,6 +188,10 @@ impl Printer<'_> {
 
     fn rvalue(&self, out: &mut String, value: &Rvalue) -> fmt::Result {
         match value {
+            Rvalue::IntegerCast { operand, target } => {
+                self.operand(out, operand)?;
+                write!(out, " as {}", self.ty(*target))
+            }
             Rvalue::IsVariant {
                 place: value,
                 variant,
@@ -229,6 +237,10 @@ impl Printer<'_> {
             | Rvalue::Variant { .. } => self.aggregate(out, value),
             Rvalue::ArrayToSlice(value) => {
                 out.push_str("array_to_slice ");
+                self.operand(out, value)
+            }
+            Rvalue::PointerToConst(value) => {
+                out.push_str("pointer_to_const ");
                 self.operand(out, value)
             }
             Rvalue::Length(value) => {
@@ -399,6 +411,15 @@ impl Printer<'_> {
                 out,
                 "task_drain s{} registry _{} [{exit:?}, cancellation-masked] -> next bb{}, fatal bb{}",
                 scope.0, registry.0, next.0, abort.0
+            ),
+            Terminator::Poll {
+                reason,
+                normal,
+                cancel,
+            } => write!(
+                out,
+                "poll {reason:?} -> bb{}, cancel bb{}",
+                normal.0, cancel.0
             ),
             Terminator::Goto(target) => write!(out, "goto bb{}", target.0),
             Terminator::Switch { condition, yes, no } => {

@@ -8,14 +8,14 @@ pub struct Pair {
     pub i64 right;
 }
 
-pub i64 add(i64 left, i64 right) {
+@effects(*) pub i64 add(i64 left, i64 right) {
     return left + right;
 }
 
-pub T identity<T>(T value) {
+@effects(*) pub T identity<T>(T value) {
     return move value;
 }
 
-pub i64 first(IntSlice values) {
+@effects(*) pub i64 first(IntSlice values) {
     return values[0];
 }

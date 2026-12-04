@@ -1,0 +1,53 @@
+module std::signal;
+import std::bytes;
+import std::io;
+
+pub enum Signal { Interrupt, Terminate }
+impl Copy for Signal {}
+
+@intrinsic(system_signal_open) @effects(write_memory, ffi) @bounded
+i32 register(&mut i64 descriptor, &mut u32 epoch);
+@intrinsic(system_signal_close) @effects(write_memory, ffi) @bounded
+void unregister(u32 epoch);
+@intrinsic(sys_read) @effects(write_memory, ffi, park, cancel)
+i32 read_signal(i64 descriptor, &mut [u8] bytes, u64 deadline, &mut usize count);
+
+// One process-wide subscription uses the runtime's cancellable stream read.
+// Windows console Ctrl+C and Ctrl+Break map to Interrupt and Terminate.
+pub struct SignalSet { i64 descriptor; u32 epoch; }
+
+impl SignalSet {
+    @effects(write_memory, ffi, free_memory, poll, cancel)
+    pub Result<Self, io::Error> subscribe() {
+        i64 descriptor = -1;
+        u32 epoch = 0;
+        i32 code = register(&mut descriptor, &mut epoch);
+        if (code != 0) { return Result::Err(io::Error { code, written: 0 }); }
+        return Result::Ok(Self { descriptor, epoch });
+    }
+
+    @effects(io::OsStream)
+    pub Result<Signal, io::Error> wait(&mut self, Option<std::time::Deadline> deadline) {
+        u64 ticks = match (deadline) {
+            Option::Some(end) => end.as_nanos(),
+            Option::None => u64::MAX,
+        };
+        u8[5] data = [0; 5];
+        while (true) {
+            usize count = 0;
+            i32 code = read_signal(self.descriptor, &mut data, ticks, &mut count);
+            if (code != 0) { return Result::Err(io::Error { code, written: 0 }); }
+            if (count != 5) { return Result::Err(io::Error { code: io::INVALID_TRANSFER, written: count }); }
+            u32 epoch = bytes::from_le_bytes_u32([data[0], data[1], data[2], data[3]]);
+            if (epoch == self.epoch) {
+                return Result::Ok(if (data[4] == 1) { Signal::Interrupt } else { Signal::Terminate });
+            }
+        }
+        return Result::Err(io::Error { code: io::INVALID_TRANSFER, written: 0 });
+    }
+}
+
+impl Drop for SignalSet {
+    @effects(write_memory, ffi) @bounded
+    void drop(&mut self) { unregister(self.epoch); }
+}

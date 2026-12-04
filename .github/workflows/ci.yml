@@ -2,7 +2,7 @@ name: Compiler CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'codex/release-*']
   pull_request:
   workflow_dispatch:
 
@@ -35,6 +35,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Check all targets without warnings
         run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+      - name: Verify qualification timeouts and descendant cleanup
+        run: python3 -B -m unittest discover -s .github/scripts -p test_bounded.py -v
 
   tests:
     name: Tests (${{ matrix.os }}, ${{ matrix.profile }})
@@ -62,11 +64,11 @@ jobs:
   native:
     name: Native and managed (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 65
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-26]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, windows-2022]
     env:
       CAVO_NATIVE_REQUIRED: "1"
       CAVO_MANAGED_REQUIRED: "1"
@@ -79,9 +81,13 @@ jobs:
           clean: false
       - name: Checkout pinned LLAM release
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: "false"
         with:
           repository: Feralthedogg/LLAM
-          ref: f0ea03c87be4a880b88a3b03bec48334762eb3d4 # 3.0.0
+          ref: 15aa2f73aa4f737dfbd177d781a47a35b7ea934b # 3.0.1 / ABI 2.7
           path: target/cavo-ci/llam
           persist-credentials: false
           clean: false
@@ -89,12 +95,54 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential ca-certificates curl cmake ninja-build python3 zstd liburing-dev libffi-dev libedit-dev libxml2-dev zlib1g-dev libzstd-dev
+          sudo apt-get install -y --no-install-recommends build-essential ca-certificates curl cmake ninja-build python3 xz-utils zstd openssl liburing-dev libffi-dev libedit-dev libxml2-dev liblzma-dev zlib1g-dev libzstd-dev
       - name: Install Rust
         run: rustup toolchain install 1.95.0 --profile minimal
       - name: Prepare LLVM and the required LLAM SDK
+        id: native-sdk
+        if: runner.os != 'Windows'
         shell: bash
         run: bash .github/scripts/native-check.sh prepare
-      - name: Test native code generation at O0 and O2
+      - name: Qualify the published LLAM SDK
+        if: runner.os == 'Linux'
         shell: bash
-        run: bash .github/scripts/native-check.sh check
+        run: bash .github/scripts/native-check.sh check-release-sdk
+      - name: Qualify the pinned LLAM runtime and the host runtime race
+        if: ${{ !cancelled() && steps.native-sdk.outcome == 'success' }}
+        shell: bash
+        run: bash .github/scripts/native-check.sh check-runtime
+      - name: Run both complete compiler profiles with the managed runtime
+        if: ${{ !cancelled() && steps.native-sdk.outcome == 'success' }}
+        shell: bash
+        run: bash .github/scripts/native-check.sh check-compiler
+      - name: Test Cavo under ASan and TSan on LLAM fibers
+        if: ${{ !cancelled() && steps.native-sdk.outcome == 'success' }}
+        shell: bash
+        run: bash .github/scripts/native-check.sh check-sanitizers
+      - name: Qualify full and ThinLTO and safe link folding
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.native-sdk.outcome == 'success' }}
+        shell: bash
+        run: bash .github/scripts/native-check.sh check-link-optimization
+      - name: Install the UCRT64 LLVM toolchain
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-lld
+            mingw-w64-ucrt-x86_64-llvm
+            mingw-w64-ucrt-x86_64-openssl
+      - name: Build, admit and run managed PE code
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: bash .github/scripts/native-check.sh check-windows
+      - name: Run managed HTTPS with Windows OpenSSL
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: bash .github/scripts/native-check.sh check-windows-https

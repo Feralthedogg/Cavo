@@ -11,7 +11,7 @@ pub(super) fn captures(core: &super::super::Body) -> Result<Vec<Option<Place>>, 
             {
                 let target = &mut captures[destination.local.0 as usize];
                 if target.as_ref().is_some_and(|old| old != place) {
-                    return Err(Error(
+                    return Err(Error::new(
                         "drop elaboration needs a unique captured assignment place".into(),
                     ));
                 }
@@ -31,7 +31,7 @@ pub(super) fn droppable_places(
         if glue.properties.get(place_type(place, core, glue)?).may_drop {
             places.insert(place.clone());
             if places.len() >= LIMIT {
-                return Err(Error("drop place limit exceeded".into()));
+                return Err(Error::new("drop place limit exceeded".into()));
             }
         }
         Ok(())
@@ -69,11 +69,11 @@ fn place_type(place: &Place, core: &super::super::Body, glue: &Glues<'_>) -> Res
             Projection::Deref if index == 0 && local.kind == LocalKind::Address => ty,
             Projection::Deref => match glue.hir.types.get(ty) {
                 Ty::Reference { inner, .. } | Ty::Pointer { inner, .. } => *inner,
-                _ => return Err(Error("invalid drop dereference".into())),
+                _ => return Err(Error::new("invalid drop dereference".into())),
             },
             Projection::Downcast(selected) => {
                 if glue.properties.variant_fields(ty, *selected).is_none() {
-                    return Err(Error("invalid enum drop projection".into()));
+                    return Err(Error::new("invalid enum drop projection".into()));
                 }
                 variant = Some(*selected);
                 ty
@@ -86,12 +86,12 @@ fn place_type(place: &Place, core: &super::super::Body, glue: &Glues<'_>) -> Res
                 )
                 .and_then(|fields| fields.get(*index as usize))
                 .copied()
-                .ok_or_else(|| Error("invalid drop field".into()))?,
+                .ok_or_else(|| Error::new("invalid drop field".into()))?,
             Projection::Index(_) => match glue.hir.types.get(ty) {
                 Ty::Array { inner, .. } | Ty::SymbolicArray { inner, .. } | Ty::Slice(inner) => {
                     *inner
                 }
-                _ => return Err(Error("invalid drop index".into())),
+                _ => return Err(Error::new("invalid drop index".into())),
             },
         };
     }
@@ -117,7 +117,9 @@ pub(super) fn visit_moves(
         | Rvalue::Repeat { value, .. }
         | Rvalue::RepeatConst { value, .. }
         | Rvalue::DynCoerce { value, .. }
-        | Rvalue::ArrayToSlice(value) => visit_move(value, visit)?,
+        | Rvalue::ArrayToSlice(value)
+        | Rvalue::PointerToConst(value)
+        | Rvalue::IntegerCast { operand: value, .. } => visit_move(value, visit)?,
         Rvalue::Binary { left, right, .. } => {
             visit_move(left, visit)?;
             visit_move(right, visit)?;
@@ -184,7 +186,8 @@ fn visit_exit(
         }
         T::Drop { place, .. } => visit(place)?,
         T::Switch { condition, .. } => visit_move(condition, visit)?,
-        T::Goto(_)
+        T::Poll { .. }
+        | T::Goto(_)
         | T::TaskDrain { .. }
         | T::Bounds { .. }
         | T::Return

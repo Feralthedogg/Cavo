@@ -1,10 +1,13 @@
 use super::{Context, literal};
+mod atomic;
 mod calls;
+mod comparison;
 mod constants;
 mod contracts;
 mod tasks;
 pub(super) use contracts::{check_predicate, check_signature};
 mod generics;
+mod iteration;
 mod records;
 use crate::{
     diagnostic::{Diagnostic, report},
@@ -19,12 +22,17 @@ use crate::{
 use calls::ResolvedCall;
 use std::collections::{HashMap, HashSet};
 
+mod callable_bounds;
 mod closures;
 mod deferred;
+mod format;
+mod function_values;
 mod methods;
 mod patterns;
 mod propagation;
-pub(super) use propagation::result_item;
+mod try_blocks;
+mod values;
+pub(super) use propagation::{option_item, result_item};
 
 pub(super) fn check_function(
     context: &mut Context<'_>,
@@ -72,10 +80,31 @@ enum Init {
     Maybe,
 }
 
+/// Why this expression is expected to have a type. Transparent expressions
+/// retain the origin; unrelated nested arguments/declarations start their own.
 #[derive(Clone, Copy)]
-enum ReturnMode {
-    Declared,
-    InferClosure,
+enum ExpectedType {
+    Value {
+        ty: TyId,
+        argument_of: Option<DefId>,
+    },
+    TrySuccess(TyId),
+}
+
+impl ExpectedType {
+    fn exact(ty: TyId) -> Self {
+        Self::Value {
+            ty,
+            argument_of: None,
+        }
+    }
+
+    fn value(self) -> Option<(TyId, Option<DefId>)> {
+        match self {
+            Self::Value { ty, argument_of } => Some((ty, argument_of)),
+            Self::TrySuccess(_) => None,
+        }
+    }
 }
 
 struct Body<'a, 'b> {
@@ -92,9 +121,10 @@ struct Body<'a, 'b> {
     old_allowed: bool,
     contract_depth: usize,
     task_scopes: Vec<(u32, crate::types::Region)>,
-    return_mode: ReturnMode,
     uncaptured: HashSet<Symbol>,
     constant_values: HashMap<LocalId, super::constants::ConstBinding>,
+    try_boundaries: Vec<try_blocks::Boundary>,
+    next_try_boundary: u32,
     function: hir::Function,
 }
 
@@ -128,9 +158,10 @@ impl<'a, 'b> Body<'a, 'b> {
             old_allowed: false,
             contract_depth: 0,
             task_scopes: Vec::new(),
-            return_mode: ReturnMode::Declared,
             uncaptured: HashSet::new(),
             constant_values: HashMap::new(),
+            try_boundaries: Vec::new(),
+            next_try_boundary: 0,
             function: hir::Function {
                 definition,
                 type_parameters,
@@ -138,6 +169,7 @@ impl<'a, 'b> Body<'a, 'b> {
                 result,
                 locals: Vec::new(),
                 clauses: Vec::new(),
+                contract_calls: Vec::new(),
                 body: hir::Block {
                     statements: Vec::new(),
                     span,
@@ -181,7 +213,34 @@ impl<'a, 'b> Body<'a, 'b> {
         {
             self.check_reference_alignment(*operand, span);
         }
+        if let H::Field { base, .. } = &kind {
+            let mut t = self.ty(*base);
+            while let Ty::Reference { inner, .. } = self.type_kind(t) {
+                t = *inner;
+            }
+            if crate::locks::guard(&self.context.program, t).is_some() {
+                self.context.error(
+                    "E-LOCK-STORAGE",
+                    "guard storage is compiler-owned; use get or get_mut",
+                    span,
+                );
+                return self.add_expr(H::Error, TyId::ERROR, span);
+            }
+            if crate::cell::element(&self.context.program, t).is_some() {
+                self.context.error(
+                    "E-CELL-STORAGE",
+                    "Cell payload is compiler-owned; use get, set, replace or into_inner",
+                    span,
+                );
+                return self.add_expr(H::Error, TyId::ERROR, span);
+            }
+        }
         let id = ExprId(self.function.expressions.len() as u32);
+        if self.contract_depth != 0
+            && matches!(kind, H::Call { .. } | H::DynCall { .. } | H::Spawn { .. })
+        {
+            self.function.contract_calls.push(id);
+        }
         self.function.expressions.push(hir::Expr { kind, ty, span });
         id
     }
@@ -207,10 +266,7 @@ impl<'a, 'b> Body<'a, 'b> {
                     .label(self.function.locals[previous].span, "first binding"),
             );
         }
-        if ty == TyId::VOID
-            || ty == TyId::STR
-            || matches!(self.type_kind(ty), Ty::Slice(_) | Ty::Dynamic { .. })
-        {
+        if ty == TyId::STR || matches!(self.type_kind(ty), Ty::Slice(_) | Ty::Dynamic { .. }) {
             self.context.error(
                 "E-TYPE-SIZED",
                 "a local must have a sized value type",
@@ -248,7 +304,19 @@ impl<'a, 'b> Body<'a, 'b> {
         )
     }
     fn mismatch(&mut self, actual: TyId, expected: TyId, span: Span) {
+        let diagnostic = self.mismatch_diagnostic(actual, expected, span);
+        report(self.context.diagnostics, diagnostic);
+    }
+
+    fn mismatch_diagnostic(&self, actual: TyId, expected: TyId, span: Span) -> Diagnostic {
         let types = &self.context.program.types;
+        let bounds = types
+            .callable_bound(actual)
+            .zip(types.callable_bound(expected));
+        let effect_mismatch =
+            bounds.is_some_and(|(a, b)| !a.refines(b, &self.context.program.types));
+        let lifetime_mismatch = bounds.is_some_and(|(a, b)| !a.lifetime_refines(b));
+        let execution_mismatch = bounds.is_some_and(|(a, b)| a.execution != b.execution);
         let actual = types.display(
             actual,
             self.context.symbols,
@@ -259,16 +327,47 @@ impl<'a, 'b> Body<'a, 'b> {
             self.context.symbols,
             &self.context.program.definitions,
         );
-        report(
-            self.context.diagnostics,
-            Diagnostic::error("E-TYPE-MISMATCH", "mismatched types", span)
-                .primary_label(format!("expected `{expected}`, found `{actual}`")),
-        );
+        let (code, title) = if lifetime_mismatch {
+            (
+                "E-REGION-BOUND",
+                "callable conversion would erase a lifetime precondition",
+            )
+        } else if effect_mismatch {
+            (
+                "E-EFFECT-CONVERSION",
+                "callable effects exceed the required upper bound",
+            )
+        } else {
+            ("E-TYPE-MISMATCH", "mismatched types")
+        };
+        let diagnostic = Diagnostic::error(code, title, span)
+            .primary_label(format!("expected `{expected}`, found `{actual}`"));
+        if lifetime_mismatch {
+            diagnostic.help("call the function directly with arguments that satisfy its lifetime bounds; preserve these preconditions when passing a callable")
+        } else if execution_mismatch {
+            diagnostic.help("call the function directly through its declared boundary, or provide a checked Cavo adapter that preserves the native/foreign execution requirements")
+        } else if effect_mismatch {
+            diagnostic.help("declare and satisfy the required @effects(...) and @bounded guarantees on the function, or widen the destination row")
+        } else {
+            diagnostic
+        }
     }
     fn coerce(&mut self, value: ExprId, expected: TyId) -> ExprId {
         let actual = self.ty(value);
         if self.context.program.types.compatible(actual, expected) {
             return value;
+        }
+        if self
+            .context
+            .program
+            .types
+            .pointer_const_coercion(actual, expected)
+        {
+            return self.add_expr(
+                H::CoercePointerConst(value),
+                expected,
+                self.expr(value).span,
+            );
         }
         if let Some(value) = self.coerce_dynamic(value, expected) {
             return value;
@@ -327,9 +426,28 @@ impl<'a, 'b> Body<'a, 'b> {
             falls_through,
         )
     }
+    fn check_contract_loop(&mut self, source: &ast::Stmt) {
+        if self.contract_depth == 0
+            || !matches!(
+                source.kind,
+                StmtKind::While { .. } | StmtKind::For { .. } | StmtKind::ForIn { .. }
+            )
+        {
+            return;
+        }
+        let message = "a contract block cannot contain a user loop";
+        let label = "this loop can repeat while the contract boundary is active";
+        let help = "keep the loop outside the contract block and establish each operation's obligations inside it";
+        let diagnostic = Diagnostic::error("E-CONTRACT-CONTROL", message, source.span)
+            .primary_label(label)
+            .help(help);
+        report(self.context.diagnostics, diagnostic);
+    }
+
     fn statement(&mut self, id: ast::StmtId) -> (StmtId, bool) {
         let ast = self.context.ast;
         let source = ast.stmt(id);
+        self.check_contract_loop(source);
         let mut falls = true;
         let kind = match &source.kind {
             StmtKind::Variable(variable) => {
@@ -415,11 +533,7 @@ impl<'a, 'b> Body<'a, 'b> {
             }
             StmtKind::Return(value) => {
                 let result = self.function.result;
-                let expected = match self.return_mode {
-                    ReturnMode::Declared => Some(result),
-                    ReturnMode::InferClosure => None,
-                };
-                let value = value.map(|value| self.expression(value, expected));
+                let value = value.map(|value| self.expression(value, Some(result)));
                 if value.is_none() && result != TyId::VOID && result != TyId::ERROR {
                     self.context
                         .error("E-RETURN-VALUE", "return requires a value", source.span);
@@ -500,57 +614,7 @@ impl<'a, 'b> Body<'a, 'b> {
                 variable,
                 iterable,
                 body,
-            } => {
-                let iterable = self.expression(*iterable, None);
-                let mut ty = self.ty(iterable);
-                if let Ty::Reference { inner, .. } = self.type_kind(ty) {
-                    ty = *inner;
-                }
-                let element = match self.type_kind(ty) {
-                    Ty::Array { inner, .. }
-                    | Ty::SymbolicArray { inner, .. }
-                    | Ty::Slice(inner) => *inner,
-                    _ => {
-                        self.context.error(
-                            "E-TYPE-ITERABLE",
-                            "for-in requires an array or slice",
-                            source.span,
-                        );
-                        TyId::ERROR
-                    }
-                };
-                if !matches!(ast.ty(variable.ty).kind, TypeKind::Infer) {
-                    let declared = self.resolve_type(variable.ty);
-                    if !self.context.program.types.compatible(element, declared) {
-                        self.mismatch(element, declared, variable.name.span);
-                    }
-                }
-                if variable.initializer.is_some() {
-                    self.context.error(
-                        "E-PARSE-FOR",
-                        "for-in bindings cannot have initializers",
-                        variable.name.span,
-                    );
-                }
-                let before = self.states.clone();
-                self.scopes.push(HashMap::new());
-                let local = self.bind(
-                    variable.name,
-                    element,
-                    !variable.constant,
-                    Init::Initialized,
-                );
-                self.loop_locals.push(self.function.locals.len());
-                let (body, _) = self.block(body);
-                self.loop_locals.pop();
-                self.scopes.pop();
-                self.merge_loop(&before);
-                S::ForIn {
-                    local,
-                    iterable,
-                    body,
-                }
-            }
+            } => self.iteration(variable, *iterable, body, source.span),
             StmtKind::Break | StmtKind::Continue => {
                 if self.loop_locals.is_empty() {
                     self.context.error(
@@ -584,7 +648,7 @@ impl<'a, 'b> Body<'a, 'b> {
             StmtKind::Assume { predicate, reason } => {
                 self.assumption(*predicate, *reason, source.span)
             }
-            StmtKind::Defer(body) => self.deferred(body),
+            StmtKind::Defer { when, body } => self.deferred(body, *when),
             StmtKind::Error => S::Error,
         };
         (self.add_stmt(kind, source.span), falls)
@@ -599,6 +663,10 @@ impl<'a, 'b> Body<'a, 'b> {
     }
 
     fn expression(&mut self, id: ast::ExprId, expected: Option<TyId>) -> ExprId {
+        self.expression_expected(id, expected.map(ExpectedType::exact))
+    }
+
+    fn expression_expected(&mut self, id: ast::ExprId, expected: Option<ExpectedType>) -> ExprId {
         if self.depth >= 128 || self.expression_frames >= 256 {
             let span = self.context.ast.expr(id).span;
             self.context.error(
@@ -614,16 +682,34 @@ impl<'a, 'b> Body<'a, 'b> {
         let value = self.expression_inner(id, expected);
         self.depth -= nested;
         self.expression_frames -= 1;
-        if let Some(expected) = expected {
-            self.coerce(value, expected)
+        if let Some((ty, argument_of)) = expected.and_then(ExpectedType::value) {
+            self.coerce_call_argument(value, ty, argument_of)
         } else {
             value
         }
     }
-    fn expression_inner(&mut self, id: ast::ExprId, expected: Option<TyId>) -> ExprId {
+    fn expression_inner(&mut self, id: ast::ExprId, expectation: Option<ExpectedType>) -> ExprId {
+        let expected = expectation.and_then(ExpectedType::value).map(|(ty, _)| ty);
+        if let Some(value) = self.contextual_none(id, expected) {
+            return value;
+        }
         let ast = self.context.ast;
         let source = ast.expr(id);
         let (kind, ty) = match &source.kind {
+            A::GeneratedString(text) => self.generated_string(text),
+            A::GeneratedInteger(value) => {
+                let ty = self.context.program.types.intern(Ty::Integer {
+                    signed: false,
+                    bits: 64,
+                });
+                (
+                    H::Constant(hir::Constant::Integer {
+                        magnitude: u128::from(*value),
+                        negative: false,
+                    }),
+                    ty,
+                )
+            }
             A::Literal(kind) => {
                 let text = self
                     .context
@@ -676,6 +762,19 @@ impl<'a, 'b> Body<'a, 'b> {
                     return self.materialize_constant(value, source.span);
                 }
                 if let Some(definition) = self.context.resolve(self.module, path) {
+                    if self
+                        .context
+                        .program
+                        .named_variant_fields(definition)
+                        .is_some()
+                    {
+                        self.context.error(
+                            "E-VARIANT-FIELDS",
+                            "a named payload requires an initializer with field labels",
+                            source.span,
+                        );
+                        return self.add_expr(H::Error, TyId::ERROR, source.span);
+                    }
                     if self.context.is_drop_method(definition) {
                         self.context.error(
                             "E-DROP-EXPLICIT",
@@ -703,6 +802,11 @@ impl<'a, 'b> Body<'a, 'b> {
                     if let Some(ty) = self.unit_variant_type(definition, expected, source.span) {
                         return self.add_expr(H::Definition(definition), ty, source.span);
                     }
+                    if let Some(value) =
+                        self.contextual_function_value(definition, expected, source.span)
+                    {
+                        return value;
+                    }
                     let ty = self.context.definition(definition).ty;
                     let ty = if self.context.definition(definition).kind
                         == hir::DefinitionKind::Function
@@ -728,7 +832,7 @@ impl<'a, 'b> Body<'a, 'b> {
                 }
             }
             A::Group(inner) => {
-                let inner = self.expression(*inner, expected);
+                let inner = self.expression_expected(*inner, expectation);
                 (H::Group(inner), self.ty(inner))
             }
             A::Unary {
@@ -779,6 +883,13 @@ impl<'a, 'b> Body<'a, 'b> {
                         }
                     }
                     U::Dereference => None,
+                    U::Move
+                        if expected.is_some_and(|ty| {
+                            crate::owned::dynamic_element(&self.context.program, ty).is_some()
+                        }) =>
+                    {
+                        None
+                    }
                     _ => expected,
                 };
                 let operand = self.expression(*operand, operand_expected);
@@ -857,6 +968,9 @@ impl<'a, 'b> Body<'a, 'b> {
                 let operand_ty = self.ty(left);
                 let right = self.expression(*right, Some(operand_ty));
                 let valid = self.valid_operator(*op, operand_ty);
+                if !valid && let Some(value) = self.trait_equality(*op, left, right, source.span) {
+                    return value;
+                }
                 if !valid && operand_ty != TyId::ERROR {
                     self.context.error(
                         "E-TYPE-OPERATOR",
@@ -881,8 +995,11 @@ impl<'a, 'b> Body<'a, 'b> {
                 callee,
                 type_arguments,
                 arguments,
-            } => return self.call(*callee, type_arguments, arguments, expected, source.span),
+            } => return self.call(*callee, type_arguments, arguments, expectation, source.span),
             A::TypeMember { owner, name } => self.type_member_value(*owner, *name, source.span),
+            A::FunctionValue { callee, arguments } => {
+                self.explicit_function_value(*callee, arguments, source.span)
+            }
             A::Field { base, name } => {
                 if let A::Path(path) = &ast.expr(*base).kind
                     && !(path.len() == 1 && self.find_local(path[0].symbol).is_some())
@@ -935,6 +1052,22 @@ impl<'a, 'b> Body<'a, 'b> {
                 if let (Some((definition, arguments)), Some((index, ty, visibility, span))) =
                     (nominal, field)
                 {
+                    if self.context.program.mutex_guard == Some(definition) {
+                        self.context.error(
+                            "E-LOCK-STORAGE",
+                            "guard storage is compiler-owned; use get or get_mut",
+                            name.span,
+                        );
+                        return self.add_expr(H::Error, TyId::ERROR, source.span);
+                    }
+                    if self.context.program.cell == Some(definition) {
+                        self.context.error(
+                            "E-CELL-STORAGE",
+                            "Cell payload is compiler-owned; use get, set, replace or into_inner",
+                            name.span,
+                        );
+                        return self.add_expr(H::Error, TyId::ERROR, source.span);
+                    }
                     if self.context.definition(definition).kind == hir::DefinitionKind::Union
                         && self.contract_depth == 0
                     {
@@ -955,6 +1088,7 @@ impl<'a, 'b> Body<'a, 'b> {
                         .program
                         .types
                         .substitute(ty, definition, &arguments);
+                    self.context.field_reference(name.span, span, ty, false);
                     (H::Field { base, index }, ty)
                 } else {
                     self.context.error(
@@ -1037,20 +1171,44 @@ impl<'a, 'b> Body<'a, 'b> {
             A::Repeat { value, count } => {
                 self.repeat_expression(*value, *count, expected, source.span)
             }
-            A::Record { path, fields } => return self.record(path, fields, expected, source.span),
-            A::Try(value) => return self.propagate(*value, expected, source.span),
+            A::Record { target, fields } => {
+                return self.record(target, fields, expected, source.span);
+            }
+            A::Try { value, question } => {
+                return self.propagate(*value, expected, source.span, *question);
+            }
+            A::TryBlock(value) => return self.try_block(*value, expected, source.span),
             A::Match { value, arms } => {
-                return self.match_expression(*value, arms, expected, source.span);
+                return self.match_expression(*value, arms, expectation, source.span);
             }
             A::Closure {
                 captures,
                 parameters,
                 result,
+                attributes,
                 body,
             } => {
-                return self.closure(captures, parameters, *result, body, source.span);
+                return self.closure(
+                    closures::Syntax {
+                        captures,
+                        parameters,
+                        result: *result,
+                        attributes,
+                        body,
+                    },
+                    source.span,
+                );
             }
-            A::Block(body) => return self.block_value(body, expected),
+            A::Block { body, value } => return self.block_value(body, *value, expected),
+            A::FormatPiece { value, spec } => {
+                return self.format_piece(*value, *spec, expected, source.span);
+            }
+            A::FormatSpec(spec) => return self.format_spec_value(*spec, source.span),
+            A::Format(value) => return self.format_expression(*value, expectation, source.span),
+            A::Cast { value, target } => return self.integer_cast(*value, *target, source.span),
+            A::If { condition, yes, no } => {
+                return self.if_expression(*condition, *yes, *no, expected, source.span);
+            }
             A::Error => (H::Error, TyId::ERROR),
         };
         self.add_expr(kind, ty, source.span)

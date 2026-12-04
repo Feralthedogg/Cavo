@@ -1,6 +1,7 @@
 module frontend::external;
 
 extern "C" {
+    @effects(*)
     &'a i32 external_identity<'a>(&'a i32 value);
 }
 

@@ -1,0 +1,62 @@
+module std::db;
+
+// SCAN_STREAM (8) declares the size of an ordinary scan request body as u32 LE.
+// PAGE_STREAM (134) carries one row with more:u8, version:u64 LE, key_len:u32 LE,
+// and value_len:u32 LE. The key and value follow in that order.
+// Both use the common TCP continuation frames.
+const u8 TCP_SCAN_STREAM = 8;
+const u8 TCP_PAGE_STREAM = 134;
+const usize TCP_LARGE_PAGE_HEADER = 17;
+const usize TCP_MAX_SCAN_REQUEST_BYTES = 3 * TCP_MAX_SCAN_ROW_BYTES + TCP_SCAN_HEADER + 12;
+
+@effects(StoreIo)
+Result<void, TcpError> send_tcp_scan_request(&mut net::TcpStream stream, &[u8] body) {
+    usize len = slice::len(body);
+    if (len <= TCP_MAX_FRAME_BYTES) {
+        auto frame = encode_tcp_frame(TCP_SCAN, body)?;
+        stream.write_all(frame.as_slice())?;
+        return Result::Ok(());
+    }
+    if (len > TCP_MAX_SCAN_REQUEST_BYTES) { return Result::Err(TcpError::FrameTooLarge); }
+    return send_tcp_sized_stream(stream, TCP_SCAN_STREAM, body, Option::None);
+}
+
+@effects() @bounded
+bool tcp_scan_row_fits(usize key, usize value) {
+    return key <= TCP_MAX_SCAN_ROW_BYTES && value <= TCP_MAX_SCAN_ROW_BYTES - key;
+}
+
+@effects(StoreIo)
+Result<void, TcpError> send_tcp_large_page(&mut net::TcpStream stream, &ByteRow row, bool more,
+                                           Option<time::Deadline> deadline) {
+    if (!tcp_scan_row_fits(row.key.len(), row.value.len())) {
+        auto fault = encode_tcp_fault(TcpError::FrameTooLarge)?;
+        return write_tcp_bytes(stream, fault.as_slice(), deadline);
+    }
+    auto frame = tcp_frame_buffer(TCP_PAGE_STREAM, TCP_LARGE_PAGE_HEADER)?;
+    append_le(&mut frame, if (more) { 1u64 } else { 0u64 }, 1)?;
+    append_le(&mut frame, row.version, 8)?;
+    append_le(&mut frame, row.key.len() as u64, 4)?;
+    append_le(&mut frame, row.value.len() as u64, 4)?;
+    write_tcp_bytes(stream, frame.as_slice(), deadline)?;
+    send_tcp_chunks(stream, row.key.as_slice(), deadline)?;
+    return send_tcp_chunks(stream, row.value.as_slice(), deadline);
+}
+
+@effects(StoreIo)
+Result<TcpScanPage, TcpError> read_tcp_large_page(&mut net::TcpStream stream, &[u8] body) {
+    if (slice::len(body) != TCP_LARGE_PAGE_HEADER) { return Result::Err(TcpError::Protocol); }
+    usize used = 0;
+    u64 more = take_tcp_word(body, &mut used, 1)?;
+    u64 version = take_tcp_word(body, &mut used, 8)?;
+    usize key_len = take_tcp_word(body, &mut used, 4)? as usize;
+    usize value_len = take_tcp_word(body, &mut used, 4)? as usize;
+    if (more > 1 || !tcp_scan_row_fits(key_len, value_len)) { return Result::Err(TcpError::Protocol); }
+    auto key = read_tcp_chunks(stream, key_len)?;
+    auto value = read_tcp_chunks(stream, value_len)?;
+    auto rows = Vec::<ByteRow>::new();
+    if (rows.push(ByteRow { key: move key, value: move value, version }).is_err()) {
+        return Result::Err(TcpError::Database(DbError::Capacity));
+    }
+    return Result::Ok(TcpScanPage { rows: move rows, more: more == 1 });
+}

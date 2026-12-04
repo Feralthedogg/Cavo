@@ -1,0 +1,301 @@
+module std::fmt;
+
+// Compiler-owned implementations only in this first slice. Normal coherence,
+// borrowing and effects still check every implementation and concrete instance.
+pub trait Debug {
+    @effects(poll, cancel, write_memory)
+    void debug<const usize N>(&self, &mut Formatter<N> formatter);
+}
+
+// Kind::Debug (13), shifted by the canonical format ABI's kind offset (8).
+const u64 CHARACTER_DEBUG_OPTIONS = 3328;
+impl Debug for char {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) {
+        f.styled(piece_char(*self), spec(CHARACTER_DEBUG_OPTIONS, 32, 0, 0));
+    }
+}
+
+enum DebugFailure { None, Depth, Visits }
+impl Copy for DebugFailure {}
+const usize DEBUG_DEPTH_LIMIT = 32;
+const usize DEBUG_VISIT_LIMIT = 4096;
+
+pub struct Formatter<const usize N> {
+    Buffer<N> output;
+    usize depth;
+    usize remaining;
+    DebugFailure failure;
+}
+
+@effects() @bounded
+Formatter<N> formatter<const usize N>() {
+    return Formatter { output: buffer::<N>(), depth: 0, remaining: DEBUG_VISIT_LIMIT, failure: DebugFailure::None };
+}
+
+impl<const usize N> Formatter<N> {
+    @effects() @bounded
+    bool failed(&self) {
+        return self.output.failed() || match (self.failure) { DebugFailure::None => false, _ => true };
+    }
+
+    @effects(write_memory, poll, cancel)
+    pub void text(&mut self, &str text) {
+        if (!self.failed()) { self.output.push(text); }
+    }
+
+    @effects(write_memory, poll, cancel)
+    void styled<'a>(&mut self, Piece<'a> piece, Spec style) {
+        if (!self.failed()) { self.output.append_piece(piece, style); }
+    }
+
+    @effects(write_memory, poll, cancel)
+    pub void value<T: Debug>(&mut self, &T value) {
+        if (self.failed()) { return; }
+        if (self.depth >= DEBUG_DEPTH_LIMIT) { self.failure = DebugFailure::Depth; return; }
+        if (self.remaining == 0) { self.failure = DebugFailure::Visits; return; }
+        self.depth += 1;
+        self.remaining -= 1;
+        value.debug(self);
+        self.depth -= 1;
+    }
+
+    @effects(write_memory, poll, cancel)
+    void quoted(&mut self, &str text) {
+        self.quoted_bytes(std::str::as_bytes(text));
+    }
+
+    @effects(write_memory, poll, cancel)
+    void quoted_bytes(&mut self, &[u8] bytes) {
+        self.text("\"");
+        usize index = 0;
+        while (index < slice::len(bytes) && !self.failed()) {
+            u8 byte_value = bytes[index];
+            match (byte_value) {
+                34 => { self.text("\\\""); },
+                92 => { self.text("\\\\"); },
+                10 => { self.text("\\n"); },
+                13 => { self.text("\\r"); },
+                9 => { self.text("\\t"); },
+                0 => { self.text("\\0"); },
+                _ => { self.quote_byte(bytes, index, byte_value); }
+            };
+            index += 1;
+        }
+        self.text("\"");
+    }
+
+    @effects(write_memory, poll, cancel)
+    void quote_byte(&mut self, &[u8] bytes, usize index, u8 byte_value) {
+        if (byte_value < 32 || byte_value == 127) {
+            self.text("\\x");
+            auto digits = std::str::as_bytes("0123456789abcdef");
+            self.output.append_range(digits, (byte_value / 16) as usize, 1);
+            self.output.append_range(digits, (byte_value % 16) as usize, 1);
+        } else { self.output.append_range(bytes, index, 1); }
+    }
+
+    @effects() @bounded
+    Result<Buffer<N>, Error> finish(move self) {
+        match (self.failure) {
+            DebugFailure::Depth => { return Result::Err(Error::DepthLimit); },
+            DebugFailure::Visits => { return Result::Err(Error::VisitLimit); },
+            _ => {}
+        };
+        match (self.output.error()) {
+            Option::Some(error) => { return Result::Err(error); },
+            _ => {}
+        };
+        return Result::Ok(move self.output);
+    }
+}
+
+// Each edge into a nested Debug value passes through Formatter::value, so
+// recursive references cannot escape the depth/visit limits. Pointers stay opaque.
+impl<'a, T: Debug> Debug for &'a T {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) { f.value(&**self); }
+}
+impl<'a, T: Debug> Debug for &'a mut T {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) { f.value(&**self); }
+}
+impl<T> Debug for ptr<T> {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) { f.text("<pointer>"); }
+}
+impl<T> Debug for ptr<const T> {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) { f.text("<pointer>"); }
+}
+impl Debug for str {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) { f.quoted(self); }
+}
+impl Debug for String {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) { f.quoted_bytes(self.as_bytes()); }
+}
+impl Debug for bool {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) { f.styled(piece_bool(*self), default_spec()); }
+}
+impl Debug for f32 {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) { f.styled(piece_float32(*self), default_spec()); }
+}
+impl Debug for f64 {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) { f.styled(piece_float64(*self), default_spec()); }
+}
+
+impl<T: Debug, const usize Count> Debug for T[Count] {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) {
+        f.text("[");
+        usize index = 0;
+        while (index < Count && !f.failed()) {
+            if (index != 0) { f.text(", "); }
+            f.value(&self[index]);
+            index += 1;
+        }
+        f.text("]");
+    }
+}
+impl<T: Debug> Debug for Option<T> {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) {
+        match (*self) {
+            Option::Some(ref value) => { f.text("Option::Some("); f.value(value); f.text(")"); },
+            Option::None => { f.text("Option::None"); }
+        };
+    }
+}
+impl<T: Debug, E: Debug> Debug for Result<T, E> {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) {
+        match (*self) {
+            Result::Ok(ref value) => { f.text("Result::Ok("); f.value(value); f.text(")"); },
+            Result::Err(ref error) => { f.text("Result::Err("); f.value(error); f.text(")"); }
+        };
+    }
+}
+
+// Statically typed, borrowed plan. Render runs before any I/O operation, and
+// there is deliberately no io::Output implementation for DebugArguments.
+pub trait FormatPlan {
+    @effects(poll, cancel, write_memory)
+    void render<const usize N>(&self, &mut Formatter<N> formatter);
+}
+pub struct FormatEnd {}
+impl Copy for FormatEnd {}
+impl FormatPlan for FormatEnd {
+    @effects(write_memory) @bounded
+    void render<const usize N>(&self, &mut Formatter<N> f) {}
+}
+pub struct DisplayPart<'a> { pub Piece<'a> piece; pub Spec style; }
+impl<'a> Copy for DisplayPart<'a> {}
+impl<'a> FormatPlan for DisplayPart<'a> {
+    @effects(write_memory, poll, cancel)
+    void render<const usize N>(&self, &mut Formatter<N> f) { f.styled(self.piece, self.style); }
+}
+pub struct DebugPart<'a, T: Debug> { pub &'a T value; }
+impl<'a, T: Debug> Copy for DebugPart<'a, T> {}
+impl<'a, T: Debug> FormatPlan for DebugPart<'a, T> {
+    @effects(write_memory, poll, cancel)
+    void render<const usize N>(&self, &mut Formatter<N> f) { f.value(self.value); }
+}
+pub struct FormatCons<H: FormatPlan + Copy, T: FormatPlan + Copy> { pub H head; pub T tail; }
+impl<H: FormatPlan + Copy, T: FormatPlan + Copy> Copy for FormatCons<H, T> {}
+impl<H: FormatPlan + Copy, T: FormatPlan + Copy> FormatPlan for FormatCons<H, T> {
+    @effects(write_memory, poll, cancel)
+    void render<const usize N>(&self, &mut Formatter<N> f) {
+        self.head.render(f);
+        self.tail.render(f);
+    }
+}
+pub struct DebugArguments<P: FormatPlan + Copy> { pub P plan; }
+impl<P: FormatPlan + Copy> Copy for DebugArguments<P> {}
+impl<P: FormatPlan + Copy> FormatPlan for DebugArguments<P> {
+    @effects(write_memory, poll, cancel)
+    void render<const usize N>(&self, &mut Formatter<N> f) { self.plan.render(f); }
+}
+impl<'a, const usize Count> FormatPlan for Arguments<'a, Count> {
+    @effects(write_memory, poll, cancel)
+    void render<const usize N>(&self, &mut Formatter<N> f) {
+        usize index = 0;
+        while (index < Count && !f.failed()) {
+            f.styled(self.parts[index], self.styles[index]);
+            index += 1;
+        }
+    }
+}
+
+@effects() @bounded pub DebugPart<'a, T> inspect<'a, T: Debug>(&'a T value) { return DebugPart { value: value }; }
+
+@effects(write_memory, poll, cancel)
+pub Result<Buffer<N>, Error> try_format<const usize N, P: FormatPlan + Copy>(P plan) {
+    Formatter<N> f = formatter::<N>();
+    plan.render(&mut f);
+    return Formatter::finish(move f);
+}
+
+impl Debug for i8 {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) { f.styled(piece_signed(*self as i128), default_spec()); }
+}
+
+impl Debug for i16 {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) { f.styled(piece_signed(*self as i128), default_spec()); }
+}
+
+impl Debug for i32 {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) { f.styled(piece_signed(*self as i128), default_spec()); }
+}
+
+impl Debug for i64 {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) { f.styled(piece_signed(*self as i128), default_spec()); }
+}
+
+impl Debug for i128 {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) { f.styled(piece_signed(*self as i128), default_spec()); }
+}
+
+impl Debug for isize {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) { f.styled(piece_signed(*self as i128), default_spec()); }
+}
+
+impl Debug for u8 {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) { f.styled(piece_unsigned(*self as u128), default_spec()); }
+}
+
+impl Debug for u16 {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) { f.styled(piece_unsigned(*self as u128), default_spec()); }
+}
+
+impl Debug for u32 {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) { f.styled(piece_unsigned(*self as u128), default_spec()); }
+}
+
+impl Debug for u64 {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) { f.styled(piece_unsigned(*self as u128), default_spec()); }
+}
+
+impl Debug for u128 {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) { f.styled(piece_unsigned(*self as u128), default_spec()); }
+}
+
+impl Debug for usize {
+    @effects(write_memory, poll, cancel)
+    void debug<const usize N>(&self, &mut Formatter<N> f) { f.styled(piece_unsigned(*self as u128), default_spec()); }
+}

@@ -17,6 +17,19 @@ impl Flow<'_, '_> {
             .map_err(|error| error.at(statement.span))?;
         }
         self.source_span = block.span;
+        match &block.terminator {
+            Terminator::Drop { place, .. } => {
+                self.check_resource_drop(block.cleanup, place, state)?;
+            }
+            Terminator::Call {
+                callee: Operand::Function { definition, .. },
+                parameter_types,
+                ..
+            } => {
+                self.check_resource_discard_call(block.cleanup, *definition, parameter_types)?;
+            }
+            _ => {}
+        }
         self.exit(&block.terminator, state)
             .map_err(|error| error.at(block.span))
     }
@@ -28,6 +41,9 @@ impl Flow<'_, '_> {
         state: &mut State,
     ) -> Result<(), InvariantError> {
         match statement {
+            StatementKind::EndDeferCapture(local) => {
+                self.read(&Place::local(*local), state)?;
+            }
             StatementKind::RegistryStart(local) => {
                 require(
                     state.registries[local.0 as usize] == Registry::Closed,
@@ -69,14 +85,10 @@ impl Flow<'_, '_> {
             "scope exit does not match the active scope",
         )?;
         require(
-            self.verifier
-                .body
-                .locals
-                .iter()
-                .enumerate()
-                .all(|(index, local)| {
-                    local.scope != scope || local.kind == LocalKind::Return || !state.live[index]
-                }),
+            state.live.values.iter().all(|(&index, live)| {
+                let local = &self.verifier.body.locals[index];
+                local.scope != scope || local.kind == LocalKind::Return || !live
+            }),
             "scope exited with live local storage",
         )?;
         state.scopes.pop();
@@ -201,6 +213,9 @@ impl Flow<'_, '_> {
         self.evaluate(value, state)?;
         self.invalidate_captures(&target, state);
         self.initialize(destination, state)?;
+        if let Rvalue::Variant { definition, .. } = value {
+            self.narrow_assigned_variant(destination, *definition, state);
+        }
         self.invalidate_write(destination, fresh, state);
         if destination.projection.is_empty() {
             state.predicates[destination.local.0 as usize] = predicate;
@@ -221,6 +236,9 @@ impl Flow<'_, '_> {
 
     fn exit(&self, exit: &Terminator, state: &mut State) -> Result<Edges, InvariantError> {
         match exit {
+            Terminator::Poll { normal, cancel, .. } => {
+                Ok(vec![(*normal, state.clone()), (*cancel, state.clone())])
+            }
             Terminator::Spawn { .. } => self.spawn(exit, state),
             Terminator::TaskDrain {
                 registry,
@@ -260,7 +278,7 @@ impl Flow<'_, '_> {
             }
             Terminator::Resume(_) => {
                 require(
-                    state.scopes.is_empty() && state.live.iter().all(|live| !live),
+                    state.scopes.is_empty() && state.live.values.values().all(|live| !live),
                     "abnormal exit bypasses cleanup",
                 )?;
                 Ok(Vec::new())
@@ -348,6 +366,7 @@ impl Flow<'_, '_> {
             return Ok(vec![(if *value { yes } else { no }, state.clone())]);
         }
         let mut matched = state.clone();
+        let mut unmatched = state.clone();
         if let Some(predicate) = predicate {
             if state.variants.contains(&predicate) {
                 return Ok(vec![(yes, state.clone())]);
@@ -364,8 +383,9 @@ impl Flow<'_, '_> {
                 "MIR variant fact budget exceeded",
             )?;
             matched.variants.insert(predicate);
+            self.narrow_switch_variant(test.place, test.variant, &mut matched, &mut unmatched);
         }
-        Ok(vec![(yes, matched), (no, state.clone())])
+        Ok(vec![(yes, matched), (no, unmatched)])
     }
 
     fn call(&self, exit: &Terminator, state: &mut State) -> Result<Edges, InvariantError> {
@@ -424,9 +444,9 @@ impl Flow<'_, '_> {
     fn forget_guarded_captures(&self, state: &mut State) {
         let invalid: Vec<_> = state
             .captures
+            .values
             .iter()
-            .enumerate()
-            .filter_map(|(local, capture)| {
+            .filter_map(|(&local, capture)| {
                 let place = self.sites.captures[(*capture)?];
                 let guarded = guarded(place)
                     || self
@@ -551,9 +571,9 @@ impl Flow<'_, '_> {
         require(
             state
                 .live
+                .values
                 .iter()
-                .enumerate()
-                .all(|(index, live)| index == returned || !live),
+                .all(|(&index, live)| index == returned || !live),
             "return leaves ordinary local storage live",
         )
     }

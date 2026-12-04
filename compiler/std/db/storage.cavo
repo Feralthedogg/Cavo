@@ -1,0 +1,279 @@
+module std::db;
+
+// cavodb: a concurrent multi-version (MVCC) key-value store.
+//
+// Keys and values are byte strings. Every shard owns an ordered index with
+// one chain per key, so readers see a stable snapshot while writers commit.
+//
+//   * Transactions run under snapshot isolation. Writes are staged privately
+//     and validated at commit; the first committer of a key wins and later
+//     committers receive DbError::Conflict.
+//   * A commit stages PENDING versions one key at a time, then publishes its
+//     stamp under the publication lock with no checkpoint between the ticket
+//     and clock stores. A cancelled or failed commit marks its ticket ABORTED
+//     from a bounded defer, so a partial commit never becomes visible.
+//   * Compaction prunes versions that no snapshot can reach. Every in-place
+//     step leaves a valid chain, so cancellation never exposes a torn table.
+//
+// Effect rows separate the paths: the shard read core declares neither park
+// nor alloc, so a lock or allocation added there is a compile error. User
+// filters never run while a shard lock is held.
+
+// Ticket states. A published stamp lies strictly between them.
+const u64 PENDING = 0;
+const u64 ABORTED = u64::MAX;
+const u64 NO_DEADLINE = u64::MAX;
+// Reader slot states: 0 = free, 1 = pinning (wait-free claim in progress),
+// snapshot + 2 = active pinned snapshot.
+const u64 READER_FREE = 0;
+const u64 READER_PINNING = 1;
+const u64 READER_OFFSET = 2;
+const usize PIN_SPIN_LIMIT = 64;
+
+// ------------------------------------------------------------------ storage
+
+// stamp is authoritative once ticket is None. A hole (stamp ABORTED) is skipped
+// by every reader and removed by compaction.
+struct Version { u64 stamp; Option<sync::Arc<atomic::Atomic<u64>>> ticket; Option<Vec<u8>> value; }
+// Non-hole versions are in commit order; a pending version can only be last.
+// A chain without versions is a hole left by compaction.
+struct Chain { Vec<u8> key; Vec<Version> versions; }
+struct Shard { sync::RwLock<Table> table; }
+type Write = collections::OwnedEntry<Vec<u8>, Option<Vec<u8>>>;
+type StagedWrites = collections::HashMap<Vec<u8>, Option<Vec<u8>>>;
+struct Place { usize shard; }
+impl Copy for Place {}
+struct Claim { usize slot; u64 snapshot; }
+impl Copy for Claim {}
+
+struct ReadPin<'a> { &'a Engine engine; Claim claim; }
+
+impl<'a> Drop for ReadPin<'a> {
+    @effects(write_memory) @bounded
+    void drop(&mut self) { self.engine.release(self.claim.slot); }
+}
+
+struct Counters {
+    atomic::Atomic<u64> commits;
+    atomic::Atomic<u64> aborts;
+    atomic::Atomic<u64> conflicts;
+    atomic::Atomic<u64> compactions;
+    atomic::Atomic<u64> pruned;
+}
+
+// The shared store behind every Database handle and open Transaction.
+struct Engine {
+    Vec<Shard> shards;
+    atomic::Atomic<u64> clock;
+    atomic::Atomic<u64> sequence;
+    // 0 = free, 1 = pinning, snapshot + 2 = active pinned snapshot
+    Vec<atomic::Atomic<u64>> readers;
+    // held only to publish a stamp; counts published commits
+    sync::Mutex<u64> publication;
+    sync::Condvar published;
+    atomic::Atomic<u64> waiters;
+    task_local::LocalKey<Context> ambient;
+    Counters counters;
+}
+
+// ------------------------------------------------------------ pure helpers
+
+// FNV-1a modulo 2^64. Split the prime (2^40 + 435) into 32-bit
+// limbs so each checked product and sum fits in u64.
+@effects(write_memory, poll, cancel)
+u64 fingerprint(&[u8] bytes) {
+    u64 hash = 14695981039346656037;
+    for (usize i = 0; i < slice::len(bytes); i += 1) {
+        u64 mixed = hash ^ (bytes[i] as u64);
+        u64 low = (mixed & 4294967295u64) * 435;
+        u64 high = (mixed >> 32) * 435 + (low >> 32) + ((mixed & 16777215u64) << 8);
+        hash = (high << 32) | (low & 4294967295u64);
+    }
+    return hash;
+}
+
+@effects(write_memory, poll, cancel) @bounded
+usize position(u64 hash, usize count) requires (count > 0) ensures (result < count) {
+    return (hash % (count as u64)) as usize;
+}
+
+@effects(ReadCore)
+bool same(&[u8] left, &[u8] right) { return slice::eq_bytes(left, right); }
+
+@effects(ReadCore)
+bool has_prefix(&[u8] text, &[u8] prefix) { return slice::starts_with_bytes(text, prefix); }
+
+// Byte-lexicographic order: -1, 0 or 1.
+@effects(ReadCore)
+i32 order(&[u8] left, &[u8] right) { return slice::cmp_bytes(left, right); }
+
+@effects(write_memory) @bounded
+u64 commit_of(&Version version) {
+    return match (version.ticket) {
+        Option::Some(ref ticket) => ticket.get().load(atomic::Ordering::SeqCst),
+        Option::None => version.stamp
+    };
+}
+
+@effects(write_memory) @bounded
+bool committed(u64 stamp) { return stamp != PENDING && stamp != ABORTED; }
+
+// ------------------------------------------------- lock-free shard reading
+//
+// These run while a shard lock is held. Their row has no park and no alloc.
+
+@effects(write_memory, poll, cancel)
+Option<&'a Version> visible<'a>(&'a Chain chain, u64 snapshot) {
+    auto versions = chain.versions.as_slice();
+    usize index = slice::len(versions);
+    while (index > 0) {
+        index -= 1;
+        u64 stamp = commit_of(&versions[index]);
+        if (committed(stamp) && stamp <= snapshot) { return Option::Some(&versions[index]); }
+    }
+    return Option::None;
+}
+
+// Newest stamp that blocks a writer whose snapshot is `snapshot`: PENDING for
+// an in-flight writer, a newer committed stamp, or None when the key is free.
+@effects(write_memory, poll, cancel)
+Option<u64> blocker(&Chain chain, u64 snapshot) {
+    auto versions = chain.versions.as_slice();
+    usize index = slice::len(versions);
+    while (index > 0) {
+        index -= 1;
+        u64 stamp = commit_of(&versions[index]);
+        if (stamp == ABORTED) { continue; }
+        if (stamp == PENDING || stamp > snapshot) { return Option::Some(stamp); }
+        return Option::None;
+    }
+    return Option::None;
+}
+
+// ------------------------------------------------------------ shard access
+
+// Samples a latest read under the shard guard so the selected version cannot be pruned.
+@effects(StorePark)
+Result<Option<Vec<u8>>, DbError> read_shard(&Shard shard, &[u8] key, Option<u64> snapshot, &atomic::Atomic<u64> clock) {
+    auto guard = shard.table.read();
+    u64 at = match (snapshot) { Option::Some(stamp) => stamp, Option::None => clock.load(atomic::Ordering::SeqCst) };
+    auto table = guard.get();
+    usize node = table.find(key);
+    if (node == NO_NODE) { return Result::Ok(Option::None); }
+    auto version = match (visible(&table.nodes.as_slice()[node].chain, at)) {
+        Option::Some(found) => found,
+        Option::None => { return Result::Ok(Option::None); }
+    };
+    return match (version.value) {
+        Option::Some(ref value) => Result::Ok(Option::Some(owned_bytes(value.as_slice())?)),
+        Option::None => Result::Ok(Option::None)
+    };
+}
+
+// Restores the max-heap order of `rows` after the element at `index` grew.
+@effects(ReadCore)
+void sift_up(&mut [Row] rows, usize index) {
+    usize child = index;
+    while (child > 0) {
+        usize parent = (child - 1) / 2;
+        if (order(rows[parent].key.as_bytes(), rows[child].key.as_bytes()) >= 0) { return; }
+        slice::swap(rows, parent, child);
+        child = parent;
+    }
+}
+
+// True when a row with `key` would enter `best`, a max-heap holding the
+// `limit` smallest keys seen so far.
+@effects(ReadCore)
+bool admits(&Vec<Row> best, &[u8] key, usize limit) {
+    if (best.len() < limit) { return true; }
+    return match (best.get(0)) { Option::Some(top) => order(key, top.key.as_bytes()) < 0, Option::None => false };
+}
+
+// Keeps `best` a max-heap of at most `limit` rows with the smallest keys.
+@effects(StoreAlloc)
+Result<void, DbError> offer(&mut Vec<Row> best, Row row, usize limit) {
+    if (!admits(&*best, row.key.as_bytes(), limit)) { return Result::Ok(()); }
+    if (best.len() < limit) {
+        best.push(move row)?;
+        usize last = best.len() - 1;
+        sift_up(best.as_mut_slice(), last);
+        return Result::Ok(());
+    }
+    auto items = best.as_mut_slice();
+    usize length = slice::len(&*items);
+    auto displaced = mem::replace(&mut items[0], move row);
+    sift(items, 0, length);
+    return Result::Ok(());
+}
+
+@effects(ffi) @bounded
+bool expired(Option<time::Deadline> deadline) {
+    return match (deadline) { Option::Some(at) => at.elapsed(), Option::None => false };
+}
+
+// A fixed-size index batch bounds guard occupancy. Filters run after release.
+@effects(StoreIo)
+Result<Vec<Row>, DbError> scan_shard(&Shard shard, ScanQuery query, &dyn Filter filter, ScanView view, usize limit) {
+    Vec<Row> rows = Vec::new();
+    Option<IndexResume> resume = Option::None;
+    while (rows.len() < limit) {
+        auto batch = collect_index(shard, query, &resume, view, limit - rows.len())?;
+        if (expired(view.deadline)) { return Result::Err(DbError::Timeout); }
+        for (auto bytes in move batch.rows) {
+            match (text_row(move bytes)) {
+                Option::Some(row) => { if (filter.accept(&row)) { rows.push(move row)?; } },
+                Option::None => {}
+            };
+        }
+        if (batch.next.is_none()) { break; }
+        auto old = mem::replace(&mut resume, move batch.next);
+    }
+    return Result::Ok(move rows);
+}
+
+@effects(StoreIo)
+void scan_child(&Shard shard, ScanQuery query, &dyn Filter filter, ScanView view, usize limit,
+                channel::Sender<Result<Vec<Row>, DbError>> reply) {
+    auto batch = scan_shard(shard, query, filter, view, limit);
+    auto delivered = reply.send(move batch);
+}
+
+// Validate and stage under one shard guard. The ticket covers earlier keys
+// if allocation, cancellation, or a conflict interrupts the transaction.
+@effects(StorePark)
+Result<void, DbError> stage_version(&Shard shard, &mut Write write, u64 snapshot,
+                                    &sync::Arc<atomic::Atomic<u64>> ticket, bool tombstone_absent) {
+    auto mark = ticket.clone();
+    auto guard = shard.table.write();
+    auto table = guard.get_mut();
+    table.rebalance();
+    usize node = table.find(write.key.as_slice());
+    if (node != NO_NODE) {
+        return stage_existing(&mut table.nodes.as_mut_slice()[node].chain, write, snapshot, move mark);
+    }
+    // An absent durable deletion must reserve its position against inserts.
+    if (!tombstone_absent && write.value.is_none()) { return Result::Ok(()); }
+    Vec<Version> versions = Vec::<Version>::with_capacity(1)?;
+    auto value = mem::replace(&mut write.value, Option::None);
+    versions.push(Version { stamp: PENDING, ticket: Option::Some(move mark), value: move value })?;
+    auto key = mem::replace(&mut write.key, Vec::new());
+    return table.insert(Chain { key: move key, versions: move versions });
+}
+
+@effects(StoreAlloc)
+Result<void, DbError> stage_existing(&mut Chain chain, &mut Write write, u64 snapshot,
+                                     sync::Arc<atomic::Atomic<u64>> mark) {
+    match (blocker(&*chain, snapshot)) {
+        Option::Some(stamp) => { return Result::Err(DbError::Conflict { version: stamp }); },
+        Option::None => {}
+    };
+    while (!chain.versions.is_empty()) {
+        usize last = chain.versions.len() - 1;
+        if (commit_of(&chain.versions.as_slice()[last]) != ABORTED) { break; }
+        auto discarded = chain.versions.pop();
+    }
+    auto value = mem::replace(&mut write.value, Option::None);
+    chain.versions.push(Version { stamp: PENDING, ticket: Option::Some(move mark), value: move value })?;
+    return Result::Ok(());
+}

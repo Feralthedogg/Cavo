@@ -23,20 +23,13 @@ pub(in crate::mir::borrow) fn known(
 ) -> Option<BTreeSet<crate::external::AssumptionId>> {
     let mut assumptions = BTreeSet::new();
     for method in methods(ty, context.hir, context.properties)? {
-        let summary = context.summaries.functions[method.0 as usize].as_ref()?;
-        if !summary.complete || summary.panic.is_some() || summary.cancel.is_some() {
-            return None;
+        if context.hir.modular.image_drops.contains(&method) {
+            continue;
         }
-        let normal = summary.normal.as_ref()?;
-        if summary.accesses.iter().any(|access| {
-            access.write
-                && access.target.input != 0
-                && !scalar_target(method, &access.target, context)
-        }) || normal.writes.iter().any(|write| {
-            write.target.input != 0 && !scalar_target(method, &write.target, context)
-                || !write.value.fields.is_empty()
-                || write.value.unknown
-        }) {
+        let index = method.0 as usize;
+        let summary = context.summaries.inferred(method)?;
+        let frame = context.summaries.frames[index].as_ref()?;
+        if !preserves_origins(summary, frame, context.hir, context.properties) {
             return None;
         }
         assumptions.extend(&summary.assumptions);
@@ -44,41 +37,70 @@ pub(in crate::mir::borrow) fn known(
     Some(assumptions)
 }
 
-fn scalar_target(method: hir::DefId, target: &Footprint, context: &Context<'_>) -> bool {
-    let Some(frame) = context.summaries.frames[method.0 as usize].as_ref() else {
+pub(in crate::mir::borrow) fn preserves_origins(
+    summary: &FunctionSummary,
+    frame: &Frame,
+    hir: &hir::Program,
+    properties: &Properties,
+) -> bool {
+    if !summary.complete || summary.limited || summary.panic.is_some() || summary.cancel.is_some() {
+        return false;
+    }
+    let Some(normal) = &summary.normal else {
         return false;
     };
+    !summary.accesses.iter().any(|access| {
+        access.write
+            && access.target.input != 0
+            && !scalar_target(&access.target, frame, hir, properties)
+    }) && !normal.writes.iter().any(|write| {
+        // An unknown scalar write cannot change provenance. A write into a
+        // reference, raw pointer or callable cell needs its exact origin.
+        !scalar_target(&write.target, frame, hir, properties)
+            && (write.target.input != 0 || !write.value.fields.is_empty() || write.value.unknown)
+    })
+}
+
+fn scalar_target(
+    target: &Footprint,
+    frame: &Frame,
+    hir: &hir::Program,
+    properties: &Properties,
+) -> bool {
     let Some(input) = frame.inputs.get(target.input as usize) else {
         return false;
     };
-    let Ty::Reference { inner, .. } = context.hir.types.get(input.ty) else {
+    let Ty::Reference { inner, .. } = hir.types.get(input.ty) else {
         return false;
     };
     let mut ty = *inner;
     let mut variant = None;
     for step in &target.path {
         ty = match step {
+            Step::Split { .. } | Step::Window => continue,
+            Step::Owned => crate::shared::logical_element(hir, ty).unwrap_or(TyId::ERROR),
+            Step::TaskResult => {
+                crate::tasks::task_arguments(hir, ty).map_or(TyId::ERROR, |(_, result)| result)
+            }
             Step::Variant(selected) => {
                 variant = Some(*selected);
                 continue;
             }
             Step::Field(field) => {
                 let fields = variant.take().map_or_else(
-                    || context.properties.fields(ty),
-                    |variant| context.properties.variant_fields(ty, variant),
+                    || properties.fields(ty),
+                    |variant| properties.variant_fields(ty, variant),
                 );
                 let Some(&field) = fields.and_then(|fields| fields.get(*field as usize)) else {
                     return false;
                 };
                 field
             }
-            Step::Element => match context.hir.types.get(ty) {
-                Ty::Array { inner, .. } | Ty::SymbolicArray { inner, .. } | Ty::Slice(inner) => {
-                    *inner
-                }
-                _ => return false,
+            Step::Element | Step::Index(_) => match crate::vector::sequence_element(hir, ty) {
+                Some(inner) => inner,
+                None => return false,
             },
-            Step::Deref => match context.hir.types.get(ty) {
+            Step::Deref => match hir.types.get(ty) {
                 Ty::Reference { inner, .. } => *inner,
                 _ => return false,
             },
@@ -87,7 +109,7 @@ fn scalar_target(method: hir::DefId, target: &Footprint, context: &Context<'_>) 
     // Scalar data does not change loan, raw-pointer, callable or vtable identity.
     // Aggregate/reference stores still require full destructor summary replay.
     matches!(
-        context.hir.types.get(ty),
+        hir.types.get(ty),
         Ty::Bool | Ty::Char | Ty::Integer { .. } | Ty::Float { .. }
     )
 }
@@ -103,10 +125,39 @@ fn methods(ty: TyId, hir: &hir::Program, properties: &Properties) -> Option<BTre
         if seen.len() > 4096 {
             return None;
         }
+        if matches!(
+            crate::shared::owner(hir, ty),
+            Some((crate::shared::Ownership::Weak, _))
+        ) {
+            continue;
+        }
+        if crate::locks::guard(hir, ty).is_some() || crate::locks::condvar(hir, ty) {
+            continue;
+        }
         if let Some(selection) = hir::traits::select_drop(hir, ty).ok()? {
             methods.insert(selection.definition);
         }
+        if let Some(Ty::Dynamic {
+            trait_definition, ..
+        }) = crate::owned::dynamic_element(hir, ty).map(|inner| hir.types.get(inner))
+        {
+            pending.extend(hir.vtables.iter().filter_map(|table| {
+                (table.owned && table.trait_ref.definition == *trait_definition)
+                    .then_some(table.concrete)
+            }));
+            continue;
+        }
+        if let Some(inner) = crate::channel::element(hir, ty)
+            .or_else(|| crate::shared::logical_element(hir, ty))
+            .or_else(|| crate::vector::element(hir, ty))
+        {
+            pending.push(inner);
+            continue;
+        }
         match hir.types.get(ty) {
+            // A task observation handle is opaque and its drop is a no-op: the
+            // owning scope drain reclaims the child record and its result.
+            Ty::Named { definition, .. } if hir.tasks.task == Some(*definition) => {}
             Ty::Named { definition, .. } => {
                 if let Some(fields) = properties.fields(ty) {
                     pending.extend(fields);

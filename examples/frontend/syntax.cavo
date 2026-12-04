@@ -1,15 +1,15 @@
-// Parser coverage example. Semantic safety passes and std are still pending.
+// Parser coverage for scoped-task syntax; the task library is still pending.
 module frontend::syntax;
 
 type ReadBuffer<'a> = &'a [byte];
 
 contract NonEmpty<T>(&[T] values) {
-    requires values.len() > 0;
+    requires (slice::len(values) > 0);
 }
 
 @nopreempt
 u32 load_word(ptr<const u32> address)
-    requires Readable<u32>(address, 1)
+    requires (ptr::Readable::<u32>(address, 1))
 {
     contract {
         return ptr::read(address);

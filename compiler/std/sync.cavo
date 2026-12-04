@@ -1,0 +1,64 @@
+module std::sync;
+import std::time;
+
+@lang(shared_owner) pub struct Arc<T> {}
+@lang(weak_owner) pub struct Weak<T> {}
+
+impl<T> Arc<T> {
+    @intrinsic(shared_new) @effects(alloc) @bounded
+    pub Result<Self, AllocFailed<T>> new(T value);
+    @intrinsic(shared_get) @effects() @bounded
+    pub &'a T get<'a>(&'a self);
+    @intrinsic(shared_ptr_eq) @effects() @bounded
+    pub bool ptr_eq(&self, &Self other);
+    @intrinsic(shared_downgrade) @effects(write_memory, poll, cancel)
+    pub Weak<T> downgrade(&self);
+}
+impl<T> Clone for Arc<T> {
+    @intrinsic(shared_clone) @effects(write_memory, poll, cancel)
+    Self clone(&self);
+}
+impl<T> Weak<T> {
+    @intrinsic(weak_upgrade) @effects(write_memory, poll, cancel)
+    pub Option<Arc<T>> upgrade(&self);
+}
+impl<T> Clone for Weak<T> {
+    @intrinsic(weak_clone) @effects(write_memory, poll, cancel)
+    Self clone(&self);
+}
+
+@lang(mutex_storage) pub struct Mutex<T> {}
+@lang(mutex_guard) pub struct MutexGuard<'a,T> { &'a Mutex<T> owner; }
+@lang(condition_variable) pub struct Condvar {}
+impl<'a,T> !TaskTransfer for MutexGuard<'a,T> {}
+impl<'a,T> !SuspendSafe for MutexGuard<'a,T> {}
+
+impl<T> Mutex<T> {
+    @intrinsic(mutex_new) @effects(alloc) @bounded
+    pub Result<Self,AllocFailed<T>> new(T value);
+    @intrinsic(mutex_lock) @effects(park,cancel)
+    pub MutexGuard<'a,T> lock<'a>(&'a self);
+    @intrinsic(mutex_lock_until) @effects(write_memory,ffi,park,cancel)
+    Option<MutexGuard<'a,T>> lock_until_ticks<'a>(&'a self, u64 ticks);
+
+    @effects(write_memory,ffi,poll,park,cancel)
+    pub Option<MutexGuard<'a,T>> lock_until<'a>(&'a self, time::Deadline deadline) {
+        return self.lock_until_ticks(deadline.as_nanos());
+    }
+}
+impl<'a,T> MutexGuard<'a,T> {
+    @intrinsic(guard_get) @effects() @bounded
+    pub &'b T get<'b>(&'b self);
+    @intrinsic(guard_get_mut) @effects() @bounded
+    pub &'b mut T get_mut<'b>(&'b mut self);
+}
+impl Condvar {
+    @intrinsic(condvar_new) @effects(alloc) @bounded
+    pub Result<Self,AllocError> new();
+    @intrinsic(condvar_wait) @effects(park,cancel)
+    pub MutexGuard<'a,T> wait<'a,T>(&self,MutexGuard<'a,T> guard);
+    @intrinsic(condvar_notify_one) @effects(write_memory) @bounded
+    pub void notify_one(&self);
+    @intrinsic(condvar_notify_all) @effects(write_memory) @bounded
+    pub void notify_all(&self);
+}

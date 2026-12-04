@@ -82,7 +82,7 @@ impl Context<'_> {
         };
         for bound in self.definition(item.definition).bounds.clone() {
             if !allowed.iter().any(|expected| {
-                expected.parameter == bound.parameter
+                expected.subject == bound.subject
                     && model::supertraits(&mut self.program, &expected.trait_ref)
                         .is_ok_and(|references| references.contains(&bound.trait_ref))
             }) {

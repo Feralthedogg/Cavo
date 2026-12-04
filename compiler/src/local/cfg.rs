@@ -439,6 +439,10 @@ impl Builder<'_> {
                 self.end_scopes(0, statement.span);
                 self.terminate(Exit::Stop);
             }
+            StmtKind::TryExit { value, .. } => {
+                self.emit(Operation::Evaluate(*value));
+                self.terminate(Exit::Stop);
+            }
             StmtKind::Block(block) => self.block(block),
             StmtKind::Defer { captures, .. } => self.register_defer(id, captures, statement.span),
             StmtKind::If {

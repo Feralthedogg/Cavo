@@ -36,6 +36,9 @@ impl Builder<'_> {
         }) else {
             return self.fail(expression.span, "spawn is outside its owning task scope");
         };
+        // Cancellation before admission must clean up the still-owned source
+        // arguments, rather than turning cancellation into an admission error.
+        self.poll(PollReason::BeforeSpawn, expression.span)?;
         let callee = self.eval(*callee)?;
         let arguments = self.call_arguments(arguments, parameter_types)?;
         if let Operand::Function { definition, .. } = callee {
@@ -60,6 +63,7 @@ impl Builder<'_> {
             cancel,
         });
         self.current = Some(normal);
+        self.poll(PollReason::AfterSpawn, expression.span)?;
         Ok(self.take(Place::local(destination), expression.ty))
     }
 }

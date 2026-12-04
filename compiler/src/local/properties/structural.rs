@@ -20,16 +20,25 @@ pub(crate) struct Structural {
     remaining: usize,
     user_drop: Vec<bool>,
     unions: std::collections::HashSet<TyId>,
+    resolved_types: usize,
+    definitions_len: usize,
+    implementations_len: usize,
 }
 
 impl Structural {
     pub fn compute(program: &mut hir::Program) -> Self {
+        let mut properties = Self::new(program);
+        properties.resolve_pending(program);
+        properties
+    }
+
+    pub(crate) fn new(program: &hir::Program) -> Self {
         let (fields, variant_ranges) = declared_fields(program);
         let mut enum_variants = vec![None; program.definitions.len()];
         for enumeration in &program.enums {
             enum_variants[enumeration.definition.0 as usize] = Some(enumeration.variants.clone());
         }
-        let mut properties = Self {
+        Self {
             values: Vec::new(),
             fields,
             record_fields: Vec::new(),
@@ -39,13 +48,45 @@ impl Structural {
             remaining: 200_000,
             user_drop: Vec::new(),
             unions: Default::default(),
-        };
-        let mut active = Vec::new();
-        let original_types = program.types.values().len();
-        for index in 0..original_types {
-            properties.resolve(TyId(index as u32), program, &mut active);
+            resolved_types: 0,
+            definitions_len: program.definitions.len(),
+            implementations_len: program.implementations.len(),
         }
-        properties
+    }
+
+    /// Transfer obligations query one nominal field shape at a time. Reference
+    /// targets are resolved separately when the solver actually visits them.
+    pub(crate) fn resolve_type(&mut self, program: &mut hir::Program, ty: TyId) {
+        self.resolve(ty, program, &mut Vec::new());
+    }
+
+    pub fn covers_items(&self, program: &hir::Program) -> bool {
+        self.definitions_len == program.definitions.len()
+            && self.implementations_len == program.implementations.len()
+    }
+
+    pub fn covers(&self, program: &hir::Program) -> bool {
+        self.covers_items(program) && self.resolved_types >= program.types.values().len()
+    }
+
+    pub fn sync(&mut self, program: &mut hir::Program) {
+        if self.definitions_len != program.definitions.len()
+            || self.implementations_len != program.implementations.len()
+        {
+            *self = Self::compute(program);
+            return;
+        }
+        self.remaining = 200_000;
+        self.resolve_pending(program);
+    }
+
+    fn resolve_pending(&mut self, program: &mut hir::Program) {
+        let mut active = Vec::new();
+        while self.resolved_types < program.types.values().len() {
+            let index = self.resolved_types;
+            self.resolved_types += 1;
+            self.resolve(TyId(index as u32), program, &mut active);
+        }
     }
 
     pub fn get(&self, ty: TyId) -> Shape {
@@ -112,7 +153,10 @@ impl Structural {
             | Ty::Integer { .. }
             | Ty::Float { .. }
             | Ty::Function { .. }
-            | Ty::ForAll { .. } => Shape {
+            | Ty::ForAll { .. }
+            // str contains UTF-8 bytes, not nested references or owned values.
+            // Its surrounding &str descriptor retains the reference capability.
+            | Ty::Str => Shape {
                 raw_pointers: false,
                 references: false,
                 may_drop: false,
@@ -134,6 +178,31 @@ impl Structural {
                 definition,
                 arguments,
             } => {
+                if crate::owned::dynamic_element(program, ty).is_some() {
+                    active.pop();
+                    let shape = Shape {
+                        raw_pointers: false,
+                        references: false,
+                        may_drop: true,
+                    };
+                    self.values.resize(program.types.values().len(), None);
+                    self.values[ty.0 as usize] = Some(shape);
+                    return shape;
+                }
+                let storage = crate::channel::element(program,ty).or_else(||crate::shared::logical_element(program, ty))
+                    .filter(|_| crate::locks::guard(program,ty).is_none())
+                    .or_else(||crate::vector::element(program,ty));
+                if let Some(element)=storage {
+                    let inner = self.resolve(element, program, active);
+                    active.pop();
+                    let shape = Shape {
+                        may_drop: true,
+                        ..inner
+                    };
+                    self.values.resize(program.types.values().len(), None);
+                    self.values[ty.0 as usize] = Some(shape);
+                    return shape;
+                }
                 let Some(fields) = self.fields[definition.0 as usize].clone() else {
                     active.pop();
                     return Shape {
@@ -147,7 +216,9 @@ impl Structural {
                     references: false,
                     may_drop: false,
                 };
-                let user_drop = hir::traits::has_drop(program, ty);
+                let builtin_drop =
+                    crate::locks::storage(program, ty) || crate::supervised::affine(program, ty);
+                let user_drop = !builtin_drop && hir::traits::has_drop(program, ty);
                 self.user_drop.resize(program.types.values().len(), false);
                 self.user_drop[ty.0 as usize] = user_drop;
                 let mut resolved_fields = Vec::with_capacity(fields.len());
@@ -179,7 +250,7 @@ impl Structural {
                 if program.definitions[definition].kind == hir::DefinitionKind::Union {
                     self.unions.insert(ty);
                 }
-                if user_drop {
+                if user_drop || builtin_drop {
                     result.may_drop = true;
                 }
                 if crate::tasks::task_arguments(program, ty).is_some() {
@@ -199,7 +270,7 @@ impl Structural {
                     hir::traits::LanguageItem::Copy,
                 ),
             },
-            Ty::Error | Ty::Str | Ty::Dynamic { .. } => Shape {
+            Ty::Error | Ty::Dynamic { .. } => Shape {
                 raw_pointers: false,
                 references: true,
                 may_drop: true,

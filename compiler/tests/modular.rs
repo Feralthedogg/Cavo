@@ -52,7 +52,7 @@ fn changing_a_public_implementation_keeps_the_same_declared_caller_contract() {
             &format!(
                 "{header} {{ {body} }} void use() {{ i32 a = 1; i32 b = 2; auto r = &a; set(&mut r, &b); b = 3; i32 n = *r; }}"
             ),
-            "E-MIR-BORROW",
+            "E-BORROW-CONFLICT",
         );
     }
 }
@@ -65,7 +65,7 @@ fn hiding_a_public_body_requires_an_explicit_export_contract() {
         text: "module library; pub i32 answer() { return 7; }".into(),
     }];
     let error = capsule::build(sources).unwrap_err();
-    assert!(error.contains("E-MODULE-CONTRACT"), "{error}");
+    assert!(error.contains("E-EFFECT-DECL"), "{error}");
     assert!(error.contains("@effects(...)"), "{error}");
 }
 
@@ -78,6 +78,45 @@ fn a_no_retention_promise_rejects_outward_reference_storage() {
 }
 
 #[test]
+fn standard_library_capsules_pin_the_dependency_without_copying_its_sources() {
+    use cavo_compiler::modular::capsule::{self, Module, Source};
+    let module = capsule::build_with_std(vec![Source {
+        name: "library.cavo".into(),
+        text: "module library; @effects() pub Option<i32> answer() { return some(42); }".into(),
+    }])
+    .unwrap();
+    assert_eq!(module.sources().len(), 1);
+    let text = module.encode();
+    assert!(text.contains("\"schema\":2") && text.contains("\"standard_library\":"));
+    assert!(!text.contains("module std::prelude"));
+    let imported = Module::decode(&text).unwrap();
+    let mut compilation = Compilation::default();
+    imported.load_into(&mut compilation).unwrap();
+    let file = compilation
+        .sources
+        .add(
+            "main.cavo",
+            "void main() { auto answer = library::answer(); }".into(),
+        )
+        .unwrap();
+    compilation.parse(file);
+    assert!(
+        compilation.check_mir().is_some(),
+        "{:#?}",
+        compilation.diagnostics
+    );
+    let changed = text.replace(
+        &cavo_compiler::stdlib::identity().to_string(),
+        &format!("sha256:{}", "0".repeat(64)),
+    );
+    assert!(
+        Module::decode(&changed)
+            .unwrap_err()
+            .contains("standard library identity")
+    );
+}
+
+#[test]
 fn omitted_frames_are_conservative_and_never_inferred_from_public_bodies() {
     for body in [
         "",
@@ -85,9 +124,9 @@ fn omitted_frames_are_conservative_and_never_inferred_from_public_bodies() {
     ] {
         rejected(
             &format!(
-                "pub void exchange<'a>(&mut &'a i32 left, &mut &'a i32 right) {{ {body} }} void use() {{ i32 a = 1; i32 b = 2; auto x = &a; auto y = &b; exchange(&mut x, &mut y); a = 3; i32 n = *y; }}"
+                "@effects(*) pub void exchange<'a>(&mut &'a i32 left, &mut &'a i32 right) {{ {body} }} void use() {{ i32 a = 1; i32 b = 2; auto x = &a; auto y = &b; exchange(&mut x, &mut y); a = 3; i32 n = *y; }}"
             ),
-            "E-MIR-BORROW",
+            "E-BORROW-CONFLICT",
         );
     }
 }
@@ -96,7 +135,7 @@ fn omitted_frames_are_conservative_and_never_inferred_from_public_bodies() {
 fn effect_promises_are_checked_independently_of_call_site_use() {
     accepted("@effects(bounded, pure) pub i32 identity(i32 value) { return value; }");
     rejected(
-        "void opaque(); @effects(noalloc) pub void f() { opaque(); }",
+        "extern \"C\" { @effects(*) void opaque(); } @effects(noalloc) pub void f() { opaque(); }",
         "E-EFFECT-BOUND",
     );
     rejected("@effects(bounded) pub void f() { f(); }", "E-EFFECT-BOUND");
@@ -153,7 +192,7 @@ fn loading_a_module_does_not_certify_its_unresolved_prototypes() {
     use cavo_compiler::modular::capsule::{self, Source};
     let module = capsule::build(vec![Source {
         name: "decl.cavo".into(),
-        text: "module decl; @effects(pure) pub void unavailable();".into(),
+        text: "module decl; extern \"C\" { @effects(pure) pub void unavailable(); }".into(),
     }])
     .unwrap();
     let mut compilation = Compilation::default();
@@ -175,7 +214,7 @@ fn loading_a_module_does_not_certify_its_unresolved_prototypes() {
     );
     let opaque = vec![Source {
         name: "opaque.cavo".into(),
-        text: "extern \"C\" { i32 external(); } pub i32 wrapper() { return external(); }".into(),
+        text: "module main; extern \"C\" { @effects(*) i32 external(); } @effects(*) pub i32 wrapper() { return external(); }".into(),
     }];
     assert!(
         capsule::build(opaque)
@@ -187,22 +226,22 @@ fn loading_a_module_does_not_certify_its_unresolved_prototypes() {
 #[test]
 fn trait_preconditions_cannot_be_strengthened_and_postconditions_cannot_disappear() {
     rejected(
-        "trait T { i32 f(&Self self, i32 value); } struct S {} impl T for S { i32 f(&Self self, i32 value) requires value > 0 { return value; } }",
+        "trait T { i32 f(&self, i32 value); } struct S {} impl T for S { i32 f(&self, i32 value) requires (value > 0) { return value; } }",
         "E-CONTRACT-REFINE",
     );
     rejected(
-        "trait T { i32 f(&Self self, i32 value) ensures result > 0; } struct S {} impl T for S { i32 f(&Self self, i32 value) { return value; } }",
+        "trait T { i32 f(&self, i32 value) ensures (result > 0); } struct S {} impl T for S { i32 f(&self, i32 value) { return value; } }",
         "E-CONTRACT-REFINE",
     );
     accepted(
-        "trait T { i32 f(&Self self, i32 value) requires value > 0 ensures result > 0; } struct S {} impl T for S { i32 f(&Self self, i32 n) requires n > 0 ensures result > 0 { return n; } }",
+        "trait T { i32 f(&self, i32 value) requires (value > 0) ensures (result > 0); } struct S {} impl T for S { i32 f(&self, i32 n) requires (n > 0) ensures (result > 0) { return n; } }",
     );
 }
 
 #[test]
 fn trait_callers_keep_declared_requirements_when_a_body_weakens_them() {
     let mut compilation = check(
-        "@lang(readable) contract Readable<T>(ptr<const T> p, usize n) {} trait T { void f(&Self self, ptr<const i32> p) requires Readable::<i32>(p, 1); } struct S {} impl T for S { void f(&Self self, ptr<const i32> p) {} } void caller(ptr<const i32> p) { S value = S {}; value.f(p); }",
+        "@lang(readable) contract Readable<T>(ptr<const T> p, usize n) {} trait T { void f(&self, ptr<const i32> p) requires (Readable::<i32>(p, 1)); } struct S {} impl T for S { void f(&self, ptr<const i32> p) {} } void caller(ptr<const i32> p) { S value = S {}; value.f(p); }",
     );
     assert!(
         compilation
@@ -221,7 +260,7 @@ fn checked_module_premises_remain_assumptions_in_callers() {
         contracts::Assessment,
         modular::capsule::{self, Source},
     };
-    let source = "module lib; @lang(readable) contract Readable<T>(ptr<const T> p, usize n) {} @intrinsic(ptr_read) i32 raw_read(ptr<const i32> p); @effects(pure) pub i32 load(ptr<const i32> p) { contract { assume Readable::<i32>(p, 1) because \"foreign owner lease\"; return raw_read(p); } }";
+    let source = "module lib; @lang(readable) contract Readable<T>(ptr<const T> p, usize n) {} @intrinsic(ptr_read) i32 raw_read(ptr<const i32> p); @effects(pure) pub i32 load(ptr<const i32> p) { contract { assume (Readable::<i32>(p, 1)) because \"foreign owner lease\"; return raw_read(p); } }";
     let module = capsule::build(vec![Source {
         name: "lib.cavo".into(),
         text: source.into(),
@@ -253,7 +292,7 @@ fn hiding_a_body_preserves_the_trust_of_its_worker_frame() {
     };
     let module = capsule::build(vec![Source {
         name: "owner.cavo".into(),
-        text: "@lang(send) trait Send {} struct Owner { ptr<i32> p; } contract impl Send for Owner because \"allocation follows its owner\"; @effects() pub Owner identity(Owner value) { return move value; }".into(),
+        text: "module main; @lang(send) trait Send {} pub struct Owner { ptr<i32> p; } contract impl Send for Owner because \"allocation follows its owner\"; @effects() pub Owner identity(Owner value) { return move value; }".into(),
     }]).unwrap();
     let mut compilation = Compilation::default();
     module.load_into(&mut compilation).unwrap();

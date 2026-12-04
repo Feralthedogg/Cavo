@@ -1,0 +1,175 @@
+module std::json;
+import std::io;
+import std::num;
+import std::str;
+import std::time;
+
+pub enum Limit { Input, Output, Depth, Values, Items, Text }
+impl Copy for Limit {}
+
+pub enum Error {
+    Syntax(usize), Utf8(usize), Escape(usize), DuplicateKey(usize),
+    Limit(Limit, usize), Allocation, Io(io::Error),
+}
+
+impl From<AllocError> for Error {
+    @effects() @bounded
+    Self from(AllocError error) { return Error::Allocation; }
+}
+
+impl From<io::Error> for Error {
+    @effects() @bounded
+    Self from(io::Error error) { return Error::Io(error); }
+}
+
+pub struct Limits {
+    pub usize input_bytes;
+    pub usize output_bytes;
+    pub usize depth;
+    pub usize values;
+    pub usize items;
+    pub usize text_bytes;
+}
+impl Copy for Limits {}
+
+impl Limits {
+    @effects() @bounded
+    pub Self defaults() {
+        return Self { input_bytes: 1048576, output_bytes: 1048576, depth: 64,
+            values: 65536, items: 1024, text_bytes: 262144 };
+    }
+}
+
+pub enum Kind { Null, Bool, Number, String, Array, Object }
+impl Copy for Kind {}
+
+struct Span { usize first; usize end; }
+impl Copy for Span {}
+
+struct ObjectMembers { usize count; usize root; }
+impl Copy for ObjectMembers {}
+
+enum Data { Null, Bool(bool), Number(Span), String(Span), Array(usize), Object(ObjectMembers) }
+impl Copy for Data {}
+
+// Nodes are in depth-first order. next is exactly the end of this subtree.
+struct Node { Data data; Option<Span> key; usize next; }
+impl Copy for Node {}
+
+pub struct Document { Vec<Node> nodes; String text; Vec<MemberNode> members; }
+pub struct Value<'a> { &'a Document owner; usize index; }
+pub struct Children<'a> { &'a Document owner; usize next; usize end; }
+pub struct Child<'a> { pub Option<&'a str> key; pub Value<'a> value; }
+
+impl Document {
+    @effects(*)
+    Self empty() { return Self { nodes: Vec::new(), text: String::new(), members: Vec::new() }; }
+
+    @effects() @bounded
+    pub Value<'a> root<'a>(&'a self) { return Value { owner: self, index: 0 }; }
+
+    @effects() @bounded
+    &'a str text_at<'a>(&'a self, Span span) {
+        return match (std::str::range(self.text.as_str(), span.first, span.end)) {
+            Option::Some(text) => text, _ => "",
+        };
+    }
+}
+
+impl<'a> Value<'a> {
+    @effects(*)
+    Node node(&self) { return self.owner.nodes.as_slice()[self.index]; }
+
+    @effects(*)
+    pub Kind kind(&self) {
+        return match (self.node().data) {
+            Data::Null => Kind::Null, Data::Bool(_) => Kind::Bool, Data::Number(_) => Kind::Number,
+            Data::String(_) => Kind::String, Data::Array(_) => Kind::Array, Data::Object(_) => Kind::Object,
+        };
+    }
+
+    @effects(*)
+    pub Option<bool> as_bool(&self) {
+        return match (self.node().data) { Data::Bool(value) => some(value), _ => none };
+    }
+
+    @effects(*)
+    pub Option<&'a str> as_str(&self) {
+        return match (self.node().data) { Data::String(span) => some(self.owner.text_at(span)), _ => none };
+    }
+
+    @effects(*)
+    pub Option<&'a str> number(&self) {
+        return match (self.node().data) { Data::Number(span) => some(self.owner.text_at(span)), _ => none };
+    }
+
+    @effects(*)
+    pub Option<i64> as_i64(&self) {
+        return match (self.number()) {
+            Option::Some(text) => match (num::parse_i64(text, 10)) { Result::Ok(value) => some(value), _ => none },
+            _ => none,
+        };
+    }
+
+    @effects(*)
+    pub Option<u64> as_u64(&self) {
+        return match (self.number()) {
+            Option::Some(text) => match (num::parse_u64(text, 10)) { Result::Ok(value) => some(value), _ => none },
+            _ => none,
+        };
+    }
+
+    @effects(*)
+    pub Option<f64> as_f64(&self) {
+        return match (self.number()) {
+            Option::Some(text) => match (num::parse_f64(text)) { Result::Ok(value) => some(value), _ => none },
+            _ => none,
+        };
+    }
+
+    @effects(*)
+    pub Option<usize> len(&self) {
+        return match (self.node().data) {
+            Data::Array(size) => some(size), Data::Object(members) => some(members.count), _ => none,
+        };
+    }
+
+    @effects(*)
+    pub Children<'a> children(&self) {
+        return Children { owner: self.owner, next: self.index + 1, end: self.node().next };
+    }
+
+    @effects(*)
+    pub Option<Value<'a>> at(&self, usize index) {
+        match (self.node().data) { Data::Array(size) => { if (index >= size) { return none; } }, _ => { return none; } };
+        usize cursor = self.index + 1;
+        for (usize skipped = 0; skipped < index; skipped += 1) {
+            cursor = self.owner.nodes.as_slice()[cursor].next;
+        }
+        return some(Value { owner: self.owner, index: cursor });
+    }
+
+    @effects(*)
+    pub Option<Value<'a>> get(&self, &str key) {
+        auto node = self.node();
+        return match (node.data) {
+            Data::Object(members) => match (self.owner.find_member(self.index + 1, node.next, members.root, key)) {
+                Option::Some(index) => some(Value { owner: self.owner, index }), _ => none,
+            },
+            _ => none,
+        };
+    }
+}
+
+impl<'a> Children<'a> {
+    @effects(*)
+    pub Option<Child<'a>> next(&mut self) {
+        usize index = self.next;
+        if (index >= self.end) { return none; }
+        auto node = self.owner.nodes.as_slice()[index];
+        self.next = node.next;
+        Option<&'a str> key = match (node.key) { Option::Some(span) => some(self.owner.text_at(span)), _ => none };
+        return some(Child { key, value: Value { owner: self.owner, index } });
+    }
+}
+

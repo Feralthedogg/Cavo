@@ -99,6 +99,19 @@ impl Context<'_> {
         let mut definitions = Vec::new();
         let mut names = HashSet::new();
         for &item in methods {
+            if let ItemKind::AssociatedType(value) = self.ast.item(item).kind {
+                let name = self.ast.item(item).name.expect("associated type name");
+                if names.insert(name.symbol) && value.is_none() {
+                    self.collect_associated_type(owner, module, generics, name);
+                } else {
+                    self.error(
+                        "E-ASSOCIATED-TYPE",
+                        "trait requires a unique associated type declaration without a default",
+                        name.span,
+                    );
+                }
+                continue;
+            }
             let Some(method) = self.collect_method(item, module, generics, Some(owner)) else {
                 continue;
             };
@@ -139,6 +152,9 @@ impl Context<'_> {
         };
         let mut names = HashSet::new();
         for &item in methods {
+            if matches!(self.ast.item(item).kind, ItemKind::AssociatedType(_)) {
+                continue;
+            }
             if matches!(&self.ast.item(item).kind, ItemKind::Function(function) if function.body.is_none())
                 && !self
                     .ast
@@ -264,6 +280,8 @@ impl Context<'_> {
             let text = self.sources.file(token.span.file).slice(token.span);
             role = match text {
                 "copy" => Some(model::LanguageItem::Copy),
+                "simd_lane" => Some(model::LanguageItem::SimdLane),
+                "simd_integer_lane" => Some(model::LanguageItem::SimdIntegerLane),
                 "send" => Some(model::LanguageItem::Send),
                 "sync" => Some(model::LanguageItem::Sync),
                 "task_transfer" => Some(model::LanguageItem::TaskTransfer),

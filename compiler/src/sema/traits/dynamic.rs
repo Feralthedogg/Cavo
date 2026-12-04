@@ -70,6 +70,7 @@ pub(crate) fn plan_vtable(
     program: &mut hir::Program,
     trait_ref: &hir::traits::TraitRef,
     concrete: TyId,
+    owned: bool,
 ) -> Result<hir::traits::Vtable, DynamicError> {
     hir::traits::require_trait(program, concrete, trait_ref).map_err(|problem| {
         error(
@@ -117,6 +118,7 @@ pub(crate) fn plan_vtable(
     Ok(hir::traits::Vtable {
         trait_ref: trait_ref.clone(),
         concrete,
+        owned,
         slots,
     })
 }
@@ -258,7 +260,9 @@ fn signature(
         ty = *inner;
     }
     match program.types.get(ty) {
-        Ty::Function { parameters, result } => Ok((parameters, *result)),
+        Ty::Function {
+            parameters, result, ..
+        } => Ok((parameters, *result)),
         _ => Err(error(span, "a dyn method must have a function signature")),
     }
 }
@@ -328,7 +332,9 @@ fn type_children(ty: &Ty, pending: &mut Vec<TyId>, span: Span) -> Result<(), Dyn
         | Ty::SymbolicArray { inner, .. }
         | Ty::Slice(inner)
         | Ty::ForAll { inner, .. } => push(*inner)?,
-        Ty::Function { parameters, result } => {
+        Ty::Function {
+            parameters, result, ..
+        } => {
             for &parameter in parameters {
                 push(parameter)?;
             }

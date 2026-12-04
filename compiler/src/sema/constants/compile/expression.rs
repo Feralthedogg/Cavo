@@ -89,6 +89,22 @@ impl Compiler<'_, '_> {
             A::Literal(kind) => self.literal(*kind, span, expected, false),
             A::Path(path) => self.path(path, span),
             A::Group(inner) => self.expression(*inner, expected),
+            A::Cast { value, target } => {
+                let value = self.expression(*value, None)?;
+                let target = self.resolve_type(*target)?;
+                if !self.context.program.types.integer(self.ty(value))
+                    || !self.context.program.types.integer(target)
+                {
+                    return Err(Error::new(
+                        "E-CAST-TYPE",
+                        "as requires integer source and destination types",
+                        span,
+                    ));
+                }
+                Ok(self.add(ExprKind::IntegerCast(value), target, span))
+            }
+            A::Block { body, value } => self.value_block(body, *value, expected),
+            A::If { condition, yes, no } => self.if_value(*condition, *yes, *no, expected, span),
             A::Unary {
                 op: UnaryOp::Negate,
                 operand,
@@ -120,6 +136,110 @@ impl Compiler<'_, '_> {
             )),
         }
     }
+    fn if_value(
+        &mut self,
+        condition: ast::ExprId,
+        yes: ast::ExprId,
+        no: Option<ast::ExprId>,
+        expected: Option<TyId>,
+        span: Span,
+    ) -> Result<ExprId, Error> {
+        let condition = self.expression(condition, Some(TyId::BOOL))?;
+        let before = self.initialized.clone();
+        let mut yes = self.expression(yes, expected)?;
+        let yes_diverges = ctfe::expression_diverges(&self.expressions, yes);
+        let after_yes = self.initialized.clone();
+        self.initialized[..before.len()].copy_from_slice(&before);
+        let hint = if yes_diverges {
+            expected
+        } else {
+            Some(self.ty(yes))
+        };
+        let no = match no {
+            Some(no) => self.expression(no, hint)?,
+            None => {
+                yes = self.discard_value(yes, span);
+                self.add(
+                    ExprKind::Value(Value {
+                        ty: TyId::VOID,
+                        kind: ctfe::ValueKind::Unit,
+                    }),
+                    TyId::VOID,
+                    span,
+                )
+            }
+        };
+        let no_diverges = ctfe::expression_diverges(&self.expressions, no);
+        let after_no = self.initialized.clone();
+        match (yes_diverges, no_diverges) {
+            (false, false) => self.merge(&after_yes[..before.len()], &after_no),
+            (false, true) => {
+                self.initialized[..before.len()].copy_from_slice(&after_yes[..before.len()])
+            }
+            (true, false) => {}
+            (true, true) => self.initialized[..before.len()].copy_from_slice(&before),
+        }
+        self.conditional_value(condition, [(yes, yes_diverges), (no, no_diverges)], span)
+    }
+
+    fn conditional_value(
+        &mut self,
+        condition: ExprId,
+        branches: [(ExprId, bool); 2],
+        span: Span,
+    ) -> Result<ExprId, Error> {
+        let [(yes, yes_diverges), (no, no_diverges)] = branches;
+        let ty = if yes_diverges {
+            self.ty(no)
+        } else {
+            self.ty(yes)
+        };
+        if yes_diverges {
+            self.retag_diverging(yes, ty);
+        }
+        if no_diverges {
+            self.retag_diverging(no, ty);
+        }
+        self.expect(self.ty(yes), self.ty(no), span)?;
+        Ok(self.add(ExprKind::If { condition, yes, no }, ty, span))
+    }
+
+    fn discard_value(&mut self, value: ExprId, span: Span) -> ExprId {
+        let body = vec![Statement {
+            kind: ctfe::StatementKind::Evaluate(value),
+            span,
+        }];
+        self.add(
+            ExprKind::Block {
+                body,
+                value: None,
+                locals: Vec::new(),
+                result: self.result,
+            },
+            TyId::VOID,
+            span,
+        )
+    }
+
+    fn retag_diverging(&mut self, value: ExprId, ty: TyId) {
+        let mut pending = vec![value];
+        while let Some(value) = pending.pop() {
+            let tail = match &self.expressions[value].kind {
+                ExprKind::Block { value, .. } => {
+                    value.filter(|value| ctfe::expression_diverges(&self.expressions, *value))
+                }
+                _ => None,
+            };
+            let expression = &mut self.expressions[value];
+            expression.ty = ty;
+            match &expression.kind {
+                ExprKind::If { yes, no, .. } => pending.extend([*yes, *no]),
+                ExprKind::Block { .. } => pending.extend(tail),
+                _ => unreachable!("only diverging conditional/block values are retagged"),
+            }
+        }
+    }
+
     fn literal(
         &mut self,
         kind: LiteralKind,
@@ -350,7 +470,10 @@ impl Compiler<'_, '_> {
             .resolve(self.module, path)
             .ok_or_else(|| Error::new("E-CONST-CONTEXT", "unknown const function", span))?;
         let ty = self.context.const_function_type(definition)?;
-        let Ty::Function { parameters, result } = self.context.program.types.get(ty).clone() else {
+        let Ty::Function {
+            parameters, result, ..
+        } = self.context.program.types.get(ty).clone()
+        else {
             return Err(Error::new(
                 "E-CONST-CONTEXT",
                 "constant callee is not a function",

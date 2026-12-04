@@ -18,6 +18,63 @@ fn checked(source: &str) -> (Compilation, hir::Program) {
 }
 
 #[test]
+fn explicit_const_prefix_keeps_trailing_type_inference_and_bounds() {
+    let (_, program) = checked(
+        "usize count<const usize N, T>(&T[N] values) { return N; } usize f() { return count::<2>(&[7, 8]); }",
+    );
+    let call = program
+        .functions
+        .iter()
+        .flat_map(|f| &f.expressions)
+        .find_map(|e| {
+            if let hir::ExprKind::Call { type_arguments, .. } = &e.kind {
+                Some(type_arguments)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    assert_eq!(call.len(), 2);
+    assert!(matches!(call[0], GenericArg::Const(_)));
+    assert!(matches!(call[1], GenericArg::Type(_)));
+}
+
+#[test]
+fn partial_call_arguments_never_fill_unknowns_with_defaults() {
+    for (source, code) in [
+        (
+            "usize count<const usize N, T>() { return N; } usize f() { return count::<2>(); }",
+            "E-TYPE-INFER",
+        ),
+        (
+            "usize count<const usize N, T>(&T[N] value) { return N; } usize f() { return count::<2>(&[1, 2, 3]); }",
+            "E-TYPE-INFER",
+        ),
+        (
+            "usize count<const usize N, T>(&T[N] value) { return N; } usize f() { return count::<2, i32, bool>(&[1, 2]); }",
+            "E-TYPE-ARITY",
+        ),
+        (
+            "struct A<T, const usize N> { T[N] data; } void f(A<i32> value) {}",
+            "E-TYPE-ARITY",
+        ),
+    ] {
+        let mut compilation = Compilation::default();
+        let file = compilation
+            .sources
+            .add("prefix.cavo", source.into())
+            .unwrap();
+        compilation.parse(file);
+        assert!(compilation.check_types().is_none(), "accepted {source}");
+        assert!(
+            compilation.diagnostics.iter().any(|d| d.code == code),
+            "{source}\n{:#?}",
+            compilation.diagnostics
+        );
+    }
+}
+
+#[test]
 fn parser_preserves_const_function_assertions_and_mixed_argument_kinds() {
     let mut compilation = Compilation::default();
     let source = "struct Ring<'a, T, const usize N> { static_assert(N > 0); &'a T[N] data; } const usize capacity<const usize N>() { static_assert(N > 0); return N; } void f(Ring<'static, i32, 4> value) {}";
@@ -265,6 +322,7 @@ fn lifetime_substitution_does_not_capture_an_inner_callable_binder() {
         inner: TyId::BOOL,
     });
     let function = types.intern(Ty::Function {
+        effects: Default::default(),
         parameters: vec![inner],
         result: outer,
     });
@@ -285,7 +343,10 @@ fn lifetime_substitution_does_not_capture_an_inner_callable_binder() {
     else {
         panic!("binder");
     };
-    let Ty::Function { parameters, result } = types.get(function) else {
+    let Ty::Function {
+        parameters, result, ..
+    } = types.get(function)
+    else {
         panic!("function");
     };
     assert!(matches!(
@@ -319,7 +380,10 @@ fn higher_ranked_aliases_keep_caller_and_inner_lifetimes_distinct() {
     let Ty::ForAll { inner, .. } = *program.types.get(parameters[0]) else {
         panic!("inner binder");
     };
-    let Ty::Function { parameters, result } = program.types.get(inner) else {
+    let Ty::Function {
+        parameters, result, ..
+    } = program.types.get(inner)
+    else {
         panic!("inner function");
     };
     assert!(matches!(
@@ -382,4 +446,87 @@ fn constant_normalization_obeys_short_circuit_before_failing_arithmetic() {
         ConstKind::Value(ConstValue::Bool(false))
     ));
     assert!(types.normalize_const(division).is_err());
+}
+
+#[test]
+fn bounded_const_equations_infer_and_verify_by_forward_reevaluation() {
+    let (_, program) = checked(
+        "usize tail_len<const usize N>(i32[N + 1] values) { return N; } \
+         usize scaled<const usize N>(i32[2 * N + 1] values) { return N; } \
+         usize mirrored<const usize N>(i32[10 - N] values) { return N; } \
+         usize doubled<const usize N>(i32[N + N] values) { return N; } \
+         usize forward<const usize M>(i32[M + 1] values) { return tail_len(move values); } \
+         usize use() { \
+             return tail_len([1, 2, 3]) + scaled([1, 2, 3, 4, 5]) + mirrored([1, 2, 3]) + doubled([1, 2, 3, 4]) + forward([9, 8, 7]); \
+         }",
+    );
+    // Check that all inferred call sites in `use` bound concrete values: N = 2, 2, 7, 2, 2.
+    let use_fn = program.functions.last().unwrap();
+    let inferred_consts: Vec<u64> = use_fn
+        .expressions
+        .iter()
+        .filter_map(|e| match &e.kind {
+            hir::ExprKind::Call { type_arguments, .. } => match type_arguments.first()? {
+                GenericArg::Const(id) => program.types.const_usize(*id),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inferred_consts, vec![2, 2, 7, 2, 2]);
+
+    // Unsolvable, non-divisible, conflicting, or intermediate-underflow equations must be rejected.
+    for bad in [
+        "usize f<const usize N>(i32[N + 1] xs) { return N; } usize g() { return f([]); }",
+        "usize f<const usize N>(i32[2 * N] xs) { return N; } usize g() { return f([1, 2, 3]); }",
+        "usize f<const usize N>(i32[N + 1] a, i32[N] b) { return N; } usize g() { return f([1, 2, 3], [1, 2, 3]); }",
+        // (N - 5) + 5 = 3 has integer solution N = 3, but forward re-evaluation catches 3usize - 5usize underflow.
+        "usize f<const usize N>(i32[(N - 5) + 5] xs) { return N; } usize g() { return f([1, 2, 3]); }",
+    ] {
+        let mut compilation = Compilation::default();
+        let file = compilation
+            .sources
+            .add("bad-const-eq.cavo", bad.into())
+            .unwrap();
+        compilation.parse(file);
+        assert!(compilation.check_types().is_none(), "accepted {bad}");
+        assert!(
+            compilation
+                .diagnostics
+                .iter()
+                .any(|d| matches!(d.code, "E-TYPE-INFER" | "E-TYPE-MISMATCH" | "E-CONST-EVAL")),
+            "{bad}\n{:#?}",
+            compilation.diagnostics
+        );
+    }
+}
+
+#[test]
+fn symbolic_const_inference_requires_an_injective_operation() {
+    let pick = "usize pick<const usize N>(i32[N / 2] values) { return N; }";
+    let ambiguous =
+        format!("{pick} usize call<const usize M>(i32[M / 2] values) {{ return pick(values); }}");
+    let mut compilation = Compilation::default();
+    let file = compilation
+        .sources
+        .add("ambiguous-length.cavo", ambiguous)
+        .unwrap();
+    compilation.parse(file);
+    assert!(compilation.check_types().is_none());
+    assert!(
+        compilation
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "E-TYPE-INFER"),
+        "{:#?}",
+        compilation.diagnostics
+    );
+
+    checked(&format!(
+        "{pick} usize explicit() {{ return pick::<2>([7]) + pick::<3>([7]); }}"
+    ));
+    checked(
+        "usize scaled<const usize N>(i32[2 * N] values) { return N; } \
+         usize forward<const usize M>(i32[2 * M] values) { return scaled(values); }",
+    );
 }

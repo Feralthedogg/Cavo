@@ -24,6 +24,7 @@ pub(super) struct Mapper<'a, 'b> {
     substitution: Substitution<'b>,
     constants: ctfe::Limits,
     mapping: &'a mut Mapping,
+    active_associated: HashSet<(hir::DefId, Vec<GenericArg>)>,
     remaining: usize,
 }
 impl<'a, 'b> Mapper<'a, 'b> {
@@ -38,6 +39,7 @@ impl<'a, 'b> Mapper<'a, 'b> {
             substitution,
             constants,
             mapping,
+            active_associated: HashSet::new(),
             remaining: 200_000,
         }
     }
@@ -56,6 +58,15 @@ impl<'a, 'b> Mapper<'a, 'b> {
             && self.program.types.const_usize(value).is_none()
         {
             return Err("const generic arguments require concrete target usize values".into());
+        }
+        if let GenericArg::Effect(_) = argument
+            && !self
+                .program
+                .types
+                .generic_arguments_concrete(&[argument])
+                .map_err(|error| error.to_string())?
+        {
+            return Err("effect generic arguments require concrete row values".into());
         }
         Ok(argument)
     }
@@ -119,7 +130,27 @@ impl<'a, 'b> Mapper<'a, 'b> {
             },
             Ty::SymbolicArray { inner, length } => self.array(inner, length, domain, depth)?,
             Ty::Slice(inner) => Ty::Slice(self.visit(inner, domain, depth)?),
-            Ty::Function { parameters, result } => Ty::Function {
+            Ty::Function {
+                parameters,
+                result,
+                mut effects,
+            } => Ty::Function {
+                effects: {
+                    effects.requires_outlives = effects
+                        .requires_outlives
+                        .into_iter()
+                        .map(|(a, b)| (self.region(a, domain), self.region(b, domain)))
+                        .collect();
+                    if let Some(id) = effects.row {
+                        let GenericArg::Effect(id) =
+                            self.map_argument(GenericArg::Effect(id), domain, depth)?
+                        else {
+                            return Err("invalid effect row kind".into());
+                        };
+                        effects.row = Some(id);
+                    }
+                    effects
+                },
                 parameters: parameters
                     .into_iter()
                     .map(|ty| self.visit(ty, domain, depth))
@@ -133,10 +164,7 @@ impl<'a, 'b> Mapper<'a, 'b> {
             Ty::Named {
                 definition,
                 arguments,
-            } => Ty::Named {
-                definition,
-                arguments: self.arguments(arguments, domain, depth)?,
-            },
+            } => self.named(definition, arguments, domain, depth)?,
             Ty::Dynamic {
                 trait_definition,
                 arguments,
@@ -146,6 +174,35 @@ impl<'a, 'b> Mapper<'a, 'b> {
             },
             other => other,
         })
+    }
+    fn named(
+        &mut self,
+        definition: hir::DefId,
+        arguments: Vec<GenericArg>,
+        domain: Domain,
+        depth: usize,
+    ) -> Result<Ty, String> {
+        let arguments = self.arguments(arguments, domain, depth)?;
+        if !self.program.associated.members.contains_key(&definition) {
+            return Ok(Ty::Named {
+                definition,
+                arguments,
+            });
+        }
+        let key = (definition, arguments.clone());
+        if !self.active_associated.insert(key.clone()) {
+            return Err("associated type definition is recursive".into());
+        }
+        let output = hir::traits::associated_value(self.program, definition, &arguments)
+            .map_err(|error| error.to_string())
+            .and_then(|value| {
+                let value = value
+                    .ok_or("an associated type did not resolve for the concrete implementation")?;
+                let resolved = self.visit(value, Domain::Argument, depth)?;
+                Ok(self.program.types.get(resolved).clone())
+            });
+        self.active_associated.remove(&key);
+        output
     }
     fn array(
         &mut self,
@@ -215,6 +272,7 @@ impl<'a, 'b> Mapper<'a, 'b> {
         depth: usize,
     ) -> Result<GenericArg, String> {
         Ok(match argument {
+            GenericArg::Effect(id) => GenericArg::Effect(self.map_effect(id, domain, depth)?),
             GenericArg::Type(ty) => GenericArg::Type(self.visit(ty, domain, depth)?),
             GenericArg::Const(value) => GenericArg::Const(self.map_constant(value, domain)?),
             GenericArg::Lifetime(region) => GenericArg::Lifetime(self.region(region, domain)),
@@ -225,6 +283,34 @@ impl<'a, 'b> Mapper<'a, 'b> {
             return self.constant(value);
         }
         ctfe::evaluate_term(self.program, value, self.constants).map_err(|error| error.to_string())
+    }
+
+    fn map_effect(
+        &mut self,
+        id: crate::types::EffectRowId,
+        domain: Domain,
+        depth: usize,
+    ) -> Result<crate::types::EffectRowId, String> {
+        let id = if domain == Domain::Template {
+            self.program
+                .types
+                .substitute_effect_row(id, self.substitution.owner, self.substitution.arguments)
+                .map_err(|error| error.to_string())?
+        } else {
+            id
+        };
+        let mut row = self.program.types.effect_row(id).clone();
+        let mut terms = std::collections::BTreeSet::new();
+        for term in row.terms {
+            terms.insert(match term {
+                crate::types::EffectTerm::Drop(ty) => {
+                    crate::types::EffectTerm::Drop(self.visit(ty, Domain::Argument, depth + 1)?)
+                }
+                other => other,
+            });
+        }
+        row.terms = terms;
+        Ok(self.program.types.intern_effect_row(row))
     }
 }
 
@@ -257,7 +343,14 @@ pub(super) fn require_concrete(types: &TypeContext, root: TyId) -> Result<(), St
             | Ty::Array { inner, .. }
             | Ty::Slice(inner)
             | Ty::ForAll { inner, .. } => pending.push(*inner),
-            Ty::Function { parameters, result } => {
+            Ty::Function {
+                parameters,
+                result,
+                effects,
+            } => {
+                if let Some(row) = effects.row {
+                    concrete_arguments(types, &[GenericArg::Effect(row)], &mut pending)?;
+                }
                 pending.extend(parameters);
                 pending.push(*result);
             }
@@ -276,6 +369,19 @@ fn concrete_arguments(
 ) -> Result<(), String> {
     for &argument in arguments {
         match argument {
+            GenericArg::Effect(id) => {
+                if !types
+                    .generic_arguments_concrete(&[GenericArg::Effect(id)])
+                    .map_err(|error| error.to_string())?
+                {
+                    return Err("effect generic argument is not concrete".into());
+                }
+                types.effect_row(id).visit_arguments(|arg| {
+                    if let GenericArg::Type(ty) = arg {
+                        pending.push(ty);
+                    }
+                });
+            }
             GenericArg::Type(ty) => pending.push(ty),
             GenericArg::Const(value) => {
                 if !matches!(

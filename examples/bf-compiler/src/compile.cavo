@@ -1,0 +1,261 @@
+module bf_compiler;
+
+struct BracketPos { usize line; usize col; }
+impl Copy for BracketPos {}
+
+struct EffectEntry { i64 offset; u8 delta; }
+impl Copy for EffectEntry {}
+
+struct LinearLoop {
+    PointerPath path;
+    Vec<EffectEntry> changes;
+    usize close;
+}
+
+@effects(PureCompute)
+Result<Vec<u8>, CompileError> collect_commands(&[u8] source) {
+    auto commands = Vec::<u8>::new();
+    auto brackets = Vec::<BracketPos>::new();
+    usize line = 1;
+    usize col = 0;
+    for (usize i = 0; i < slice::len(source); i += 1) {
+        u8 ch = source[i];
+        if (ch == 10) {
+            line += 1;
+            col = 0;
+            continue;
+        }
+        col += 1;
+        if (!is_bf_command(ch)) { continue; }
+        if (ch == 91 && brackets.push(BracketPos { line, col }).is_err()) {
+            return Result::Err(CompileError::Allocation);
+        }
+        if (ch == 93 && brackets.pop().is_none()) {
+            return Result::Err(CompileError::UnmatchedClose(line, col));
+        }
+        if (commands.push(ch).is_err()) { return Result::Err(CompileError::Allocation); }
+    }
+    return match (brackets.pop()) {
+        Option::Some(pos) => Result::Err(CompileError::UnmatchedOpen(pos.line, pos.col)),
+        Option::None => Result::Ok(move commands),
+    };
+}
+
+@effects(PureCompute)
+Result<void, CompileError> push_op(&mut Vec<Op> ops, Op op) {
+    if (ops.push(op).is_err()) { return Result::Err(CompileError::Allocation); }
+    return Result::Ok(());
+}
+
+@effects(write_memory, panic, poll, cancel)
+Op encode_add(&[u8] commands, &mut usize cursor) {
+    usize start = *cursor;
+    u8 delta = 0;
+    while (*cursor < slice::len(commands)) {
+        u8 ch = commands[*cursor];
+        if (ch != 43 && ch != 45) { break; }
+        delta = wrap_add(delta, if (ch == 43) { 1u8 } else { 255u8 });
+        *cursor += 1;
+    }
+    return Op::Add(delta, CommandSpan { start, end: *cursor });
+}
+
+@effects(write_memory, panic, poll, cancel)
+Op encode_move(&[u8] commands, &mut usize cursor) {
+    usize start = *cursor;
+    i64 net = 0;
+    i64 low = 0;
+    i64 high = 0;
+    while (*cursor < slice::len(commands)) {
+        u8 ch = commands[*cursor];
+        if (ch != 62 && ch != 60) { break; }
+        net += if (ch == 62) { 1i64 } else { -1i64 };
+        low = min_i64(low, net);
+        high = max_i64(high, net);
+        *cursor += 1;
+    }
+    return Op::Move(PointerPath { net, low, high, commands: CommandSpan { start, end: *cursor } });
+}
+
+@effects(PureCompute)
+Result<Vec<Op>, CompileError> encode_runs(&[u8] commands) {
+    auto ops = Vec::<Op>::new();
+    usize cursor = 0;
+    while (cursor < slice::len(commands)) {
+        u8 ch = commands[cursor];
+        if (ch == 43 || ch == 45) {
+            push_op(&mut ops, encode_add(commands, &mut cursor))?;
+            continue;
+        }
+        if (ch == 62 || ch == 60) {
+            push_op(&mut ops, encode_move(commands, &mut cursor))?;
+            continue;
+        }
+        Op op = match (ch) {
+            46 => Op::Out,
+            44 => Op::In,
+            91 => Op::JumpIfZero(0),
+            _ => Op::JumpIfNonZero(0),
+        };
+        push_op(&mut ops, op)?;
+        cursor += 1;
+    }
+    return Result::Ok(move ops);
+}
+
+@effects(PureCompute)
+Result<void, CompileError> record_effect(&mut Vec<EffectEntry> effects, i64 offset, u8 delta) {
+    auto entries = effects.as_mut_slice();
+    for (usize i = 0; i < slice::len(&*entries); i += 1) {
+        if (entries[i].offset == offset) {
+            entries[i].delta = wrap_add(entries[i].delta, delta);
+            return Result::Ok(());
+        }
+    }
+    if (effects.push(EffectEntry { offset, delta }).is_err()) {
+        return Result::Err(CompileError::Allocation);
+    }
+    return Result::Ok(());
+}
+
+@effects(PureCompute)
+Result<usize, CompileError> fold_short_loop(&[Op] ops, usize open, &mut Vec<Op> out, &mut CompileStats stats) {
+    if (open + 2 >= slice::len(ops)) { return Result::Ok(0); }
+    match (ops[open + 2]) {
+        Op::JumpIfNonZero(_) => {},
+        _ => { return Result::Ok(0); },
+    };
+    match (ops[open + 1]) {
+        Op::Add(delta, span) if (delta == 1 || delta == 255) => {
+            push_op(out, Op::Clear(delta, command_count(span)))?;
+            stats.clear_loops += 1;
+            return Result::Ok(3);
+        },
+        Op::Move(path) if (path.net != 0) => {
+            push_op(out, Op::Scan(path))?;
+            stats.scan_loops += 1;
+            return Result::Ok(3);
+        },
+        _ => { return Result::Ok(0); },
+    };
+}
+
+@effects(PureCompute)
+Result<Option<LinearLoop>, CompileError> linear_loop(&[Op] ops, usize open) {
+    usize i = open + 1;
+    if (i >= slice::len(ops)) { return Result::Ok(none); }
+    usize start = match (ops[i]) {
+        Op::Add(_, span) => span.start,
+        Op::Move(path) => path.commands.start,
+        _ => { return Result::Ok(none); },
+    };
+    auto path = PointerPath { net: 0, low: 0, high: 0, commands: CommandSpan { start, end: start } };
+    auto changes = Vec::<EffectEntry>::new();
+    while (i < slice::len(ops)) {
+        match (ops[i]) {
+            Op::Add(delta, span) => {
+                record_effect(&mut changes, path.net, delta)?;
+                path.commands.end = span.end;
+            },
+            Op::Move(movement) => {
+                path.low = min_i64(path.low, path.net + movement.low);
+                path.high = max_i64(path.high, path.net + movement.high);
+                path.net += movement.net;
+                path.commands.end = movement.commands.end;
+            },
+            Op::JumpIfNonZero(_) => {
+                return Result::Ok(some(LinearLoop { path, changes: move changes, close: i }));
+            },
+            _ => { return Result::Ok(none); },
+        };
+        i += 1;
+    }
+    return Result::Ok(none);
+}
+
+@effects(PureCompute)
+Result<usize, CompileError> fold_multiply_loop(&[Op] ops, usize open, &mut Vec<Op> out, &mut CompileStats stats) {
+    auto folded = match (linear_loop(ops, open)?) {
+        Option::Some(found) => move found,
+        Option::None => { return Result::Ok(0); },
+    };
+    if (folded.path.net != 0) { return Result::Ok(0); }
+    auto changes = folded.changes.as_slice();
+    bool decrements_base = false;
+    for (usize i = 0; i < slice::len(changes); i += 1) {
+        if (changes[i].offset == 0 && changes[i].delta == 255) { decrements_base = true; }
+    }
+    if (!decrements_base) { return Result::Ok(0); }
+    push_op(out, Op::CheckRange(folded.path))?;
+    for (usize i = 0; i < slice::len(changes); i += 1) {
+        auto change = changes[i];
+        if (change.offset != 0 && change.delta != 0) {
+            push_op(out, Op::MulAdd(change.offset, change.delta))?;
+        }
+    }
+    push_op(out, Op::SetZero)?;
+    stats.mul_loops += 1;
+    return Result::Ok(folded.close - open + 1);
+}
+
+@effects(PureCompute)
+Result<Vec<Op>, CompileError> optimize_loops(&[Op] rle, &mut CompileStats stats) {
+    auto out = Vec::<Op>::new();
+    usize i = 0;
+    while (i < slice::len(rle)) {
+        usize consumed = match (rle[i]) {
+            Op::JumpIfZero(_) => fold_short_loop(rle, i, &mut out, stats)?,
+            _ => 0,
+        };
+        if (consumed == 0) {
+            match (rle[i]) {
+                Op::JumpIfZero(_) => { consumed = fold_multiply_loop(rle, i, &mut out, stats)?; },
+                _ => {},
+            };
+        }
+        if (consumed > 0) {
+            i += consumed;
+        } else {
+            push_op(&mut out, rle[i])?;
+            i += 1;
+        }
+    }
+    return Result::Ok(move out);
+}
+
+@effects(PureCompute)
+Result<void, CompileError> patch_jumps(&mut Vec<Op> ops) {
+    auto stack = Vec::<usize>::new();
+    auto buf = ops.as_mut_slice();
+    for (usize i = 0; i < slice::len(&*buf); i += 1) {
+        match (buf[i]) {
+            Op::JumpIfZero(_) => {
+                if (stack.push(i).is_err()) { return Result::Err(CompileError::Allocation); }
+            },
+            Op::JumpIfNonZero(_) => {
+                usize open = match (stack.pop()) {
+                    Option::Some(idx) => idx,
+                    Option::None => { return Result::Err(CompileError::UnmatchedClose(0, 0)); },
+                };
+                buf[open] = Op::JumpIfZero(i + 1);
+                buf[i] = Op::JumpIfNonZero(open + 1);
+            },
+            _ => {},
+        };
+    }
+    return Result::Ok(());
+}
+
+@effects(PureCompute)
+pub Result<CompiledProgram, CompileError> compile_bf(&[u8] source) {
+    auto commands = collect_commands(source)?;
+    auto rle = encode_runs(commands.as_slice())?;
+    auto stats = CompileStats {
+        raw_ops: commands.len(), rle_ops: rle.len(), opt_ops: 0,
+        clear_loops: 0, mul_loops: 0, scan_loops: 0,
+    };
+    auto optimized = optimize_loops(rle.as_slice(), &mut stats)?;
+    patch_jumps(&mut optimized)?;
+    stats.opt_ops = optimized.len();
+    return Result::Ok(CompiledProgram { commands: move commands, ops: move optimized, stats });
+}

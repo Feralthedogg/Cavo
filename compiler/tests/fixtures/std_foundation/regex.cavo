@@ -1,0 +1,43 @@
+module regex_fixture;
+import std::regex;
+
+bool matches(&str pattern, &str text) {
+    auto regex = match (regex::compile(pattern)) {
+        Result::Ok(regex) => move regex, _ => { return false; },
+    };
+    return match (regex.is_match(text)) { Result::Ok(found) => found, _ => false };
+}
+
+bool finds(&str pattern, &str text, usize start, usize end) {
+    auto compiled = match (regex::compile(pattern)) {
+        Result::Ok(compiled) => move compiled, _ => { return false; },
+    };
+    return match (compiled.find(text)) {
+        Result::Ok(Option::Some(found)) => found.start == start && found.end == end,
+        _ => false,
+    };
+}
+
+i32 main() {
+    if (!matches("^(가|나)+[0-9]?$", "가나가3")) { return 1; }
+    if (matches("^(가|나)+[0-9]?$", "x가나가3")) { return 2; }
+    if (!matches("[^[:]", "Z") || matches("[^0-9]", "9")) { return 3; }
+    if (!matches("\\d+\\w?", "x42a") || !matches("^$", "")) { return 4; }
+    if (regex::compile("(unclosed").is_ok() || regex::compile("[z-a]").is_ok()) { return 5; }
+    auto long = String::new();
+    for (usize i = 0; i < 4096; i += 1) {
+        if (long.push_str("a").is_err()) { return 6; }
+    }
+    if (matches("^(a|aa)*b$", long.as_str())) { return 7; }
+    if (long.push_str("b").is_err() || !matches("^(a|aa)*b$", long.as_str())) { return 8; }
+    if (!finds("(가|가나)+", "x가나가!", 1, 10)) { return 9; }
+    if (!finds("ab*c|b", "abbc", 0, 4) || !finds("ab*c|b", "abbx", 1, 2)) { return 10; }
+    if (!finds("^$", "", 0, 0) || !finds("$", "한", 3, 3)) { return 11; }
+    if (!finds("a*", "aa!aaaa", 0, 2) || !finds("a*", "!aa", 0, 0)) { return 12; }
+    if (!finds("^(a|aa)*b$", long.as_str(), 0, 4097)) { return 13; }
+    auto absent = match (regex::compile("없음")) {
+        Result::Ok(compiled) => move compiled, _ => { return 14; },
+    };
+    if (!match (absent.find("다름")) { Result::Ok(Option::None) => true, _ => false }) { return 15; }
+    return 0;
+}

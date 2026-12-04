@@ -1,0 +1,90 @@
+import std::db;
+import std::net;
+
+Result<Vec<u8>, AllocError> point_bytes(usize size, usize salt) {
+    u8[4096] block = [0; 4096];
+    for (usize i = 0; i < 4096; i += 1) { block[i] = ((i * 29 + salt) % 256) as u8; }
+    auto output = Vec::<u8>::with_capacity(size)?;
+    while (output.len() < size) {
+        usize remaining = size - output.len();
+        usize take = if (remaining < 4096) { remaining } else { 4096 };
+        std::vec::extend_bytes(&mut output, &block, 0, take)?;
+    }
+    return Result::Ok(move output);
+}
+
+bool found_bytes(Option<Vec<u8>> result, &[u8] expected) {
+    return match (move result) {
+        Option::Some(bytes) => slice::eq_bytes(bytes.as_slice(), expected),
+        Option::None => false,
+    };
+}
+
+bool committed(db::TcpWrite result, u64 stamp) {
+    return match (result) { db::TcpWrite::Committed(version) => version == stamp, _ => false };
+}
+
+bool staged(db::TcpWrite result) {
+    return match (result) { db::TcpWrite::Staged => true, _ => false };
+}
+
+Result<bool, db::TcpError> check_large_mvcc(&mut db::TcpClient writer, &mut db::TcpClient peer,
+                                           &[u8] key, &[u8] before, &[u8] after) {
+    if (writer.begin(db::Isolation::Snapshot)? != 1 || peer.begin(db::Isolation::Snapshot)? != 1) {
+        return Result::Ok(false);
+    }
+    if (!staged(writer.put_bytes(key, after)?) || !found_bytes(writer.get_bytes(key)?, after)) {
+        return Result::Ok(false);
+    }
+    if (writer.commit()? != 2 || !found_bytes(peer.get_bytes(key)?, before)) { return Result::Ok(false); }
+    peer.rollback()?;
+    return Result::Ok(true);
+}
+
+Result<bool, db::TcpError> check_large_delete(&mut db::TcpClient writer, &mut db::TcpClient peer,
+                                             &[u8] key, &[u8] value) {
+    if (peer.begin(db::Isolation::Snapshot)? != 2 || !committed(writer.delete_bytes(key)?, 3)) {
+        return Result::Ok(false);
+    }
+    if (writer.get_bytes(key)?.is_some() || !found_bytes(peer.get_bytes(key)?, value)) {
+        return Result::Ok(false);
+    }
+    peer.rollback()?;
+    auto empty = std::str::as_bytes("");
+    return Result::Ok(committed(writer.put_bytes(key, empty)?, 4) && found_bytes(peer.get_bytes(key)?, empty));
+}
+
+Result<i32, db::TcpError> exercise() {
+    auto bind_at = net::SocketAddr::V4([127, 0, 0, 1], 0);
+    auto store = db::Database::with_layout(4, 8, 4)?;
+    auto server = db::TcpServer::start(move store, bind_at, 2)?;
+    auto address = net::SocketAddr::V4([127, 0, 0, 1], server.local_port());
+    auto writer = db::TcpClient::connect(address)?;
+    auto peer = db::TcpClient::connect(address)?;
+    auto key = point_bytes(db::TCP_MAX_FRAME_BYTES + 11, 255)?;
+    auto before = point_bytes(db::TCP_MAX_FRAME_BYTES + 19, 128)?;
+    u8[3] after = [0, 254, 128];
+    auto name = key.as_slice();
+    auto original = before.as_slice();
+    if (!committed(writer.put_bytes(name, original)?, 1)
+        || !found_bytes(peer.get_bytes(name)?, original)) { return Result::Ok(81); }
+    if (!check_large_mvcc(&mut writer, &mut peer, name, original, &after)?) { return Result::Ok(82); }
+    if (!check_large_delete(&mut writer, &mut peer, name, &after)?) { return Result::Ok(83); }
+    if (!committed(writer.put_bytes(&[0u8], original)?, 5)
+        || !found_bytes(peer.get_bytes(&[0u8])?, original)) { return Result::Ok(84); }
+    server.shutdown()?;
+    return Result::Ok(0);
+}
+
+i32 main() {
+    return match (exercise()) {
+        Result::Ok(code) => code,
+        Result::Err(error) => {
+            match (fmt::try_format::<128>(f"{&error:?}")) {
+                Result::Ok(message) => { message.eprintln(); },
+                Result::Err(_) => {},
+            };
+            85
+        },
+    };
+}

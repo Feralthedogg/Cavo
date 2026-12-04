@@ -28,6 +28,9 @@ impl Machine<'_> {
         match &glue.kind {
             GlueKind::Trivial => Ok(true),
             GlueKind::TaskHandle => self.drop_observation(&address),
+            GlueKind::Supervisor | GlueKind::Observation => Err(Error::Unsupported(
+                "supervised handles require native LLAM execution",
+            )),
             GlueKind::Destructor { destructor, .. } => {
                 self.destructor(destructor.definition, &address)
             }

@@ -212,7 +212,9 @@ impl<'a> Machine<'a> {
                 binary(*op, left, right)
             }
             mir::Rvalue::Unary { op, operand } => unary(*op, self.operand(operand)),
-            mir::Rvalue::ArrayToSlice(value) => self.operand(value),
+            mir::Rvalue::ArrayToSlice(value) | mir::Rvalue::PointerToConst(value) => {
+                self.operand(value)
+            }
             other => panic!("rvalue outside fixture coverage: {other:?}"),
         }
     }
@@ -232,6 +234,10 @@ impl<'a> Machine<'a> {
 
     fn statement(&mut self, statement: &mir::StatementKind) {
         match statement {
+            mir::StatementKind::EndDeferCapture(local) => {
+                assert!(self.live[local.0 as usize]);
+                assert!(self.values[local.0 as usize].is_some());
+            }
             mir::StatementKind::RegistryStart(local) => {
                 self.values[local.0 as usize] = Some(Value::Unit)
             }
@@ -316,7 +322,7 @@ impl<'a> Machine<'a> {
 
     fn next(&mut self, exit: &mir::Terminator) -> mir::BlockId {
         match exit {
-            mir::Terminator::Goto(next) => *next,
+            mir::Terminator::Goto(next) | mir::Terminator::Poll { normal: next, .. } => *next,
             mir::Terminator::IteratorNext {
                 iterator,
                 destination,

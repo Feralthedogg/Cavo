@@ -1,0 +1,393 @@
+module std::http;
+
+pub struct ClientOptions {
+    pub Limits limits;
+    pub Timeouts timeouts;
+    pub usize idle_connections;
+    pub u64 idle_ns;
+    pub usize redirects;
+}
+impl Copy for ClientOptions {}
+
+impl ClientOptions {
+    @effects() @bounded
+    pub Self defaults() {
+        return Self { limits: Limits::defaults(), timeouts: Timeouts::defaults(),
+            idle_connections: 8, idle_ns: 5000000000, redirects: 5 };
+    }
+}
+
+struct IdleConnection {
+    String host;
+    bool secure;
+    time::Deadline expires;
+    Box<TcpConnection> connection;
+}
+
+pub struct Client {
+    ClientOptions options;
+    Vec<Option<IdleConnection>> idle;
+    Option<tls::ClientConfig> tls_config;
+}
+
+pub struct ClientResponse {
+    pub Response response;
+    String host;
+    bool secure;
+    time::Deadline read_deadline;
+    Box<TcpConnection> connection;
+}
+
+impl ClientResponse {
+    @effects(*)
+    pub Result<usize, Error> read(&mut self, &mut [u8] output) {
+        return self.connection.get_mut().read_body(output, self.read_deadline);
+    }
+
+    @effects(*)
+    pub Result<Vec<u8>, Error> collect_body(&mut self) {
+        return self.connection.get_mut().collect_body(self.read_deadline);
+    }
+
+    @effects(*)
+    pub Result<void, Error> discard_body(&mut self) {
+        return self.connection.get_mut().discard_body(self.read_deadline);
+    }
+}
+
+pub struct ClientRequest<'a> {
+    pub &'a str method;
+    pub &'a str target;
+    pub &'a Headers headers;
+    pub &'a [u8] body;
+}
+
+struct Target<'a> { url::Url<'a> address; u16 port; bool secure; }
+
+struct Exchange {
+    Box<TcpConnection> connection;
+    String path;
+    String host;
+    bool secure;
+    time::Deadline write_end;
+    bool reused;
+}
+
+@effects(*)
+Result<Target<'a>, Error> target<'a>(&'a str text) {
+    auto address = url::parse(text)?;
+    auto scheme = match (address.scheme()) {
+        Option::Some(scheme) => scheme, _ => { return Result::Err(Error::InvalidMessage); },
+    };
+    auto scheme_bytes = std::str::as_bytes(scheme);
+    bool secure = equals_name(scheme_bytes, "https");
+    if (!secure && !equals_name(scheme_bytes, "http")) { return Result::Err(Error::Unsupported); }
+    usize default_port = if (secure) { 443 } else { 80 };
+    auto host = match (address.authority()) {
+        Option::Some(host) => host, _ => { return Result::Err(Error::InvalidMessage); },
+    };
+    if (std::str::is_empty(host.host()) || host.userinfo().is_some() || std::str::contains(host.host(), "%")) {
+        return Result::Err(Error::InvalidMessage);
+    }
+    usize port = match (host.port()) {
+        Option::Some(value) => if (std::str::is_empty(value)) { default_port } else { decimal(std::str::as_bytes(value))? },
+        _ => default_port,
+    };
+    if (port == 0 || port > 65535) { return Result::Err(Error::InvalidMessage); }
+    return Result::Ok(Target { address, port: port as u16, secure });
+}
+
+@effects(*)
+Result<String, Error> request_target(&url::Url address) {
+    auto path = address.path();
+    auto output = String::from_str(if (std::str::is_empty(path)) { "/" } else { path })?;
+    match (address.query()) {
+        Option::Some(query) => { output.push_str("?")?; output.push_str(query)?; }, _ => {},
+    };
+    return Result::Ok(move output);
+}
+
+@effects(*)
+Result<time::Deadline, Error> phase_deadline(u64 nanos, time::Deadline end) {
+    return Result::Ok(sooner(deadline_after(nanos)?, end));
+}
+
+@effects(*)
+Result<Headers, Error> without_credentials(&Headers headers) {
+    auto output = Headers::new();
+    auto fields = headers.entries();
+    for (usize i = 0; i < slice::len(fields); i += 1) {
+        auto name = fields[i].name.as_str();
+        auto bytes = std::str::as_bytes(name);
+        if (equals_name(bytes, "authorization") || equals_name(bytes, "proxy-authorization") ||
+            equals_name(bytes, "cookie") || equals_name(bytes, "cookie2")) { continue; }
+        output.append(name, fields[i].value.as_slice())?;
+    }
+    return Result::Ok(move output);
+}
+
+@effects(write_memory, poll, cancel)
+bool replayable_method(&str method) {
+    return same_text(method, "GET") || same_text(method, "HEAD") || same_text(method, "OPTIONS")
+        || same_text(method, "TRACE") || same_text(method, "PUT") || same_text(method, "DELETE");
+}
+
+@effects(ffi) @bounded
+bool disconnected(&Error failure) {
+    return match (*failure) {
+        Error::EndOfStream => true,
+        Error::Io(error) => error.code == tls::TRUNCATED || net::is_disconnected(error),
+        _ => false,
+    };
+}
+
+impl Client {
+    @effects(*)
+    pub Self new(ClientOptions options) { return Self { options, idle: Vec::new(), tls_config: none }; }
+
+    @effects(*)
+    pub Self with_tls(ClientOptions options, tls::ClientConfig config) {
+        return Self { options, idle: Vec::new(), tls_config: some(move config) };
+    }
+
+    @effects(*)
+    Option<Box<TcpConnection>> pooled(&mut self, &str host, bool secure) {
+        u64 now = time::Instant::now().as_nanos();
+        auto expected = std::str::as_bytes(host);
+        for (usize index = 0; index < self.idle.len(); index += 1) {
+            bool remove = false;
+            bool matched = false;
+            match (self.idle.as_slice()[index]) {
+                Option::Some(ref entry) => {
+                    bool live = entry.expires.as_nanos() > now;
+                    matched = live && entry.secure == secure
+                        && ascii_equal(std::str::as_bytes(entry.host.as_str()), expected);
+                    remove = matched || !live;
+                },
+                _ => {},
+            };
+            if (!remove) { continue; }
+            auto entry = mem::replace(&mut self.idle.as_mut_slice()[index], none);
+            if (matched) {
+                match (move entry) {
+                    Option::Some(entry) => { return some(move entry.connection); },
+                    _ => {},
+                };
+            }
+        }
+        return none;
+    }
+
+    @effects(*)
+    pub void release(&mut self, ClientResponse response) {
+        if (!response.connection.get().can_reuse() || response.connection.get().input.buffered_len() != 0
+            || self.options.idle_connections == 0) { return; }
+        auto expires = match (deadline_after(self.options.idle_ns)) {
+            Result::Ok(value) => value, _ => { return; },
+        };
+        auto entry = IdleConnection { host: move response.host, secure: response.secure,
+            expires, connection: move response.connection };
+        u64 now = time::Instant::now().as_nanos();
+        Option<usize> vacant = none;
+        for (usize index = 0; index < self.idle.len(); index += 1) {
+            bool expired = match (self.idle.as_slice()[index]) {
+                Option::Some(ref idle) => idle.expires.as_nanos() <= now, _ => false,
+            };
+            if (expired) { auto closed = mem::replace(&mut self.idle.as_mut_slice()[index], none); }
+            if (vacant.is_none() && self.idle.as_slice()[index].is_none()) { vacant = some(index); }
+        }
+        match (vacant) {
+            Option::Some(index) => {
+                auto previous = mem::replace(&mut self.idle.as_mut_slice()[index], some(move entry));
+                return;
+            }, _ => {},
+        };
+        if (self.idle.len() < self.options.idle_connections) {
+            auto stored = self.idle.push(some(move entry));
+        }
+    }
+
+    @effects(*)
+    Result<TlsTcpStream, Error> encrypt(&mut self, net::TcpStream stream, &str host, time::Deadline end) {
+        if (self.tls_config.is_none()) {
+            auto config = tls::ClientConfig::system()?;
+            auto previous = mem::replace(&mut self.tls_config, some(move config));
+        }
+        return match (self.tls_config) {
+            Option::Some(ref config) => Result::Ok(TlsTcpStream::connect(move stream, config, host, tls::Alpn::Http11, end)?),
+            _ => Result::Err(Error::InvalidState),
+        };
+    }
+
+    @effects(*)
+    Result<Box<TcpConnection>, Error> dial(&mut self, &url::Authority authority, u16 port, bool secure, time::Deadline end) {
+        auto stream = match (net::TcpStream::connect_host(authority.host(), port, end)) {
+            Result::Ok(stream) => move stream,
+            Result::Err(net::ConnectError::Io(error)) => {
+                return Result::Err(if (net::is_timeout(error)) { Error::Deadline } else { Error::Io(error) });
+            },
+            Result::Err(error) => { return Result::Err(Error::Dial(move error)); },
+        };
+        auto transport = if (secure) { Transport::Secure(self.encrypt(move stream, authority.host(), end)?) }
+                         else { Transport::Plain(move stream) };
+        return match (Box::new(TcpConnection::new(move transport))) {
+            Result::Ok(owned) => Result::Ok(move owned), _ => Result::Err(Error::Allocation),
+        };
+    }
+
+    @effects(*)
+    Result<Exchange, Error> prepare(&mut self, &str address, time::Deadline end, bool use_pool) {
+        auto destination = target(address)?;
+        auto authority = match (destination.address.authority()) {
+            Option::Some(authority) => authority, _ => { return Result::Err(Error::InvalidMessage); },
+        };
+        auto path = request_target(&destination.address)?;
+        auto host = String::from_str(authority.as_str())?;
+        auto dial_end = phase_deadline(self.options.timeouts.connect_ns, end)?;
+        if (dial_end.elapsed()) { return Result::Err(Error::Deadline); }
+        auto cached = if (use_pool) { self.pooled(authority.as_str(), destination.secure) } else { none };
+        bool reused = cached.is_some();
+        auto connection = match (move cached) {
+            Option::Some(connection) => move connection,
+            _ => self.dial(&authority, destination.port, destination.secure, dial_end)?,
+        };
+        auto write_end = phase_deadline(self.options.timeouts.write_ns, end)?;
+        return Result::Ok(Exchange {
+            connection: move connection, path: move path, host: move host,
+            secure: destination.secure, write_end, reused,
+        });
+    }
+
+    @effects(*)
+    Result<ClientResponse, Error> receive(
+        &self, Exchange exchange, &str method, time::Deadline end, &mut bool retry
+    ) {
+        auto read_end = phase_deadline(self.options.timeouts.read_ns, end)?;
+        if (*retry) {
+            // Any response bytes end the replay window. The head parser reads
+            // the same bytes from the buffer without a second socket read.
+            if (!exchange.connection.get_mut().has_input(read_end)?) {
+                return Result::Err(Error::EndOfStream);
+            }
+            *retry = false;
+        }
+        auto response = exchange.connection.get_mut().read_response(method, self.options.limits, read_end)?;
+        return Result::Ok(ClientResponse {
+            response: move response, host: move exchange.host, secure: exchange.secure,
+            read_deadline: read_end, connection: move exchange.connection,
+        });
+    }
+
+    @effects(*)
+    Result<ClientResponse, Error> exchange_fixed(
+        &self, Exchange exchange, &ClientRequest request, time::Deadline end, &mut bool retry
+    ) {
+        {
+            auto outgoing = RequestOutput {
+                method: request.method, target: exchange.path.as_str(), host: exchange.host.as_str(),
+                headers: request.headers, close: false,
+            };
+            write_request::<effect(TransportEffects), effect(TransportEffects)>(
+                exchange.connection.get_mut(), &outgoing, request.body, self.options.limits, exchange.write_end
+            )?;
+        }
+        return self.receive(move exchange, request.method, end, retry);
+    }
+
+    @effects(*)
+    Result<ClientResponse, Error> exchange(&mut self, &ClientRequest request, time::Deadline end) {
+        auto exchange = self.prepare(request.target, end, true)?;
+        bool retry = exchange.reused && replayable_method(request.method);
+        match (self.exchange_fixed(move exchange, request, end, &mut retry)) {
+            Result::Ok(response) => { return Result::Ok(move response); },
+            Result::Err(error) => {
+                if (!retry || !disconnected(&error) || end.elapsed()) { return Result::Err(move error); }
+            },
+        };
+        auto fresh = self.prepare(request.target, end, false)?;
+        retry = false;
+        return self.exchange_fixed(move fresh, request, end, &mut retry);
+    }
+
+    // A Reader might not be rewindable. Return redirect responses to the caller.
+    @effects(*)
+    pub Result<ClientResponse, Error> request_from_until<effect B, Reader>(
+        &mut self, &str method, &str address, &Headers headers, Reader body, time::Deadline end
+    ) where Reader: io::Reader<effect(B)> {
+        auto exchange = self.prepare(address, end, true)?;
+        {
+            auto outgoing = RequestOutput {
+                method, target: exchange.path.as_str(), host: exchange.host.as_str(), headers, close: false,
+            };
+            auto source = move body;
+            write_request_from::<effect(TransportEffects), effect(TransportEffects), effect(B)>(
+                exchange.connection.get_mut(), &outgoing, &mut source, self.options.limits, exchange.write_end
+            )?;
+        }
+        bool retry = false;
+        return self.receive(move exchange, method, end, &mut retry);
+    }
+
+    @effects(*)
+    pub Result<ClientResponse, Error> request(&mut self, &ClientRequest request) {
+        return self.request_until(request, deadline_after(30000000000)?);
+    }
+
+    @effects(*)
+    pub Result<ClientResponse, Error> request_until(&mut self, &ClientRequest request, time::Deadline end) {
+        auto address = String::from_str(request.target)?;
+        auto method = request.method;
+        auto body = request.body;
+        bool strip = false;
+        auto filtered = Headers::new();
+        for (usize followed = 0; followed <= self.options.redirects; followed += 1) {
+            auto outgoing = ClientRequest { method, target: address.as_str(),
+                headers: if (strip) { &filtered } else { request.headers }, body };
+            auto response = self.exchange(&outgoing, end)?;
+            u16 status = response.response.status;
+            if (!redirect_status(status)) { return Result::Ok(move response); }
+            auto location = match (response.response.headers.get("location")) {
+                Option::Some(bytes) => text_of(bytes)?, _ => { return Result::Ok(move response); },
+            };
+            if (followed == self.options.redirects) { return Result::Err(Error::RedirectLimit); }
+            auto next = url::resolve(address.as_str(), location)?;
+            bool same = redirect_origin_matches(address.as_str(), next.as_str())?;
+            if (!strip && !same) {
+                filtered = without_credentials(request.headers)?;
+                strip = true;
+            }
+            if ((status == 303 && !same_text(method, "HEAD")) ||
+                ((status == 301 || status == 302) && same_text(method, "POST"))) {
+                method = "GET";
+                body = std::str::as_bytes("");
+            }
+            if (response.connection.get().reusable) {
+                // A failed drain marks the connection broken. The next
+                // exchange still uses the original redirect deadline.
+                auto drained = response.discard_body();
+            }
+            self.release(move response);
+            address = move next;
+        }
+        return Result::Err(Error::RedirectLimit);
+    }
+}
+
+@effects() @bounded
+bool redirect_status(u16 status) {
+    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+}
+
+@effects(*)
+Result<bool, Error> redirect_origin_matches(&str left, &str right) {
+    auto current = target(left)?;
+    auto next = target(right)?;
+    if (current.secure && !next.secure) { return Result::Err(Error::InsecureRedirect); }
+    if (current.secure != next.secure || current.port != next.port) { return Result::Ok(false); }
+    return Result::Ok(match (current.address.authority()) {
+        Option::Some(a) => match (next.address.authority()) {
+            Option::Some(b) => ascii_equal(std::str::as_bytes(a.host()), std::str::as_bytes(b.host())),
+            _ => false,
+        }, _ => false,
+    });
+}

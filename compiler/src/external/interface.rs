@@ -18,6 +18,13 @@ pub struct InterfaceFunction {
 }
 
 pub fn qualified(program: &hir::Program, symbols: &Interner, definition: hir::DefId) -> String {
+    if let Some(bound) = program.modular.callables.get(&definition) {
+        return format!(
+            "{}::<{:?} bound>",
+            qualified(program, symbols, bound.owner),
+            bound.kind
+        );
+    }
     let def = &program.definitions[definition];
     program.modules[def.module]
         .path
@@ -81,6 +88,7 @@ impl Encoder<'_> {
             _ => "opaque",
         });
         self.attrs(def)?;
+        self.declaration_bounds(definition)?;
         self.copy_permissions(definition)?;
         self.token("negative-markers-v1");
         let restrictions = negative_markers(self.program, definition);
@@ -111,6 +119,13 @@ impl Encoder<'_> {
             self.number(enumeration.variants.len() as u64);
             for (index, &variant) in enumeration.variants.iter().enumerate() {
                 self.token(self.symbols.get(self.program.definitions[variant].name));
+                if let Some(names) = &enumeration.named_fields[index] {
+                    self.token("named-payload");
+                    self.number(names.len() as u64);
+                    for name in names {
+                        self.token(self.symbols.get(*name));
+                    }
+                }
                 self.ty(self.program.definitions[variant].ty, 0)?;
                 if self
                     .program
@@ -182,8 +197,130 @@ impl Encoder<'_> {
         }
         (self.bytes.len() <= 1_048_576).then_some(())
     }
+
+    fn declaration_bounds(&mut self, id: hir::DefId) -> Option<()> {
+        let definition = &self.program.definitions[id];
+        self.callable_bounds(id)?;
+        self.lifetime_bounds(id)?;
+        self.effect_bounds(id)?;
+        if definition.bounds.is_empty() {
+            return Some(());
+        }
+        self.token("declaration-trait-bounds-v1");
+        self.number(definition.bounds.len() as u64);
+        for bound in &definition.bounds {
+            self.bound_subject(bound.subject)?;
+            self.token(&qualified(
+                self.program,
+                self.symbols,
+                bound.trait_ref.definition,
+            ));
+            self.number(bound.trait_ref.arguments.len() as u64);
+            for &argument in &bound.trait_ref.arguments {
+                self.generic(argument, 0)?;
+            }
+        }
+        Some(())
+    }
+
+    fn callable_bounds(&mut self, id: hir::DefId) -> Option<()> {
+        let callables = crate::hir::callables::schemas(self.program, id);
+        if !callables.is_empty() {
+            self.token("callable-signature-bounds-v1");
+            self.number(callables.len() as u64);
+            for bound in callables {
+                self.token(&format!("{:?}", bound.kind));
+                self.ty(bound.source_subject, 0)?;
+                self.ty(bound.signature, 0)?;
+            }
+        }
+        Some(())
+    }
+
+    fn lifetime_bounds(&mut self, id: hir::DefId) -> Option<()> {
+        let lifetimes = self.program.types.declared_outlives(id);
+        if !lifetimes.is_empty() {
+            self.token("lifetime-preconditions-v1");
+            self.number(lifetimes.len() as u64);
+            let mut parts = Vec::new();
+            for &(a, b) in lifetimes {
+                let mut part = Encoder::new(self.program, self.symbols, self.sources);
+                part.region(a)?;
+                part.region(b)?;
+                parts.push(part.bytes);
+            }
+            parts.sort();
+            for part in parts {
+                self.token(&sha256(&part).to_string());
+            }
+        }
+        Some(())
+    }
+
+    fn effect_bounds(&mut self, id: hir::DefId) -> Option<()> {
+        let effects = self.program.types.effect_constraints(id);
+        if !effects.is_empty() {
+            self.token("effect-constraints-v1");
+            self.number(effects.len() as u64);
+            let mut parts = Vec::new();
+            for (index, row) in effects {
+                let mut part = Encoder::new(self.program, self.symbols, self.sources);
+                part.number(u64::from(index));
+                part.generic(GenericArg::Effect(row), 0)?;
+                self.nominals.extend(part.nominals);
+                parts.push(part.bytes);
+            }
+            parts.sort();
+            for part in parts {
+                self.token(&sha256(&part).to_string());
+            }
+        }
+        Some(())
+    }
+
+    fn bound_subject(&mut self, subject: hir::traits::BoundSubject) -> Option<()> {
+        match subject {
+            hir::traits::BoundSubject::Parameter(index) => self.number(u64::from(index)),
+            hir::traits::BoundSubject::Type(ty) => {
+                self.token("type-subject");
+                self.ty(ty, 0)?;
+            }
+        }
+        Some(())
+    }
     fn generic(&mut self, argument: GenericArg, depth: usize) -> Option<()> {
         match argument {
+            GenericArg::Effect(id) => {
+                self.token("effect-row");
+                let row = self.program.types.effect_rows().get(id.0 as usize)?;
+                self.number(row.fixed.len() as u64);
+                for effect in &row.fixed {
+                    self.token(effect.name());
+                }
+                let mut encoded = Vec::new();
+                for term in &row.terms {
+                    let mut part = Encoder::new(self.program, self.symbols, self.sources);
+                    match term {
+                        crate::types::EffectTerm::Parameter { owner, index } => {
+                            part.token("parameter");
+                            part.token(&qualified(self.program, self.symbols, *owner));
+                            part.number(u64::from(*index));
+                        }
+                        crate::types::EffectTerm::Drop(ty) => {
+                            part.token("drop");
+                            part.ty(*ty, depth + 1)?;
+                        }
+                    }
+                    self.nominals.extend(part.nominals);
+                    encoded.push(part.bytes);
+                }
+                encoded.sort();
+                self.number(encoded.len() as u64);
+                for part in encoded {
+                    self.token(&sha256(&part).to_string());
+                }
+                Some(())
+            }
             GenericArg::Type(ty) => self.ty(ty, depth),
             GenericArg::Const(value) => {
                 self.token("const-argument");
@@ -323,8 +460,32 @@ impl Encoder<'_> {
                 self.token("slice");
                 self.ty(*inner, depth + 1)?;
             }
-            Ty::Function { parameters, result } => {
+            Ty::Function {
+                parameters,
+                result,
+                effects,
+            } => {
                 self.token("function");
+                self.token("callable-effects-v1");
+                if !effects.requires_outlives.is_empty() {
+                    self.token("callable-lifetime-preconditions-v1");
+                    self.number(effects.requires_outlives.len() as u64);
+                    for &(a, b) in &effects.requires_outlives {
+                        self.region(a)?;
+                        self.region(b)?;
+                    }
+                }
+                self.number(u64::from(effects.bounded));
+                self.token(effects.execution.tag());
+                self.token(effects.execution.abi());
+                self.number(effects.upper.len() as u64);
+                for effect in &effects.upper {
+                    self.token(effect.name());
+                }
+                if let Some(row) = effects.row {
+                    self.token("symbolic-callable-row-v1");
+                    self.generic(GenericArg::Effect(row), depth + 1)?;
+                }
                 self.number(parameters.len() as u64);
                 for &ty in parameters {
                     self.ty(ty, depth + 1)?;
@@ -352,15 +513,21 @@ pub fn fingerprint(
         return None;
     }
     let mut e = Encoder::new(program, symbols, sources);
-    e.token("cavo.interface.v1");
+    e.token("cavo.interface.v2");
+    e.token(crate::syntax::REVISION);
     e.token(&qualified(program, symbols, definition));
     e.token(abi(def));
+    if def.c_variadic {
+        e.token("c-variadic");
+    }
     e.number(def.lifetime_parameters.len() as u64);
     e.number(u64::from(def.type_parameter_count));
-    if def
-        .generic_parameter_kinds
-        .contains(&crate::types::GenericParamKind::Const)
-    {
+    if def.generic_parameter_kinds.iter().any(|kind| {
+        matches!(
+            kind,
+            crate::types::GenericParamKind::Const | crate::types::GenericParamKind::Effect
+        )
+    }) {
         e.token("generic-kinds");
         for kind in &def.generic_parameter_kinds {
             e.token(&format!("{kind:?}"));
@@ -368,6 +535,7 @@ pub fn fingerprint(
     }
     e.attrs(def)?;
     e.ty(def.ty, 0)?;
+    e.declaration_bounds(definition)?;
     e.finish()
 }
 
@@ -452,7 +620,8 @@ pub fn render_with_copy(functions: &[InterfaceFunction], permissions: &[CopyPerm
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{{\n  \"schema\": 1,\n  \"functions\": [\n{entries}\n  ],\n  \"copy_permissions\": [{permissions}]\n}}\n"
+        "{{\n  \"schema\": 2,\n  \"syntax_revision\": {},\n  \"functions\": [\n{entries}\n  ],\n  \"copy_permissions\": [{permissions}]\n}}\n",
+        quoted(crate::syntax::REVISION)
     )
 }
 

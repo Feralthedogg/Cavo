@@ -1,0 +1,636 @@
+// FOUR FATES: a single ledger, four concurrent exit causes, one recovery.
+// No unsafe, assume, detached borrowing, or explicit async/await.
+//
+// Walkthrough:
+//   1. Checked raw-memory range proof (`raw_at`) without any trusted assume.
+//   2. Thread-bound `!Send`/`!Sync` local domain (`ThreadExecutor`, `Cell`
+//      reference-origin tracking, nested local `scope`) producing `seed = 41`.
+//   3. One `i32[4]` stack ledger borrowed by 4 concurrent tasks in one `scope`,
+//      each exiting via a distinct fate:
+//        - lane 0: commit + owned `Box<Receipt>` moved into closure & `|>` pipe
+//        - lane 1: business error (`LaneError::Rejected`, `defer(error)`)
+//        - lane 2: child panic (isolated from siblings, `defer(panic)`)
+//        - lane 3: parent-cancelled nested `scope` (`defer(cancel)` sees leaf Drop)
+//   4. Post-exit verification of masks (`1/2/4/8`), exact drops, and ledger state.
+//   5. Dynamic `slice::split_at_mut` parallel recovery back to `[42, 43, 44, 45]`.
+
+import std::cell;
+import std::io;
+import std::ptr;
+import std::sync;
+import std::sync::atomic;
+import std::task;
+
+const i32 EXIT_SUCCESS = 1;
+const i32 EXIT_ERROR = 2;
+const i32 EXIT_PANIC = 4;
+const i32 EXIT_CANCEL = 8;
+
+type SharedCount = sync::Arc<atomic::Atomic<i32>>;
+
+// ------------------------------------------------ 1. checked raw pointer read
+
+// A range proof justifies a dynamic raw offset, without a trusted assumption.
+@nopreempt @bounded @effects()
+Option<i32> raw_at(&[i32] words, usize index, usize end) {
+    if (index < end && end <= slice::len(words)) {
+        contract {
+            auto base = ptr::slice_at(words, 0);
+            return Option::Some(ptr::read(ptr::offset_const(base, index)));
+        }
+    }
+    return Option::None;
+}
+
+// ----------------------------------------- 2. thread-bound !Send / !Sync seed
+
+// A local child receives a !Sync shared reference and returns a !Send owner.
+// Neither may leave the native thread's execution domain.
+struct LocalToken {
+    cell::Cell<i32> value;
+}
+
+impl !Send for LocalToken {}
+
+@thread_bound
+LocalToken mint_local(&cell::Cell<i32> shared, i32 word) {
+    return LocalToken {
+        value: cell::Cell::new(shared.get() + word)
+    };
+}
+
+@thread_bound
+void bump_local(&cell::Cell<i32> shared) {
+    shared.set(shared.get() + 1);
+}
+
+// Prove reference-origin tracking through aliased Cell handles before spawning.
+@thread_bound
+Option<i32> compute_local_basis() {
+    i32 first = 1;
+    i32 second = 19;
+
+    auto slot = cell::Cell::new(&first);
+    auto alias_a = &slot;
+    auto alias_b = alias_a;
+
+    alias_a.set(&second);
+    first = 2; // The previous referent is no longer held by either alias.
+    if (*alias_b.get() != 19) {
+        return Option::None;
+    }
+
+    auto previous = alias_b.replace(&first);
+    return Option::Some(*previous + *alias_a.get()); // 19 + 2 = 21
+}
+
+@thread_bound
+i32 local_seed(usize index) {
+    i32 basis = match (compute_local_basis()) {
+        Option::Some(value) => value,
+        Option::None => { return -1; }
+    };
+
+    i32[3] words = [7, 19, 31];
+    i32 word = match (raw_at(&words, index, 3)) {
+        Option::Some(value) => value,
+        Option::None => { return -1; }
+    };
+
+    auto shared = cell::Cell::new(basis);
+    i32 seed = -1;
+    scope {
+        auto child = match (spawn mint_local(&shared, word)) {
+            Result::Ok(value) => move value,
+            Result::Err(_) => { return -1; }
+        };
+        auto token = match (child.join()) {
+            Result::Ok(value) => move value,
+            Result::Err(_) => { return -1; }
+        };
+
+        scope {
+            auto bump = match (spawn bump_local(&token.value)) {
+                Result::Ok(value) => move value,
+                Result::Err(_) => { return -1; }
+            };
+            if (bump.join().is_err()) {
+                return -1;
+            }
+        }
+
+        seed = token.value.get(); // (21 + 19) + 1 = 41
+    }
+    return seed;
+}
+
+Result<Option<i32>, AllocError> run_local_seed() {
+    auto executor = task::ThreadExecutor::new()?;
+    auto observation = executor.spawn_fn(local_seed, 1usize, u64::MAX)?;
+    i32 seed = match (observation.join()) {
+        Result::Ok(value) => value,
+        Result::Err(_) => -1
+    };
+    if (executor.wait().is_err() || seed != 41) {
+        return Result::Ok(Option::None);
+    }
+    return Result::Ok(Option::Some(seed));
+}
+
+// ------------------------------- 3. traces, @must_finish transaction, receipt
+
+// These atomics are observation only. They never protect the ledger itself.
+struct Trace {
+    atomic::Atomic<i32> exits;
+    atomic::Atomic<i32> drops;
+    atomic::Atomic<i32> parent_saw;
+}
+
+impl Trace {
+    Self new() {
+        return Trace {
+            exits: atomic::Atomic::new(0),
+            drops: atomic::Atomic::new(0),
+            parent_saw: atomic::Atomic::new(0)
+        };
+    }
+
+    @effects(write_memory) @bounded
+    void record_exit(&self, i32 flag) {
+        self.exits.fetch_add(flag, atomic::Ordering::SeqCst);
+    }
+
+    @effects(write_memory) @bounded
+    void record_drop(&self) {
+        self.drops.fetch_add(1, atomic::Ordering::SeqCst);
+    }
+
+    void record_parent_saw(&self, i32 seen) {
+        self.parent_saw.store(seen, atomic::Ordering::SeqCst);
+    }
+
+    i32 exit_mask(&self) {
+        return self.exits.load(atomic::Ordering::SeqCst);
+    }
+
+    i32 drop_count(&self) {
+        return self.drops.load(atomic::Ordering::SeqCst);
+    }
+
+    i32 observed_by_parent(&self) {
+        return self.parent_saw.load(atomic::Ordering::SeqCst);
+    }
+
+    bool matches(&self, i32 expected_reason) {
+        return self.exit_mask() == expected_reason && self.drop_count() == 1;
+    }
+}
+
+struct FateTraces {
+    Trace commit;
+    Trace reject;
+    Trace panic_lane;
+    Trace cancel;
+}
+
+impl FateTraces {
+    Self new() {
+        return FateTraces {
+            commit: Trace::new(),
+            reject: Trace::new(),
+            panic_lane: Trace::new(),
+            cancel: Trace::new()
+        };
+    }
+}
+
+// A transaction borrows a ledger cell, but publishes nothing until commit.
+// Normal/error exits must finish it. Panic/cancel may run its bounded Drop.
+@must_finish
+struct Pending<'a> {
+    &'a mut i32 destination;
+    &'a Trace trace;
+    i32 candidate;
+}
+
+impl<'a> Drop for Pending<'a> {
+    @effects(write_memory) @bounded
+    void drop(&mut self) {
+        self.trace.record_drop();
+    }
+}
+
+impl<'a> Pending<'a> {
+    @finishes
+    @must_use("verify the committed value")
+    i32 commit(move self) {
+        *self.destination = self.candidate;
+        return self.candidate;
+    }
+
+    @finishes
+    void discard(move self) {}
+}
+
+// This owned receipt crosses a task result boundary, then becomes a closure
+// capture in the parent. Its destructor must run exactly once.
+struct Receipt {
+    i32 value;
+    SharedCount drops;
+}
+
+impl Drop for Receipt {
+    void drop(&mut self) {
+        self.drops.get().fetch_add(1, atomic::Ordering::SeqCst);
+    }
+}
+
+@effects(E, poll, cancel, drop(F))
+pub i32 invoke<F, effect E>(i32 value, F operation)
+    where F: Fn(i32) -> i32 @effects(E) {
+    return operation(value);
+}
+
+bool consume_receipt(Box<Receipt> receipt, &SharedCount receipts, i32 candidate) {
+    auto consume = [move receipt](i32 base) -> i32 {
+        return base + receipt.get().value;
+    };
+    i32 value = 0 |> invoke(move consume);
+    return value == candidate
+        && receipts.get().load(atomic::Ordering::SeqCst) == 1;
+}
+
+enum LaneMode {
+    Commit,
+    Reject,
+    Panic
+}
+
+impl Copy for LaneMode {}
+
+enum LaneError {
+    Rejected,
+    Capacity
+}
+
+impl Copy for LaneError {}
+
+// --------------------------------------------------- 4. four concurrent lanes
+
+Result<Box<Receipt>, LaneError> work_lane(
+    &mut i32 destination,
+    &Trace trace,
+    &SharedCount receipts,
+    i32 candidate,
+    LaneMode mode
+) {
+    auto pending = Pending {
+        destination: &mut *destination,
+        trace,
+        candidate
+    };
+
+    defer(success) { trace.record_exit(EXIT_SUCCESS); }
+    defer(error) { trace.record_exit(EXIT_ERROR); }
+    defer(panic) { trace.record_exit(EXIT_PANIC); }
+    defer(cancel) { trace.record_exit(EXIT_CANCEL); }
+
+    match (mode) {
+        LaneMode::Reject => {
+            pending.discard();
+            return Result::Err(LaneError::Rejected);
+        },
+        LaneMode::Panic => {
+            panic("four fates: intentional child panic");
+        },
+        LaneMode::Commit => {}
+    };
+
+    auto receipt = match (Box::new(Receipt {
+        value: candidate,
+        drops: receipts.clone()
+    })) {
+        Result::Ok(value) => move value,
+        Result::Err(_) => {
+            pending.discard();
+            return Result::Err(LaneError::Capacity);
+        }
+    };
+
+    i32 committed = pending.commit();
+    if (committed != candidate) {
+        panic("wrong commit");
+    }
+    return Result::Ok(move receipt);
+}
+
+// The grandchild owns a pending write and holds a borrow into its grandparent.
+// Readiness is signalled only after the resource and cleanup handlers are live.
+void cancel_leaf(
+    &mut i32 destination,
+    &Trace trace,
+    i32 candidate,
+    &sync::Mutex<i32> gate,
+    &sync::Condvar changed
+) {
+    auto pending = Pending {
+        destination: &mut *destination,
+        trace,
+        candidate
+    };
+
+    defer(success) { trace.record_exit(EXIT_SUCCESS); }
+    defer(cancel) { trace.record_exit(EXIT_CANCEL); }
+    defer(panic) { trace.record_exit(EXIT_PANIC); }
+
+    {
+        auto guard = gate.lock();
+        *guard.get_mut() = 1;
+        changed.notify_all();
+        while (*guard.get() == 1) {
+            guard = changed.wait(move guard);
+        }
+    }
+
+    pending.discard();
+}
+
+// Cancel this controller, NOT its leaf directly. Its cancel defer must observe
+// that the nested scope drained and the leaf's destructor already ran.
+void cancel_branch(
+    &mut i32 destination,
+    &Trace trace,
+    i32 candidate,
+    &sync::Mutex<i32> gate,
+    &sync::Condvar changed
+) {
+    defer(cancel) {
+        trace.record_parent_saw(trace.drop_count());
+    }
+
+    scope {
+        auto leaf = match (spawn cancel_leaf(
+            move destination, trace, candidate, gate, changed
+        )) {
+            Result::Ok(value) => move value,
+            Result::Err(_) => {
+                {
+                    auto guard = gate.lock();
+                    *guard.get_mut() = 2;
+                    changed.notify_all();
+                }
+                return;
+            }
+        };
+
+        auto outcome = leaf.join();
+        // Even if join returns child cancellation as a value, do not leave
+        // normally while the gate is armed; observe our own cancellation.
+        {
+            auto guard = gate.lock();
+            while (*guard.get() == 1) {
+                guard = changed.wait(move guard);
+            }
+        }
+    }
+}
+
+bool wait_until_armed(&sync::Mutex<i32> gate, &sync::Condvar changed) {
+    auto guard = gate.lock();
+    while (*guard.get() == 0) {
+        guard = changed.wait(move guard);
+    }
+    return *guard.get() == 1;
+}
+
+struct FateSummary {
+    bool receipt_ok;
+    bool rejected;
+    bool panicked;
+    bool cancelled;
+}
+
+impl Copy for FateSummary {}
+
+Result<Option<FateSummary>, AllocError> execute_four_fates(
+    &mut i32[4] ledger,
+    &FateTraces traces,
+    &SharedCount receipts,
+    i32 candidate
+) {
+    auto gate = sync::Mutex::new(0)?;
+    auto changed = sync::Condvar::new()?;
+    Option<FateSummary> outcome = Option::None;
+
+    scope {
+        auto good = match (spawn work_lane(
+            &mut (*ledger)[0], &traces.commit, receipts, candidate, LaneMode::Commit
+        )) {
+            Result::Ok(value) => move value,
+            Result::Err(_) => { return Result::Ok(Option::None); }
+        };
+        auto bad = match (spawn work_lane(
+            &mut (*ledger)[1], &traces.reject, receipts, candidate + 1, LaneMode::Reject
+        )) {
+            Result::Ok(value) => move value,
+            Result::Err(_) => { return Result::Ok(Option::None); }
+        };
+        auto doomed = match (spawn work_lane(
+            &mut (*ledger)[2], &traces.panic_lane, receipts, candidate + 2, LaneMode::Panic
+        )) {
+            Result::Ok(value) => move value,
+            Result::Err(_) => { return Result::Ok(Option::None); }
+        };
+        auto branch = match (spawn cancel_branch(
+            &mut (*ledger)[3], &traces.cancel, candidate + 3, &gate, &changed
+        )) {
+            Result::Ok(value) => move value,
+            Result::Err(_) => { return Result::Ok(Option::None); }
+        };
+
+        if (!wait_until_armed(&gate, &changed)) {
+            return Result::Ok(Option::None);
+        }
+
+        bool receipt_ok = match (task::join_result(move good)) {
+            Result::Ok(receipt) => consume_receipt(move receipt, receipts, candidate),
+            Result::Err(_) => false
+        };
+        // These joins observe failures as distinct values; they do not kill siblings.
+        bool rejected = match (task::join_result(move bad)) {
+            Result::Err(task::TaskResultError::Work(LaneError::Rejected)) => true,
+            _ => false
+        };
+        bool panicked = match (task::join_result(move doomed)) {
+            Result::Err(task::TaskResultError::Task(task::TaskError::Panicked)) => true,
+            _ => false
+        };
+
+        branch.cancel();
+        bool cancelled = match (branch.join()) {
+            Result::Err(task::TaskError::Cancelled) => true,
+            _ => false
+        };
+
+        outcome = Option::Some(FateSummary {
+            receipt_ok,
+            rejected,
+            panicked,
+            cancelled
+        });
+    }
+
+    return Result::Ok(outcome);
+}
+
+bool verify_fates(
+    &i32[4] ledger,
+    &FateTraces traces,
+    &SharedCount receipts,
+    i32 candidate,
+    FateSummary summary
+) {
+    i32 e0 = traces.commit.exit_mask();
+    i32 e1 = traces.reject.exit_mask();
+    i32 e2 = traces.panic_lane.exit_mask();
+    i32 e3 = traces.cancel.exit_mask();
+
+    i32 d0 = traces.commit.drop_count();
+    i32 d1 = traces.reject.drop_count();
+    i32 d2 = traces.panic_lane.drop_count();
+    i32 d3 = traces.cancel.drop_count();
+    i32 receipt_drops = receipts.get().load(atomic::Ordering::SeqCst);
+    i32 parent_saw = traces.cancel.observed_by_parent();
+
+    io::println(f"after exits: [{ledger[0]}, {ledger[1]}, {ledger[2]}, {ledger[3]}]");
+    io::println(f"work error={summary.rejected}, panic={summary.panicked}, cancelled={summary.cancelled}");
+    io::println(f"exit masks={e0}/{e1}/{e2}/{e3}");
+    io::println(f"drops={d0}/{d1}/{d2}/{d3}, receipt drops={receipt_drops}");
+    io::println(f"parent observed leaf drops={parent_saw}");
+
+    return summary.receipt_ok
+        && summary.rejected
+        && summary.panicked
+        && summary.cancelled
+        && traces.commit.matches(EXIT_SUCCESS)
+        && traces.reject.matches(EXIT_ERROR)
+        && traces.panic_lane.matches(EXIT_PANIC)
+        && traces.cancel.matches(EXIT_CANCEL)
+        && parent_saw == 1
+        && receipt_drops == 1
+        && ledger[0] == candidate
+        && ledger[1] == 0
+        && ledger[2] == 0
+        && ledger[3] == 0;
+}
+
+// -------------------------------------------------- 5. parallel slice recovery
+
+// Recover a dynamically divided, nonoverlapping mutable slice. Each task reads
+// the original scalar via a checked pointer before repairing its cell.
+bool repair_slice(&mut [i32] values, i32 base, usize offset) {
+    usize end = slice::len(&*values);
+    for (usize i = 0; i < end; i += 1) {
+        i32 before = match (raw_at(&*values, i, end)) {
+            Option::Some(value) => value,
+            Option::None => { return false; }
+        };
+        i32 expected = base + (offset + i) as i32;
+        if (before == 0) {
+            values[i] = expected;
+        } else if (before != expected) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool repair_ledger(&mut i32[4] ledger, i32 base, usize midpoint) {
+    bool left_ok = false;
+    bool right_ok = false;
+
+    scope {
+        auto halves = match (slice::split_at_mut(&mut *ledger, midpoint)) {
+            Option::Some(value) => move value,
+            Option::None => { return false; }
+        };
+        auto left = match (spawn repair_slice(move halves.left, base, 0usize)) {
+            Result::Ok(value) => move value,
+            Result::Err(_) => { return false; }
+        };
+        auto right = match (spawn repair_slice(move halves.right, base, midpoint)) {
+            Result::Ok(value) => move value,
+            Result::Err(_) => { return false; }
+        };
+
+        left_ok = match (left.join()) {
+            Result::Ok(value) => value,
+            Result::Err(_) => false
+        };
+        right_ok = match (right.join()) {
+            Result::Ok(value) => value,
+            Result::Err(_) => false
+        };
+    }
+
+    return left_ok && right_ok;
+}
+
+bool recover_ledger(&mut i32[4] ledger, i32 candidate) {
+    usize midpoint = ((candidate % 3) as usize) + 2;
+    if (!repair_ledger(&mut *ledger, candidate, midpoint)) {
+        return false;
+    }
+
+    io::println(
+        f"recovered at split={midpoint}: [{ledger[0]}, {ledger[1]}, {ledger[2]}, {ledger[3]}]"
+    );
+
+    // Final owner use proves both child borrows ended, not just that results arrived.
+    i32 sum = ledger[0] + ledger[1] + ledger[2] + ledger[3];
+    return sum == 174
+        && ledger[0] == 42
+        && ledger[1] == 43
+        && ledger[2] == 44
+        && ledger[3] == 45;
+}
+
+// ------------------------------------------------------------ 6. entry point
+
+Result<bool, AllocError> run() {
+    i32 seed = match (run_local_seed()?) {
+        Option::Some(value) => value,
+        Option::None => { return Result::Ok(false); }
+    };
+
+    i32 candidate = seed + 1;
+    io::println(f"local seed={seed}, candidate={candidate}");
+
+    i32[4] ledger = [0; 4];
+    FateTraces traces = FateTraces::new();
+    auto receipts = sync::Arc::new(atomic::Atomic::new(0))?;
+
+    auto summary = match (execute_four_fates(&mut ledger, &traces, &receipts, candidate)?) {
+        Option::Some(value) => value,
+        Option::None => { return Result::Ok(false); }
+    };
+
+    if (!verify_fates(&ledger, &traces, &receipts, candidate, summary)) {
+        return Result::Ok(false);
+    }
+
+    return Result::Ok(recover_ledger(&mut ledger, candidate));
+}
+
+i32 main() {
+    return match (run()) {
+        Result::Ok(true) => {
+            io::println("FOUR FATES: all checks passed");
+            0
+        },
+        _ => {
+            io::println("FOUR FATES: check failed");
+            1
+        }
+    };
+}

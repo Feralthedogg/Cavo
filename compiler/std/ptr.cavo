@@ -1,0 +1,21 @@
+module std::ptr;
+
+@lang(readable) pub contract Readable<T>(ptr<const T> address, usize count) {}
+@lang(writable) pub contract Writable<T>(ptr<T> address, usize count) {}
+@lang(initialized) pub contract Initialized<T>(ptr<const T> address, usize count) {}
+@lang(owned_allocation) pub contract OwnedAllocation<T>(ptr<T> address) {}
+@lang(disjoint) pub contract Disjoint<T>(ptr<T> left, usize left_count, ptr<T> right, usize right_count) {}
+
+@intrinsic(as_ptr) @effects() pub ptr<const T> as_ptr<T>(&T value);
+@intrinsic(as_mut_ptr) @effects() pub ptr<T> as_mut_ptr<T>(&mut T value);
+@intrinsic(ptr_slice_at) @effects() pub ptr<const T> slice_at<T>(&[T] values, usize index);
+@intrinsic(ptr_slice_at) @effects() pub ptr<T> slice_at_mut<T>(&mut [T] values, usize index);
+@intrinsic(ptr_read) @effects() pub T read<T: Copy>(ptr<const T> address);
+@intrinsic(ptr_read_unaligned) @effects() pub T read_unaligned<T: Copy>(ptr<const T> address);
+@intrinsic(ptr_take) @effects(write_memory) pub T take<T>(ptr<T> address);
+@intrinsic(ptr_initialize) @effects(write_memory) pub void initialize<T>(ptr<T> address, T value);
+@intrinsic(ptr_write_unaligned) @effects(write_memory) pub void write_unaligned<T>(ptr<T> address, T value);
+@intrinsic(ptr_offset) @effects() pub ptr<T> offset<T>(ptr<T> address, usize count);
+@intrinsic(ptr_offset) @effects() pub ptr<const T> offset_const<T>(ptr<const T> address, usize count);
+
+@intrinsic(ptr_exchange) @effects(write_memory) pub T replace<T>(ptr<T> address, T value);

@@ -27,6 +27,17 @@ impl Paths {
             owners: Vec::new(),
         };
         for (index, local) in core.locals.iter().enumerate() {
+            let target = match glue.hir.types.get(local.ty) {
+                Ty::Reference { inner, .. } => *inner,
+                _ => local.ty,
+            };
+            // A borrowed Vec may run clear/truncate without a locally owned
+            // Vec value. Its concrete element glue is still required.
+            if let Some(element) = crate::vector::element(glue.hir, target)
+                .or_else(|| crate::channel::element(glue.hir, target))
+            {
+                glue.resolve(element, 0)?;
+            }
             let start = paths.flags.len();
             if local.kind != LocalKind::Address && glue.properties.get(local.ty).may_drop {
                 glue.resolve(local.ty, 0)?;
@@ -59,7 +70,7 @@ impl Paths {
             return Ok(());
         }
         if depth >= 64 {
-            return Err(Error("drop path nesting limit exceeded".into()));
+            return Err(Error::new("drop path nesting limit exceeded".into()));
         }
         // User destructors use a separate flag from structural fields. A field
         // assignment cannot accidentally call or initialize the entire owner.
@@ -102,6 +113,16 @@ impl Paths {
         depth: usize,
     ) -> Result<(), Error> {
         let properties = glue.properties;
+        if crate::channel::element(glue.hir, ty).is_some()
+            || crate::locks::storage(glue.hir, ty)
+            || crate::supervised::affine(glue.hir, ty)
+        {
+            // The private owner-reference / empty record schema does not own
+            // unlock/destroy as a field. The sealed handle owns one capability.
+            let plan = glue.resolve(ty, depth)?;
+            self.push(place, ty, plan, FlagKind::Value, guards)?;
+            return Ok(());
+        }
         if let Some(fields) = properties.fields(ty) {
             for (index, &field) in fields.iter().enumerate() {
                 self.add(
@@ -159,7 +180,7 @@ impl Paths {
         let properties = glue.properties;
         let fields = properties
             .variant_fields(ty, projection.variant)
-            .ok_or_else(|| Error("invalid enum cleanup variant".into()))?;
+            .ok_or_else(|| Error::new("invalid enum cleanup variant".into()))?;
         let mut conditions = guards.to_vec();
         let base = projection
             .place
@@ -187,7 +208,7 @@ impl Paths {
         guards: &[VariantGuard],
     ) -> Result<FlagId, Error> {
         if self.flags.len() >= LIMIT {
-            return Err(Error("drop flag resource limit exceeded".into()));
+            return Err(Error::new("drop flag resource limit exceeded".into()));
         }
         let id = FlagId(self.flags.len() as u32);
         self.flags.push(Flag {
@@ -201,7 +222,7 @@ impl Paths {
     }
     fn resolve(&self, place: &Place, depth: usize) -> Result<Place, Error> {
         if depth >= 64 {
-            return Err(Error("drop capture depth limit exceeded".into()));
+            return Err(Error::new("drop capture depth limit exceeded".into()));
         }
         if place.projection.first() == Some(&Projection::Deref)
             && let Some(captured) = &self.captures[place.local.0 as usize]
@@ -223,13 +244,13 @@ impl Paths {
                 && owned.kind != FlagKind::UserDestructor
                 && !(change == FlagValue::Set && owned.kind == FlagKind::Initialization)
             {
-                return Err(Error(
+                return Err(Error::new(
                     "indexed or indirect partial ownership needs finer drop flags".into(),
                 ));
             }
         }
         if flags.is_empty() && self.droppable.contains(place) {
-            return Err(Error("indirect ownership needs a verified caller-owned drop flag or initialized-pointee contract".into()));
+            return Err(Error::new("indirect ownership needs a verified caller-owned drop flag or initialized-pointee contract".into()));
         }
         Ok(flags)
     }
@@ -250,7 +271,7 @@ impl Paths {
     }
     pub(super) fn ensure_movable(&self, place: &Place) -> Result<(), Error> {
         if !self.ancestors(place)?.is_empty() {
-            return Err(Error(
+            return Err(Error::new(
                 "a type with user Drop cannot be partially moved".into(),
             ));
         }

@@ -1,0 +1,218 @@
+module std::str;
+import std::char;
+
+@effects(write_memory, poll, cancel)
+bool bytes_at(&[u8] text, &[u8] pattern, usize start) {
+    usize count = slice::len(pattern);
+    for (usize index = 0; index < count; index += 1) {
+        if (text[start + index] != pattern[index]) { return false; }
+    }
+    return true;
+}
+
+@effects(write_memory, poll, cancel)
+Option<usize> find_from(&[u8] text, &[u8] pattern, usize start) {
+    usize count = slice::len(pattern);
+    usize length = slice::len(text);
+    if (start > length || count > length - start) { return none; }
+    if (count == 0) { return some(start); }
+    usize end = length - count;
+    for (usize index = start; index <= end; index += 1) {
+        if (text[index] == pattern[0] && bytes_at(text, pattern, index)) { return some(index); }
+    }
+    return none;
+}
+
+// Offsets are byte positions in the UTF-8 source string.
+@effects(write_memory, poll, cancel)
+pub Option<usize> find(&str text, &str pattern) {
+    return find_from(as_bytes(text), as_bytes(pattern), 0);
+}
+
+@effects(write_memory, poll, cancel)
+pub Option<usize> rfind(&str text, &str pattern) {
+    auto bytes = as_bytes(text);
+    auto needle = as_bytes(pattern);
+    usize count = slice::len(needle);
+    usize length = slice::len(bytes);
+    if (count > length) { return none; }
+    if (count == 0) { return some(length); }
+    usize index = length - count;
+    while (true) {
+        if (bytes[index] == needle[0] && bytes_at(bytes, needle, index)) { return some(index); }
+        if (index == 0) { return none; }
+        index -= 1;
+    }
+    return none;
+}
+
+@effects(write_memory, poll, cancel)
+pub bool contains(&str text, &str pattern) { return find(text, pattern).is_some(); }
+
+@effects(write_memory, poll, cancel)
+pub bool ends_with(&str text, &str suffix) {
+    usize length = len(text);
+    usize count = len(suffix);
+    return count <= length && bytes_at(as_bytes(text), as_bytes(suffix), length - count);
+}
+
+@effects(write_memory, poll, cancel)
+pub Option<&'a str> strip_prefix<'a>(&'a str text, &str prefix) {
+    if (!starts_with(text, prefix)) { return none; }
+    return range(text, len(prefix), len(text));
+}
+
+@effects(write_memory, poll, cancel)
+pub Option<&'a str> strip_suffix<'a>(&'a str text, &str suffix) {
+    if (!ends_with(text, suffix)) { return none; }
+    return range(text, 0, len(text) - len(suffix));
+}
+
+@effects(write_memory, poll, cancel)
+usize first_non_space(&str text) {
+    usize offset = 0;
+    while (true) {
+        auto item = next_indexed(text, &mut offset);
+        match (item) {
+            Option::Some(ch) => {
+                if (!std::char::is_whitespace(ch.value)) { return ch.index; }
+            },
+            Option::None => { return offset; },
+        };
+    }
+    return offset;
+}
+
+@effects(write_memory, poll, cancel)
+usize after_last_non_space(&str text, usize start) {
+    usize end = len(text);
+    while (end > start) {
+        usize previous = end - 1;
+        while (!is_char_boundary(text, previous)) { previous -= 1; }
+        usize cursor = previous;
+        match (next_indexed(text, &mut cursor)) {
+            Option::Some(ch) => {
+                if (!std::char::is_whitespace(ch.value)) { return end; }
+            },
+            Option::None => { return end; },
+        };
+        end = previous;
+    }
+    return end;
+}
+
+@effects() @bounded
+&'a str view<'a>(&'a str text, usize start, usize end) {
+    return match (range(text, start, end)) { Option::Some(part) => part, Option::None => "" };
+}
+
+@effects(write_memory, poll, cancel)
+pub &'a str trim_start<'a>(&'a str text) { return view(text, first_non_space(text), len(text)); }
+
+@effects(write_memory, poll, cancel)
+pub &'a str trim_end<'a>(&'a str text) { return view(text, 0, after_last_non_space(text, 0)); }
+
+@effects(write_memory, poll, cancel)
+pub &'a str trim<'a>(&'a str text) {
+    usize start = first_non_space(text);
+    return view(text, start, after_last_non_space(text, start));
+}
+
+pub struct Split<'a, 'p> {
+    &'a str text;
+    &'p str pattern;
+    usize next_offset;
+    bool started;
+    bool finished;
+}
+
+@effects() @bounded
+pub Split<'a, 'p> split<'a, 'p>(&'a str text, &'p str pattern) {
+    return Split { text, pattern, next_offset: 0, started: false, finished: false };
+}
+
+impl<'a, 'p> Split<'a, 'p> {
+    @effects(write_memory, poll, cancel)
+    Option<&'a str> next_empty(&mut self) {
+        if (!self.started) {
+            self.started = true;
+            return some("");
+        }
+        usize start = self.next_offset;
+        usize end = start;
+        if (next_indexed(self.text, &mut end).is_none()) { self.finished = true; }
+        self.next_offset = end;
+        return range(self.text, start, end);
+    }
+
+    @effects(write_memory, poll, cancel)
+    pub Option<&'a str> next(&mut self) {
+        if (self.finished) { return none; }
+        if (is_empty(self.pattern)) { return self.next_empty(); }
+        usize start = self.next_offset;
+        return match (find_from(as_bytes(self.text), as_bytes(self.pattern), start)) {
+            Option::Some(end) => {
+                self.next_offset = end + len(self.pattern);
+                range(self.text, start, end)
+            },
+            Option::None => {
+                self.finished = true;
+                range(self.text, start, len(self.text))
+            },
+        };
+    }
+}
+
+@effects(alloc, write_memory, free_memory, poll, cancel)
+pub Result<String, AllocError> replace(&str text, &str pattern, &str replacement) {
+    auto output = String::with_capacity(len(text))?;
+    auto parts = split(text, pattern);
+    bool first = true;
+    while (true) {
+        match (parts.next()) {
+            Option::Some(part) => {
+                if (!first) { output.push_str(replacement)?; }
+                output.push_str(part)?;
+                first = false;
+            },
+            Option::None => { return Result::Ok(move output); },
+        };
+    }
+    return Result::Ok(move output);
+}
+
+@effects(write_memory, poll, cancel)
+pub bool is_ascii(&str text) {
+    auto bytes = as_bytes(text);
+    for (usize index = 0; index < slice::len(bytes); index += 1) {
+        if (bytes[index] >= 128) { return false; }
+    }
+    return true;
+}
+
+@effects(alloc, write_memory, free_memory, poll, cancel)
+Result<String, AllocError> ascii_case(&str text, bool upper) {
+    auto output = String::with_capacity(len(text))?;
+    usize offset = 0;
+    while (true) {
+        match (next_indexed(text, &mut offset)) {
+            Option::Some(ch) => {
+                char value = if (upper) { std::char::to_ascii_uppercase(ch.value) }
+                             else { std::char::to_ascii_lowercase(ch.value) };
+                output.push(value)?;
+            },
+            Option::None => { return Result::Ok(move output); },
+        };
+    }
+    return Result::Ok(move output);
+}
+
+@effects(alloc, write_memory, free_memory, poll, cancel)
+pub Result<String, AllocError> to_ascii_lowercase(&str text) {
+    return ascii_case(text, false);
+}
+
+@effects(alloc, write_memory, free_memory, poll, cancel)
+pub Result<String, AllocError> to_ascii_uppercase(&str text) {
+    return ascii_case(text, true);
+}

@@ -1,6 +1,7 @@
 //! Trait declarations are collected before their signatures. Implementations
 //! provide checked witnesses; a spelling such as `Drop` never grants a role.
 
+mod associated;
 mod coherence;
 mod collect;
 mod drop_check;
@@ -151,8 +152,29 @@ impl Context<'_> {
             pending.push((owner, arguments.to_vec(), span));
             return;
         }
+        if self
+            .program
+            .types
+            .check_effect_bounds(owner, arguments)
+            .is_err()
+        {
+            self.error(
+                "E-EFFECT-BOUND",
+                "effect argument exceeds its declared upper bound",
+                span,
+            );
+            return;
+        }
         if let Err(error) = model::check_bounds(&mut self.program, owner, arguments) {
-            self.error("E-TRAIT-BOUND", error.to_string(), span);
+            if error.0.starts_with("lifetime argument") {
+                self.error("E-REGION-BOUND", error.to_string(), span);
+            } else if error.0.starts_with("callable ")
+                || error.0.starts_with("value does not provide")
+            {
+                self.error("E-CALLABLE-BOUND", error.to_string(), span);
+            } else {
+                self.report_bound_error(owner, arguments, error.to_string(), span);
+            }
         }
     }
 
@@ -169,11 +191,13 @@ impl Context<'_> {
 
     pub(super) fn lookup_associated(&self, owner: DefId, name: Symbol) -> Option<DefId> {
         if let Some(&index) = self.trait_state.trait_indices.get(&owner) {
-            return self.program.traits[index]
-                .methods
-                .iter()
-                .find(|method| self.definition(method.definition).name == name)
-                .map(|method| method.definition);
+            return self.associated_member(owner, name).or_else(|| {
+                self.program.traits[index]
+                    .methods
+                    .iter()
+                    .find(|method| self.definition(method.definition).name == name)
+                    .map(|method| method.definition)
+            });
         }
         let mut found = None;
         for implementation in &self.program.implementations {
@@ -249,5 +273,6 @@ fn clone_generic(parameter: &GenericParam) -> GenericParam {
             ty: *ty,
         },
         GenericParam::Lifetime(name) => GenericParam::Lifetime(*name),
+        GenericParam::Effect(name) => GenericParam::Effect(*name),
     }
 }

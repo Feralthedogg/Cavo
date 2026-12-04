@@ -119,7 +119,7 @@ impl Context<'_> {
         }
         if matches!(
             self.program.types.get(ty),
-            Ty::Void | Ty::Str | Ty::Slice(_) | Ty::Dynamic { .. }
+            Ty::Str | Ty::Slice(_) | Ty::Dynamic { .. }
         ) {
             return Err(
                 self.constant_error(definition, "module constant requires a sized value type")
@@ -232,6 +232,7 @@ impl Context<'_> {
             .collect();
         let result = self.resolve_type(function.result, module, definition, &parameters);
         let ty = self.program.types.intern(Ty::Function {
+            effects: Default::default(),
             parameters: arguments,
             result,
         });

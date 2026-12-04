@@ -1,0 +1,82 @@
+import std::sync::atomic;
+
+const usize SLOTS = 768;
+const usize LIMIT = 64000000;
+// The harness expands the updates and reads to constant indices so LLVM can
+// keep lane values in SSA. There are more lanes than hardware FP registers.
+const usize FP_LANES = 40;
+
+struct Sample {
+    usize steps;
+    u64 total;
+    f64 weighted;
+    bool frame_ok;
+}
+
+Sample preemption_kernel(&atomic::Atomic<usize> progress, &atomic::Atomic<bool> release) {
+    u64[SLOTS] slots = [0; SLOTS];
+    f64[FP_LANES] lanes = [0.0; FP_LANES];
+    usize step = 0;
+    u64 total = 17;
+    while (step < LIMIT && !release.load(atomic::Ordering::Acquire)) {
+        slots[step % SLOTS] += 1;
+        total += (step as u64) * 3 + 7;
+        // Update FP lanes.
+        step += 1;
+        progress.store(step, atomic::Ordering::Release);
+    }
+    f64 weighted = 0.0;
+    // Reduce FP lanes.
+    for (usize i = 0; i < SLOTS; i += 1) {
+        usize expected = step / SLOTS + if (i < step % SLOTS) { 1 } else { 0 };
+        if (slots[i] != (expected as u64)) {
+            return Sample { steps: step, total: total, weighted: weighted, frame_ok: false };
+        }
+    }
+    return Sample { steps: step, total: total, weighted: weighted, frame_ok: true };
+}
+
+f64 exact_float(usize count) {
+    f64 total = 0.0;
+    f64 bit = 1.0;
+    while (count != 0) {
+        if (count % 2 != 0) { total += bit; }
+        count = count / 2;
+        bit *= 2.0;
+    }
+    return total;
+}
+
+i32 check_sample(usize seen, &Sample sample) {
+    if (seen < SLOTS * 2 || sample.steps < seen || sample.steps >= LIMIT) { return 81; }
+    u64 n = sample.steps as u64;
+    if (sample.total != 17 + n * 7 + 3 * n * (n - 1) / 2) { return 82; }
+    // For lanes 1 through 40, (n / 8) * sum(i * i). Every term is exact.
+    if (sample.weighted != exact_float(sample.steps) * 2767.5) { return 83; }
+    return if (sample.frame_ok) { 42 } else { 84 };
+}
+
+i32 main() {
+    auto progress = atomic::Atomic::<usize>::new(0);
+    auto release = atomic::Atomic::<bool>::new(false);
+    i32 status = 85;
+    scope {
+        match (spawn preemption_kernel(&progress, &release)) {
+            Result::Ok(task) => {
+                // On one processor the child must start, publish progress and
+                // give the processor back before this task can release it.
+                usize seen = 0;
+                for (usize spin = 0; seen < SLOTS * 2 && spin < LIMIT; spin += 1) {
+                    seen = progress.load(atomic::Ordering::Acquire);
+                }
+                release.store(true, atomic::Ordering::Release);
+                match (task.join()) {
+                    Result::Ok(value) => { status = check_sample(seen, &value); },
+                    _ => { status = 86; }
+                };
+            },
+            _ => {}
+        };
+    }
+    return status;
+}

@@ -125,7 +125,7 @@ fn positive_and_negative_witnesses_conflict_in_either_declaration_order() {
 fn negative_markers_change_interface_identity_without_arena_or_parameter_names() {
     fn identity(declaration: &str, parameter: &str) -> (cavo_compiler::external::Digest, String) {
         let mut compilation = parsed(&format!(
-            "struct Slot<{parameter}> {{ {parameter} value; }} {declaration} void api(Slot<i32> value);"
+            "struct Slot<{parameter}> {{ {parameter} value; }} {declaration} extern \"C\" {{ @effects(*) void api(Slot<i32> value); }}"
         ));
         let program = compilation
             .check_types()

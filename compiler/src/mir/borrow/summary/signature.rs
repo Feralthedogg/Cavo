@@ -26,17 +26,29 @@ struct Position {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Requirement {
+    pub kind: RequirementKind,
     pub path: Vec<Step>,
     pub region: Region,
     pub invariant: bool,
+    pub mutable: bool,
+    pub pointee: TyId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequirementKind {
+    Reference,
+    TaskScope,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Frame {
     pub inputs: Vec<Input>,
     pub result: Vec<Requirement>,
+    pub result_complete: bool,
+    pub origin_cells: bool,
     pub stores: Vec<Vec<Requirement>>,
     pub relations: Vec<(Region, Region)>,
+    pub preconditions: Vec<(Region, Region)>,
     pub complete: bool,
 }
 impl Frame {
@@ -45,17 +57,50 @@ impl Frame {
         hir: &hir::Program,
         properties: &Properties,
     ) -> Self {
+        let signature = hir
+            .types
+            .callable(hir.definitions[definition].ty)
+            .unwrap_or(hir.definitions[definition].ty);
+        let Ty::Function {
+            parameters,
+            result,
+            effects,
+        } = hir.types.get(signature)
+        else {
+            return Self {
+                inputs: Vec::new(),
+                result: Vec::new(),
+                result_complete: false,
+                origin_cells: false,
+                stores: Vec::new(),
+                relations: Vec::new(),
+                preconditions: Vec::new(),
+                complete: false,
+            };
+        };
+        let mut frame = Self::signature(parameters, *result, hir, properties);
+        frame.relations.extend(&effects.requires_outlives);
+        frame.preconditions.clone_from(&effects.requires_outlives);
+        frame
+    }
+
+    pub fn signature(
+        parameters: &[TyId],
+        result: TyId,
+        hir: &hir::Program,
+        properties: &Properties,
+    ) -> Self {
         let mut frame = Self {
             inputs: Vec::new(),
             result: Vec::new(),
+            result_complete: true,
+            origin_cells: parameters
+                .iter()
+                .any(|&t| contains_origin_cell(t, hir, properties)),
             stores: Vec::new(),
             relations: Vec::new(),
+            preconditions: Vec::new(),
             complete: true,
-        };
-        let Ty::Function { parameters, result } = hir.types.get(hir.definitions[definition].ty)
-        else {
-            frame.complete = false;
-            return frame;
         };
         for (index, &ty) in parameters.iter().enumerate() {
             let position = Position {
@@ -69,11 +114,16 @@ impl Frame {
             };
             frame.collect(ty, position, hir, properties);
         }
-        frame.result = frame.requirements(*result, hir, properties);
+        (frame.result, frame.result_complete) = Self::requirements(result, hir, properties);
+        frame.complete &= frame.result_complete;
         let inputs: Vec<_> = frame.inputs.iter().map(|input| input.ty).collect();
         frame.stores = inputs
             .into_iter()
-            .map(|ty| frame.requirements(ty, hir, properties))
+            .map(|ty| {
+                let (requirements, complete) = Self::requirements(ty, hir, properties);
+                frame.complete &= complete;
+                requirements
+            })
             .collect();
         frame
     }
@@ -86,6 +136,10 @@ impl Frame {
     ) {
         if position.path.len() >= 64 || self.inputs.len() >= 128 {
             self.complete = false;
+            return;
+        }
+        if let Some(arguments) = crate::tasks::task_arguments(hir, ty) {
+            self.task(ty, arguments, position, hir, properties);
             return;
         }
         if !properties.get(ty).references {
@@ -163,18 +217,67 @@ impl Frame {
         self.collect(*inner, child, hir, properties);
     }
 
-    fn requirements(
+    fn task(
         &mut self,
+        ty: TyId,
+        arguments: (Region, TyId),
+        position: Position,
+        hir: &hir::Program,
+        properties: &Properties,
+    ) {
+        let (scope, result) = arguments;
+        if let Some(parent) = position.parent {
+            self.relations.push((scope, parent));
+        }
+        self.inputs.push(Input {
+            parameter: position.parameter,
+            path: position.path.clone(),
+            storage: position.storage.clone(),
+            ty,
+            region: scope,
+            mutable: false,
+        });
+        let mut path = position.path;
+        path.push(Step::TaskResult);
+        self.collect(
+            result,
+            Position {
+                parameter: position.parameter,
+                path,
+                storage: position.storage.project(Step::TaskResult),
+                parent: Some(scope),
+            },
+            hir,
+            properties,
+        );
+    }
+
+    fn requirements(
         ty: TyId,
         hir: &hir::Program,
         properties: &Properties,
-    ) -> Vec<Requirement> {
+    ) -> (Vec<Requirement>, bool) {
         let mut result = Vec::new();
+        let mut complete = true;
         let mut pending = vec![(ty, Vec::new(), false)];
         while let Some((ty, path, invariant)) = pending.pop() {
             if path.len() >= 64 || result.len() >= 128 {
-                self.complete = false;
+                complete = false;
                 break;
+            }
+            if let Some((region, value)) = crate::tasks::task_arguments(hir, ty) {
+                result.push(Requirement {
+                    kind: RequirementKind::TaskScope,
+                    path: path.clone(),
+                    region,
+                    invariant,
+                    mutable: false,
+                    pointee: ty,
+                });
+                let mut path = path;
+                path.push(Step::TaskResult);
+                pending.push((value, path, invariant));
+                continue;
             }
             match hir.types.get(ty) {
                 Ty::Reference {
@@ -183,9 +286,12 @@ impl Frame {
                     mutable,
                 } => {
                     result.push(Requirement {
+                        kind: RequirementKind::Reference,
                         path: path.clone(),
                         region: *region,
                         invariant,
+                        mutable: *mutable,
+                        pointee: *inner,
                     });
                     if !matches!(
                         hir.types.get(*inner),
@@ -198,19 +304,20 @@ impl Frame {
                 }
                 _ if properties.get(ty).references => {
                     if let Some(fields) = children(ty, hir, properties) {
+                        let invariant = invariant || crate::cell::element(hir, ty).is_some();
                         for (suffix, field) in fields {
                             let mut path = path.clone();
                             path.extend(suffix);
                             pending.push((field, path, invariant));
                         }
                     } else {
-                        self.complete = false;
+                        complete = false;
                     }
                 }
                 _ => {}
             }
         }
-        result
+        (result, complete)
     }
     pub fn outlives(&self, input: u32, region: Region) -> bool {
         let Some(input) = self.inputs.get(input as usize) else {
@@ -222,25 +329,7 @@ impl Frame {
         self.region_outlives(input.region, region)
     }
     pub fn region_outlives(&self, longer: Region, shorter: Region) -> bool {
-        if longer == Region::Static || longer == shorter {
-            return true;
-        }
-        let mut seen = HashSet::new();
-        let mut pending = vec![longer];
-        while let Some(from) = pending.pop() {
-            if !seen.insert(from) {
-                continue;
-            }
-            for &(longer, next) in &self.relations {
-                if longer == from {
-                    if next == shorter {
-                        return true;
-                    }
-                    pending.push(next);
-                }
-            }
-        }
-        false
+        crate::types::region_outlives(longer, shorter, &self.relations)
     }
     pub fn reference_cell(&self, target: &Footprint) -> Option<usize> {
         self.inputs.iter().position(|value| matches!(&value.storage, Storage::Pointee { input, path } if *input == target.input && *path == target.path))
@@ -279,6 +368,24 @@ pub(in crate::mir::borrow) fn children(
     hir: &hir::Program,
     properties: &Properties,
 ) -> Option<Vec<(Vec<Step>, TyId)>> {
+    if let Some(element) = crate::vector::element(hir, ty) {
+        return Some(vec![(vec![Step::Element], element)]);
+    }
+    if let Some((_, element)) = crate::locks::guard(hir, ty) {
+        let owner = *properties.fields(ty)?.first()?;
+        return Some(vec![
+            (vec![Step::Field(0)], owner),
+            (vec![Step::Owned], element),
+        ]);
+    }
+    if let Some(element) =
+        crate::channel::element(hir, ty).or_else(|| crate::shared::logical_element(hir, ty))
+    {
+        return Some(vec![(vec![Step::Owned], element)]);
+    }
+    if let Some((_, result)) = crate::tasks::task_arguments(hir, ty) {
+        return Some(vec![(vec![Step::TaskResult], result)]);
+    }
     if let Some(fields) = properties.fields(ty) {
         return Some(
             fields
@@ -307,4 +414,35 @@ pub(in crate::mir::borrow) fn children(
         }
         _ => None,
     }
+}
+
+/// An opaque callable's shared Cell argument is writable through its sealed
+/// operation even when the ordinary reference permission is read-only.
+/// Cycles/budget exhaustion conservatively require an explicit analysis gap.
+pub(in crate::mir::borrow) fn contains_origin_cell(
+    ty: TyId,
+    hir: &hir::Program,
+    properties: &Properties,
+) -> bool {
+    let mut pending = vec![ty];
+    let mut seen = BTreeSet::new();
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        if seen.len() > 256 {
+            return true;
+        }
+        if crate::cell::element(hir, ty).is_some_and(|t| properties.carries_origins(t)) {
+            return true;
+        }
+        if let Ty::Reference { inner, .. } = hir.types.get(ty) {
+            pending.push(*inner);
+        } else if properties.carries_origins(ty)
+            && let Some(children) = children(ty, hir, properties)
+        {
+            pending.extend(children.into_iter().map(|(_, t)| t));
+        }
+    }
+    false
 }

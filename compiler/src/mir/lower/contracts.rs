@@ -121,7 +121,7 @@ impl Builder<'_> {
             match self.source.expressions[callee].kind {
                 H::Group(inner) => callee = inner,
                 H::Definition(definition) => {
-                    if crate::contracts::purity::eligible(self.program, definition) {
+                    if self.pure_for_contract(definition) {
                         return Ok(());
                     }
                     break;

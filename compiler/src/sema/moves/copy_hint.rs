@@ -13,7 +13,9 @@ pub(crate) fn suggest(
 ) {
     let wanted = diagnostics
         .iter()
-        .filter(|diagnostic| diagnostic.code == "E-MOVE-EXPLICIT")
+        .filter(|diagnostic| {
+            diagnostic.code == "E-MOVE-EXPLICIT" && diagnostic.suggestions.is_empty()
+        })
         .map(|diagnostic| diagnostic.primary)
         .collect::<HashSet<_>>();
     if wanted.is_empty() {
@@ -30,10 +32,9 @@ pub(crate) fn suggest(
                 .to_owned()
         });
     let mut eligible = HashMap::<TyId, bool>::new();
-    for diagnostic in diagnostics
-        .iter_mut()
-        .filter(|diagnostic| diagnostic.code == "E-MOVE-EXPLICIT")
-    {
+    for diagnostic in diagnostics.iter_mut().filter(|diagnostic| {
+        diagnostic.code == "E-MOVE-EXPLICIT" && diagnostic.suggestions.is_empty()
+    }) {
         let Some(&(ty, definition)) = candidates.get(&diagnostic.primary) else {
             continue;
         };

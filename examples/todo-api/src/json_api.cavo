@@ -1,0 +1,387 @@
+module todo_api;
+
+pub const usize MAX_TITLE_BYTES = 200;
+
+pub struct TodoRecord {
+    pub u64 id;
+    pub String title;
+    pub bool done;
+    pub i64 created_at;
+    pub i64 updated_at;
+}
+
+pub struct CreateInput {
+    pub String title;
+    pub bool done;
+}
+
+pub struct PatchInput {
+    pub Option<String> title;
+    pub Option<bool> done;
+}
+
+pub enum Filter {
+    All,
+    Only(bool),
+}
+impl Copy for Filter {}
+
+pub enum PayloadError {
+    TooLarge,
+    InvalidJson,
+    ExpectedObject,
+    MissingTitle,
+    InvalidTitle,
+    InvalidDone,
+    EmptyPatch,
+    InvalidQuery,
+    Allocation,
+}
+impl Copy for PayloadError {}
+
+@effects() @bounded
+pub &'static str payload_error_message(PayloadError error) {
+    return match (error) {
+        PayloadError::TooLarge => "JSON limit exceeded",
+        PayloadError::InvalidJson => "invalid JSON body",
+        PayloadError::ExpectedObject => "JSON body must be an object",
+        PayloadError::MissingTitle => "missing required field: title",
+        PayloadError::InvalidTitle => "title must be a non-empty string up to 200 bytes",
+        PayloadError::InvalidDone => "done must be a boolean",
+        PayloadError::EmptyPatch => "provide at least one field: title or done",
+        PayloadError::InvalidQuery => "invalid query parameter: done must be true or false",
+        PayloadError::Allocation => "allocation failed",
+    };
+}
+
+@effects(*)
+bool has_non_whitespace(&str text) {
+    auto bytes = std::str::as_bytes(text);
+    for (usize i = 0; i < slice::len(bytes); i += 1) {
+        u8 b = bytes[i];
+        if (b != 32 && b != 9 && b != 10 && b != 13) {
+            return true;
+        }
+    }
+    return false;
+}
+
+@effects(*)
+Result<String, PayloadError> validate_title(&str raw) {
+    usize length = std::str::len(raw);
+    if (length == 0 || length > MAX_TITLE_BYTES || !has_non_whitespace(raw)) {
+        return Result::Err(PayloadError::InvalidTitle);
+    }
+    return match (String::from_str(raw)) {
+        Result::Ok(owned) => Result::Ok(move owned),
+        Result::Err(_) => Result::Err(PayloadError::Allocation),
+    };
+}
+
+@effects(*)
+Result<json::Document, PayloadError> parse_json_object(&[u8] body) {
+    auto document = match (json::parse(body)) {
+        Result::Ok(doc) => move doc,
+        Result::Err(json::Error::Limit(_, _)) => { return Result::Err(PayloadError::TooLarge); },
+        Result::Err(json::Error::Allocation) => { return Result::Err(PayloadError::Allocation); },
+        Result::Err(_) => { return Result::Err(PayloadError::InvalidJson); },
+    };
+    bool is_object = match (document.root().kind()) {
+        json::Kind::Object => true,
+        _ => false,
+    };
+    if (!is_object) {
+        return Result::Err(PayloadError::ExpectedObject);
+    }
+    return Result::Ok(move document);
+}
+
+@effects(*)
+pub Result<CreateInput, PayloadError> parse_create_body(&[u8] body) {
+    auto document = parse_json_object(body)?;
+    auto root = document.root();
+    auto title = match (root.get("title")) {
+        Option::Some(value) => match (value.as_str()) {
+            Option::Some(text) => validate_title(text)?,
+            _ => { return Result::Err(PayloadError::InvalidTitle); },
+        },
+        _ => { return Result::Err(PayloadError::MissingTitle); },
+    };
+    bool done = match (root.get("done")) {
+        Option::Some(value) => match (value.as_bool()) {
+            Option::Some(flag) => flag,
+            _ => { return Result::Err(PayloadError::InvalidDone); },
+        },
+        _ => false,
+    };
+    return Result::Ok(CreateInput { title: move title, done });
+}
+
+@effects(*)
+pub Result<PatchInput, PayloadError> parse_patch_body(&[u8] body) {
+    auto document = parse_json_object(body)?;
+    auto root = document.root();
+    Option<String> title = none;
+    match (root.get("title")) {
+        Option::Some(value) => match (value.as_str()) {
+            Option::Some(text) => { title = some(validate_title(text)?); },
+            _ => { return Result::Err(PayloadError::InvalidTitle); },
+        },
+        _ => {},
+    };
+    Option<bool> done = none;
+    match (root.get("done")) {
+        Option::Some(value) => match (value.as_bool()) {
+            Option::Some(flag) => { done = some(flag); },
+            _ => { return Result::Err(PayloadError::InvalidDone); },
+        },
+        _ => {},
+    };
+    if (title.is_none() && done.is_none()) {
+        return Result::Err(PayloadError::EmptyPatch);
+    }
+    return Result::Ok(PatchInput { title: move title, done });
+}
+
+@effects(*)
+pub Result<Filter, PayloadError> parse_done_filter(&str target) {
+    auto parsed = match (url::parse(target)) {
+        Result::Ok(parsed) => parsed,
+        Result::Err(_) => { return Result::Err(PayloadError::InvalidQuery); },
+    };
+    auto query = match (parsed.query()) {
+        Option::Some(query) => query,
+        _ => { return Result::Ok(Filter::All); },
+    };
+    auto pairs = match (url::parse_query(query)) {
+        Result::Ok(pairs) => move pairs,
+        Result::Err(url::Error::Allocation) => { return Result::Err(PayloadError::Allocation); },
+        Result::Err(_) => { return Result::Err(PayloadError::InvalidQuery); },
+    };
+    Filter selected = Filter::All;
+    auto slice_pairs = pairs.as_slice();
+    for (usize i = 0; i < slice::len(slice_pairs); i += 1) {
+        if (!slice::eq_bytes(slice_pairs[i].name.as_slice(), std::str::as_bytes("done"))) {
+            continue;
+        }
+        auto value = match (slice_pairs[i].value()) {
+            Option::Some(bytes) => bytes,
+            _ => { return Result::Err(PayloadError::InvalidQuery); },
+        };
+        if (slice::eq_bytes(value, std::str::as_bytes("true"))) {
+            selected = Filter::Only(true);
+        } else if (slice::eq_bytes(value, std::str::as_bytes("false"))) {
+            selected = Filter::Only(false);
+        } else {
+            return Result::Err(PayloadError::InvalidQuery);
+        }
+    }
+    return Result::Ok(selected);
+}
+
+@effects(*)
+pub Option<u64> parse_positive_id(&[u8] raw) {
+    usize length = slice::len(raw);
+    if (length == 0 || length > 20) {
+        return none;
+    }
+    for (usize i = 0; i < length; i += 1) {
+        if (raw[i] < 48 || raw[i] > 57) {
+            return none;
+        }
+    }
+    auto text = match (std::str::from_utf8(raw)) {
+        Result::Ok(text) => text,
+        _ => { return none; },
+    };
+    return match (num::parse_u64(text, 10)) {
+        Result::Ok(value) => if (value > 0) { some(value) } else { none },
+        _ => none,
+    };
+}
+
+@effects(*)
+Result<Vec<u8>, json::Error> encode_todo_fields(
+u64 id,
+&str title,
+bool done,
+i64 created_at,
+i64 updated_at
+) {
+    auto builder = json::Builder::new();
+    if (builder.begin_object(none).is_err()
+    || builder.add(some("id"), json::Scalar::U64(id)).is_err()
+    || builder.add(some("title"), json::Scalar::String(title)).is_err()
+    || builder.add(some("done"), json::Scalar::Bool(done)).is_err()
+    || builder.add(some("created_at"), json::Scalar::I64(created_at)).is_err()
+    || builder.add(some("updated_at"), json::Scalar::I64(updated_at)).is_err()
+    || builder.end().is_err()) {
+        return Result::Err(json::Error::Allocation);
+    }
+    auto document = match ((move builder).finish()) {
+        Result::Ok(document) => move document,
+        Result::Err(_) => { return Result::Err(json::Error::Allocation); },
+    };
+    return json::encode(&document);
+}
+
+@effects(*)
+pub Result<Vec<u8>, json::Error> encode_todo(&TodoRecord record) {
+    return encode_todo_fields(
+    record.id,
+    record.title.as_str(),
+    record.done,
+    record.created_at,
+    record.updated_at
+    );
+}
+
+@effects(*)
+Result<void, json::Error> push_limited(&mut Vec<u8> output, &[u8] chunk, usize limit) {
+    usize count = slice::len(chunk);
+    if (count > limit - output.len()) {
+        return Result::Err(json::Error::Limit(json::Limit::Output, limit));
+    }
+    std::vec::extend_bytes(output, chunk, 0, count)?;
+    return Result::Ok(());
+}
+
+@effects(*)
+pub Result<Vec<u8>, json::Error> encode_todo_list(&Vec<TodoRecord> items) {
+    usize limit = json::Limits::defaults().output_bytes;
+    auto records = items.as_slice();
+    usize count = slice::len(records);
+    auto header = match (f"{{\"count\":{count},\"todos\":[".to_string()) {
+        Result::Ok(text) => move text,
+        _ => { return Result::Err(json::Error::Allocation); },
+    };
+    auto output = Vec::<u8>::new();
+    push_limited(&mut output, header.as_bytes(), limit)?;
+    for (usize i = 0; i < count; i += 1) {
+        if (i > 0) {
+            push_limited(&mut output, std::str::as_bytes(","), limit)?;
+        }
+        auto item_bytes = encode_todo(&records[i])?;
+        push_limited(&mut output, item_bytes.as_slice(), limit)?;
+    }
+    push_limited(&mut output, std::str::as_bytes("]}"), limit)?;
+    return Result::Ok(move output);
+}
+
+@effects(*)
+pub Result<Vec<u8>, json::Error> encode_health(
+&str mode,
+u64 items,
+u64 uptime_ms,
+u64 db_version,
+u64 wal_syncs
+) {
+    auto builder = json::Builder::new();
+    if (builder.begin_object(none).is_err()
+    || builder.add(some("status"), json::Scalar::String("ok")).is_err()
+    || builder.add(some("mode"), json::Scalar::String(mode)).is_err()
+    || builder.add(some("items"), json::Scalar::U64(items)).is_err()
+    || builder.add(some("uptime_ms"), json::Scalar::U64(uptime_ms)).is_err()
+    || builder.add(some("db_version"), json::Scalar::U64(db_version)).is_err()
+    || builder.add(some("wal_syncs"), json::Scalar::U64(wal_syncs)).is_err()
+    || builder.end().is_err()) {
+        return Result::Err(json::Error::Allocation);
+    }
+    auto document = match ((move builder).finish()) {
+        Result::Ok(document) => move document,
+        Result::Err(_) => { return Result::Err(json::Error::Allocation); },
+    };
+    return json::encode(&document);
+}
+
+@effects(*)
+pub Option<TodoRecord> decode_todo_record(&[u8] bytes) {
+    auto document = match (json::parse(bytes)) {
+        Result::Ok(doc) => move doc,
+        _ => { return none; },
+    };
+    auto root = document.root();
+    u64 id = match (root.get("id")) {
+        Option::Some(v) => match (v.as_u64()) { Option::Some(n) => n, _ => { return none; } },
+        _ => { return none; },
+    };
+    auto title = match (root.get("title")) {
+        Option::Some(v) => match (v.as_str()) {
+            Option::Some(s) => match (String::from_str(s)) {
+                Result::Ok(owned) => move owned,
+                _ => { return none; },
+            },
+            _ => { return none; },
+        },
+        _ => { return none; },
+    };
+    bool done = match (root.get("done")) {
+        Option::Some(v) => match (v.as_bool()) { Option::Some(b) => b, _ => { return none; } },
+        _ => { return none; },
+    };
+    i64 created_at = match (root.get("created_at")) {
+        Option::Some(v) => match (v.as_i64()) { Option::Some(ts) => ts, _ => { return none; } },
+        _ => { return none; },
+    };
+    i64 updated_at = match (root.get("updated_at")) {
+        Option::Some(v) => match (v.as_i64()) { Option::Some(ts) => ts, _ => { return none; } },
+        _ => { return none; },
+    };
+    return some(TodoRecord { id, title: move title, done, created_at, updated_at });
+}
+
+@effects(*)
+Result<Vec<u8>, json::Error> build_error_body(&str message) {
+    auto builder = json::Builder::new();
+    if (builder.begin_object(none).is_err()
+    || builder.add(some("error"), json::Scalar::String(message)).is_err()
+    || builder.end().is_err()) {
+        return Result::Err(json::Error::Allocation);
+    }
+    auto document = match ((move builder).finish()) {
+        Result::Ok(doc) => move doc,
+        Result::Err(_) => { return Result::Err(json::Error::Allocation); },
+    };
+    return json::encode(&document);
+}
+
+@effects(*)
+pub Result<http::Handled, http::Error> send_json_headers(
+http::ResponseWriter writer,
+u16 status,
+&mut http::Headers headers,
+&[u8] body
+) {
+    match (headers.append("Content-Type", std::str::as_bytes("application/json"))) {
+        Result::Err(error) => { auto closed = writer.abort(); return Result::Err(move error); },
+        _ => {},
+    };
+    return writer.send(status, &*headers, body);
+}
+
+@effects(*)
+pub Result<http::Handled, http::Error> send_json(
+http::ResponseWriter writer,
+u16 status,
+&[u8] body
+) {
+    auto headers = http::Headers::new();
+    return send_json_headers(move writer, status, &mut headers, body);
+}
+
+@effects(*)
+pub Result<http::Handled, http::Error> send_error(
+http::ResponseWriter writer,
+u16 status,
+&str message
+) {
+    return match (build_error_body(message)) {
+        Result::Ok(body) => send_json(move writer, status, body.as_slice()),
+        _ => send_json(move writer, 500, std::str::as_bytes("{\"error\":\"internal error\"}")),
+    };
+}
+
+@effects(*)
+pub Result<http::Handled, http::Error> send_no_content(http::ResponseWriter writer) {
+    return writer.send(204, &http::Headers::new(), std::str::as_bytes(""));
+}

@@ -1,4 +1,8 @@
-use crate::{Compilation, modular::capsule::Module, packages::Graph};
+use crate::{
+    Compilation,
+    modular::capsule::{Module, Source},
+    packages::Graph,
+};
 use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -24,21 +28,26 @@ pub(super) fn load(
 pub(super) fn load_package(
     compilation: &mut Compilation,
     graph: &Graph,
+    test: Option<&Source>,
     error: &mut dyn Write,
 ) -> io::Result<Option<usize>> {
-    let sources = match graph.sources() {
+    let sources = match test.map_or_else(|| graph.sources(), |test| graph.test_sources(test)) {
         Ok(sources) => sources,
         Err(message) => {
             writeln!(error, "cavoite: {message}")?;
             return Ok(None);
         }
     };
+    let entry = test.map(|test| format!("{}/{}", graph.packages[graph.root].namespace, test.name));
     let count = sources.len();
     for source in sources {
         let id = compilation
             .sources
             .add(&source.name, source.text)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if entry.as_ref() == Some(&source.name) {
+            compilation.executable_entry_file = Some(id);
+        }
         compilation.parse(id);
     }
     Ok(Some(count))

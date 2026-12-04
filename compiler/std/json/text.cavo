@@ -1,0 +1,155 @@
+module std::json;
+
+@effects() @bounded
+bool is_digit(u8 value) { return value >= 48 && value <= 57; }
+
+@effects() @bounded
+Option<u32> hex(u8 value) {
+    if (is_digit(value)) { return some((value - 48) as u32); }
+    u8 lower = value | 32;
+    if (lower >= 97 && lower <= 102) { return some((lower - 87) as u32); }
+    return none;
+}
+
+@effects() @bounded
+usize scalar_bytes(u32 point) {
+    if (point <= 127) { return 1; }
+    if (point <= 2047) { return 2; }
+    if (point <= 65535) { return 3; }
+    return 4;
+}
+
+@effects() @bounded
+u8 byte_at(&[u8] bytes, usize index) {
+    return if (index < slice::len(bytes)) { bytes[index] } else { 0 };
+}
+
+@effects(*)
+Result<usize, Error> number_digits(&[u8] bytes, usize offset) {
+    usize first = offset;
+    while (is_digit(byte_at(bytes, offset))) { offset += 1; }
+    return if (offset > first) { Result::Ok(offset) } else { Result::Err(Error::Syntax(first)) };
+}
+
+// Returns the end of one JSON number. The caller handles the following token.
+@effects(*)
+Result<usize, Error> number_end(&str source, usize offset) {
+    auto bytes = std::str::as_bytes(source);
+    if (byte_at(bytes, offset) == 45) { offset += 1; }
+    if (byte_at(bytes, offset) == 48) {
+        offset += 1;
+        if (is_digit(byte_at(bytes, offset))) { return Result::Err(Error::Syntax(offset)); }
+    } else {
+        offset = number_digits(bytes, offset)?;
+    }
+    if (byte_at(bytes, offset) == 46) { offset = number_digits(bytes, offset + 1)?; }
+    u8 marker = byte_at(bytes, offset);
+    if (marker == 69 || marker == 101) {
+        offset += 1;
+        u8 sign = byte_at(bytes, offset);
+        if (sign == 43 || sign == 45) { offset += 1; }
+        offset = number_digits(bytes, offset)?;
+    }
+    return Result::Ok(offset);
+}
+
+impl Parser {
+    @effects(*)
+    Result<void, Error> append_text(&mut self, &str source, usize start, usize first, usize end) {
+        usize used = self.document.text.len() - start;
+        if (end - first > self.limits.text_bytes - used) { return Result::Err(Error::Limit(Limit::Text, first)); }
+        auto segment = match (std::str::range(source, first, end)) {
+            Option::Some(text) => text, _ => { return Result::Err(Error::Syntax(first)); },
+        };
+        self.document.text.push_str(segment)?;
+        return Result::Ok(());
+    }
+
+    @effects(*)
+    usize raw_string_end(&self, &str source) {
+        auto data = std::str::as_bytes(source);
+        usize end = self.offset;
+        while (end < slice::len(data)) {
+            u8 value = data[end];
+            if (value < 32 || value == 34 || value == 92) { break; }
+            end += 1;
+        }
+        return end;
+    }
+
+    @effects(*)
+    Result<Span, Error> quoted(&mut self, &str source) {
+        self.expect(source, 34)?;
+        usize start = self.document.text.len();
+        while (true) {
+            usize first = self.offset;
+            usize end = self.raw_string_end(source);
+            self.append_text(source, start, first, end)?;
+            self.offset = end;
+            if (self.eat(source, 34)) { return Result::Ok(Span { first: start, end: self.document.text.len() }); }
+            if (!self.eat(source, 92)) { return Result::Err(Error::Syntax(self.offset)); }
+            self.append_escape(source, start, end)?;
+        }
+        return Result::Err(Error::Syntax(self.offset));
+    }
+
+    @effects(*)
+    Result<void, Error> append_escape(&mut self, &str source, usize start, usize offset) {
+        u32 point = self.escape(source, offset)?;
+        usize used = self.document.text.len() - start;
+        if (scalar_bytes(point) > self.limits.text_bytes - used) {
+            return Result::Err(Error::Limit(Limit::Text, offset));
+        }
+        auto value = match (std::str::from_codepoint(point)) {
+            Option::Some(value) => value, _ => { return Result::Err(Error::Escape(offset)); },
+        };
+        self.document.text.push(value)?;
+        return Result::Ok(());
+    }
+
+    @effects(*)
+    Result<u32, Error> escape(&mut self, &str source, usize offset) {
+        u8 value = self.peek(source);
+        if (self.offset == std::str::len(source)) { return Result::Err(Error::Escape(offset)); }
+        self.offset += 1;
+        return match (value) {
+            34 | 47 | 92 => Result::Ok(value as u32),
+            98 => Result::Ok(8), 102 => Result::Ok(12), 110 => Result::Ok(10),
+            114 => Result::Ok(13), 116 => Result::Ok(9),
+            117 => self.unicode_escape(source, offset),
+            _ => Result::Err(Error::Escape(offset)),
+        };
+    }
+
+    @effects(*)
+    Result<u32, Error> hex_quad(&mut self, &str source) {
+        u32 word = 0;
+        for (usize index = 0; index < 4; index += 1) {
+            match (hex(self.peek(source))) {
+                Option::Some(digit) => { word = (word << 4) | digit; self.offset += 1; },
+                _ => { return Result::Err(Error::Escape(self.offset)); },
+            };
+        }
+        return Result::Ok(word);
+    }
+
+    @effects(*)
+    Result<u32, Error> unicode_escape(&mut self, &str source, usize offset) {
+        u32 first = self.hex_quad(source)?;
+        if (first < 55296 || first > 57343) { return Result::Ok(first); }
+        if (first > 56319 || !self.eat(source, 92) || !self.eat(source, 117)) { return Result::Err(Error::Escape(offset)); }
+        u32 second = self.hex_quad(source)?;
+        if (second < 56320 || second > 57343) { return Result::Err(Error::Escape(offset)); }
+        return Result::Ok(65536 + ((first - 55296) << 10) + second - 56320);
+    }
+
+    @effects(*)
+    Result<Span, Error> number_token(&mut self, &str source) {
+        usize first = self.offset;
+        usize end = number_end(source, first)?;
+        self.offset = end;
+        usize start = self.document.text.len();
+        self.append_text(source, start, first, end)?;
+        return Result::Ok(Span { first: start, end: self.document.text.len() });
+    }
+}

@@ -4,11 +4,19 @@ use crate::{
 };
 use std::collections::HashMap;
 mod consts;
+mod effect_bounds;
+mod effect_rows;
+mod effects;
+mod outlives;
+pub use effect_rows::{EffectRow, EffectRowId, EffectTerm};
+pub(crate) use outlives::{RegionObligation, region_outlives};
 mod region_map;
 mod regions;
 pub use consts::{ConstError, ConstId, ConstKind, ConstTerm, ConstValue};
+pub use effects::CallableEffects;
+pub(crate) use effects::ExecutionClass;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TyId(pub u32);
 impl TyId {
     pub const ERROR: Self = Self(0);
@@ -18,7 +26,7 @@ impl TyId {
     pub const STR: Self = Self(4);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Region {
     Static,
     Named { owner: DefId, name: Symbol },
@@ -30,6 +38,7 @@ pub enum GenericParamKind {
     Type,
     Const,
     Lifetime,
+    Effect,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -37,12 +46,13 @@ pub enum GenericArg {
     Type(TyId),
     Const(ConstId),
     Lifetime(Region),
+    Effect(EffectRowId),
 }
 impl GenericArg {
     pub fn ty(self) -> Option<TyId> {
         match self {
             Self::Type(ty) => Some(ty),
-            Self::Const(_) | Self::Lifetime(_) => None,
+            Self::Const(_) | Self::Lifetime(_) | Self::Effect(_) => None,
         }
     }
     pub fn kind(self) -> GenericParamKind {
@@ -50,6 +60,7 @@ impl GenericArg {
             Self::Type(_) => GenericParamKind::Type,
             Self::Const(_) => GenericParamKind::Const,
             Self::Lifetime(_) => GenericParamKind::Lifetime,
+            Self::Effect(_) => GenericParamKind::Effect,
         }
     }
     pub fn region(self) -> Option<Region> {
@@ -106,6 +117,7 @@ pub enum Ty {
     Function {
         parameters: Vec<TyId>,
         result: TyId,
+        effects: CallableEffects,
     },
     ForAll {
         parameters: u16,
@@ -113,7 +125,7 @@ pub enum Ty {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypeContext {
     values: Vec<Ty>,
     indices: HashMap<Ty, TyId>,
@@ -122,6 +134,9 @@ pub struct TypeContext {
     next_region: u32,
     constants: consts::Constants,
     generic_parameters: HashMap<DefId, Vec<(Symbol, GenericParamKind)>>,
+    declaration_callables: HashMap<(DefId, TyId), TyId>,
+    effect_rows: effect_rows::Rows,
+    outlives: HashMap<DefId, Vec<(Region, Region)>>,
 }
 impl Default for TypeContext {
     fn default() -> Self {
@@ -138,13 +153,31 @@ impl TypeContext {
             next_region: 0,
             constants: consts::Constants::default(),
             generic_parameters: HashMap::new(),
+            declaration_callables: HashMap::new(),
+            effect_rows: effect_rows::Rows::default(),
+            outlives: HashMap::new(),
         };
         for ty in [Ty::Error, Ty::Void, Ty::Bool, Ty::Char, Ty::Str] {
             context.intern(ty);
         }
         context
     }
-    pub fn intern(&mut self, ty: Ty) -> TyId {
+    pub fn intern(&mut self, mut ty: Ty) -> TyId {
+        if let Ty::Function { effects, .. } = &mut ty
+            && let Some(row) = effects.row
+            && self.effect_row(row).terms.is_empty()
+        {
+            effects.upper = effects
+                .upper
+                .intersection(&self.effect_row(row).fixed)
+                .copied()
+                .collect();
+            effects.row = None;
+        }
+        if let Ty::Function { effects, .. } = &mut ty {
+            effects.requires_outlives.sort_unstable();
+            effects.requires_outlives.dedup();
+        }
         if let Some(&id) = self.indices.get(&ty) {
             return id;
         }
@@ -175,8 +208,19 @@ impl TypeContext {
             Ty::Named { arguments, .. } | Ty::Dynamic { arguments, .. } => {
                 arguments.iter().any(|&arg| self.argument_has_bound(arg))
             }
-            Ty::Function { parameters, result } => {
-                child(*result) || parameters.iter().copied().any(child)
+            Ty::Function {
+                parameters,
+                result,
+                effects,
+            } => {
+                child(*result)
+                    || parameters.iter().copied().any(child)
+                    || effects.requires_outlives.iter().any(|(a, b)| {
+                        matches!(a, Region::Bound { .. }) || matches!(b, Region::Bound { .. })
+                    })
+                    || effects
+                        .row
+                        .is_some_and(|id| self.argument_has_bound(GenericArg::Effect(id)))
             }
             Ty::SymbolicArray { inner, length } => {
                 child(*inner) || self.argument_has_bound(GenericArg::Const(*length))
@@ -200,13 +244,22 @@ impl TypeContext {
             Ty::SymbolicArray { inner, length } => {
                 child(*inner).max(self.argument_depth(GenericArg::Const(*length)))
             }
-            Ty::Function { parameters, result } => parameters
+            Ty::Function {
+                parameters,
+                result,
+                effects,
+            } => parameters
                 .iter()
                 .copied()
                 .map(child)
                 .max()
                 .unwrap_or(0)
-                .max(child(*result)),
+                .max(child(*result))
+                .max(
+                    effects
+                        .row
+                        .map_or(0, |row| self.argument_depth(GenericArg::Effect(row))),
+                ),
             _ => 0,
         };
         depth.saturating_add(1)
@@ -268,37 +321,7 @@ impl TypeContext {
         })
     }
     pub fn builtin(&mut self, name: &str) -> Option<TyId> {
-        Some(match name {
-            "void" => TyId::VOID,
-            "bool" => TyId::BOOL,
-            "char" => TyId::CHAR,
-            "str" => TyId::STR,
-            "byte" => self.intern(Ty::Integer {
-                signed: false,
-                bits: 8,
-            }),
-            "usize" => self.intern(Ty::Integer {
-                signed: false,
-                bits: 0,
-            }),
-            "isize" => self.intern(Ty::Integer {
-                signed: true,
-                bits: 0,
-            }),
-            "f32" => self.intern(Ty::Float { bits: 32 }),
-            "f64" => self.intern(Ty::Float { bits: 64 }),
-            name if name.starts_with(['i', 'u']) => {
-                let bits: u16 = name[1..].parse().ok()?;
-                if !matches!(bits, 8 | 16 | 32 | 64 | 128) {
-                    return None;
-                }
-                self.intern(Ty::Integer {
-                    signed: name.starts_with('i'),
-                    bits,
-                })
-            }
-            _ => return None,
-        })
+        builtin_kind(name).map(|ty| self.intern(ty))
     }
     pub fn numeric(&self, ty: TyId) -> bool {
         matches!(self.get(ty), Ty::Integer { .. } | Ty::Float { .. })
@@ -391,6 +414,13 @@ impl TypeContext {
             }
             _ => false,
         }
+    }
+
+    /// Discard only the outer pointer's write permission. Pointee identity is
+    /// invariant: this cannot rewrite a pointer or reference stored inside it.
+    pub fn pointer_const_coercion(&self, actual: TyId, expected: TyId) -> bool {
+        matches!((self.get(actual), self.get(expected)),
+            (Ty::Pointer { constant: false, inner: a }, Ty::Pointer { constant: true, inner: b }) if a == b)
     }
     pub fn generic_compatible(&self, actual: GenericArg, expected: GenericArg) -> bool {
         match (actual, expected) {
@@ -536,13 +566,15 @@ impl TypeContext {
                     Ty::Function {
                         parameters: a,
                         result: ar,
+                        effects: ae,
                     },
                     Ty::Function {
                         parameters: b,
                         result: br,
+                        effects: be,
                     },
                 ) => {
-                    if a.len() != b.len() {
+                    if a.len() != b.len() || ae != be {
                         return false;
                     }
                     pending.push((*ar, *br));
@@ -631,11 +663,14 @@ impl TypeContext {
             ),
             Ty::Slice(inner) => format!("[{}]", self.display(*inner, symbols, definitions)),
             Ty::Array { inner, length } => {
-                format!("{}[{length}]", self.display(*inner, symbols, definitions))
+                format!(
+                    "{}[{length}]",
+                    self.display_postfix_inner(*inner, symbols, definitions)
+                )
             }
             Ty::SymbolicArray { inner, length } => format!(
                 "{}[{}]",
-                self.display(*inner, symbols, definitions),
+                self.display_postfix_inner(*inner, symbols, definitions),
                 self.display_const(*length)
             ),
             Ty::Dynamic {
@@ -656,14 +691,19 @@ impl TypeContext {
                     )
                 }
             }
-            Ty::Function { parameters, result } => format!(
-                "fn({}) -> {}",
+            Ty::Function {
+                parameters,
+                result,
+                effects,
+            } => format!(
+                "fn({}) -> {}{}",
                 parameters
                     .iter()
                     .map(|&ty| self.display(ty, symbols, definitions))
                     .collect::<Vec<_>>()
                     .join(", "),
-                self.display(*result, symbols, definitions)
+                self.display(*result, symbols, definitions),
+                effects.suffix(self, symbols, definitions)
             ),
             Ty::ForAll { parameters, inner } => format!(
                 "for<{}> {}",
@@ -675,6 +715,26 @@ impl TypeContext {
             ),
         }
     }
+
+    fn display_postfix_inner(
+        &self,
+        ty: TyId,
+        symbols: &Interner,
+        definitions: &[Definition],
+    ) -> String {
+        let inner = self.display(ty, symbols, definitions);
+        // An array suffix binds outside the entire callable/reference, rather
+        // than becoming part of a function's result or a reference's pointee.
+        if matches!(
+            self.get(ty),
+            Ty::Function { .. } | Ty::ForAll { .. } | Ty::Reference { .. }
+        ) {
+            format!("({inner})")
+        } else {
+            inner
+        }
+    }
+
     pub fn display_argument(
         &self,
         argument: GenericArg,
@@ -682,6 +742,7 @@ impl TypeContext {
         definitions: &[Definition],
     ) -> String {
         match argument {
+            GenericArg::Effect(row) => self.display_effect_row(row, symbols, definitions),
             GenericArg::Type(ty) => self.display(ty, symbols, definitions),
             GenericArg::Const(id) => self.display_const(id),
             GenericArg::Lifetime(region) => match region {
@@ -742,11 +803,57 @@ impl AliasInstantiation<'_> {
     }
     fn argument(&mut self, argument: GenericArg) -> Option<GenericArg> {
         Some(match argument {
+            GenericArg::Effect(id) => GenericArg::Effect(self.effect(id)?),
             GenericArg::Type(ty) => GenericArg::Type(self.visit(ty)?),
             GenericArg::Const(id) => GenericArg::Const(self.constant(id)?),
             GenericArg::Lifetime(region) => GenericArg::Lifetime(self.region(region)?),
         })
     }
+    fn effect(&mut self, id: EffectRowId) -> Option<EffectRowId> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        let row = self.types.effect_rows().get(id.0 as usize)?.clone();
+        let mut result = EffectRow {
+            fixed: row.fixed,
+            terms: std::collections::BTreeSet::new(),
+        };
+        for term in row.terms {
+            match term {
+                EffectTerm::Parameter { owner, index } if owner == self.owner => {
+                    let Some(GenericArg::Effect(actual)) = self.arguments.get(index as usize)
+                    else {
+                        self.error = Some(ConstError::Kind);
+                        return None;
+                    };
+                    let actual = self.types.effect_rows().get(actual.0 as usize)?.clone();
+                    self.remaining = self
+                        .remaining
+                        .checked_sub(actual.terms.len() + actual.fixed.len())?;
+                    result.fixed.extend(actual.fixed);
+                    for term in actual.terms {
+                        result.terms.insert(match term {
+                            EffectTerm::Drop(ty) => {
+                                EffectTerm::Drop(self.types.shift_bound_regions(ty, self.binders)?)
+                            }
+                            other => other,
+                        });
+                    }
+                }
+                EffectTerm::Drop(ty) => {
+                    let ty = self.visit(ty)?;
+                    result.terms.insert(EffectTerm::Drop(ty));
+                }
+                other => {
+                    result.terms.insert(other);
+                }
+            }
+            if result.terms.len() > 4096 {
+                self.error = Some(ConstError::Limit);
+                return None;
+            }
+        }
+        Some(self.types.intern_effect_row(result))
+    }
+
     fn region(&mut self, region: Region) -> Option<Region> {
         if matches!(region, Region::Bound { .. } | Region::Static) {
             return Some(region);
@@ -846,7 +953,22 @@ impl AliasInstantiation<'_> {
                     inner: inner?,
                 }
             }
-            Ty::Function { parameters, result } => Ty::Function {
+            Ty::Function {
+                parameters,
+                result,
+                mut effects,
+            } => Ty::Function {
+                effects: {
+                    if let Some(id) = effects.row {
+                        effects.row = Some(self.effect(id)?);
+                    }
+                    effects.requires_outlives = effects
+                        .requires_outlives
+                        .into_iter()
+                        .map(|(a, b)| Some((self.region(a)?, self.region(b)?)))
+                        .collect::<Option<_>>()?;
+                    effects
+                },
                 parameters: parameters
                     .into_iter()
                     .map(|ty| self.visit(ty))
@@ -862,4 +984,38 @@ impl AliasInstantiation<'_> {
         self.memo.insert((ty, self.binders), resolved);
         Some(resolved)
     }
+}
+
+pub(crate) fn builtin_kind(name: &str) -> Option<Ty> {
+    Some(match name {
+        "void" => Ty::Void,
+        "bool" => Ty::Bool,
+        "char" => Ty::Char,
+        "str" => Ty::Str,
+        "byte" => Ty::Integer {
+            signed: false,
+            bits: 8,
+        },
+        "usize" => Ty::Integer {
+            signed: false,
+            bits: 0,
+        },
+        "isize" => Ty::Integer {
+            signed: true,
+            bits: 0,
+        },
+        "f32" => Ty::Float { bits: 32 },
+        "f64" => Ty::Float { bits: 64 },
+        name if name.starts_with(['i', 'u']) => {
+            let bits = name[1..].parse().ok()?;
+            if !matches!(bits, 8 | 16 | 32 | 64 | 128) {
+                return None;
+            }
+            Ty::Integer {
+                signed: name.starts_with('i'),
+                bits,
+            }
+        }
+        _ => return None,
+    })
 }

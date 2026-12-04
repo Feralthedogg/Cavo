@@ -3,6 +3,7 @@ pub mod digest;
 pub mod interface;
 pub(crate) mod json;
 mod memory;
+pub(crate) mod native;
 
 use crate::{
     diagnostic::{Diagnostic, report},
@@ -23,6 +24,8 @@ use std::{
 pub struct AssumptionId(pub u32);
 #[derive(Clone, Debug)]
 pub struct Effects {
+    pub no_cancel: Option<bool>,
+    pub bounded: Option<bool>,
     pub no_retain: Option<bool>,
     pub no_free: Option<bool>,
     pub no_callback: Option<bool>,
@@ -35,7 +38,7 @@ pub struct Effects {
     pub writes: Option<Vec<u32>>,
     pub stores: Option<Vec<ReferenceStore>>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReferenceStore {
     pub target: String,
     pub sources: Vec<String>,
@@ -147,6 +150,61 @@ impl Summaries {
     }
     pub fn digest(text: &str) -> Digest {
         digest::sha256(text.as_bytes())
+    }
+
+    pub(crate) fn validate_trust(
+        &self,
+        sources: &SourceMap,
+        input: Span,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        // Pins may be registered before documents are loaded. Check the final
+        // input set, and never treat a nearby or otherwise valid pin as a match.
+        let mut unmatched = self
+            .trusted
+            .iter()
+            .filter(|digest| {
+                !self
+                    .documents
+                    .iter()
+                    .any(|document| document.digest == **digest)
+            })
+            .peekable();
+        if unmatched.peek().is_none() {
+            return;
+        }
+        let span = self
+            .documents
+            .first()
+            .map_or(input, |document| document.span);
+        let mut diagnostic = Diagnostic::error(
+            "E-SUMMARY-TRUST",
+            "trusted digest does not match any loaded summary",
+            span,
+        )
+        .primary_label("no loaded document has the digest supplied to `--trust-summary`");
+        for digest in unmatched {
+            diagnostic.notes.push(format!("requested digest: {digest}"));
+        }
+        if self.documents.is_empty() {
+            diagnostic
+                .notes
+                .push("no summary documents were loaded".into());
+        }
+        for document in &self.documents {
+            let path = &sources.file(document.span.file).path;
+            diagnostic
+                .notes
+                .push(format!("loaded `{}`: {}", path.display(), document.digest));
+        }
+        diagnostic.helps.push(
+            concat!(
+                "load the reviewed file with `--summary FILE`; run `cavoite summary-id FILE` ",
+                "and pass its exact digest to `--trust-summary`"
+            )
+            .into(),
+        );
+        report(diagnostics, diagnostic);
     }
 
     pub(crate) fn bind(
@@ -273,11 +331,14 @@ impl Bindings {
             let contract = contracts[id.0 as usize]
                 .as_mut()
                 .expect("function region contract");
-            let Ty::Function { parameters, result } = program.types.get(program.definitions[id].ty)
+            let Ty::Function {
+                parameters, result, ..
+            } = program.types.get(program.definitions[id].ty)
             else {
                 continue;
             };
             let effects = &record.effects;
+            let blocking_c = native::blocking_c_declaration(program, record);
             for (name, value) in [
                 ("no_retain", effects.no_retain),
                 ("no_free", effects.no_free),
@@ -292,6 +353,7 @@ impl Bindings {
                     None => record
                         .not_established
                         .push(format!("`{name}` was not specified")),
+                    Some(false) if name == "no_block" && blocking_c => {}
                     Some(false) => record
                         .not_established
                         .push(format!("`{name}` is not guaranteed by this summary")),
@@ -330,7 +392,7 @@ impl Bindings {
                     .is_some_and(|&ty| matches!(program.types.get(ty), Ty::Reference { .. }));
             }
             for &index in effects.writes.iter().flatten() {
-                valid &= parameters.get(index as usize).is_some_and(|&ty|matches!(program.types.get(ty),Ty::Reference{mutable:true,inner,..} if scalar_memory(program,*inner) || record.schema==2 && effects.stores.is_some()));
+                valid &= parameters.get(index as usize).is_some_and(|&ty|matches!(program.types.get(ty),Ty::Reference{mutable:true,inner,..} if scalar_memory(program,*inner) || record.schema>=2 && effects.stores.is_some()));
             }
             // Callback ABI, opaque generic validity and borrowed-value writes
             // need their own effect model; a sidecar cannot bypass that gap.
@@ -539,14 +601,43 @@ fn supported_type(program: &hir::Program, root: TyId) -> bool {
     true
 }
 fn contains_references(program: &hir::Program, ty: TyId) -> bool {
-    match program.types.get(ty) {
-        Ty::Reference { .. } => true,
-        Ty::Array { inner, .. } | Ty::Slice(inner) => contains_references(program, *inner),
-        // Aggregate returns require a field-by-field summary, not a guessed
-        // union of all argument origins.
-        Ty::Named { .. } | Ty::Parameter { .. } => true,
-        _ => false,
+    let mut pending = vec![ty];
+    let mut seen = HashSet::new();
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        if seen.len() > 4096 {
+            return true;
+        }
+        match program.types.get(ty) {
+            Ty::Reference { .. } | Ty::Parameter { .. } | Ty::Error => return true,
+            Ty::Array { inner, .. } | Ty::SymbolicArray { inner, .. } | Ty::Slice(inner) => {
+                pending.push(*inner)
+            }
+            Ty::Named {
+                definition,
+                arguments,
+            } => {
+                // Unknown generic or reference-bearing aggregates still need a
+                // field-sensitive return summary. Plain data is not a loan.
+                if !arguments.is_empty() {
+                    return true;
+                }
+                if let Some(record) = program
+                    .records
+                    .iter()
+                    .find(|record| record.definition == *definition)
+                {
+                    pending.extend(record.fields.iter().map(|field| field.ty));
+                } else {
+                    return true;
+                }
+            }
+            _ => {}
+        }
     }
+    false
 }
 fn path_type(program: &hir::Program, mut ty: TyId, path: &[RegionStep]) -> Option<TyId> {
     for step in path {
@@ -660,7 +751,8 @@ fn decode(text: &str, span: Span, digest: Digest) -> Result<Summary, String> {
     let schema = match take(&mut root, "schema")? {
         Json::Number(1) => 1,
         Json::Number(2) => 2,
-        _ => return Err("unsupported external summary schema; expected 1 or 2".into()),
+        Json::Number(3) => 3,
+        _ => return Err("unsupported external summary schema; expected 1, 2 or 3".into()),
     };
     let id = string(take(&mut root, "id")?)?;
     let version = string(take(&mut root, "version")?)?;
@@ -689,6 +781,16 @@ fn decode(text: &str, span: Span, digest: Digest) -> Result<Summary, String> {
         }
         let mut e = object(take(&mut f, "effects")?)?;
         let effects = Effects {
+            no_cancel: if schema >= 3 {
+                boolean(&mut e, "no_cancel")?
+            } else {
+                None
+            },
+            bounded: if schema >= 3 {
+                boolean(&mut e, "bounded")?
+            } else {
+                None
+            },
             no_retain: boolean(&mut e, "no_retain")?,
             no_free: boolean(&mut e, "no_free")?,
             no_callback: boolean(&mut e, "no_callback")?,

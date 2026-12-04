@@ -1,0 +1,90 @@
+module std::alloc;
+
+@intrinsic(alloc_empty_slots) @effects() @bounded
+Option<T>[N] empty_slots<T, const usize N>();
+
+pub struct ArrayVec<T, const usize N> { Option<T>[N] slots; usize count; }
+
+impl<T, const usize N> ArrayVec<T, N> {
+    @effects(write_memory, free_memory, poll, cancel, drop(T))
+    pub Self new() { return Self { slots: empty_slots::<T, N>(), count: 0 }; }
+
+    @effects() @bounded
+    pub usize len(&self) { return self.count; }
+
+    @effects() @bounded
+    pub usize capacity(&self) { return N; }
+
+    @effects() @bounded
+    pub bool is_empty(&self) { return self.count == 0; }
+
+    @effects(write_memory, free_memory, poll, cancel, drop(T))
+    pub Result<void, AllocFailed<T>> push(&mut self, T value) {
+        if (self.count == N) { return Result::Err(AllocFailed { value: move value }); }
+        auto previous = mem::replace(&mut self.slots[self.count], some(move value));
+        self.count += 1;
+        return Result::Ok(());
+    }
+
+    @effects(write_memory, free_memory, poll, cancel, drop(T))
+    pub Option<T> pop(&mut self) {
+        if (self.count == 0) { return none; }
+        self.count -= 1;
+        return mem::replace(&mut self.slots[self.count], none);
+    }
+
+    @effects() @bounded
+    pub Option<&'a T> get<'a>(&'a self, usize index) {
+        if (index >= self.count) { return none; }
+        return match (self.slots[index]) { Option::Some(ref value) => some(value), Option::None => none };
+    }
+
+    @effects(write_memory) @bounded
+    pub Option<&'a mut T> get_mut<'a>(&'a mut self, usize index) {
+        if (index >= self.count) { return none; }
+        return match (self.slots[index]) { Option::Some(ref mut value) => some(value), Option::None => none };
+    }
+}
+
+// The first N elements stay inline. Overflow uses a separate growable buffer.
+pub struct SmallVec<T, const usize N> { ArrayVec<T, N> inline; Vec<T> spill; }
+
+impl<T, const usize N> SmallVec<T, N> {
+    @effects(write_memory, free_memory, poll, cancel, drop(T))
+    pub Self new() { return Self { inline: ArrayVec::<T, N>::new(), spill: Vec::new() }; }
+
+    @effects() @bounded
+    pub usize len(&self) { return self.inline.len() + self.spill.len(); }
+
+    @effects() @bounded
+    pub bool is_empty(&self) { return self.inline.is_empty() && self.spill.is_empty(); }
+
+    @effects() @bounded
+    pub bool spilled(&self) { return !self.spill.is_empty(); }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel, drop(T))
+    pub Result<void, AllocFailed<T>> push(&mut self, T value) {
+        if (self.inline.len() < N) { return self.inline.push(move value); }
+        return self.spill.push(move value);
+    }
+
+    @effects(write_memory, free_memory, poll, cancel, drop(T))
+    pub Option<T> pop(&mut self) {
+        if (self.spill.is_empty()) { return self.inline.pop(); }
+        return self.spill.pop();
+    }
+
+    @effects() @bounded
+    pub Option<&'a T> get<'a>(&'a self, usize index) {
+        usize inline = self.inline.len();
+        if (index < inline) { return self.inline.get(index); }
+        return self.spill.get(index - inline);
+    }
+
+    @effects(write_memory) @bounded
+    pub Option<&'a mut T> get_mut<'a>(&'a mut self, usize index) {
+        usize inline = self.inline.len();
+        if (index < inline) { return self.inline.get_mut(index); }
+        return self.spill.get_mut(index - inline);
+    }
+}

@@ -1,0 +1,37 @@
+module std::http;
+
+effect TransportEffects = effect(io::OsStream, tls::Record);
+type TlsTcpStream = tls::TlsStream<net::TcpStream, effect(io::OsStream), effect(io::OsStream)>;
+type TcpConnection = Connection<Transport, effect(TransportEffects)>;
+
+enum Transport { Plain(net::TcpStream), Secure(TlsTcpStream) }
+
+impl io::Reader<effect(TransportEffects)> for Transport {
+    @effects(TransportEffects)
+    Result<usize, io::Error> read_chunk(&mut self, &mut [u8] output, usize start, Option<time::Deadline> end) {
+        return match (*self) {
+            Transport::Plain(ref mut stream) => stream.read_chunk(output, start, end),
+            Transport::Secure(ref mut stream) => stream.read_chunk(output, start, end),
+        };
+    }
+}
+
+impl io::Writer<effect(TransportEffects)> for Transport {
+    @effects(TransportEffects)
+    Result<usize, io::Error> write_chunk(&mut self, &[u8] input, Option<time::Deadline> end) {
+        return match (*self) {
+            Transport::Plain(ref mut stream) => stream.write_chunk(input, end),
+            Transport::Secure(ref mut stream) => stream.write_chunk(input, end),
+        };
+    }
+}
+
+impl Transport {
+    @effects(TransportEffects)
+    Result<void, Error> close_notify(&mut self, time::Deadline end) {
+        match (*self) {
+            Transport::Secure(ref mut stream) => { stream.close_notify(end)?; }, _ => {},
+        };
+        return Result::Ok(());
+    }
+}

@@ -4,12 +4,18 @@ use super::*;
 struct Request {
     predicate: MemoryPredicate,
     value: Value,
-    count: Option<u64>,
+    count: Option<Affine>,
     ty: TyId,
     unaligned: bool,
     operation: String,
     span: Span,
     other: Option<(Value, Option<u64>)>,
+}
+
+impl Request {
+    fn count(&self) -> Option<u64> {
+        self.count.as_ref()?.as_constant()
+    }
 }
 
 struct Condition {
@@ -73,7 +79,14 @@ impl Engine<'_> {
         let Some(first) = contract.atom.arguments.first() else {
             return Err("logical predicate has no operands".into());
         };
-        let value = self.operand(first, state);
+        let mut value = self.operand(first, state);
+        let count = contract
+            .atom
+            .arguments
+            .get(1)
+            .map(|operand| self.operand(operand, state))
+            .unwrap_or_default();
+        value.trust.extend(count.trust.iter().cloned());
         let ty = match self.context.hir.types.get(self.operand_type(first)) {
             Ty::Pointer { inner, .. } | Ty::Reference { inner, .. } => *inner,
             _ => TyId::VOID,
@@ -81,11 +94,7 @@ impl Engine<'_> {
         Ok(Request {
             predicate: contract.atom.predicate,
             value,
-            count: contract
-                .atom
-                .arguments
-                .get(1)
-                .and_then(|value| self.operand(value, state).integer),
+            count: count.amount(),
             ty,
             unaligned: false,
             operation: format!("{:?}", contract.atom.predicate),
@@ -127,33 +136,9 @@ impl Engine<'_> {
                 self.intrinsic_request(*definition, arguments, span, state, report)?;
             }
             Terminator::Checked { value, .. } => self.value_requests(value, span, state, report)?,
-            Terminator::Return
-                if matches!(
-                    self.context.hir.types.get(self.context.body.result),
-                    Ty::Reference { .. }
-                ) =>
-            {
-                let value = state.local(self.context.body.return_local).clone();
-                if let Some(pointer) = &value.pointer
-                    && pointer.expired
-                {
-                    self.request(
-                        Request {
-                            predicate: MemoryPredicate::Readable,
-                            value,
-                            count: Some(1),
-                            ty: TyId::VOID,
-                            unaligned: true,
-                            operation: "returned reference lifetime".into(),
-                            span,
-                            other: None,
-                        },
-                        false,
-                        state,
-                        report,
-                    )?;
-                }
-            }
+            // Typed reference escape/lifetime is checked on the borrow CFG,
+            // including cleanup. Raw derivations retain their obligations at
+            // the actual access; a second typed-return contract adds no proof.
             Terminator::Drop { place, .. } => self.storage_valid(place, span, state, report)?,
             _ => {}
         }
@@ -182,11 +167,11 @@ impl Engine<'_> {
         let Some(&role) = self.context.hir.contracts.intrinsics.get(&definition) else {
             return Ok(());
         };
-        let Some(first) = arguments.first() else {
-            return Err("intrinsic has no input".into());
-        };
         let Some(predicate) = intrinsic_requirement(role) else {
             return Ok(());
+        };
+        let Some(first) = arguments.first() else {
+            return Err("raw intrinsic has no input".into());
         };
         let ty = match self.context.hir.types.get(self.operand_type(first)) {
             Ty::Pointer { inner, .. } => *inner,
@@ -206,7 +191,7 @@ impl Engine<'_> {
         let request = Request {
             predicate,
             value: self.operand(first, state),
-            count: Some(1),
+            count: Some(Affine::constant(1)),
             ty,
             unaligned: matches!(role, Intrinsic::ReadUnaligned | Intrinsic::WriteUnaligned),
             operation: self.operation_name(definition, span).into(),
@@ -215,7 +200,9 @@ impl Engine<'_> {
         };
         self.request(request.clone(), false, state, report)?;
         if let Some((predicate, operation)) = match role {
-            Intrinsic::Replace => Some((MemoryPredicate::Readable, "initialized raw replacement")),
+            Intrinsic::Replace | Intrinsic::Exchange => {
+                Some((MemoryPredicate::Readable, "initialized raw replacement"))
+            }
             Intrinsic::Take => Some((MemoryPredicate::Writable, "exclusive raw take")),
             _ => None,
         } {
@@ -237,15 +224,11 @@ impl Engine<'_> {
     }
 
     fn operation_name(&self, definition: hir::DefId, span: Span) -> &str {
-        self.context
-            .call_names
-            .get(&span)
-            .copied()
-            .unwrap_or_else(|| {
-                self.context
-                    .symbols
-                    .get(self.context.hir.definitions[definition].name)
-            })
+        self.context.call_name(span).unwrap_or_else(|| {
+            self.context
+                .symbols
+                .get(self.context.hir.definitions[definition].name)
+        })
     }
 
     fn initialization_request(
@@ -298,6 +281,19 @@ impl Engine<'_> {
         let Some(allocation) = state.allocations.get(&pointer.allocation) else {
             return Truth::Unknown;
         };
+        if let Some(cell) = &allocation.symbolic_cell
+            && pointer.dynamic_offset.as_ref() == Some(&cell.offset)
+            && cell.ty == ty
+        {
+            return if cell.initialized {
+                Truth::Yes
+            } else {
+                Truth::No
+            };
+        }
+        if pointer.offset.is_none() && !allocation.initialized_ranges.is_empty() {
+            return Truth::Unknown;
+        }
         if let (Some(offset), Some(size)) = (pointer.offset, self.size(ty)) {
             let end = offset.saturating_add(size.bytes);
             if allocation
@@ -339,6 +335,18 @@ impl Engine<'_> {
         else {
             return Ok(());
         };
+        if index == 0
+            && self.context.body.local(place.local).kind == LocalKind::Address
+            && !place.projection[1..].contains(&Projection::Deref)
+        {
+            // A captured lvalue uses a synthetic dereference. Storing a
+            // raw-pointer value in that slot does not access its pointee.
+            match state.places[place.local.0 as usize].as_ref() {
+                Some(CapturedPlace::Local { .. }) => return Ok(()),
+                Some(CapturedPlace::Indirect { pointer, .. }) if !pointer.raw => return Ok(()),
+                _ => {}
+            }
+        }
         let base = Place {
             local: place.local,
             projection: place.projection[..index].to_vec(),
@@ -363,7 +371,7 @@ impl Engine<'_> {
                     pointer: self.address(place, state),
                     ..Value::default()
                 },
-                count: Some(1),
+                count: Some(Affine::constant(1)),
                 ty: self.place_type(place),
                 unaligned: false,
                 operation: if write { "raw write" } else { "raw read" }.into(),
@@ -390,6 +398,8 @@ impl Engine<'_> {
             | Rvalue::Repeat { value, .. }
             | Rvalue::RepeatConst { value, .. }
             | Rvalue::ArrayToSlice(value)
+            | Rvalue::PointerToConst(value)
+            | Rvalue::IntegerCast { operand: value, .. }
             | Rvalue::DynCoerce { value, .. } => operands.push(value),
             Rvalue::Binary { left, right, .. } => operands.extend([left, right]),
             Rvalue::Array(values) | Rvalue::Variant { fields: values, .. } => {
@@ -485,8 +495,72 @@ impl Engine<'_> {
             .assumptions
             .iter()
             .rev()
-            .find(|fact| fact_matches(fact, request) && fact_supports(fact, request, component))
+            .find(|fact| {
+                fact_supports(fact, request, component)
+                    && self.fact_matches(fact, request, component, &state.bounds)
+            })
             .map(|fact| fact.basis.clone())
+    }
+
+    fn fact_matches(
+        &self,
+        fact: &Fact,
+        request: &Request,
+        component: &str,
+        bounds: &Bounds,
+    ) -> bool {
+        let Some((pointer, assumed)) = request
+            .value
+            .pointer
+            .as_ref()
+            .zip(fact.value.pointer.as_ref())
+        else {
+            return false;
+        };
+        if pointer.allocation != assumed.allocation
+            || pointer.expired
+            || assumed.expired
+            || fact.ty != request.ty
+        {
+            return false;
+        }
+        let Some((offset, base)) = pointer.byte_offset().zip(assumed.byte_offset()) else {
+            return false;
+        };
+        if span_predicate(fact.predicate) && span_predicate(request.predicate) {
+            return self.fact_span_covers(fact, request, component, bounds, (&base, &offset));
+        }
+        offset == base && relational_fact_matches(fact, request, bounds)
+    }
+
+    fn fact_span_covers(
+        &self,
+        fact: &Fact,
+        request: &Request,
+        component: &str,
+        bounds: &Bounds,
+        (base, offset): (&Affine, &Affine),
+    ) -> bool {
+        let Some((available, needed)) = fact.count.as_ref().zip(request.count.as_ref()) else {
+            return false;
+        };
+        if base == offset {
+            return bounds.at_most(needed, available);
+        }
+        let Some(size) = self.size(request.ty) else {
+            return false;
+        };
+        if component == "alignment"
+            && offset
+                .difference(base)
+                .and_then(|delta| delta.aligned(size.alignment))
+                != Some(true)
+        {
+            return false;
+        }
+        let ends = span_end(base, available, size).zip(span_end(offset, needed, size));
+        bounds.at_most(base, offset)
+            && ends.is_some_and(|(available, needed)| bounds.at_most(&needed, &available))
     }
 
     fn assessment(
@@ -682,7 +756,7 @@ impl Engine<'_> {
                 .filter(|allocation| allocation.initialized_type == Some(request.ty))
                 .and_then(|allocation| allocation.active_union)
                 .or(request.value.active_union)
-                .zip(request.count)
+                .zip(request.count())
                 .map_or(Truth::Unknown, |(actual, expected)| {
                     if u64::from(actual) == expected {
                         Truth::Yes
@@ -724,6 +798,9 @@ impl Engine<'_> {
                 ancestors: BTreeSet::new(),
                 allocation: AllocationId::Local(base.local.0),
                 offset: Some(0),
+                dynamic_offset: None,
+                slice_length: None,
+                checked_element: None,
                 readable: Truth::Yes,
                 writable: Truth::No,
                 unaligned: false,
@@ -738,7 +815,7 @@ impl Engine<'_> {
                         pointer: Some(pointer),
                         ..Value::default()
                     },
-                    count: Some(u64::from(*field)),
+                    count: Some(Affine::constant(u64::from(*field))),
                     ty: self.place_type(&base),
                     unaligned: false,
                     operation: "union field read".into(),
@@ -763,16 +840,24 @@ impl Engine<'_> {
     ) {
         let basis = pointer.basis.clone();
         let size = self.size(request.ty);
-        let bytes = size.and_then(|size| {
-            request
-                .count
-                .and_then(|count| count.checked_mul(size.bytes))
-        });
-        let range = pointer
-            .offset
-            .zip(bytes)
-            .and_then(|(offset, bytes)| offset.checked_add(bytes).map(|end| (offset, end)));
-        let bounds = range_within(range, allocation.and_then(|allocation| allocation.extent));
+        let bytes = request
+            .count
+            .as_ref()
+            .zip(size)
+            .and_then(|(count, size)| count.scale(size.bytes.into()));
+        let checked_borrow = self.readable_checked_element(request, pointer, allocation);
+        let checked_slice = request
+            .count
+            .as_ref()
+            .is_some_and(|count| state.bounds.at_most(count, &Affine::constant(1)))
+            && pointer.checked_element == Some(CheckedElement::Slice(request.ty))
+            && !pointer.unaligned;
+        let checked_span = checked_slice || checked_borrow;
+        let bounds = if checked_span {
+            Truth::Yes
+        } else {
+            self.byte_range(pointer, bytes.as_ref(), allocation, state)
+        };
         let unaligned = request.unaligned
             || matches!(
                 request.predicate,
@@ -780,7 +865,11 @@ impl Engine<'_> {
                     | MemoryPredicate::WritableUnaligned
                     | MemoryPredicate::Initialized
             );
-        let alignment = alignment(unaligned, pointer.offset, size, allocation);
+        let alignment = if checked_span {
+            Truth::Yes
+        } else {
+            alignment(unaligned, pointer, size, allocation)
+        };
         let writable = matches!(
             request.predicate,
             MemoryPredicate::Writable | MemoryPredicate::WritableUnaligned
@@ -808,12 +897,12 @@ impl Engine<'_> {
             detail: "the originating reference or contract must authorize this access",
         });
         if !writable {
-            conditions.push(initialization_condition(
-                request.ty,
-                bytes,
-                range,
+            conditions.push(self.read_initialization(
+                request,
+                pointer,
                 allocation,
-                basis.clone(),
+                bytes.as_ref(),
+                checked_span,
             ));
         }
         conditions.push(Condition {
@@ -824,10 +913,120 @@ impl Engine<'_> {
         });
     }
 
+    fn read_initialization(
+        &self,
+        request: &Request,
+        pointer: &Pointer,
+        allocation: Option<&Allocation>,
+        bytes: Option<&Affine>,
+        checked_span: bool,
+    ) -> Condition {
+        let bytes = bytes.and_then(Affine::as_constant);
+        let range = pointer
+            .offset
+            .zip(bytes)
+            .and_then(|(offset, bytes)| offset.checked_add(bytes).map(|end| (offset, end)));
+        let mut condition =
+            initialization_condition(request.ty, bytes, range, allocation, pointer.basis.clone());
+        let initialized_element = checked_span
+            && self.raw_copy_type(request.ty)
+            && allocation.is_some_and(Allocation::typed_contents_intact);
+        if initialized_element
+            || self.typed_sequence_initialized(request, pointer, self.size(request.ty), allocation)
+        {
+            condition.truth = Truth::Yes;
+            condition.detail = "the original typed sequence remains initialized";
+        } else if let Some(cell) =
+            allocation.and_then(|allocation| allocation.symbolic_cell.as_ref())
+            && pointer.dynamic_offset.as_ref() == Some(&cell.offset)
+            && request.count() == Some(1)
+            && request.ty == cell.ty
+        {
+            condition.truth = if cell.initialized {
+                Truth::Yes
+            } else {
+                Truth::No
+            };
+        }
+        condition
+    }
+
+    fn byte_range(
+        &self,
+        pointer: &Pointer,
+        bytes: Option<&Affine>,
+        allocation: Option<&Allocation>,
+        state: &State,
+    ) -> Truth {
+        let (Some(start), Some(bytes), Some(extent)) = (
+            pointer.byte_offset(),
+            bytes,
+            allocation.and_then(Allocation::byte_extent),
+        ) else {
+            return Truth::Unknown;
+        };
+        let Some(end) = start.add(bytes) else {
+            return Truth::Unknown;
+        };
+        if state.bounds.at_most(&Affine::constant(0), &start) && state.bounds.at_most(&end, &extent)
+        {
+            Truth::Yes
+        } else if extent
+            .add(&Affine::constant(1))
+            .is_some_and(|beyond| state.bounds.at_most(&beyond, &end))
+        {
+            Truth::No
+        } else {
+            Truth::Unknown
+        }
+    }
+
+    fn typed_sequence_initialized(
+        &self,
+        request: &Request,
+        pointer: &Pointer,
+        size: Option<Size>,
+        allocation: Option<&Allocation>,
+    ) -> bool {
+        let Some(allocation) = allocation.filter(|allocation| allocation.typed_contents_intact())
+        else {
+            return false;
+        };
+        let Some(ty) = allocation.initialized_type else {
+            return false;
+        };
+        let Some(size) = size.filter(|size| size.bytes != 0) else {
+            return false;
+        };
+        self.sequence_element(ty) == Some(request.ty)
+            && self.raw_copy_type(request.ty)
+            && pointer
+                .byte_offset()
+                .is_some_and(|offset| offset.aligned(size.bytes) == Some(true))
+    }
+
+    fn readable_checked_element(
+        &self,
+        request: &Request,
+        pointer: &Pointer,
+        allocation: Option<&Allocation>,
+    ) -> bool {
+        request.predicate == MemoryPredicate::Readable
+            && request.count() == Some(1)
+            && pointer.checked_element == Some(CheckedElement::Borrow(request.ty))
+            && !pointer.unaligned
+            && self.raw_copy_type(request.ty)
+            && allocation.is_some_and(Allocation::typed_contents_intact)
+    }
+
+    pub(super) fn raw_copy_type(&self, ty: TyId) -> bool {
+        self.context.properties.get(ty).copy && !self.context.properties.carries_origins(ty)
+    }
+
     fn alias_permission(&self, pointer: &Pointer, write: bool, state: &State) -> Truth {
         let live = &self.context.liveness.before[self.block][self.statement];
         let mut result = Truth::Yes;
-        for &local in live {
+        for &local in live.keys() {
             if self.context.body.locals[local].kind == LocalKind::Address {
                 continue;
             }
@@ -861,31 +1060,37 @@ impl Engine<'_> {
     }
 }
 
-fn fact_matches(fact: &Fact, request: &Request) -> bool {
-    let (Some(pointer), Some(other)) = (&request.value.pointer, &fact.value.pointer) else {
-        return false;
-    };
-    if pointer.allocation != other.allocation
-        || pointer.offset != other.offset
-        || pointer.expired
-        || fact.ty != request.ty
-    {
-        return false;
-    }
-    let covers = fact
-        .count
-        .zip(request.count)
-        .is_some_and(|(available, needed)| {
-            if request.predicate == MemoryPredicate::ActiveUnion {
-                available == needed
-            } else {
-                available >= needed
-            }
-        })
-        || matches!(
-            request.predicate,
-            MemoryPredicate::OwnedAllocation | MemoryPredicate::BorrowedFrom
-        );
+fn span_predicate(predicate: MemoryPredicate) -> bool {
+    matches!(
+        predicate,
+        MemoryPredicate::Readable
+            | MemoryPredicate::Writable
+            | MemoryPredicate::ReadableUnaligned
+            | MemoryPredicate::WritableUnaligned
+            | MemoryPredicate::Initialized
+    )
+}
+
+fn span_end(start: &Affine, count: &Affine, size: Size) -> Option<Affine> {
+    start.add(&count.scale(size.bytes.into())?)
+}
+
+fn relational_fact_matches(fact: &Fact, request: &Request, bounds: &Bounds) -> bool {
+    let covers =
+        fact.count
+            .as_ref()
+            .zip(request.count.as_ref())
+            .is_some_and(|(available, needed)| {
+                if request.predicate == MemoryPredicate::ActiveUnion {
+                    available == needed
+                } else {
+                    bounds.at_most(needed, available)
+                }
+            })
+            || matches!(
+                request.predicate,
+                MemoryPredicate::OwnedAllocation | MemoryPredicate::BorrowedFrom
+            );
     if !covers {
         return false;
     }
@@ -990,7 +1195,7 @@ fn conflict(value: &Value, pointer: &Pointer, write: bool, state: &State) -> Tru
 fn disjoint(request: &Request) -> Truth {
     let (Some(left), Some(bytes), Some((right, Some(other_bytes)))) = (
         request.value.pointer.as_ref(),
-        request.count,
+        request.count(),
         request.other.as_ref(),
     ) else {
         return Truth::Unknown;
@@ -1028,19 +1233,24 @@ fn disjoint(request: &Request) -> Truth {
 
 fn alignment(
     unaligned: bool,
-    offset: Option<u64>,
+    pointer: &Pointer,
     size: Option<Size>,
     allocation: Option<&Allocation>,
 ) -> Truth {
     if unaligned {
         return Truth::Yes;
     }
-    match (offset, size, allocation) {
-        (Some(offset), Some(size), Some(allocation)) if allocation.alignment >= size.alignment => {
-            if offset % size.alignment == 0 {
-                Truth::Yes
-            } else {
-                Truth::No
+    match (size, allocation) {
+        (Some(size), Some(allocation))
+            if !pointer.unaligned && allocation.alignment >= size.alignment =>
+        {
+            match pointer
+                .byte_offset()
+                .and_then(|offset| offset.aligned(size.alignment))
+            {
+                Some(true) => Truth::Yes,
+                Some(false) => Truth::No,
+                None => Truth::Unknown,
             }
         }
         _ => Truth::Unknown,
@@ -1102,25 +1312,13 @@ fn initialization(
     }
 }
 
-fn range_within(range: Option<(u64, u64)>, extent: Option<u64>) -> Truth {
-    match (range, extent) {
-        (Some((_, end)), Some(extent)) => {
-            if end <= extent {
-                Truth::Yes
-            } else {
-                Truth::No
-            }
-        }
-        _ => Truth::Unknown,
-    }
-}
-
 fn intrinsic_requirement(role: Intrinsic) -> Option<MemoryPredicate> {
     Some(match role {
         Intrinsic::Read | Intrinsic::ReadUnaligned | Intrinsic::Take => MemoryPredicate::Readable,
-        Intrinsic::Initialize | Intrinsic::Replace | Intrinsic::WriteUnaligned => {
-            MemoryPredicate::Writable
-        }
+        Intrinsic::Initialize
+        | Intrinsic::Replace
+        | Intrinsic::Exchange
+        | Intrinsic::WriteUnaligned => MemoryPredicate::Writable,
         Intrinsic::Deallocate => MemoryPredicate::OwnedAllocation,
         _ => return None,
     })

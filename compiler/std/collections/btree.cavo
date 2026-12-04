@@ -1,0 +1,518 @@
+module std::collections;
+
+const usize TREE_MIN = 3;
+const usize TREE_MAX = 7;
+const usize TREE_NONE = usize::MAX;
+// A tree of height h has at least 2 * 4^h - 1 keys. Height 32 cannot fit.
+const usize TREE_PATH = 32;
+
+struct TreeNode {
+    usize used;
+    bool leaf;
+    usize[7] rows;
+    usize[8] children;
+}
+impl Copy for TreeNode {}
+
+struct TreeEntry<K, V> { K key; V value; }
+enum TreeRow<K, V> { Free(usize), Live(TreeEntry<K, V>) }
+struct TreePosition { usize node; usize slot; }
+impl Copy for TreePosition {}
+
+pub struct BTreeMap<K, V> {
+    Vec<TreeNode> nodes;
+    Vec<TreeRow<K, V>> rows;
+    usize root;
+    usize count;
+    usize free_node;
+    usize free_row;
+}
+
+@effects() @bounded
+TreeNode empty_node(bool leaf) {
+    return TreeNode { used: 0, leaf, rows: [0; 7], children: [0; 8] };
+}
+
+@effects(write_memory, poll, cancel)
+void insert_slot(&mut TreeNode node, usize slot, usize row, usize child) {
+    usize index = node.used;
+    while (index > slot) {
+        node.rows[index] = node.rows[index - 1];
+        node.children[index + 1] = node.children[index];
+        index -= 1;
+    }
+    node.rows[slot] = row;
+    node.children[slot + 1] = child;
+    node.used += 1;
+}
+
+@effects(write_memory, poll, cancel)
+usize remove_slot(&mut TreeNode node, usize slot) {
+    usize row = node.rows[slot];
+    node.used -= 1;
+    for (usize index = slot; index < node.used; index += 1) {
+        node.rows[index] = node.rows[index + 1];
+        node.children[index + 1] = node.children[index + 2];
+    }
+    return row;
+}
+
+impl<K: cmp::Ord, V> BTreeMap<K, V> {
+    @effects(free_memory, drop(K), drop(V), poll, cancel)
+    pub Self new() {
+        return Self {
+            nodes: Vec::new(), rows: Vec::new(), root: TREE_NONE, count: 0,
+            free_node: TREE_NONE, free_row: TREE_NONE,
+        };
+    }
+
+    @effects() @bounded
+    pub usize len(&self) { return self.count; }
+
+    @effects() @bounded
+    pub bool is_empty(&self) { return self.count == 0; }
+
+    @effects() @bounded
+    Option<&'a TreeEntry<K, V>> row<'a>(&'a self, usize index) {
+        if (index >= self.rows.len()) { return none; }
+        return match (self.rows.as_slice()[index]) {
+            TreeRow::Live(ref value) => some(value),
+            TreeRow::Free(_) => none,
+        };
+    }
+
+    @effects(*)
+    cmp::Ordering compare_row(&self, usize row, &K key) {
+        return match (self.row(row)) {
+            Option::Some(entry) => cmp::compare(&entry.key, key),
+            Option::None => cmp::Ordering::Greater,
+        };
+    }
+
+    @effects(*)
+    usize lower_slot(&self, &TreeNode node, &K key) {
+        usize low = 0;
+        usize high = node.used;
+        while (low < high) {
+            usize middle = low + (high - low) / 2;
+            if (cmp::is_less(self.compare_row(node.rows[middle], key))) { low = middle + 1; }
+            else { high = middle; }
+        }
+        return low;
+    }
+
+    @effects(*)
+    bool equal_slot(&self, &TreeNode node, usize slot, &K key) {
+        if (slot >= node.used) { return false; }
+        return match (self.compare_row(node.rows[slot], key)) {
+            cmp::Ordering::Equal => true,
+            _ => false,
+        };
+    }
+
+    @effects(*)
+    Option<usize> find(&self, &K key) {
+        usize index = self.root;
+        while (index != TREE_NONE) {
+            auto node = &self.nodes.as_slice()[index];
+            usize slot = self.lower_slot(node, key);
+            if (self.equal_slot(node, slot, key)) { return some(node.rows[slot]); }
+            if (node.leaf) { return none; }
+            index = node.children[slot];
+        }
+        return none;
+    }
+
+    @effects(*)
+    pub Option<&'a V> get<'a>(&'a self, &K key) {
+        return match (self.find(key)) {
+            Option::Some(row) => match (self.row(row)) {
+                Option::Some(entry) => some(&entry.value),
+                Option::None => none,
+            },
+            Option::None => none,
+        };
+    }
+
+    @effects(*)
+    pub bool contains_key(&self, &K key) { return self.find(key).is_some(); }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<usize, AllocError> add_node(&mut self, TreeNode node) {
+        if (self.free_node != TREE_NONE) {
+            usize index = self.free_node;
+            self.free_node = self.nodes.as_slice()[index].rows[0];
+            self.nodes.as_mut_slice()[index] = node;
+            return Result::Ok(index);
+        }
+        usize index = self.nodes.len();
+        self.nodes.push(node)?;
+        return Result::Ok(index);
+    }
+
+    @effects(write_memory) @bounded
+    void release_node(&mut self, usize index) {
+        self.nodes.as_mut_slice()[index].rows[0] = self.free_node;
+        self.free_node = index;
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<void, AllocError> split_child(&mut self, usize parent, usize slot) {
+        auto top = self.nodes.as_slice()[parent];
+        usize child = top.children[slot];
+        auto left = self.nodes.as_slice()[child];
+        auto right = empty_node(left.leaf);
+        for (usize index = 0; index < TREE_MIN; index += 1) {
+            right.rows[index] = left.rows[index + TREE_MIN + 1];
+            right.children[index] = left.children[index + TREE_MIN + 1];
+        }
+        right.children[TREE_MIN] = left.children[TREE_MAX];
+        left.used = TREE_MIN;
+        right.used = TREE_MIN;
+        usize right_index = self.add_node(right)?;
+        insert_slot(&mut top, slot, left.rows[TREE_MIN], right_index);
+        self.nodes.as_mut_slice()[child] = left;
+        self.nodes.as_mut_slice()[parent] = top;
+        return Result::Ok(());
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<void, AllocError> prepare_tree(&mut self) {
+        if (self.root == TREE_NONE) {
+            self.root = self.add_node(empty_node(true))?;
+        } else if (self.nodes.as_slice()[self.root].used == TREE_MAX) {
+            auto root = empty_node(false);
+            root.children[0] = self.root;
+            usize next = self.add_node(root)?;
+            self.split_child(next, 0)?;
+            self.root = next;
+        }
+        return Result::Ok(());
+    }
+
+    @effects(*)
+    Result<TreePosition, AllocError> insertion_leaf(&mut self, &K key) {
+        self.prepare_tree()?;
+        usize index = self.root;
+        while (index != TREE_NONE) {
+            auto node = self.nodes.as_slice()[index];
+            usize slot = self.lower_slot(&node, key);
+            if (node.leaf) { return Result::Ok(TreePosition { node: index, slot }); }
+            usize child = node.children[slot];
+            if (self.nodes.as_slice()[child].used == TREE_MAX) {
+                self.split_child(index, slot)?;
+                slot = self.lower_slot(&self.nodes.as_slice()[index], key);
+                child = self.nodes.as_slice()[index].children[slot];
+            }
+            index = child;
+        }
+        return Result::Err(AllocError {});
+    }
+
+    @effects(*)
+    Result<usize, InsertError<K, V>> add_row(&mut self, K key, V value) {
+        auto entry = TreeEntry { key: move key, value: move value };
+        if (self.free_row != TREE_NONE) {
+            usize index = self.free_row;
+            self.free_row = match (self.rows.as_slice()[index]) {
+                TreeRow::Free(next) => next,
+                TreeRow::Live(_) => TREE_NONE,
+            };
+            auto previous = mem::replace(&mut self.rows.as_mut_slice()[index], TreeRow::Live(move entry));
+            return Result::Ok(index);
+        }
+        usize index = self.rows.len();
+        return match (self.rows.push(TreeRow::Live(move entry))) {
+            Result::Ok(_) => Result::Ok(index),
+            Result::Err(AllocFailed { value: TreeRow::Live(entry) }) =>
+                Result::Err(InsertError { key: move entry.key, value: move entry.value }),
+            Result::Err(AllocFailed { value: TreeRow::Free(_) }) => {
+                panic("BTreeMap failed to insert a live row");
+                Result::Ok(index)
+            },
+        };
+    }
+
+    @effects(*)
+    pub Result<Option<V>, InsertError<K, V>> insert(&mut self, K key, V value) {
+        match (self.find(&key)) {
+            Option::Some(index) => {
+                match (self.rows.as_mut_slice()[index]) {
+                    TreeRow::Live(ref mut entry) =>
+                        { return Result::Ok(some(mem::replace(&mut entry.value, move value))); },
+                    TreeRow::Free(_) => {},
+                };
+            },
+            Option::None => {},
+        };
+        auto position = match (self.insertion_leaf(&key)) {
+            Result::Ok(position) => position,
+            Result::Err(_) => { return Result::Err(InsertError { key: move key, value: move value }); },
+        };
+        auto leaf = self.nodes.as_slice()[position.node];
+        insert_slot(&mut leaf, position.slot, 0, 0);
+        usize row = self.add_row(move key, move value)?;
+        leaf.rows[position.slot] = row;
+        self.nodes.as_mut_slice()[position.node] = leaf;
+        self.count += 1;
+        return Result::Ok(none);
+    }
+
+    // Descend toward a child with room to delete. Rotations and merges
+    // prepare local node copies before publishing any index change.
+    @effects(write_memory, poll, cancel)
+    usize prepare_delete(&mut self, usize parent, usize slot) {
+        auto top = self.nodes.as_slice()[parent];
+        usize child = top.children[slot];
+        if (self.nodes.as_slice()[child].used > TREE_MIN) { return child; }
+        if (slot > 0 && self.nodes.as_slice()[top.children[slot - 1]].used > TREE_MIN) {
+            self.borrow_left(parent, slot);
+            return child;
+        }
+        if (slot < top.used && self.nodes.as_slice()[top.children[slot + 1]].used > TREE_MIN) {
+            self.borrow_right(parent, slot);
+            return child;
+        }
+        return self.merge_children(parent, if (slot < top.used) { slot } else { slot - 1 });
+    }
+
+    @effects(write_memory, poll, cancel)
+    void borrow_left(&mut self, usize parent, usize slot) {
+        auto top = self.nodes.as_slice()[parent];
+        usize child = top.children[slot];
+        usize sibling = top.children[slot - 1];
+        auto left = self.nodes.as_slice()[sibling];
+        auto node = self.nodes.as_slice()[child];
+        usize first = node.children[0];
+        insert_slot(&mut node, 0, top.rows[slot - 1], first);
+        node.children[0] = left.children[left.used];
+        left.used -= 1;
+        top.rows[slot - 1] = left.rows[left.used];
+        self.nodes.as_mut_slice()[sibling] = left;
+        self.nodes.as_mut_slice()[child] = node;
+        self.nodes.as_mut_slice()[parent] = top;
+    }
+
+    @effects(write_memory, poll, cancel)
+    void borrow_right(&mut self, usize parent, usize slot) {
+        auto top = self.nodes.as_slice()[parent];
+        usize child = top.children[slot];
+        usize sibling = top.children[slot + 1];
+        auto node = self.nodes.as_slice()[child];
+        auto right = self.nodes.as_slice()[sibling];
+        usize first = right.children[0];
+        right.children[0] = right.children[1];
+        usize end = node.used;
+        insert_slot(&mut node, end, top.rows[slot], first);
+        top.rows[slot] = remove_slot(&mut right, 0);
+        self.nodes.as_mut_slice()[sibling] = right;
+        self.nodes.as_mut_slice()[child] = node;
+        self.nodes.as_mut_slice()[parent] = top;
+    }
+
+    @effects(write_memory, poll, cancel)
+    usize merge_children(&mut self, usize parent, usize slot) {
+        auto top = self.nodes.as_slice()[parent];
+        usize child = top.children[slot];
+        usize sibling = top.children[slot + 1];
+        auto left = self.nodes.as_slice()[child];
+        auto right = self.nodes.as_slice()[sibling];
+        usize base = left.used;
+        left.rows[base] = remove_slot(&mut top, slot);
+        for (usize index = 0; index < right.used; index += 1) {
+            left.rows[base + index + 1] = right.rows[index];
+            left.children[base + index + 1] = right.children[index];
+        }
+        left.used = base + 1 + right.used;
+        left.children[left.used] = right.children[right.used];
+        self.nodes.as_mut_slice()[child] = left;
+        if (top.used == 0 && parent == self.root) {
+            self.root = child;
+            self.release_node(parent);
+        } else {
+            self.nodes.as_mut_slice()[parent] = top;
+        }
+        self.release_node(sibling);
+        return child;
+    }
+
+    @effects(write_memory, poll, cancel)
+    TreePosition extreme_leaf(&mut self, usize index, bool last) {
+        while (!self.nodes.as_slice()[index].leaf) {
+            auto node = self.nodes.as_slice()[index];
+            index = self.prepare_delete(index, if (last) { node.used } else { 0 });
+        }
+        usize length = self.nodes.as_slice()[index].used;
+        return TreePosition { node: index, slot: if (last) { length - 1 } else { 0 } };
+    }
+
+    @effects(*)
+    Option<V> delete_row(&mut self, TreePosition leaf, Option<TreePosition> replacement) {
+        auto node = self.nodes.as_slice()[leaf.node];
+        usize removed = remove_slot(&mut node, leaf.slot);
+        usize row = match (replacement) {
+            Option::Some(slot) => mem::replace(&mut self.nodes.as_mut_slice()[slot.node].rows[slot.slot], removed),
+            Option::None => removed,
+        };
+        self.nodes.as_mut_slice()[leaf.node] = node;
+        auto old = mem::replace(&mut self.rows.as_mut_slice()[row], TreeRow::Free(self.free_row));
+        self.free_row = row;
+        self.count -= 1;
+        return match (move old) {
+            TreeRow::Live(entry) => some(move entry.value),
+            TreeRow::Free(_) => none,
+        };
+    }
+
+    @effects(*)
+    pub Option<V> remove(&mut self, &K key) {
+        usize index = self.root;
+        while (index != TREE_NONE) {
+            auto node = self.nodes.as_slice()[index];
+            usize slot = self.lower_slot(&node, key);
+            if (!self.equal_slot(&node, slot, key)) {
+                if (node.leaf) { return none; }
+                index = self.prepare_delete(index, slot);
+            } else {
+                auto target = TreePosition { node: index, slot };
+                if (node.leaf) { return self.delete_row(target, none); }
+                usize left = node.children[slot];
+                usize right = node.children[slot + 1];
+                if (self.nodes.as_slice()[left].used > TREE_MIN) {
+                    auto leaf = self.extreme_leaf(left, true);
+                    return self.delete_row(leaf, some(target));
+                }
+                if (self.nodes.as_slice()[right].used > TREE_MIN) {
+                    auto leaf = self.extreme_leaf(right, false);
+                    return self.delete_row(leaf, some(target));
+                }
+                index = self.merge_children(index, slot);
+            }
+        }
+        return none;
+    }
+
+    @effects(*)
+    void descend(&self, &mut BTreeCursor cursor, usize index, Option<&K> bound) {
+        while (index < self.nodes.len()) {
+            auto node = &self.nodes.as_slice()[index];
+            usize slot = match (bound) {
+                Option::Some(key) => self.lower_slot(node, key),
+                Option::None => 0,
+            };
+            cursor.path[cursor.depth] = TreePosition { node: index, slot };
+            cursor.depth += 1;
+            if (node.leaf) { return; }
+            index = node.children[slot];
+        }
+    }
+
+    @effects(*)
+    Option<usize> next_row(&self, &mut BTreeCursor cursor) {
+        while (cursor.depth != 0) {
+            usize top = cursor.depth - 1;
+            auto position = cursor.path[top];
+            if (position.node >= self.nodes.len()) { cursor.depth = 0; return none; }
+            auto node = &self.nodes.as_slice()[position.node];
+            if (position.slot >= node.used) { cursor.depth = top; continue; }
+            usize successor = position.slot + 1;
+            cursor.path[top].slot = successor;
+            if (!node.leaf) { self.descend(cursor, node.children[successor], none); }
+            return some(node.rows[position.slot]);
+        }
+        return none;
+    }
+
+    @effects() @bounded
+    pub BTreeRange<'a, K, V> range<'a>(&'a self, Option<&'a K> lower, Option<&'a K> upper) {
+        return BTreeRange { tree: self, lower, upper };
+    }
+
+    @effects() @bounded
+    pub BTreeRange<'a, K, V> entries<'a>(&'a self) { return self.range(none, none); }
+}
+
+// Half-open range. A fresh cursor seeks the lower bound once, then traverses
+// the tree in order without copying keys or allocating.
+pub struct BTreeRange<'a, K, V> {
+    &'a BTreeMap<K, V> tree;
+    Option<&'a K> lower;
+    Option<&'a K> upper;
+}
+
+pub struct BTreeCursor {
+    TreePosition[TREE_PATH] path;
+    usize depth;
+    bool started;
+}
+
+impl BTreeCursor {
+    @effects() @bounded
+    pub Self new() {
+        return Self { path: [TreePosition { node: 0, slot: 0 }; TREE_PATH], depth: 0, started: false };
+    }
+}
+
+impl<'a, K: cmp::Ord, V> BTreeRange<'a, K, V> {
+    @effects(*)
+    pub Option<EntryRef<'a, K, V>> next(&self, &mut BTreeCursor cursor) {
+        return range_next(self.tree, self.lower, self.upper, cursor);
+    }
+}
+
+@effects(*)
+Option<EntryRef<'a, K, V>> range_next<'a, K: cmp::Ord, V>(
+    &'a BTreeMap<K, V> tree, Option<&'a K> lower, Option<&'a K> upper, &mut BTreeCursor cursor
+) {
+    if (!cursor.started) {
+        cursor.started = true;
+        tree.descend(cursor, tree.root, lower);
+    }
+    auto position = match (tree.next_row(cursor)) {
+        Option::Some(row) => row,
+        Option::None => { cursor.depth = 0; return none; },
+    };
+    auto entry = match (tree.row(position)) {
+        Option::Some(value) => value,
+        Option::None => { return none; },
+    };
+    match (upper) {
+        Option::Some(limit) => {
+            if (!cmp::is_less(cmp::compare(&entry.key, limit))) { cursor.depth = 0; return none; }
+        },
+        Option::None => {},
+    };
+    return some(EntryRef { key: &entry.key, value: &entry.value });
+}
+
+pub struct BTreeSet<T> { BTreeMap<T, bool> map; }
+
+impl<T: cmp::Ord> BTreeSet<T> {
+    @effects(free_memory, drop(T), poll, cancel)
+    pub Self new() { return Self { map: BTreeMap::new() }; }
+
+    @effects() @bounded
+    pub usize len(&self) { return self.map.len(); }
+
+    @effects() @bounded
+    pub bool is_empty(&self) { return self.map.is_empty(); }
+
+    @effects(*)
+    pub bool contains(&self, &T value) { return self.map.contains_key(value); }
+
+    @effects(*)
+    pub Result<bool, AllocFailed<T>> insert(&mut self, T value) {
+        return match (self.map.insert(move value, true)) {
+            Result::Ok(old) => Result::Ok(old.is_none()),
+            Result::Err(error) => Result::Err(AllocFailed { value: move error.key }),
+        };
+    }
+
+    @effects(*)
+    pub bool remove(&mut self, &T value) { return self.map.remove(value).is_some(); }
+
+    @effects(*)
+    pub BTreeRange<'a, T, bool> range<'a>(&'a self, Option<&'a T> lower, Option<&'a T> upper) {
+        return self.map.range(lower, upper);
+    }
+}

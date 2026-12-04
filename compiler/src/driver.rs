@@ -6,28 +6,48 @@ use std::{
     process::ExitCode,
 };
 
+mod audit;
+mod bindgen;
+mod format;
+pub(crate) mod incremental;
+mod lsp;
 mod modules;
 mod native;
 mod options;
-mod outputs;
+pub(crate) mod outputs;
+mod summary;
 
 const HELP: &str = r#"Cavo compiler
 
 Usage: cavoite [check|parse|lex] [--emit=ast|hir|mir|mono|local|tokens|interface|contracts|module] FILE...
+       cavoite contract-import REPORT.json
+       cavoite contract-diff BEFORE.json AFTER.json
+       cavoite summary-draft --artifact FILE.o FILE...
+       cavoite bindgen HEADER --target TRIPLE --library-object FILE.o -o DIR
        cavoite check --manifest-path Cavo.toml [--locked] [--offline]
        cavoite lock --manifest-path Cavo.toml [--offline]
        cavoite summary-id FILE
        cavoite build|run [--release|-O0|-O2] [--llvm-bin DIR] [--llam-sdk DIR] [-o FILE] FILE...
-       cavoite build [--emit=llvm-ir|obj] [--runtime=llam|none] FILE...
+       cavoite fmt [--check|--write] FILE...
+       cavoite test [--release|-O0|-O2] [--llvm-bin DIR] [--llam-sdk DIR] FILE...
+       cavoite test --manifest-path Cavo.toml [--locked] [--offline]
+       cavoite lsp --stdio
+       cavoite build [--emit=llvm-ir|obj|shared] [--runtime=llam|none] FILE...
+       cavoite c-object --c-source FILE.c -o FILE.o [--llvm-bin DIR] FILE.cavo...
        cavoite doctor [--llvm-bin DIR] [--llam-sdk DIR] [--no-probe]
-       cavoite sdk --llam-source DIR --llam-build DIR [-o PREFIX]
+       cavoite sdk [--llam-archive FILE | --llam-source DIR --llam-build DIR] [--prebuild-std] [-o PREFIX]
+                   [--llam-asan-build DIR] [--llam-tsan-build DIR]
        cavoite clean [--manifest-path Cavo.toml]
 
 check  Check types, ownership, regions, contracts, effects and scoped tasks (default).
 parse  Parse the language grammar and dump AST.
 lex    Dump tokens with original UTF-8 byte spans.
-build  Emit native code using pinned LLVM 23.1.2 and LLAM 3.0.0.
+build  Emit native code using pinned LLVM and LLAM 3.0.1.
 run    Build and run; propagate the program's exit status.
+fmt    Format source indentation; use --check in CI and --write to update files.
+test   Run standalone files or the package's tests/ sources without keeping executables.
+lsp    Analyze open documents and answer editor queries over stdio.
+bindgen Generate C declarations, a layout fixture and an unreviewed ABI summary.
 doctor Check tools, SDK identities and required asynchronous runtime admission.
 clean  Remove only unchanged native outputs confirmed by ownership records.
 
@@ -39,7 +59,17 @@ clean  Remove only unchanged native outputs confirmed by ownership records.
 --emit=mono             Instantiate generics; dump concrete MIR, layout and glue.
 --emit=contracts        Emit versioned evidence, assumptions and retained checks as JSON.
 --emit=module           Emit a checked frontend module capsule; no native object code.
+--emit=shared           Build a sealed LLAM shared library from C exports (Linux/macOS).
 --module FILE           Load and independently recheck a module capsule.
+--no-std                Compile isolated sources without the bundled prelude.
+--contract-report FILE  Write analysis and every declared trust site as versioned JSON.
+--deny-local-assume     Reject local assumptions and trusted impls; retain dependency trust.
+--link-object FILE      Link a qualified C object; verify its ABI and trusted artifact hash.
+--sanitize=undefined    Report undefined behavior in C runtime support and C objects (Linux/macOS).
+--sanitize=address|thread  Instrument code and select cooperative LLAM (Linux/macOS).
+--isel=dag|fast|global   Select LLVM instruction selection for native builds.
+--lto=full|thin         Optimize native executable links with matching LLD.
+--icf=safe              Enable safe identical code folding with matching LLD.
 --manifest-path FILE    Resolve the package's declared sources and pinned dependencies.
 --locked                Require an exact Cavo.lock match.
 --offline               Use local sources and already cached pinned Git dependencies.
@@ -48,8 +78,8 @@ clean  Remove only unchanged native outputs confirmed by ownership records.
 Native outputs use target/cavo/<triple>/<debug|release>/. Temporary IR is removed
 unless --emit=llvm-ir is requested. The default runtime policy is async-required;
 --runtime=none selects explicit native diagnostics mode. Check/parse/lex need no
-LLVM or runtime. Scoped tasks require the unavailable cancellation-immune drain
-and are rejected by native emission until that runtime contract is implemented.
+LLVM or runtime. Scoped tasks use LLAM task groups and a cancellation-deferring
+drain barrier; scope/spawn require --runtime=llam.
 "#;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,16 +88,20 @@ enum Mode {
     Parse,
     Lex,
     SummaryId,
+    SummaryDraft,
     Lock,
     Build,
     Run,
+    Test,
     Doctor,
     Clean,
     Sdk,
+    Explain,
+    CObject,
 }
 impl Mode {
     fn native(self) -> bool {
-        matches!(self, Self::Build | Self::Run)
+        matches!(self, Self::Build | Self::Run | Self::Test | Self::CObject)
     }
     fn tool(self) -> bool {
         matches!(self, Self::Doctor | Self::Clean | Self::Sdk)
@@ -87,15 +121,13 @@ enum Emit {
     Contracts,
     LlvmIr,
     Object,
+    Shared,
 }
 
 pub fn main_entry() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    let status = run(
-        &arguments,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
-    );
+    // Native package workers also write build traces to stderr.
+    let status = run(&arguments, &mut io::stdout().lock(), &mut io::stderr());
     ExitCode::from(status)
 }
 
@@ -115,6 +147,15 @@ fn run_inner(
     output: &mut dyn Write,
     error: &mut dyn Write,
 ) -> io::Result<u8> {
+    match arguments.first().and_then(|command| command.to_str()) {
+        Some("fmt") => return format::run(&arguments[1..], output, error),
+        Some("bindgen") => return bindgen::run(&arguments[1..], output, error),
+        Some("lsp") => return lsp::run(&arguments[1..], output, error),
+        _ => {}
+    }
+    if let Some(result) = audit::report_io(arguments, output, error) {
+        return result;
+    }
     let options = match options::parse(arguments) {
         Ok(options::Action::Help) => {
             output.write_all(HELP.as_bytes())?;
@@ -138,16 +179,88 @@ fn run_inner(
             return Ok(2);
         }
     };
-    execute(options, output, error)
+    if options.mode == Mode::Test {
+        execute_tests(options, output, error)
+    } else {
+        execute(&options, output, error)
+    }
 }
 
-fn execute(
+fn execute_tests(
     options: options::Options,
     output: &mut dyn Write,
     error: &mut dyn Write,
 ) -> io::Result<u8> {
+    if let Some(path) = &options.manifest {
+        let result = crate::packages::resolve(path, options.locked, options.offline)
+            .and_then(|graph| Ok((graph.tests()?, graph)));
+        let (tests, graph) = match result {
+            Ok(result) => result,
+            Err(message) => {
+                writeln!(error, "cavoite: {message}")?;
+                return Ok(1);
+            }
+        };
+        return run_tests(tests, output, |test, output| {
+            compile_loaded(&options, Some(&graph), Some(test), output, error)
+        });
+    }
+    let mut options = options;
+    let paths = std::mem::take(&mut options.paths);
+    run_tests(paths, output, |path, output| {
+        options.paths.push(path);
+        let result = execute(&options, output, error);
+        options.paths.clear();
+        result
+    })
+}
+
+trait TestInput {
+    fn name(&self) -> &std::path::Path;
+}
+impl TestInput for PathBuf {
+    fn name(&self) -> &std::path::Path {
+        self
+    }
+}
+impl TestInput for crate::modular::capsule::Source {
+    fn name(&self) -> &std::path::Path {
+        std::path::Path::new(&self.name)
+    }
+}
+
+fn run_tests<T: TestInput>(
+    tests: Vec<T>,
+    output: &mut dyn Write,
+    mut run: impl FnMut(T, &mut dyn Write) -> io::Result<u8>,
+) -> io::Result<u8> {
+    let total = tests.len();
+    let mut failed = 0;
+    for test in tests {
+        writeln!(output, "test {}", test.name().display())?;
+        output.flush()?;
+        let status = run(test, output)?;
+        if status != 0 {
+            failed += 1;
+            writeln!(output, "  failed (exit {status})")?;
+        } else {
+            writeln!(output, "  ok")?;
+        }
+    }
+    writeln!(output, "{} passed, {failed} failed", total - failed)?;
+    Ok(u8::from(failed != 0))
+}
+
+fn execute(
+    options: &options::Options,
+    output: &mut dyn Write,
+    error: &mut dyn Write,
+) -> io::Result<u8> {
+    if options.mode == Mode::Explain {
+        return audit::explain(&options.paths[0], output, error);
+    }
     if options.mode.tool() {
-        return native::tool(&options, output, error);
+        return native::tool(options, output, error);
     }
     if options.mode == Mode::SummaryId {
         let text = read_summary(&options.paths[0])?;
@@ -166,7 +279,10 @@ fn execute(
         None
     };
     if options.mode == Mode::Lock {
-        let graph = package.expect("validated lock options");
+        let Some(graph) = package else {
+            writeln!(error, "cavoite: lock requires a validated package manifest")?;
+            return Ok(2);
+        };
         return match graph.write_lock() {
             Ok(()) => {
                 writeln!(output, "locked {} package(s)", graph.packages.len())?;
@@ -178,25 +294,60 @@ fn execute(
             }
         };
     }
+    if let Some(graph) = &package
+        && let Some(status) = incremental::frontend::check(options, graph, output, error)?
+    {
+        return Ok(status);
+    }
+    if let Some(graph) = &package
+        && let Some(status) = native::package_build(options, graph, output, error)?
+    {
+        return Ok(status);
+    }
+    compile_loaded(options, package.as_ref(), None, output, error)
+}
+
+fn compile_loaded(
+    options: &options::Options,
+    package: Option<&crate::packages::Graph>,
+    test: Option<crate::modular::capsule::Source>,
+    output: &mut dyn Write,
+    error: &mut dyn Write,
+) -> io::Result<u8> {
     let mode = options.mode;
-    let emit = options.emit;
-    let Some((mut compilation, count)) = load_inputs(&options, package.as_ref(), output, error)?
+    let Some((mut compilation, count)) =
+        load_inputs(options, package, test.as_ref(), output, error)?
     else {
         return Ok(2);
     };
-    if mode.native() {
-        return native::compile(&mut compilation, &options, package.as_ref(), output, error);
-    }
-    compile_output(&mut compilation, mode, emit, count, output, error)
+    let status = if mode.native() {
+        native::compile(&mut compilation, options, package, output, error)?
+    } else if mode == Mode::SummaryDraft {
+        let Some(artifact) = options.summary_artifact.as_deref() else {
+            writeln!(error, "cavoite: summary-draft requires --artifact")?;
+            return Ok(2);
+        };
+        summary::draft(&mut compilation, artifact, output, error)?
+    } else {
+        compile_output(&mut compilation, options, count, output, error)?
+    };
+    audit::write(&compilation, options.contract_report.as_deref())?;
+    Ok(status)
 }
 
 fn load_inputs(
     options: &options::Options,
     package: Option<&crate::packages::Graph>,
+    test: Option<&crate::modular::capsule::Source>,
     output: &mut dyn Write,
     error: &mut dyn Write,
 ) -> io::Result<Option<(Compilation, usize)>> {
-    let mut compilation = Compilation::default();
+    let mut compilation =
+        if !options.no_std && options.mode != Mode::Lex && options.mode != Mode::Parse {
+            Compilation::with_std()
+        } else {
+            Compilation::default()
+        };
     if !modules::load(&mut compilation, &options.modules, error)? {
         return Ok(None);
     }
@@ -208,7 +359,7 @@ fn load_inputs(
         compilation.trust_summary(digest);
     }
     let files = if let Some(package) = package {
-        modules::load_package(&mut compilation, package, error)?
+        modules::load_package(&mut compilation, package, test, error)?
     } else {
         load_sources(
             &mut compilation,
@@ -218,17 +369,19 @@ fn load_inputs(
             error,
         )?
     };
+    compilation.deny_local_assume = options.deny_local_assume;
     Ok(files.map(|count| (compilation, count)))
 }
 
 fn compile_output(
     compilation: &mut Compilation,
-    mode: Mode,
-    emit: Emit,
+    options: &options::Options,
     file_count: usize,
     output: &mut dyn Write,
     error: &mut dyn Write,
 ) -> io::Result<u8> {
+    let mode = options.mode;
+    let emit = options.emit;
     if emit == Emit::Mono {
         return emit_monomorphized(compilation, output, error);
     }
@@ -239,9 +392,11 @@ fn compile_output(
     let hir = if mode == Mode::Check {
         if emit == Emit::Interface {
             compilation.check_types()
-        } else if matches!(emit, Emit::Mir | Emit::Contracts) {
+        } else if matches!(emit, Emit::Mir | Emit::Contracts) || options.contract_report.is_some() {
             compilation.check_mir().map(|(hir, lowered)| {
-                mir = Some(lowered);
+                if matches!(emit, Emit::Mir | Emit::Contracts) {
+                    mir = Some(lowered);
+                }
                 hir
             })
         } else {
@@ -251,10 +406,8 @@ fn compile_output(
         None
     };
     emit_local(compilation, emit, output)?;
-    if emit == Emit::Contracts
-        && let Some(analysis) = &compilation.mir_analysis
-    {
-        output.write_all(analysis.contracts.json(&compilation.sources).as_bytes())?;
+    if emit == Emit::Contracts {
+        output.write_all(audit::json(compilation).as_bytes())?;
     }
     if emit_diagnostics(compilation, error)? {
         return Ok(1);
@@ -263,7 +416,10 @@ fn compile_output(
         if emit == Emit::Contracts {
             return Ok(0);
         }
-        let hir = hir.as_ref().expect("MIR emission retains its typed HIR");
+        let Some(hir) = hir.as_ref() else {
+            writeln!(error, "cavoite: MIR emission missing typed HIR")?;
+            return Ok(2);
+        };
         output.write_all(mir.dump(hir, &compilation.symbols).as_bytes())?;
         if let Some(analysis) = &compilation.mir_analysis {
             output.write_all(analysis.dump().as_bytes())?;
@@ -290,12 +446,11 @@ fn emit_monomorphized(
     if emit_diagnostics(compilation, error)? {
         return Ok(1);
     }
-    output.write_all(
-        program
-            .expect("checked monomorphization")
-            .dump(&compilation.symbols)
-            .as_bytes(),
-    )?;
+    let Some(program) = program else {
+        writeln!(error, "cavoite: monomorphization produced no output")?;
+        return Ok(2);
+    };
+    output.write_all(program.dump(&compilation.symbols).as_bytes())?;
     Ok(0)
 }
 
@@ -312,6 +467,9 @@ fn emit_local(compilation: &Compilation, emit: Emit, output: &mut dyn Write) -> 
     Ok(())
 }
 fn emit_diagnostics(compilation: &Compilation, error: &mut dyn Write) -> io::Result<bool> {
+    for warning in &compilation.warnings {
+        error.write_all(warning.render(&compilation.sources).as_bytes())?;
+    }
     if compilation.diagnostics.is_empty() {
         return Ok(false);
     }
@@ -338,24 +496,20 @@ fn emit_success(
     match mode {
         Mode::Check => {
             if emit == Emit::Interface {
-                return emit_interface(compilation, program.expect("typed HIR"), output, error);
+                let Some(program) = program else {
+                    writeln!(error, "cavoite: interface emission missing typed HIR")?;
+                    return Ok(2);
+                };
+                return emit_interface(compilation, program, output, error);
             } else if emit == Emit::Hir {
-                writeln!(
-                    output,
-                    "{:#?}",
-                    program.expect("no diagnostics implies typed HIR")
-                )?;
+                let Some(program) = program else {
+                    writeln!(error, "cavoite: HIR emission missing typed HIR")?;
+                    return Ok(2);
+                };
+                writeln!(output, "{program:#?}")?;
                 symbols(compilation, output)?;
             } else if emit != Emit::Local {
-                let analysis = if compilation.mir_analysis.is_some() {
-                    "MIR ownership, region, cleanup, effect, contract and task checks applied"
-                } else {
-                    "whole-program local move/borrow checks applied"
-                };
-                writeln!(
-                    output,
-                    "type-checked {file_count} file(s); {analysis}; native code and runtime verification is pending"
-                )?;
+                check_success(file_count, compilation.mir_analysis.is_some(), output)?;
             }
         }
         Mode::Parse => {
@@ -364,14 +518,29 @@ fn emit_success(
         }
         Mode::Lex => {}
         Mode::SummaryId
+        | Mode::SummaryDraft
         | Mode::Lock
         | Mode::Build
         | Mode::Run
+        | Mode::Test
         | Mode::Doctor
         | Mode::Clean
         | Mode::Sdk => unreachable!("handled before frontend output"),
+        Mode::Explain | Mode::CObject => unreachable!("handled before frontend output"),
     }
     Ok(0)
+}
+
+fn check_success(file_count: usize, mir: bool, output: &mut dyn Write) -> io::Result<()> {
+    let analysis = if mir {
+        "MIR ownership, region, cleanup, effect, contract and task checks applied"
+    } else {
+        "whole-program local move/borrow checks applied"
+    };
+    writeln!(
+        output,
+        "type-checked {file_count} file(s); {analysis}; native code and runtime verification is pending"
+    )
 }
 
 fn emit_interface(

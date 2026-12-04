@@ -6,7 +6,7 @@ use super::*;
 use std::collections::BTreeMap;
 
 impl Body<'_, '_> {
-    pub(super) fn deferred(&mut self, source: &ast::Block) -> S {
+    pub(super) fn deferred(&mut self, source: &ast::Block, when: ast::DeferWhen) -> S {
         if let Some(span) = forbidden_control(self.context.ast, source) {
             self.context.error(
                 "E-DEFER-CONTROL",
@@ -26,6 +26,7 @@ impl Body<'_, '_> {
         let captures = self.bind_captures(modes, source.span);
         self.rewrite_captures(first_expression..expression_end, &captures);
         S::Defer {
+            when,
             captures: captures.into_values().collect(),
             body,
         }
@@ -85,6 +86,8 @@ impl Body<'_, '_> {
                 H::Field { base, .. } | H::Index { base, .. } => base,
                 H::Group(inner)
                 | H::CoerceArrayToSlice(inner)
+                | H::CoercePointerConst(inner)
+                | H::IntegerCast(inner)
                 | H::Unary { operand: inner, .. } => inner,
                 _ => return,
             };
@@ -171,7 +174,9 @@ fn forbidden_control(ast: &ast::Ast, source: &ast::Block) -> Option<Span> {
             | StmtKind::For { .. }
             | StmtKind::ForIn { .. }
             | StmtKind::Scope { .. } => return Some(statement.span),
-            StmtKind::Block(body) | StmtKind::Defer(body) => pending.extend(&body.statements),
+            StmtKind::Block(body) | StmtKind::Defer { body, .. } => {
+                pending.extend(&body.statements)
+            }
             StmtKind::If {
                 then_block,
                 otherwise,

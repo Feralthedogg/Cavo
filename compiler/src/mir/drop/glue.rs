@@ -53,11 +53,11 @@ impl Glues<'_> {
         &mut self,
         ty: TyId,
     ) -> Result<Option<hir::traits::MethodSelection>, Error> {
-        let selected =
-            hir::traits::select_drop(self.hir, ty).map_err(|error| Error(error.to_string()))?;
+        let selected = hir::traits::select_drop(self.hir, ty)
+            .map_err(|error| Error::new(error.to_string()))?;
         if let Some(selected) = &selected {
             hir::traits::check_bounds(self.hir, selected.definition, &selected.type_arguments)
-                .map_err(|error| Error(error.to_string()))?;
+                .map_err(|error| Error::new(error.to_string()))?;
         }
         Ok(selected)
     }
@@ -68,7 +68,11 @@ impl Glues<'_> {
         let (inner, count) = match self.hir.types.get(ty).clone() {
             Ty::Array { inner, length } => (inner, ArrayLength::Concrete(length)),
             Ty::SymbolicArray { inner, length } => (inner, ArrayLength::Deferred(length)),
-            _ => return Err(Error("array iterator has no array ownership type".into())),
+            _ => {
+                return Err(Error::new(
+                    "array iterator has no array ownership type".into(),
+                ));
+            }
         };
         let element = self.resolve(inner, 0)?;
         let id = self.insert(ty, GlueKind::ArrayTail { element, count })?;
@@ -86,8 +90,52 @@ impl Glues<'_> {
         Ok(id)
     }
     fn structural_kind(&mut self, ty: TyId, depth: usize) -> Result<GlueKind, Error> {
+        if let Some(inner) = crate::vector::element(self.hir, ty) {
+            return Ok(GlueKind::Vector {
+                element: self.resolve(inner, depth)?,
+            });
+        }
+        if let Some((receiver, t)) = crate::channel::endpoint(self.hir, ty) {
+            return Ok(GlueKind::Channel {
+                receiver,
+                element: self.resolve(t, depth)?,
+            });
+        }
+        if crate::locks::guard(self.hir, ty).is_some() {
+            return Ok(GlueKind::MutexGuard);
+        }
+        if crate::locks::condvar(self.hir, ty) {
+            return Ok(GlueKind::Condvar);
+        }
+        if let Some(t) = crate::locks::element(self.hir, ty) {
+            return Ok(GlueKind::Mutex {
+                element: self.resolve(t, depth)?,
+            });
+        }
+        if let Some((kind, inner)) = crate::shared::owner(self.hir, ty) {
+            return Ok(match kind {
+                crate::shared::Ownership::Strong => GlueKind::Shared {
+                    element: self.resolve(inner, depth)?,
+                },
+                crate::shared::Ownership::Weak => GlueKind::Weak,
+            });
+        }
+        if let Some(inner) = crate::owned::element(self.hir, ty) {
+            if crate::owned::dynamic_element(self.hir, ty).is_some() {
+                return Ok(GlueKind::ErasedOwned);
+            }
+            return Ok(GlueKind::Owned {
+                element: self.resolve(inner, depth)?,
+            });
+        }
         if crate::tasks::task_arguments(self.hir, ty).is_some() {
             return Ok(GlueKind::TaskHandle);
+        }
+        if crate::supervised::owner(self.hir, ty) {
+            return Ok(GlueKind::Supervisor);
+        }
+        if crate::supervised::element(self.hir, ty).is_some() {
+            return Ok(GlueKind::Observation);
         }
         if !self.properties.get(ty).may_drop {
             return Ok(GlueKind::Trivial);
@@ -159,7 +207,7 @@ impl Glues<'_> {
                 .hir
                 .types
                 .substitute_generics(field, owner, arguments)
-                .map_err(|error| Error(error.to_string()))?;
+                .map_err(|error| Error::new(error.to_string()))?;
             plans.push(self.resolve(field, depth)?);
         }
         Ok(VariantGlue {
@@ -175,7 +223,7 @@ impl Glues<'_> {
     }
     fn check_limit(&self, depth: usize) -> Result<(), Error> {
         if depth >= 64 || self.entries.len() >= LIMIT {
-            return Err(Error("drop glue resource limit exceeded".into()));
+            return Err(Error::new("drop glue resource limit exceeded".into()));
         }
         Ok(())
     }
@@ -207,7 +255,9 @@ fn concrete_arguments(program: &hir::Program, arguments: &[GenericArg]) -> bool 
                 return false;
             }
             Ty::Named { .. } | Ty::Dynamic { .. } => {}
-            Ty::Function { parameters, result } => {
+            Ty::Function {
+                parameters, result, ..
+            } => {
                 pending.extend(parameters);
                 pending.push(*result);
             }
@@ -233,6 +283,15 @@ fn add_arguments(
                 }
             }
             GenericArg::Lifetime(_) => {}
+            GenericArg::Effect(row) => {
+                if !program
+                    .types
+                    .generic_arguments_concrete(&[GenericArg::Effect(*row)])
+                    .unwrap_or(false)
+                {
+                    return false;
+                }
+            }
         }
     }
     true

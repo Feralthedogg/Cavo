@@ -5,10 +5,10 @@ use crate::{
     diagnostic::{Diagnostic, report},
     hir::{self, ExprId, ExprKind as H, StmtId, StmtKind as S},
     local::properties::Properties,
-    syntax::ast::UnaryOp,
+    syntax::ast::{Ast, BinaryOp, ExprKind as A, UnaryOp},
     types::Ty,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 mod copy_hint;
 pub(crate) use copy_hint::suggest as suggest_copy;
 
@@ -23,7 +23,7 @@ enum Work {
     Expression(ExprId, Use),
 }
 
-pub(crate) fn validate(program: &mut hir::Program, diagnostics: &mut Vec<Diagnostic>) {
+pub(crate) fn validate(program: &mut hir::Program, ast: &Ast, diagnostics: &mut Vec<Diagnostic>) {
     let properties = Properties::compute(program);
     for function in &program.functions {
         Walker {
@@ -42,6 +42,60 @@ pub(crate) fn validate(program: &mut hir::Program, diagnostics: &mut Vec<Diagnos
             remaining: 200_000,
         }
         .run();
+    }
+    explain_propagation_moves(ast, diagnostics);
+}
+
+fn explain_propagation_moves(ast: &Ast, diagnostics: &mut [Diagnostic]) {
+    if !diagnostics
+        .iter()
+        .any(|error| error.code == "E-MOVE-EXPLICIT")
+    {
+        return;
+    }
+    let moves: HashMap<_, _> = ast
+        .expressions
+        .iter()
+        .filter_map(|expr| {
+            let A::Unary {
+                op: UnaryOp::Move,
+                operand,
+            } = expr.kind
+            else {
+                return None;
+            };
+            let A::Try {
+                value,
+                question: Some(_),
+            } = ast.expr(operand).kind
+            else {
+                return None;
+            };
+            let place = ast.ungrouped_expr(value).span;
+            Some((place, (expr.span, ast.expr(value).span)))
+        })
+        .collect();
+    for error in diagnostics
+        .iter_mut()
+        .filter(|error| error.code == "E-MOVE-EXPLICIT")
+    {
+        let Some(&(span, source)) = moves.get(&error.primary) else {
+            continue;
+        };
+        *error = Diagnostic::error(
+            "E-MOVE-EXPLICIT",
+            "propagating this Result requires ownership",
+            error.primary,
+        )
+        .primary_label("`?` consumes this non-Copy Result")
+        .note("the postfix `?` binds first, as in `move (result?)`")
+        .advise(
+            span,
+            Some(source),
+            "(move ",
+            ")?",
+            "move the Result before propagating its error",
+        );
     }
 }
 
@@ -72,7 +126,7 @@ pub(crate) fn requires_execution_mir(program: &mut hir::Program) -> bool {
 }
 
 fn has_structured_forms(program: &hir::Program) -> bool {
-    !program.modular.functions.is_empty()
+    has_callable_contracts(program)
         || program
             .definitions
             .iter()
@@ -102,6 +156,7 @@ fn has_structured_forms(program: &hir::Program) -> bool {
                     && program.definitions[function.definition]
                         .const_origin
                         .is_some())
+                || has_index_refinements(program, function)
                 || function.expressions.iter().any(|expression| {
                     if let H::Unary {
                         op: UnaryOp::Dereference,
@@ -127,6 +182,57 @@ fn has_structured_forms(program: &hir::Program) -> bool {
                     )
                 })
         })
+}
+
+fn has_index_refinements(program: &hir::Program, function: &hir::Function) -> bool {
+    let usize_type = |ty| {
+        matches!(
+            program.types.get(ty),
+            Ty::Integer {
+                signed: false,
+                bits: 0
+            }
+        )
+    };
+    // Only this case needs the result of an index comparison on a CFG edge.
+    let compared = function
+        .parameters
+        .iter()
+        .filter(|&&local| usize_type(function.locals[local].ty))
+        .nth(1)
+        .is_some()
+        && function.expressions.iter().any(|expression| {
+            matches!(expression.kind,
+                H::Binary {
+                    op: BinaryOp::Equal | BinaryOp::NotEqual | BinaryOp::Less | BinaryOp::Greater,
+                    left, right,
+                } if usize_type(function.expressions[left].ty)
+                    && usize_type(function.expressions[right].ty))
+        });
+    compared
+        && function.expressions.iter().any(|expression| {
+            matches!(expression.kind, H::Index { index, .. }
+            if !matches!(function.expressions[index].kind, H::Constant(_)))
+        })
+}
+
+fn has_callable_contracts(program: &hir::Program) -> bool {
+    if program
+        .modular
+        .functions
+        .keys()
+        .any(|&id| crate::modular::usable(program, id))
+    {
+        return true;
+    }
+    let top = crate::mir::effects::all_effects();
+    // Declaring a foreign row supplies no memory/region summary. Keep its
+    // missing-summary behavior rather than treating the row as a certificate.
+    program.types.values().iter().any(|ty| {
+        matches!(ty,
+        Ty::Function { effects, .. } if effects.execution == crate::types::ExecutionClass::Managed
+            && (effects.bounded || effects.upper != top))
+    })
 }
 
 struct Walker<'a> {
@@ -177,6 +283,7 @@ impl Walker<'_> {
                 ..
             }
             | S::Return(Some(value))
+            | S::TryExit { value, .. }
             | S::Expression(value) => self.push(*value, Use::Value),
             S::Assign { target, value, .. } => {
                 self.push(*target, Use::Place);
@@ -191,7 +298,7 @@ impl Walker<'_> {
             S::TaskScope { body, .. } => self.block(body),
             S::Assume(assumption) => self.push(assumption.predicate, Use::Place),
             S::Block(body) => self.block(body),
-            S::Defer { captures, body } => {
+            S::Defer { captures, body, .. } => {
                 for (_, value) in captures {
                     self.push(*value, Use::Value);
                 }
@@ -246,6 +353,7 @@ impl Walker<'_> {
                 ..
             }
             | S::Return(Some(_))
+            | S::TryExit { .. }
             | S::Expression(_)
             | S::Assign { .. } => unreachable!("value statements handled before control traversal"),
         }
@@ -284,9 +392,12 @@ impl Walker<'_> {
             } => self.push(*operand, Use::Place),
             H::Unary { operand, .. }
             | H::CoerceArrayToSlice(operand)
+            | H::CoercePointerConst(operand)
+            | H::IntegerCast(operand)
             | H::Old(operand)
             | H::DynCoerce { value: operand, .. } => self.push(*operand, Use::Value),
             H::Group(value) => self.push(*value, mode),
+            H::TryScope { body, .. } => self.push(*body, Use::Value),
             H::Field { base, .. } | H::VariantField { base, .. } | H::IsVariant { base, .. } => {
                 self.push(*base, Use::Place)
             }
@@ -375,7 +486,12 @@ impl Walker<'_> {
 
     fn place_use(&mut self, id: ExprId, mode: Use) {
         let expression = &self.function.expressions[id];
-        if self.properties.get(expression.ty).copy || mode == Use::Place || !self.is_lvalue(id) {
+        // The nested place receives the same use mode and owns the diagnostic.
+        if matches!(expression.kind, H::Group(_))
+            || self.properties.get(expression.ty).copy
+            || mode == Use::Place
+            || !self.is_lvalue(id)
+        {
             return;
         }
         let problem = if mode == Use::Value {
@@ -416,7 +532,9 @@ impl Walker<'_> {
         let mut pending = vec![(root, false)];
         while let Some((pattern, protected)) = pending.pop() {
             match &pattern.kind {
-                hir::PatternKind::Variant { fields, .. } => {
+                hir::PatternKind::Variant { fields, .. }
+                | hir::PatternKind::Record(fields)
+                | hir::PatternKind::Or(fields) => {
                     let protected = protected || hir::traits::has_drop(self.program, pattern.ty);
                     pending.extend(fields.iter().map(|field| (field, protected)));
                 }

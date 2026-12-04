@@ -1,0 +1,45 @@
+Sample nested(fn(&atomic::Atomic<usize>, &atomic::Atomic<bool>) -> Sample run,
+              usize depth, &atomic::Atomic<usize> progress, &atomic::Atomic<bool> release) {
+    if (depth == 0) { return run(progress, release); }
+    auto answer = nested(run, depth - 1, progress, release);
+    answer.total += depth as u64;
+    return move answer;
+}
+
+Sample alternate(&atomic::Atomic<usize> progress, &atomic::Atomic<bool> release) {
+    auto value = preemption_kernel(progress, release);
+    value.frame_ok = false;
+    return move value;
+}
+
+Sample stage(&atomic::Atomic<usize> progress, &atomic::Atomic<bool> release) {
+    auto kernel = if (progress.load(atomic::Ordering::Acquire) == 0) { preemption_kernel } else { alternate };
+    auto value = nested(kernel, 4, progress, release);
+    value.total -= 10;
+    return move value;
+}
+
+i32 main() {
+    auto progress = atomic::Atomic::<usize>::new(0);
+    auto release = atomic::Atomic::<bool>::new(false);
+    i32 status = 85;
+    scope {
+        match (spawn stage(&progress, &release)) {
+            Result::Ok(task) => {
+                // On one processor the child must start, publish progress and
+                // give the processor back before this task can release it.
+                usize seen = 0;
+                for (usize spin = 0; seen < SLOTS * 2 && spin < LIMIT; spin += 1) {
+                    seen = progress.load(atomic::Ordering::Acquire);
+                }
+                release.store(true, atomic::Ordering::Release);
+                match (task.join()) {
+                    Result::Ok(value) => { status = check_sample(seen, &value); },
+                    _ => { status = 86; }
+                };
+            },
+            _ => {}
+        };
+    }
+    return status;
+}

@@ -1,0 +1,122 @@
+// Cavo 1분 쇼케이스: C 계열 문법 + 소유권/계약 + async 없는 동시성 + 내장 MVCC DB
+import std::db;
+import std::io;
+import std::num;
+
+const usize half_of(usize n) { return n / 2; }
+const usize ITEMS = 4;
+static_assert(half_of(ITEMS) == 2, "const fn runs at compile time");
+
+// 1. C 문법 + 파이프라인(|>) + enum 페이로드 패턴 매칭
+@derive(Debug, PartialEq, Eq)
+enum Verdict { Accepted(i32), TooLow { i32 got; } }
+impl Copy for Verdict {}
+
+i32 scale(i32 x, i32 factor) { return x * factor; }
+i32 offset(i32 x, i32 delta) { return x + delta; }
+
+Verdict classify(i32 score) {
+    i32 adjusted = score |> scale(2) |> offset(8);
+    return if (adjusted >= 50) { Verdict::Accepted(adjusted) }
+    else { Verdict::TooLow { got: adjusted } };
+}
+
+// 2. @must_finish 완료 의무 + 구조체 내 참조 저장 시에만 드러나는 'a 수명
+@must_finish
+struct Staging<'a> { &'a mut i32 destination; i32 value; }
+
+impl<'a> Drop for Staging<'a> {
+    @effects() @bounded void drop(&mut self) {}
+}
+
+impl<'a> Staging<'a> {
+    @finishes void commit(move self) { *self.destination = self.value; }
+    @finishes void abort(move self) {}
+}
+
+// 3. try 블록 + 종료 원인별 정리(defer success / error)
+Result<i32, i32> apply_step(i32 input, &mut i32 ok_runs, &mut i32 err_runs) {
+    defer(success) { *ok_runs += 1; }
+    defer(error) { *err_runs += 1; }
+    if (input <= 0) { return Result::Err(input); }
+    return Result::Ok(input * 10);
+}
+
+// 4. async/await 없는 동시성: scope가 자식 완료를 보장하므로 지역 배열/변수 직접 대여
+void sum_slice(&i32[ITEMS] data, usize from, usize to, &mut i32 out) {
+    i32 acc = 0;
+    for (usize i = from; i < to; i += 1) { acc += data[i]; }
+    *out = acc;
+}
+
+// 5. 내장 std::db: Serializable 트랜잭션이 동시 충돌 시 안전하게 재시도
+Result<u64, db::DbError> move_points(&db::Database store, &str from, &str to, u64 delta) {
+    return store.transact_version_with(
+    db::Isolation::Serializable,
+    [move from, move to, move delta](&mut db::Transaction tx) -> Result<void, db::DbError> {
+        u64 a = match (tx.get(from)?) {
+            Option::Some(s) => match (num::parse_u64(s.as_str(), 10)) { Result::Ok(v) => v, _ => 0 },
+            Option::None => 0,
+        };
+        u64 b = match (tx.get(to)?) {
+            Option::Some(s) => match (num::parse_u64(s.as_str(), 10)) { Result::Ok(v) => v, _ => 0 },
+            Option::None => 0,
+        };
+        auto next_a = match (f"{a - delta}".to_string()) { Result::Ok(s) => move s, _ => { return Result::Err(db::DbError::Capacity); } };
+        auto next_b = match (f"{b + delta}".to_string()) { Result::Ok(s) => move s, _ => { return Result::Err(db::DbError::Capacity); } };
+        tx.put(from, next_a.as_str())?;
+        tx.put(to, next_b.as_str())?;
+        return Result::Ok(());
+    }
+    );
+}
+
+i32 main() {
+    // [1] 파이프라인 & 패턴 매칭
+    i32 v = match (classify(21)) {
+        Verdict::Accepted(score) => score,
+        Verdict::TooLow { got } => got,
+    };
+    io::println(f"[1] pipeline + match: score={v}");
+
+    // [2] @must_finish + defer(success/error) + try
+    i32 committed = 0;
+    auto tx = Staging { destination: &mut committed, value: v };
+    tx.commit(); // 생략하거나 한쪽 분기에서 누락하면 컴파일 오류
+
+    i32 ok_runs = 0;
+    i32 err_runs = 0;
+    Result<i32, i32> flow = try {
+        i32 first = apply_step(3, &mut ok_runs, &mut err_runs)?;
+        apply_step(-1, &mut ok_runs, &mut err_runs)?;
+        first
+    };
+    io::println(f"[2] @must_finish={committed}, defer(ok={ok_runs}, err={err_runs}), try_err={flow.is_err()}");
+
+    // [3] async/await 없는 병렬 scope + 지역 변수 직접 대여
+    i32[ITEMS] data = [10, 20, 30, 40];
+    i32 left = 0;
+    i32 right = 0;
+    scope {
+        auto t1 = spawn sum_slice(&data, 0, half_of(ITEMS), &mut left);
+        auto t2 = spawn sum_slice(&data, half_of(ITEMS), ITEMS, &mut right);
+        match (move t1) { Result::Ok(h) => { auto done = h.join(); }, Result::Err(_) => { sum_slice(&data, 0, half_of(ITEMS), &mut left); } };
+        match (move t2) { Result::Ok(h) => { auto done = h.join(); }, Result::Err(_) => { sum_slice(&data, half_of(ITEMS), ITEMS, &mut right); } };
+    }
+    io::println(f"[3] scoped tasks (no async/await): {left} + {right} = {left + right}");
+
+    // [4] 내장 std::db 동시 Serializable 트랜잭션
+    auto store = match (db::Database::new()) { Result::Ok(db) => move db, _ => { return 1; } };
+    if (store.put("alice", "100").is_err() || store.put("bob", "20").is_err()) { return 2; }
+    scope {
+        auto w1 = spawn move_points(&store, "alice", "bob", 15);
+        auto w2 = spawn move_points(&store, "alice", "bob", 25);
+        match (move w1) { Result::Ok(h) => { auto done = h.join(); }, Result::Err(_) => {} };
+        match (move w2) { Result::Ok(h) => { auto done = h.join(); }, Result::Err(_) => {} };
+    }
+    auto alice = match (store.get("alice")) { Result::Ok(Option::Some(s)) => move s, _ => { return 3; } };
+    auto bob = match (store.get("bob")) { Result::Ok(Option::Some(s)) => move s, _ => { return 4; } };
+    auto stats = match (store.stats()) { Result::Ok(s) => s, _ => { return 5; } };
+    io::println(f"[4] std::db Serializable: alice={alice.as_str()}, bob={bob.as_str()}, commits={stats.commits}, conflicts={stats.conflicts}");
+    return 0;
+}

@@ -1,0 +1,144 @@
+module std::process;
+import std::str;
+
+@intrinsic(system_process_id) @effects(ffi) @bounded
+pub u64 pid();
+
+// Terminate the process immediately with the supplied status.
+@intrinsic(system_process_exit) @effects(ffi) @bounded
+pub void exit(i32 status);
+
+enum CommandInput { File(String), Bytes(Vec<u8>) }
+
+pub struct Command {
+    String program;
+    Vec<String> arguments;
+    String directory;
+    CommandInput input;
+    Vec<String> environment;
+}
+
+@effects(alloc, write_memory, free_memory, poll, cancel)
+Result<String, Error> command_text(&str text, usize index) {
+    if (std::str::contains(text, "\0")) { return Result::Err(Error::InteriorNul(index)); }
+    return Result::Ok(String::from_str(text)?);
+}
+
+impl Command {
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    pub Result<Self, Error> new(&str program) {
+        if (std::str::is_empty(program)) { return Result::Err(Error::EmptyProgram); }
+        return Result::Ok(Self {
+            program: command_text(program, 0)?,
+            arguments: Vec::new(), directory: String::new(),
+            input: CommandInput::File(String::new()), environment: Vec::new(),
+        });
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    pub Result<void, Error> arg(&mut self, &str argument) {
+        usize count = self.arguments.len();
+        if (count == MAX_ARGUMENTS) { return Result::Err(Error::TooManyArguments); }
+        auto stored = command_text(argument, count + 1)?;
+        if (self.arguments.push(move stored).is_err()) { return Result::Err(Error::Allocation); }
+        return Result::Ok(());
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    pub Result<void, Error> cwd(&mut self, &str directory) {
+        auto previous = mem::replace(&mut self.directory, command_text(directory, 0)?);
+        return Result::Ok(());
+    }
+
+    // Set a file for stdin or pass an empty path to inherit the stream.
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    pub Result<void, Error> stdin(&mut self, &str file) {
+        auto previous = mem::replace(&mut self.input, CommandInput::File(command_text(file, 0)?));
+        return Result::Ok(());
+    }
+
+    // Copy bytes into the command. An empty slice supplies immediate EOF.
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    pub Result<void, Error> stdin_bytes(&mut self, &[u8] input) {
+        auto stored = Vec::<u8>::new();
+        std::vec::extend_bytes(&mut stored, input, 0, slice::len(input))?;
+        auto previous = mem::replace(&mut self.input, CommandInput::Bytes(move stored));
+        return Result::Ok(());
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    pub Result<void, Error> env(&mut self, &str key, &str value) {
+        auto entry = environment_key(key)?;
+        if (std::str::contains(value, "\0")) { return Result::Err(Error::InteriorNul(0)); }
+        entry.push_str("=")?;
+        entry.push_str(value)?;
+        return self.add_environment(move entry);
+    }
+
+    // Environment changes are applied in call order, including removals.
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    pub Result<void, Error> env_remove(&mut self, &str key) {
+        return self.add_environment(environment_key(key)?);
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<void, Error> add_environment(&mut self, String entry) {
+        if (self.environment.len() == MAX_ARGUMENTS) { return Result::Err(Error::TooManyArguments); }
+        if (self.environment.push(move entry).is_err()) { return Result::Err(Error::Allocation); }
+        return Result::Ok(());
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<Vec<u8>, Error> encode(&self) {
+        auto data = Vec::<u8>::new();
+        append_argument(&mut data, "", 0)?;
+        append_argument(&mut data, self.directory.as_str(), 0)?;
+        match (self.input) {
+            CommandInput::File(ref path) => { append_argument(&mut data, path.as_str(), 0)?; },
+            CommandInput::Bytes(_) => { append_argument(&mut data, "", 0)?; },
+        };
+        encode_strings(&mut data, self.environment.as_slice())?;
+        append_argument(&mut data, "", 0)?;
+        append_argument(&mut data, self.program.as_str(), 0)?;
+        encode_strings(&mut data, self.arguments.as_slice())?;
+        return Result::Ok(move data);
+    }
+
+    @effects(io::OsStream, alloc, free_memory)
+    pub Result<ExitStatus, Error> status(&self) {
+        auto data = self.encode()?;
+        return match (self.input) {
+            CommandInput::File(_) => status_encoded(data.as_slice(), std::str::as_bytes(""), false),
+            CommandInput::Bytes(ref bytes) => status_encoded(data.as_slice(), bytes.as_slice(), true),
+        };
+    }
+
+    @effects(io::OsStream, alloc, free_memory)
+    pub Result<Output, Error> output(&self) { return self.output_with_limit(MAX_CAPTURE_BYTES); }
+
+    @effects(io::OsStream, alloc, free_memory)
+    pub Result<Output, Error> output_with_limit(&self, usize limit) {
+        if (limit > MAX_CAPTURE_BYTES) { return Result::Err(Error::OutputLimit); }
+        auto data = self.encode()?;
+        return match (self.input) {
+            CommandInput::File(_) => output_encoded(data.as_slice(), std::str::as_bytes(""), false, limit),
+            CommandInput::Bytes(ref bytes) => output_encoded(data.as_slice(), bytes.as_slice(), true, limit),
+        };
+    }
+}
+
+@effects(alloc, write_memory, free_memory, poll, cancel)
+Result<String, Error> environment_key(&str key) {
+    if (std::str::is_empty(key) || std::str::contains(key, "=")) {
+        return Result::Err(Error::Os(io::Error { code: io::INVALID_TRANSFER, written: 0 }));
+    }
+    return command_text(key, 0);
+}
+
+@effects(alloc, write_memory, free_memory, poll, cancel)
+Result<void, Error> encode_strings(&mut Vec<u8> output, &[String] entries) {
+    for (usize i = 0; i < slice::len(entries); i += 1) {
+        append_argument(output, entries[i].as_str(), i + 1)?;
+    }
+    return Result::Ok(());
+}

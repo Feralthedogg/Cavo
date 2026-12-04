@@ -6,6 +6,12 @@ use crate::{
     types::{Region, Ty, TyId, TypeContext},
 };
 
+#[derive(Clone, Copy)]
+enum TextSyntax {
+    Quoted,
+    Format,
+}
+
 pub(super) fn check(
     text: &str,
     kind: LiteralKind,
@@ -98,15 +104,10 @@ pub(super) fn check(
             };
             (ty, Constant::Float(if negative { -value } else { value }))
         }
-        LiteralKind::String => {
-            let value = decode_quoted(text).unwrap_or_default();
-            let ty = types.intern(Ty::Reference {
-                region: Region::Static,
-                mutable: false,
-                inner: TyId::STR,
-            });
-            (ty, Constant::String(value))
+        LiteralKind::String | LiteralKind::FormatText => {
+            string_literal(text, kind, span, types, diagnostics)
         }
+        LiteralKind::LinkedText(slot) => (static_str(types), Constant::LinkedText(slot)),
         LiteralKind::Char => {
             let value = decode_quoted(text).and_then(|s| {
                 let mut chars = s.chars();
@@ -156,11 +157,55 @@ pub(super) fn integer_parts(text: &str) -> Option<(u128, &str)> {
     (digits > 0).then_some((value, &text[end..]))
 }
 
+fn string_literal(
+    text: &str,
+    kind: LiteralKind,
+    span: Span,
+    types: &mut TypeContext,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> (TyId, Constant) {
+    let value = if kind == LiteralKind::FormatText {
+        decode_format_text(text)
+    } else {
+        decode_quoted(text)
+    };
+    let value = value.unwrap_or_else(|| {
+        report(
+            diagnostics,
+            Diagnostic::error("E-LITERAL-001", "invalid string literal text", span),
+        );
+        String::new()
+    });
+    (static_str(types), Constant::String(value))
+}
+
+fn static_str(types: &mut TypeContext) -> TyId {
+    types.intern(Ty::Reference {
+        region: Region::Static,
+        mutable: false,
+        inner: TyId::STR,
+    })
+}
+
+pub(crate) fn decode_format_text(text: &str) -> Option<String> {
+    decode_content(text, TextSyntax::Format)
+}
+
 pub(super) fn decode_quoted(text: &str) -> Option<String> {
-    let mut output = String::new();
-    let mut chars = text.get(1..text.len().checked_sub(1)?)?.chars();
+    decode_content(text.get(1..text.len().checked_sub(1)?)?, TextSyntax::Quoted)
+}
+
+fn decode_content(text: &str, syntax: TextSyntax) -> Option<String> {
+    let mut output = String::with_capacity(text.len());
+    let mut chars = text.chars();
     while let Some(ch) = chars.next() {
         if ch != '\\' {
+            if matches!(syntax, TextSyntax::Format)
+                && matches!(ch, '{' | '}')
+                && chars.next()? != ch
+            {
+                return None;
+            }
             output.push(ch);
             continue;
         }

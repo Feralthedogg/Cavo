@@ -37,7 +37,7 @@ impl Context<'_> {
         };
         for bound in self.definition(implementation.definition).bounds.clone() {
             let established = allowed.iter().any(|expected| {
-                expected.parameter == bound.parameter
+                expected.subject == bound.subject
                     && model::supertraits(&mut self.program, &expected.trait_ref)
                         .is_ok_and(|references| references.contains(&bound.trait_ref))
             });
@@ -108,13 +108,18 @@ impl Context<'_> {
     ) -> Option<Vec<model::TraitBound>> {
         let mut bounds = self.definition(nominal).bounds.clone();
         for bound in &mut bounds {
-            let Some(GenericArg::Type(target)) = arguments.get(bound.parameter as usize) else {
-                return None;
+            let subject = bound.subject.ty(&mut self.program.types, nominal);
+            let target = self
+                .program
+                .types
+                .substitute_generics(subject, nominal, arguments)
+                .ok()?;
+            // Drop impl generics rename the nominal parameters. Keep a direct
+            // parameter normalized so its constraints compare structurally.
+            bound.subject = match *self.program.types.get(target) {
+                Ty::Parameter { index, .. } => model::BoundSubject::Parameter(index),
+                _ => model::BoundSubject::Type(target),
             };
-            let Ty::Parameter { index, .. } = *self.program.types.get(*target) else {
-                return None;
-            };
-            bound.parameter = index;
             for argument in &mut bound.trait_ref.arguments {
                 match self
                     .program
@@ -133,15 +138,15 @@ impl Context<'_> {
     }
 }
 
-pub(crate) fn validate_destructors(program: &mut hir::Program, diagnostics: &mut Vec<Diagnostic>) {
-    let Some(drop) = program
+pub(crate) fn validate_destructors(
+    program: &mut hir::Program,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<crate::mir::effects::CleanupCandidates> {
+    let drop = program
         .traits
         .iter()
         .find(|trait_| trait_.language_item == Some(model::LanguageItem::Drop))
-        .map(|trait_| trait_.definition)
-    else {
-        return;
-    };
+        .map(|trait_| trait_.definition)?;
     let methods: Vec<_> = program
         .implementations
         .iter()
@@ -159,7 +164,7 @@ pub(crate) fn validate_destructors(program: &mut hir::Program, diagnostics: &mut
         })
         .collect();
     if methods.is_empty() {
-        return;
+        return None;
     }
     let candidates = match crate::mir::effects::cleanup_candidates(program) {
         Ok(candidates) => candidates,
@@ -172,7 +177,7 @@ pub(crate) fn validate_destructors(program: &mut hir::Program, diagnostics: &mut
                     program.definitions[drop].span,
                 ),
             );
-            return;
+            return None;
         }
     };
     for method in methods {
@@ -187,4 +192,5 @@ pub(crate) fn validate_destructors(program: &mut hir::Program, diagnostics: &mut
             );
         }
     }
+    Some(candidates)
 }

@@ -1,0 +1,119 @@
+module bf_compiler;
+
+pub const usize TAPE_SIZE = 30000;
+pub const u64 DEFAULT_STEP_LIMIT = 50000000;
+
+// Shared effect bound for compilation, interpretation and C emission.
+pub effect PureCompute = effect(alloc, write_memory, free_memory, panic, poll, cancel);
+
+// Indices into the filtered source commands, excluding whitespace and comments.
+pub struct CommandSpan {
+    pub usize start;
+    pub usize end;
+}
+impl Copy for CommandSpan {}
+
+pub struct PointerPath {
+    pub i64 net;
+    pub i64 low;
+    pub i64 high;
+    pub CommandSpan commands;
+}
+impl Copy for PointerPath {}
+
+pub enum Op {
+    Add(u8, CommandSpan),
+    Move(PointerPath),
+    // Charge the original loop and validate its first iteration before MulAdd.
+    CheckRange(PointerPath),
+    Clear(u8, usize),
+    // The synthetic operations after CheckRange have no source step cost.
+    SetZero,
+    MulAdd(i64, u8),
+    Scan(PointerPath),
+    Out,
+    In,
+    JumpIfZero(usize),
+    JumpIfNonZero(usize),
+}
+impl Copy for Op {}
+
+pub struct CompileStats {
+    pub usize raw_ops;
+    pub usize rle_ops;
+    pub usize opt_ops;
+    pub usize clear_loops;
+    pub usize mul_loops;
+    pub usize scan_loops;
+}
+impl Copy for CompileStats {}
+
+pub struct CompiledProgram {
+    pub Vec<u8> commands;
+    pub Vec<Op> ops;
+    pub CompileStats stats;
+}
+
+pub enum CompileError {
+    UnmatchedOpen(usize, usize),
+    UnmatchedClose(usize, usize),
+    Allocation,
+}
+impl Copy for CompileError {}
+
+pub enum VmError {
+    PointerUnderflow,
+    PointerOverflow,
+    StepLimit,
+    Allocation,
+    InvalidProgram,
+}
+impl Copy for VmError {}
+
+pub struct RunResult {
+    pub Vec<u8> output;
+    pub u64 ops_executed;
+    pub usize max_cell;
+}
+
+@effects() @bounded
+pub u8 wrap_add(u8 base, u8 delta) {
+    return (((base as u32) + (delta as u32)) & 255u32) as u8;
+}
+
+@effects() @bounded
+pub u8 wrap_mul_add(u8 target, u8 base, u8 factor) {
+    return (((target as u32) + ((base as u32) * (factor as u32))) & 255u32) as u8;
+}
+
+@effects() @bounded
+pub bool is_bf_command(u8 ch) {
+    return ch == 43 || ch == 45 || ch == 62 || ch == 60
+    || ch == 46 || ch == 44 || ch == 91 || ch == 93;
+}
+
+@effects() @bounded
+pub i64 min_i64(i64 a, i64 b) {
+    return if (a < b) { a } else { b };
+}
+
+@effects() @bounded
+pub i64 max_i64(i64 a, i64 b) {
+    return if (a > b) { a } else { b };
+}
+
+@effects() @bounded
+pub usize command_count(CommandSpan span) {
+    return span.end - span.start;
+}
+
+@effects() @bounded
+pub &'static str vm_error_message(VmError error) {
+    return match (error) {
+        VmError::PointerUnderflow => "runtime error: tape pointer underflow (< 0)",
+        VmError::PointerOverflow => "runtime error: tape pointer overflow (>= 30000)",
+        VmError::StepLimit => "runtime error: step limit exceeded",
+        VmError::Allocation => "runtime error: out of memory",
+        VmError::InvalidProgram => "runtime error: invalid compiled program",
+    };
+}

@@ -13,19 +13,8 @@ struct Packet<T, const usize N> {
     T[N] values;
 }
 
-@lang(result)
-enum Outcome<T, E> {
-    Ok(T),
-    Err(E)
-}
-
 trait Read {
-    i32 read(&Self self);
-}
-
-@lang(drop)
-trait Drop {
-    void drop(&mut Self self);
+    i32 read(&self);
 }
 
 struct Counter {
@@ -33,24 +22,24 @@ struct Counter {
 }
 
 impl Read for Counter {
-    i32 read(&Self self) {
+    i32 read(&self) {
         return self.value;
     }
 }
 
 impl Drop for Counter {
-    void drop(&mut Self self) {
+    void drop(&mut self) {
         self.value = 0;
     }
 }
 
-Outcome<i32, i32> produce(i32 value) {
-    return Outcome::Ok(value);
+Result<i32, i32> produce(i32 value) {
+    return ok(value);
 }
 
-Outcome<i32, i32> increment(i32 value) {
+Result<i32, i32> increment(i32 value) {
     i32 next = produce(value)?;
-    return Outcome::Ok(next + 1);
+    return ok(next + 1);
 }
 
 i32 run() {
@@ -60,8 +49,8 @@ i32 run() {
     auto add = [move packet](i32 value) -> i32 {
         return packet.values[0] + value;
     };
-    return match increment(add(view.read())) {
-        Outcome::Ok(value) => value,
-        Outcome::Err(error) => error
+    return match (increment(add(view.read()))) {
+        Result::Ok(value) => value,
+        Result::Err(error) => error
     };
 }

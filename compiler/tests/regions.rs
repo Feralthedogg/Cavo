@@ -192,7 +192,7 @@ fn named_contracts_work_through_forward_and_recursive_calls() {
 #[test]
 fn prototypes_need_summaries_and_managed_indirect_calls_keep_region_contracts() {
     fails(
-        "extern \"C\" { &'a i32 external<'a>(&'a i32 value); } &i32 f(&i32 value) { return external(value); }",
+        "extern \"C\" { @effects(*) &'a i32 external<'a>(&'a i32 value); } &i32 f(&i32 value) { return external(value); }",
         "E-FRONTEND-STAGE",
     );
     passes(

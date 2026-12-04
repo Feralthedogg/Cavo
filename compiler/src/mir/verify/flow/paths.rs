@@ -13,14 +13,20 @@ pub(super) struct Paths {
     pub roots: Vec<usize>,
     nodes: Vec<Node>,
     pub leaves: usize,
+    track_obligations: bool,
 }
 
 impl Paths {
-    pub fn build(body: &Body, properties: &Properties) -> Result<Self, InvariantError> {
+    pub fn build(
+        body: &Body,
+        properties: &Properties,
+        track_obligations: bool,
+    ) -> Result<Self, InvariantError> {
         let mut paths = Self {
             roots: Vec::with_capacity(body.locals.len()),
             nodes: Vec::new(),
             leaves: 0,
+            track_obligations,
         };
         for local in &body.locals {
             let root = if matches!(
@@ -134,20 +140,30 @@ impl Paths {
             .tag
             .is_some_and(|tag| self.nodes[node].leaves.contains(&tag))
     }
+    pub fn max_root_width(&self) -> usize {
+        self.roots
+            .iter()
+            .map(|&node| self.nodes[node].leaves.len())
+            .max()
+            .unwrap_or(1)
+    }
     pub fn tag_initialized(&self, node: usize, state: &State) -> bool {
         self.nodes[node]
             .tag
             .is_some_and(|tag| state.init[tag] == Init::Yes)
     }
     pub fn initialized(&self, node: usize, state: &State) -> bool {
-        state.init[self.nodes[node].leaves.clone()]
-            .iter()
-            .all(|init| *init == Init::Yes)
+        self.nodes[node]
+            .leaves
+            .clone()
+            .all(|index| state.init[index] == Init::Yes)
     }
     pub fn moved_at(&self, node: usize, state: &State) -> Option<MoveCause> {
-        state.moves[self.nodes[node].leaves.clone()]
-            .iter()
-            .flatten()
+        state
+            .moves
+            .values
+            .range(self.nodes[node].leaves.clone())
+            .filter_map(|(_, cause)| cause.as_ref())
             .copied()
             // One definitely moved field makes the whole value unavailable.
             // Prefer its witness over a merely possible move of another field.
@@ -163,8 +179,8 @@ impl Paths {
     }
     pub fn moved(&self, access: &Access, state: &mut State, span: Span) {
         if let Some(node) = access.node {
-            for cause in &mut state.moves[self.nodes[node].leaves.clone()] {
-                *cause = Some(MoveCause {
+            for index in self.nodes[node].leaves.clone() {
+                state.moves[index] = Some(MoveCause {
                     span,
                     certainty: if access.indexed {
                         MoveCertainty::Possible
@@ -176,9 +192,42 @@ impl Paths {
         }
     }
     pub fn may_live(&self, node: usize, state: &State) -> bool {
-        state.init[self.nodes[node].leaves.clone()]
-            .iter()
-            .any(|init| *init != Init::No)
+        state
+            .init
+            .values
+            .range(self.nodes[node].leaves.clone())
+            .any(|(_, init)| *init != Init::No)
+    }
+    pub fn may_hold_obligation(&self, node: usize, state: &State) -> bool {
+        state
+            .obligation_live
+            .values
+            .range(self.nodes[node].leaves.clone())
+            .any(|(_, &live)| live)
+    }
+    pub fn clear_obligation_node(&self, node: usize, state: &mut State) {
+        for index in self.nodes[node].leaves.clone() {
+            state.obligation_live[index] = false;
+        }
+    }
+    pub fn keep_only_variant_obligation(&self, node: usize, active: hir::DefId, state: &mut State) {
+        for (&variant, &variant_node) in &self.nodes[node].variants {
+            if variant != active {
+                self.clear_obligation_node(variant_node, state);
+            }
+        }
+    }
+    pub fn exclude_variant_obligation(&self, node: usize, excluded: hir::DefId, state: &mut State) {
+        if let Some(&variant_node) = self.nodes[node].variants.get(&excluded) {
+            self.clear_obligation_node(variant_node, state);
+        }
+    }
+    pub fn restore_obligation_from_init(&self, node: usize, state: &mut State) {
+        for index in self.nodes[node].leaves.clone() {
+            if state.init[index] != Init::No {
+                state.obligation_live[index] = true;
+            }
+        }
     }
     pub fn set(&self, access: &Access, state: &mut State, init: Init) {
         if let Some(node) = access.node {
@@ -193,6 +242,13 @@ impl Paths {
                 } else {
                     init
                 };
+                if self.track_obligations {
+                    state.obligation_live[index] = if access.indexed {
+                        *current != Init::No
+                    } else {
+                        init != Init::No
+                    };
+                }
                 // A weak indexed write cannot restore another element's value
                 // or erase its move witness. A strong initialization can.
                 if !access.indexed || *current == Init::Yes {

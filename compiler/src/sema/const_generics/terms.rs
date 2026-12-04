@@ -487,7 +487,9 @@ impl Terms<'_, '_> {
             .types
             .substitute_generics(signature, definition, &type_arguments)
             .map_err(|error| constant_error(error, span))?;
-        let Ty::Function { parameters, result } = self.context.program.types.get(signature).clone()
+        let Ty::Function {
+            parameters, result, ..
+        } = self.context.program.types.get(signature).clone()
         else {
             return Err(ctfe::Error::new(
                 "E-CONST-CONTEXT",

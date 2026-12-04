@@ -5,18 +5,36 @@ use super::{
 use crate::{
     diagnostic::{Diagnostic, report},
     source::{FileId, Span},
-    symbol::Interner,
+    symbol::{Interner, Symbol},
 };
 
 type Parsed<V> = Result<V, ()>;
+mod callable_bounds;
+mod closures;
+mod defer;
+mod effects;
+mod format;
+mod let_patterns;
+mod modules;
+mod parameters;
+mod parentheses;
+mod patterns;
+mod pipeline;
+mod types;
+mod values;
+mod where_clause;
+use parameters::ParameterScope;
+use parentheses::ParenthesisSite;
 
 pub fn parse(
     file: FileId,
     tokens: &[Token],
-    symbols: &Interner,
+    symbols: &mut Interner,
     ast: &mut Ast,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    symbols.intern("main");
+    let self_type = symbols.intern("Self");
     Parser {
         file,
         tokens,
@@ -27,25 +45,27 @@ pub fn parse(
         ast,
         diagnostics,
         depth: 0,
+        self_type,
+        parameter_scope: ParameterScope::Function,
     }
     .module();
 }
 
 #[derive(Clone, Copy)]
 struct Mode {
-    contract: bool,
     record: bool,
     stop_try: bool,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IfPosition {
+    Value,
+    Statement,
+}
 impl Mode {
     const NORMAL: Self = Self {
-        contract: false,
         record: true,
         stop_try: false,
-    };
-    const CONTRACT: Self = Self {
-        contract: true,
-        ..Self::NORMAL
     };
 }
 
@@ -59,6 +79,8 @@ struct Parser<'a> {
     ast: &'a mut Ast,
     diagnostics: &'a mut Vec<Diagnostic>,
     depth: usize,
+    self_type: Symbol,
+    parameter_scope: ParameterScope,
 }
 
 impl Parser<'_> {
@@ -152,10 +174,35 @@ impl Parser<'_> {
                 symbol,
                 span: self.bump().span,
             })
+        } else if let T::Keyword(keyword) = self.current().kind {
+            report(
+                self.diagnostics,
+                Diagnostic::error(
+                    "E-NAME-RESERVED",
+                    format!("`{}` is a reserved keyword", keyword.spelling()),
+                    self.current().span,
+                )
+                .primary_label("choose a different identifier for this declaration")
+                .help("keywords are case-sensitive and cannot be used as binding names"),
+            );
+            Err(())
         } else {
             self.error("E-PARSE-001", "expected an identifier");
             Err(())
         }
+    }
+    // `spawn` remains a keyword in expressions and ordinary bindings; member
+    // position is unambiguous and supports Supervisor's library operation.
+    fn method_name(&mut self) -> Parsed<Name> {
+        if self.kw(K::Spawn) {
+            let span = self.bump().span;
+            let Some(symbol) = self.symbols.lookup("spawn") else {
+                self.error("E-PARSE-001", "contextual `spawn` symbol is unavailable");
+                return Err(());
+            };
+            return Ok(Name { symbol, span });
+        }
+        self.name()
     }
     fn path(&mut self) -> Parsed<Vec<Name>> {
         let mut path = vec![self.name()?];
@@ -176,51 +223,6 @@ impl Parser<'_> {
             self.depth += 1;
             Ok(())
         }
-    }
-
-    fn module(&mut self) {
-        let mut name = Vec::new();
-        let mut imports = Vec::new();
-        let mut items = Vec::new();
-        if self.eat_kw(K::Module) {
-            match self.declaration_path().and_then(|path| {
-                self.expect(T::Semicolon)?;
-                Ok(path)
-            }) {
-                Ok(path) => name = path,
-                Err(()) => self.recover(false),
-            }
-        }
-        while !self.at(T::Eof) {
-            let position = (self.position, self.pending);
-            if self.eat_kw(K::Import) {
-                let start = self.previous;
-                match self.declaration_path().and_then(|path| {
-                    self.expect(T::Semicolon)?;
-                    Ok(path)
-                }) {
-                    Ok(path) => imports.push(Import {
-                        path,
-                        span: self.span_from(start),
-                    }),
-                    Err(()) => self.recover(false),
-                }
-            } else {
-                match self.item() {
-                    Ok(item) => items.push(item),
-                    Err(()) => self.recover(false),
-                }
-            }
-            if position == (self.position, self.pending) {
-                self.bump();
-            }
-        }
-        self.ast.modules.push(Module {
-            file: self.file,
-            name,
-            imports,
-            items,
-        });
     }
 
     fn declaration_path(&mut self) -> Parsed<Vec<Name>> {
@@ -266,6 +268,7 @@ impl Parser<'_> {
             let name = self.name()?;
             let mut arguments = Vec::new();
             let mut expression = None;
+            let mut drop_types = Vec::new();
             if self.eat(T::LeftParen) {
                 if self.symbols.get(name.symbol) == "align" {
                     let begin = self.position;
@@ -274,12 +277,16 @@ impl Parser<'_> {
                     self.expect(T::RightParen)?;
                 } else {
                     arguments = self.attribute_tokens()?;
+                    if self.symbols.get(name.symbol) == "effects" {
+                        drop_types = self.effect_drop_types(&arguments)?;
+                    }
                 }
             }
             attributes.push(Attribute {
                 name,
                 arguments,
                 expression,
+                drop_types,
                 span: self.span_from(start),
             });
         }
@@ -329,17 +336,28 @@ impl Parser<'_> {
 
     fn item(&mut self) -> Parsed<ItemId> {
         let start = self.current().span;
+        let mut where_clause = Vec::new();
         let attributes = self.attributes()?;
         let visibility = self.visibility()?;
         let (name, kind) = if self.eat_kw(K::StaticAssert) {
             (None, ItemKind::StaticAssert(self.static_assert(start)?))
+        } else if self.eat_kw(K::Effect) {
+            let (name, paths) = self.effect_alias()?;
+            (Some(name), ItemKind::EffectAlias(paths))
         } else if self.eat_kw(K::Type) {
             let name = self.name()?;
-            let generics = self.generics()?;
-            self.expect(T::Equal)?;
-            let target = self.ty()?;
-            self.expect(T::Semicolon)?;
-            (Some(name), ItemKind::TypeAlias { generics, target })
+            if self.parameter_scope == ParameterScope::Method {
+                let target = self.eat(T::Equal).then(|| self.ty()).transpose()?;
+                self.expect(T::Semicolon)?;
+                (Some(name), ItemKind::AssociatedType(target))
+            } else {
+                let generics = self.generics()?;
+                where_clause = self.where_clause()?;
+                self.expect(T::Equal)?;
+                let target = self.ty()?;
+                self.expect(T::Semicolon)?;
+                (Some(name), ItemKind::TypeAlias { generics, target })
+            }
         } else if self.kw(K::Struct) || self.kw(K::Union) {
             let union = self.eat_kw(K::Union);
             if !union {
@@ -347,8 +365,9 @@ impl Parser<'_> {
             }
             let name = self.name()?;
             let generics = self.generics()?;
+            where_clause = self.where_clause()?;
             let (fields, assertions) = self.record_fields()?;
-            self.eat(T::Semicolon);
+            self.reject_aggregate_semicolon();
             (
                 Some(name),
                 ItemKind::Record {
@@ -361,46 +380,16 @@ impl Parser<'_> {
         } else if self.eat_kw(K::Enum) {
             let name = self.name()?;
             let generics = self.generics()?;
-            self.expect(T::LeftBrace)?;
-            let mut variants = Vec::new();
-            while !self.at(T::RightBrace) && !self.at(T::Eof) {
-                let name = self.name()?;
-                let mut fields = Vec::new();
-                let mut named_fields = Vec::new();
-                if self.eat(T::LeftParen) {
-                    while !self.at(T::RightParen) && !self.at(T::Eof) {
-                        fields.push(self.ty()?);
-                        if !self.eat(T::Comma) {
-                            break;
-                        }
-                    }
-                    self.expect(T::RightParen)?;
-                } else if self.at(T::LeftBrace) {
-                    named_fields = self.fields()?;
-                }
-                let discriminant = if self.eat(T::Equal) {
-                    Some(self.expression()?)
-                } else {
-                    None
-                };
-                variants.push(Variant {
-                    name,
-                    fields,
-                    named_fields,
-                    discriminant,
-                });
-                if !self.eat(T::Comma) {
-                    break;
-                }
-            }
-            self.expect(T::RightBrace)?;
-            self.eat(T::Semicolon);
+            where_clause = self.where_clause()?;
+            let variants = self.enum_variants()?;
+            self.reject_aggregate_semicolon();
             (Some(name), ItemKind::Enum { generics, variants })
         } else if self.eat_kw(K::Trait) {
             let name = self.name()?;
             let generics = self.generics()?;
             let bounds = self.bounds()?;
-            let methods = self.item_block()?;
+            where_clause = self.where_clause()?;
+            let methods = self.item_block(ParameterScope::Method)?;
             (
                 Some(name),
                 ItemKind::Trait {
@@ -410,14 +399,23 @@ impl Parser<'_> {
                 },
             )
         } else if self.eat_kw(K::Impl) {
-            (None, self.implementation(false)?)
+            {
+                let (kind, predicates) = self.implementation(false)?;
+                where_clause = predicates;
+                (None, kind)
+            }
         } else if self.eat_kw(K::Contract) {
             if self.eat_kw(K::Impl) {
-                (None, self.implementation(true)?)
+                {
+                    let (kind, predicates) = self.implementation(true)?;
+                    where_clause = predicates;
+                    (None, kind)
+                }
             } else {
                 let name = self.name()?;
                 let generics = self.generics()?;
-                let (parameters, variadic) = self.parameters()?;
+                let (parameters, variadic) = self.parameters(ParameterScope::Function)?;
+                where_clause = self.where_clause()?;
                 if variadic {
                     self.error("E-PARSE-001", "contracts cannot be variadic");
                     return Err(());
@@ -425,7 +423,7 @@ impl Parser<'_> {
                 self.expect(T::LeftBrace)?;
                 let mut requirements = Vec::new();
                 while self.eat_kw(K::Requires) {
-                    requirements.push(self.expression_mode(Mode::CONTRACT)?);
+                    requirements.push(self.required_parentheses(ParenthesisSite::Requires)?);
                     self.expect(T::Semicolon)?;
                 }
                 self.expect(T::RightBrace)?;
@@ -443,15 +441,20 @@ impl Parser<'_> {
             let abi = self
                 .ast
                 .add_expr(ExprKind::Literal(LiteralKind::String), token.span);
-            let items = self.item_block()?;
+            let items = self.item_block(ParameterScope::Function)?;
             (None, ItemKind::Extern { abi, items })
         } else {
             let constant = self.eat_kw(K::Const);
             let result = self.ty()?;
-            let name = self.name()?;
+            let name = if self.parameter_scope == ParameterScope::Method {
+                self.method_name()?
+            } else {
+                self.name()?
+            };
             let generics = self.generics()?;
             if self.at(T::LeftParen) {
-                let (parameters, variadic) = self.parameters()?;
+                let (parameters, variadic) = self.parameters(self.parameter_scope)?;
+                where_clause = self.where_clause()?;
                 let clauses = self.clauses()?;
                 let body = if self.eat(T::Semicolon) {
                     None
@@ -496,6 +499,7 @@ impl Parser<'_> {
             name,
             visibility,
             attributes,
+            where_clause,
             kind,
             span: self.span_from(start),
         }))
@@ -523,11 +527,13 @@ impl Parser<'_> {
                 assertions.push(self.static_assert(start)?);
                 continue;
             }
+            let attributes = self.attributes()?;
             let visibility = self.visibility()?;
             let ty = self.ty()?;
             let name = self.name()?;
             self.expect(T::Semicolon)?;
             fields.push(Field {
+                attributes,
                 name,
                 ty,
                 visibility,
@@ -558,9 +564,21 @@ impl Parser<'_> {
         })
     }
 
-    fn item_block(&mut self) -> Parsed<Vec<ItemId>> {
+    fn reject_aggregate_semicolon(&mut self) {
+        if self.at(T::Semicolon) {
+            self.error(
+                "E-PARSE-ITEM-END",
+                "struct and enum definitions do not end with ';'",
+            );
+            self.bump();
+        }
+    }
+
+    fn item_block(&mut self, scope: ParameterScope) -> Parsed<Vec<ItemId>> {
         self.enter()?;
+        let previous = std::mem::replace(&mut self.parameter_scope, scope);
         let result = self.item_block_inner();
+        self.parameter_scope = previous;
         self.depth -= 1;
         result
     }
@@ -576,7 +594,7 @@ impl Parser<'_> {
         self.expect(T::RightBrace)?;
         Ok(items)
     }
-    fn implementation(&mut self, trusted: bool) -> Parsed<ItemKind> {
+    fn implementation(&mut self, trusted: bool) -> Parsed<(ItemKind, Vec<WherePredicate>)> {
         let generics = self.generics()?;
         let negative = self.eat(T::Bang);
         if negative && trusted {
@@ -592,6 +610,7 @@ impl Parser<'_> {
         } else {
             (None, first)
         };
+        let where_clause = self.where_clause()?;
         let (trusted_reason, methods) = if trusted {
             self.expect(T::Keyword(K::Because))?;
             let token = self.expect(T::String)?;
@@ -601,16 +620,19 @@ impl Parser<'_> {
             self.expect(T::Semicolon)?;
             (Some(reason), Vec::new())
         } else {
-            (None, self.item_block()?)
+            (None, self.item_block(ParameterScope::Method)?)
         };
-        Ok(ItemKind::Impl {
-            negative,
-            generics,
-            trait_type,
-            target,
-            methods,
-            trusted_reason,
-        })
+        Ok((
+            ItemKind::Impl {
+                negative,
+                generics,
+                trait_type,
+                target,
+                methods,
+                trusted_reason,
+            },
+            where_clause,
+        ))
     }
 
     fn generics(&mut self) -> Parsed<Vec<GenericParam>> {
@@ -622,6 +644,8 @@ impl Parser<'_> {
                         symbol,
                         span: self.bump().span,
                     }));
+                } else if self.eat_kw(K::Effect) {
+                    generics.push(GenericParam::Effect(self.name()?));
                 } else if self.eat_kw(K::Const) {
                     let ty = self.ty()?;
                     let name = self.name()?;
@@ -639,6 +663,52 @@ impl Parser<'_> {
         }
         Ok(generics)
     }
+    fn enum_variants(&mut self) -> Parsed<Vec<Variant>> {
+        self.expect(T::LeftBrace)?;
+        let mut variants = Vec::new();
+        while !self.at(T::RightBrace) && !self.at(T::Eof) {
+            variants.push(self.enum_variant()?);
+            if !self.eat(T::Comma) {
+                break;
+            }
+        }
+        self.expect(T::RightBrace)?;
+        Ok(variants)
+    }
+
+    fn enum_variant(&mut self) -> Parsed<Variant> {
+        let name = self.name()?;
+        let mut fields = Vec::new();
+        let mut named_fields = None;
+        if self.eat(T::LeftParen) {
+            if self.at(T::RightParen) {
+                report(self.diagnostics,Diagnostic::error("E-PARSE-ENUM-PAYLOAD", "an empty positional enum payload is not part of S1",name.span.join(self.current().span))
+                    .help("use the unit variant name without parentheses, or use `Name {}` for an empty named payload"));
+                return Err(());
+            }
+            while !self.at(T::RightParen) && !self.at(T::Eof) {
+                fields.push(self.ty()?);
+                if !self.eat(T::Comma) {
+                    break;
+                }
+            }
+            self.expect(T::RightParen)?;
+        } else if self.at(T::LeftBrace) {
+            named_fields = Some(self.fields()?);
+        }
+        let discriminant = if self.eat(T::Equal) {
+            Some(self.expression()?)
+        } else {
+            None
+        };
+        Ok(Variant {
+            name,
+            fields,
+            named_fields,
+            discriminant,
+        })
+    }
+
     fn bounds(&mut self) -> Parsed<Vec<TypeId>> {
         let mut bounds = Vec::new();
         if self.eat(T::Colon) {
@@ -651,26 +721,6 @@ impl Parser<'_> {
         }
         Ok(bounds)
     }
-    fn parameters(&mut self) -> Parsed<(Vec<Parameter>, bool)> {
-        self.expect(T::LeftParen)?;
-        let mut parameters = Vec::new();
-        let mut variadic = false;
-        while !self.at(T::RightParen) && !self.at(T::Eof) {
-            if self.eat(T::Ellipsis) {
-                variadic = true;
-                break;
-            }
-            let moved = self.eat_kw(K::Move);
-            let ty = self.ty()?;
-            let name = self.name()?;
-            parameters.push(Parameter { name, ty, moved });
-            if !self.eat(T::Comma) {
-                break;
-            }
-        }
-        self.expect(T::RightParen)?;
-        Ok((parameters, variadic))
-    }
     fn clauses(&mut self) -> Parsed<Vec<Clause>> {
         let mut clauses = Vec::new();
         while self.kw(K::Requires) || self.kw(K::Ensures) {
@@ -680,162 +730,26 @@ impl Parser<'_> {
                 self.bump();
                 ClauseKind::Ensures
             };
+            if kind == ClauseKind::Requires
+                && clauses
+                    .last()
+                    .is_some_and(|c: &Clause| c.kind == ClauseKind::Ensures)
+            {
+                self.error(
+                    "E-PARSE-CLAUSE",
+                    "requires clauses must precede ensures clauses",
+                );
+                return Err(());
+            }
             clauses.push(Clause {
                 kind,
-                predicate: self.expression_mode(Mode::CONTRACT)?,
+                predicate: self.required_parentheses(match kind {
+                    ClauseKind::Requires => ParenthesisSite::Requires,
+                    ClauseKind::Ensures => ParenthesisSite::Ensures,
+                })?,
             });
         }
         Ok(clauses)
-    }
-    fn at_gt(&self) -> bool {
-        self.at(T::Greater) || self.at(T::ShiftRight)
-    }
-    fn close_gt(&mut self) -> Parsed<()> {
-        if self.eat(T::Greater) {
-            return Ok(());
-        }
-        if self.at(T::ShiftRight) {
-            let token = self.bump();
-            let middle = token.span.start + 1;
-            self.previous = Span::new(self.file, token.span.start, middle);
-            self.pending = Some(Token {
-                kind: T::Greater,
-                span: Span::new(self.file, middle, token.span.end),
-            });
-            return Ok(());
-        }
-        self.expect(T::Greater).map(|_| ())
-    }
-    fn type_arguments(&mut self) -> Parsed<Vec<GenericArg>> {
-        self.expect(T::Less)?;
-        let mut arguments = Vec::new();
-        while !self.at_gt() && !self.at(T::Eof) {
-            if let T::Lifetime(symbol) = self.current().kind {
-                let span = self.bump().span;
-                arguments.push(GenericArg::Lifetime(Name { symbol, span }));
-            } else if self.at(T::Integer) {
-                let token = self.bump();
-                let value = self
-                    .ast
-                    .add_expr(ExprKind::Literal(LiteralKind::Integer), token.span);
-                arguments.push(GenericArg::Const(value));
-            } else {
-                let ty = self.ty()?;
-                let argument = match &self.ast.ty(ty).kind {
-                    TypeKind::Path { path, arguments } if arguments.is_empty() => {
-                        GenericArg::Path(path.clone())
-                    }
-                    _ => GenericArg::Type(ty),
-                };
-                arguments.push(argument);
-            }
-            if !self.eat(T::Comma) {
-                break;
-            }
-        }
-        self.close_gt()?;
-        Ok(arguments)
-    }
-
-    fn ty(&mut self) -> Parsed<TypeId> {
-        self.enter()?;
-        let result = self.ty_inner();
-        self.depth -= 1;
-        result
-    }
-    fn ty_inner(&mut self) -> Parsed<TypeId> {
-        let start = self.current().span;
-        let kind = if self.eat_reference() {
-            let lifetime = if let T::Lifetime(symbol) = self.current().kind {
-                Some(Name {
-                    symbol,
-                    span: self.bump().span,
-                })
-            } else {
-                None
-            };
-            let mutable = self.eat_kw(K::Mut);
-            let inner = self.ty()?;
-            TypeKind::Reference {
-                lifetime,
-                mutable,
-                inner,
-            }
-        } else if self.eat_kw(K::Const) {
-            TypeKind::Const(self.ty()?)
-        } else if self.eat_kw(K::Auto) || self.eat(T::Underscore) {
-            TypeKind::Infer
-        } else if self.eat(T::LeftBracket) {
-            let inner = self.ty()?;
-            self.expect(T::RightBracket)?;
-            TypeKind::Slice(inner)
-        } else if self.at(T::Keyword(K::Fn)) || self.at(T::Keyword(K::For)) {
-            let mut lifetimes = Vec::new();
-            if self.eat_kw(K::For) {
-                self.expect(T::Less)?;
-                loop {
-                    let T::Lifetime(symbol) = self.current().kind else {
-                        self.error(
-                            "E-PARSE-REGION",
-                            "expected a lifetime in the callable binder",
-                        );
-                        return Err(());
-                    };
-                    lifetimes.push(Name {
-                        symbol,
-                        span: self.bump().span,
-                    });
-                    if !self.eat(T::Comma) {
-                        break;
-                    }
-                }
-                self.close_gt()?;
-            }
-            self.expect(T::Keyword(K::Fn))?;
-            self.expect(T::LeftParen)?;
-            let mut parameters = Vec::new();
-            while !self.at(T::RightParen) && !self.at(T::Eof) {
-                parameters.push(self.ty()?);
-                if !self.eat(T::Comma) {
-                    break;
-                }
-            }
-            self.expect(T::RightParen)?;
-            self.expect(T::Arrow)?;
-            let result = self.ty()?;
-            TypeKind::Function {
-                lifetimes,
-                parameters,
-                result,
-                attributes: self.attributes()?,
-            }
-        } else if self.eat_kw(K::Dyn) {
-            let mut bounds = vec![self.ty()?];
-            while self.eat(T::Plus) {
-                bounds.push(self.ty()?);
-            }
-            TypeKind::Dynamic(bounds)
-        } else if matches!(self.current().kind, T::Ident(_)) {
-            let path = self.path()?;
-            let arguments = if self.at(T::Less) {
-                self.type_arguments()?
-            } else {
-                Vec::new()
-            };
-            TypeKind::Path { path, arguments }
-        } else {
-            self.error("E-PARSE-001", "expected a type");
-            return Err(());
-        };
-        let mut ty = self.ast.add_type(kind, self.span_from(start));
-        while self.eat(T::LeftBracket) {
-            let length = self.expression()?;
-            self.expect(T::RightBracket)?;
-            ty = self
-                .ast
-                .add_type(TypeKind::Array { inner: ty, length }, self.span_from(start));
-        }
-        Ok(ty)
     }
 
     fn block(&mut self) -> Parsed<Block> {
@@ -887,6 +801,9 @@ impl Parser<'_> {
         } else if self.eat_kw(K::If) {
             return self.if_chain(start);
         } else if self.eat_kw(K::While) {
+            if self.kw(K::Let) {
+                return self.while_let(start);
+            }
             let condition = self.condition()?;
             StmtKind::While {
                 condition,
@@ -907,9 +824,9 @@ impl Parser<'_> {
         } else if self.eat_kw(K::Contract) {
             StmtKind::Contract(self.block()?)
         } else if self.eat_kw(K::Defer) {
-            StmtKind::Defer(self.block()?)
+            self.defer_statement()?
         } else if self.eat_kw(K::Assume) {
-            let predicate = self.expression_mode(Mode::CONTRACT)?;
+            let predicate = self.required_parentheses(ParenthesisSite::Assume)?;
             self.expect(T::Keyword(K::Because))?;
             let token = self.expect(T::String)?;
             let reason = self
@@ -927,14 +844,21 @@ impl Parser<'_> {
             StmtKind::Empty
         } else if self.looks_like_variable() {
             let variable = self.variable()?;
-            self.expect(T::Semicolon)?;
+            self.statement_end()?;
             StmtKind::Variable(variable)
         } else {
             let kind = self.expression_statement()?;
-            self.expect(T::Semicolon)?;
+            self.statement_end()?;
             kind
         };
         Ok(self.ast.add_stmt(kind, self.span_from(start)))
+    }
+    fn statement_end(&mut self) -> Parsed<()> {
+        if self.expect(T::Semicolon).is_ok() || self.at(T::RightBrace) {
+            Ok(())
+        } else {
+            Err(())
+        }
     }
     fn condition(&mut self) -> Parsed<ExprId> {
         self.expect(T::LeftParen)?;
@@ -960,6 +884,9 @@ impl Parser<'_> {
     }
     fn expression_statement(&mut self) -> Parsed<StmtKind> {
         let target = self.expression()?;
+        self.assignment_statement(target)
+    }
+    fn assignment_statement(&mut self, target: ExprId) -> Parsed<StmtKind> {
         let operation = match self.current().kind {
             T::Equal => Some(None),
             T::PlusEqual => Some(Some(BinaryOp::Add)),
@@ -1044,6 +971,9 @@ impl Parser<'_> {
     fn if_chain(&mut self, mut start: Span) -> Parsed<StmtId> {
         let mut arms = Vec::new();
         let mut otherwise = loop {
+            if self.kw(K::Let) {
+                break Some(self.if_let(start)?);
+            }
             let condition = self.condition()?;
             let then_block = self.block()?;
             arms.push((start, condition, then_block));
@@ -1071,103 +1001,11 @@ impl Parser<'_> {
                 start.join(end),
             ));
         }
-        Ok(otherwise.expect("an if chain contains its first arm"))
-    }
-    fn skip_type(&self, mut at: usize, depth: usize) -> Option<usize> {
-        if depth > 128 {
-            return None;
-        }
-        if matches!(self.peek(at), T::Amp | T::AmpAmp) {
-            let references = if self.peek(at) == T::AmpAmp { 2 } else { 1 };
-            at += 1;
-            if matches!(self.peek(at), T::Lifetime(_)) {
-                at += 1;
-            }
-            if self.peek(at) == T::Keyword(K::Mut) {
-                at += 1;
-            }
-            return self.skip_type(at, depth + references);
-        }
-        if self.peek(at) == T::Keyword(K::Const) {
-            return self.skip_type(at + 1, depth + 1);
-        }
-        if self.peek(at) == T::Keyword(K::Dyn) {
-            return self.skip_type(at + 1, depth + 1);
-        }
-        if self.peek(at) == T::Keyword(K::For) && self.peek(at + 1) == T::Less {
-            at += 2;
-            loop {
-                if !matches!(self.peek(at), T::Lifetime(_)) {
-                    return None;
-                }
-                at += 1;
-                if self.peek(at) != T::Comma {
-                    break;
-                }
-                at += 1;
-            }
-            if self.peek(at) != T::Greater {
-                return None;
-            }
-            return self.skip_type(at + 1, depth + 1);
-        }
-        if self.peek(at) == T::Keyword(K::Fn) && self.peek(at + 1) == T::LeftParen {
-            at = self.skip_delimited(at + 1, T::LeftParen, T::RightParen)?;
-            if self.peek(at) != T::Arrow {
-                return None;
-            }
-            return self.skip_type(at + 1, depth + 1);
-        }
-        if self.peek(at) == T::LeftBracket {
-            let end = self.skip_delimited(at, T::LeftBracket, T::RightBracket)?;
-            return Some(end);
-        }
-        if !matches!(self.peek(at), T::Ident(_)) {
-            return None;
-        }
-        at += 1;
-        while self.peek(at) == T::ColonColon && matches!(self.peek(at + 1), T::Ident(_)) {
-            at += 2;
-        }
-        if self.peek(at) == T::Less {
-            let mut nesting = 1_i32;
-            at += 1;
-            while nesting > 0 {
-                match self.peek(at) {
-                    T::Less => nesting += 1,
-                    T::Greater => nesting -= 1,
-                    T::ShiftRight => nesting -= 2,
-                    T::Eof | T::Semicolon | T::LeftBrace => return None,
-                    _ => {}
-                }
-                at += 1;
-            }
-            if nesting != 0 {
-                return None;
-            }
-        }
-        while self.peek(at) == T::LeftBracket {
-            at = self.skip_delimited(at, T::LeftBracket, T::RightBracket)?;
-        }
-        Some(at)
-    }
-    fn skip_delimited(&self, mut at: usize, open: T, close: T) -> Option<usize> {
-        let mut nesting = 0;
-        loop {
-            let kind = self.peek(at);
-            if kind == T::Eof {
-                return None;
-            }
-            if kind == open {
-                nesting += 1;
-            } else if kind == close {
-                nesting -= 1;
-                if nesting == 0 {
-                    return Some(at + 1);
-                }
-            }
-            at += 1;
-        }
+        let Some(statement) = otherwise else {
+            self.error("E-PARSE-001", "incomplete if chain");
+            return Err(());
+        };
+        Ok(statement)
     }
 
     fn expression(&mut self) -> Parsed<ExprId> {
@@ -1183,12 +1021,33 @@ impl Parser<'_> {
         result
     }
     fn expression_inner(&mut self, minimum: u8, mode: Mode) -> Parsed<ExprId> {
-        let mut left = self.prefix(mode)?;
+        let left = self.prefix(mode)?;
+        self.remaining_expression(left, minimum, mode)
+    }
+    fn remaining_expression(&mut self, left: ExprId, minimum: u8, mode: Mode) -> Parsed<ExprId> {
+        let value = self.expression_suffix(left, minimum, mode)?;
+        if minimum == 0 && self.at(T::PipeGreater) {
+            return self.pipeline(value, mode);
+        }
+        Ok(value)
+    }
+    fn expression_suffix(&mut self, mut left: ExprId, minimum: u8, mode: Mode) -> Parsed<ExprId> {
         loop {
             let start = self.ast.expr(left).span;
             if minimum <= 23 {
+                if mode.record
+                    && self.at(T::LeftBrace)
+                    && let ExprKind::TypeMember { owner, name } = self.ast.expr(left).kind
+                {
+                    left = self.record_initializer(
+                        RecordTarget::Variant { owner, name },
+                        start,
+                        mode,
+                    )?;
+                    continue;
+                }
                 if self.at(T::LeftParen) {
-                    let arguments = self.arguments(mode)?;
+                    let arguments = self.arguments()?;
                     left = self.ast.add_expr(
                         ExprKind::Call {
                             callee: left,
@@ -1199,16 +1058,29 @@ impl Parser<'_> {
                     );
                     continue;
                 }
-                if (self.at(T::ColonColon) && self.peek(1) == T::Less)
-                    || (mode.contract && self.contract_arguments_ahead())
-                {
+                if self.at(T::ColonColon) && self.peek(1) == T::Less {
                     self.eat(T::ColonColon);
                     let type_arguments = self.type_arguments()?;
                     if self.eat(T::ColonColon) {
                         left = self.type_member(left, type_arguments, start)?;
                         continue;
                     }
-                    let arguments = self.arguments(mode)?;
+                    if mode.record && self.at(T::LeftBrace) {
+                        let owner = self.instantiated_owner(left, type_arguments, start)?;
+                        left = self.record_initializer(RecordTarget::Type(owner), start, mode)?;
+                        continue;
+                    }
+                    if !self.at(T::LeftParen) {
+                        left = self.ast.add_expr(
+                            ExprKind::FunctionValue {
+                                callee: left,
+                                arguments: type_arguments,
+                            },
+                            self.span_from(start),
+                        );
+                        continue;
+                    }
+                    let arguments = self.arguments()?;
                     left = self.ast.add_expr(
                         ExprKind::Call {
                             callee: left,
@@ -1220,7 +1092,11 @@ impl Parser<'_> {
                     continue;
                 }
                 if self.eat(T::Dot) {
-                    let name = self.name()?;
+                    let Ok(name) = self.method_name() else {
+                        // Preserve the typed receiver in a recoverable tree,
+                        // while still diagnosing the missing name.
+                        break;
+                    };
                     left = self
                         .ast
                         .add_expr(ExprKind::Field { base: left, name }, self.span_from(start));
@@ -1235,13 +1111,28 @@ impl Parser<'_> {
                     continue;
                 }
                 if !mode.stop_try && self.eat(T::Question) {
-                    left = self
-                        .ast
-                        .add_expr(ExprKind::Try(left), self.span_from(start));
+                    left = self.ast.add_expr(
+                        ExprKind::Try {
+                            value: left,
+                            question: Some(self.previous),
+                        },
+                        self.span_from(start),
+                    );
                     continue;
                 }
             }
             let Some((power, op)) = binary(self.current().kind) else {
+                if minimum <= 20 && self.eat_kw(K::As) {
+                    let target = self.ty()?;
+                    left = self.ast.add_expr(
+                        ExprKind::Cast {
+                            value: left,
+                            target,
+                        },
+                        self.span_from(start),
+                    );
+                    continue;
+                }
                 break;
             };
             if power < minimum {
@@ -1274,28 +1165,180 @@ impl Parser<'_> {
         }
         Ok(left)
     }
+    fn value_block(&mut self) -> Parsed<ExprId> {
+        let (body, value) = self.value_block_parts()?;
+        let span = body.span;
+        Ok(self.ast.add_expr(ExprKind::Block { body, value }, span))
+    }
+
+    fn value_block_parts(&mut self) -> Parsed<(Block, Option<ExprId>)> {
+        self.enter()?;
+        let result = self.value_block_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn value_block_inner(&mut self) -> Parsed<(Block, Option<ExprId>)> {
+        let start = self.expect(T::LeftBrace)?.span;
+        let mut statements = Vec::new();
+        let mut tail = None;
+        while !self.at(T::RightBrace) && !self.at(T::Eof) {
+            if self.value_statement_start() {
+                statements.push(self.statement()?);
+                continue;
+            }
+            let value = if self.kw(K::If) {
+                let value = self.if_expression(IfPosition::Statement)?;
+                self.remaining_expression(value, 0, Mode::NORMAL)?
+            } else {
+                self.expression()?
+            };
+            let kind = &self.ast.expr(value).kind;
+            let missing_else = matches!(kind, ExprKind::If { no: None, .. });
+            let structured = matches!(kind, ExprKind::If { .. } | ExprKind::Block { .. });
+            if self.at(T::RightBrace) && !missing_else {
+                tail = Some(value);
+                break;
+            }
+            let statement = self.assignment_statement(value)?;
+            if !structured || !matches!(statement, StmtKind::Expression(_)) {
+                self.expect(T::Semicolon)?;
+            } else {
+                self.eat(T::Semicolon);
+            }
+            let span = self.ast.expr(value).span.join(self.previous);
+            statements.push(self.ast.add_stmt(statement, span));
+        }
+        self.expect(T::RightBrace)?;
+        let span = self.span_from(start);
+        let body = Block { statements, span };
+        Ok((body, tail))
+    }
+
+    fn value_statement_start(&self) -> bool {
+        self.looks_like_variable()
+            || matches!(
+                self.current().kind,
+                T::Semicolon
+                    | T::Keyword(
+                        K::Return
+                            | K::While
+                            | K::For
+                            | K::Scope
+                            | K::Contract
+                            | K::Defer
+                            | K::Assume
+                            | K::Break
+                            | K::Continue
+                            | K::StaticAssert
+                    )
+            )
+    }
+
+    fn if_expression(&mut self, position: IfPosition) -> Parsed<ExprId> {
+        let mut arms = Vec::new();
+        let mut no = loop {
+            let start = self.expect(T::Keyword(K::If))?.span;
+            if self.kw(K::Let) {
+                break Some(self.if_let_value(start, position)?);
+            }
+            let condition = self.condition()?;
+            let yes = self.value_block()?;
+            arms.push((start, condition, yes));
+            if !self.eat_kw(K::Else) {
+                if position == IfPosition::Value {
+                    self.error(
+                        "E-IF-ELSE",
+                        "a value-producing if expression requires an else branch",
+                    );
+                    return Err(());
+                }
+                break None;
+            }
+            if self.kw(K::If) {
+                continue;
+            }
+            break Some(self.value_block()?);
+        };
+        let end = self.previous;
+        for (start, condition, yes) in arms.into_iter().rev() {
+            no = Some(
+                self.ast
+                    .add_expr(ExprKind::If { condition, yes, no }, start.join(end)),
+            );
+        }
+        let Some(expr) = no else {
+            self.error("E-PARSE-001", "incomplete if expression");
+            return Err(());
+        };
+        Ok(expr)
+    }
+
     fn type_member(
         &mut self,
         owner: ExprId,
         arguments: Vec<GenericArg>,
         start: Span,
     ) -> Parsed<ExprId> {
-        let ExprKind::Path(path) = &self.ast.expr(owner).kind else {
-            self.error(
-                "E-PARSE-TYPE-PATH",
-                "generic owner arguments require a nominal type path before `::`",
-            );
-            return Err(());
-        };
-        let path = path.clone();
-        let owner = self
-            .ast
-            .add_type(TypeKind::Path { path, arguments }, self.span_from(start));
+        let owner = self.instantiated_owner(owner, arguments, start)?;
         let name = self.name()?;
         Ok(self
             .ast
             .add_expr(ExprKind::TypeMember { owner, name }, self.span_from(start)))
     }
+
+    fn instantiated_owner(
+        &mut self,
+        owner: ExprId,
+        arguments: Vec<GenericArg>,
+        start: Span,
+    ) -> Parsed<TypeId> {
+        let ExprKind::Path(path) = &self.ast.expr(owner).kind else {
+            self.error(
+                "E-PARSE-TYPE-PATH",
+                "generic owner arguments require a nominal type path",
+            );
+            return Err(());
+        };
+        let path = path.clone();
+        Ok(self
+            .ast
+            .add_type(TypeKind::Path { path, arguments }, self.span_from(start)))
+    }
+    fn reject_spawn_operand(&mut self, spawn: Span, operand: ExprId) {
+        let original = self.ast.expr(operand).span;
+        let operand = self.ast.ungrouped_expr(operand);
+        let mut diagnostic = Diagnostic::error(
+            "E-PARSE-SPAWN",
+            "spawn requires a call expression",
+            operand.span,
+        )
+        .primary_label("expected a call as the operand of `spawn`");
+        if let ExprKind::Try {
+            value,
+            question: Some(question),
+        } = operand.kind
+        {
+            let call = self.ast.ungrouped_expr(value);
+            if matches!(call.kind, ExprKind::Call { .. }) {
+                diagnostic = Diagnostic::error(
+                    "E-PARSE-SPAWN",
+                    "spawn cannot take a propagation expression as its operand",
+                    question,
+                )
+                .primary_label("this propagates the call's error inside the spawn operand")
+                .advise(
+                    spawn.join(original),
+                    Some(call.span),
+                    "(spawn ",
+                    ")?",
+                    "propagate the task creation error",
+                );
+            }
+        }
+        report(self.diagnostics, diagnostic);
+    }
+
     fn prefix(&mut self, mode: Mode) -> Parsed<ExprId> {
         let token = self.current();
         let literal = match token.kind {
@@ -1341,7 +1384,7 @@ impl Parser<'_> {
             )?;
             if op == UnaryOp::Spawn && !matches!(self.ast.expr(operand).kind, ExprKind::Call { .. })
             {
-                self.error("E-PARSE-SPAWN", "spawn requires a call expression");
+                self.reject_spawn_operand(token.span, operand);
                 return Err(());
             }
             return Ok(self
@@ -1351,45 +1394,25 @@ impl Parser<'_> {
         match token.kind {
             T::Ident(_) => {
                 let path = self.path()?;
-                if mode.record && self.eat(T::LeftBrace) {
-                    let mut fields = Vec::new();
-                    while !self.at(T::RightBrace) && !self.at(T::Eof) {
-                        let name = self.name()?;
-                        self.expect(T::Colon)?;
-                        fields.push((name, self.expression_mode(mode)?));
-                        if !self.eat(T::Comma) {
-                            break;
-                        }
-                    }
-                    self.expect(T::RightBrace)?;
-                    Ok(self.ast.add_expr(
-                        ExprKind::Record { path, fields },
-                        self.span_from(token.span),
-                    ))
+                if mode.record && self.at(T::LeftBrace) {
+                    self.record_initializer(RecordTarget::Path(path), token.span, mode)
                 } else {
                     Ok(self
                         .ast
                         .add_expr(ExprKind::Path(path), self.span_from(token.span)))
                 }
             }
-            T::LeftParen => {
-                self.bump();
-                let inner = self.expression_mode(Mode {
-                    stop_try: false,
-                    record: true,
-                    ..mode
-                })?;
-                self.expect(T::RightParen)?;
+            T::LeftParen => self.group_or_unit(),
+            T::FormatStart => self.format_expression(mode),
+            T::LeftBrace => self.value_block(),
+            T::Keyword(K::Try) => {
+                let start = self.bump().span;
+                let body = self.value_block()?;
                 Ok(self
                     .ast
-                    .add_expr(ExprKind::Group(inner), self.span_from(token.span)))
+                    .add_expr(ExprKind::TryBlock(body), self.span_from(start)))
             }
-            T::LeftBrace => {
-                let body = self.block()?;
-                Ok(self
-                    .ast
-                    .add_expr(ExprKind::Block(body), self.span_from(token.span)))
-            }
+            T::Keyword(K::If) => self.if_expression(IfPosition::Value),
             T::LeftBracket => self.array_or_closure(mode),
             T::Keyword(K::Match) => self.match_expression(mode),
             _ => {
@@ -1398,41 +1421,24 @@ impl Parser<'_> {
             }
         }
     }
-    fn arguments(&mut self, mode: Mode) -> Parsed<Vec<ExprId>> {
+    fn arguments(&mut self) -> Parsed<Vec<ExprId>> {
         self.expect(T::LeftParen)?;
         let mut arguments = Vec::new();
-        while !self.at(T::RightParen) && !self.at(T::Eof) {
-            arguments.push(self.expression_mode(Mode {
-                stop_try: false,
-                record: true,
-                ..mode
-            })?);
+        while !matches!(
+            self.current().kind,
+            T::RightParen | T::Semicolon | T::RightBrace | T::Eof
+        ) {
+            arguments.push(self.expression()?);
             if !self.eat(T::Comma) {
                 break;
             }
         }
-        self.expect(T::RightParen)?;
+        if self.expect(T::RightParen).is_err()
+            && !matches!(self.current().kind, T::Semicolon | T::RightBrace | T::Eof)
+        {
+            return Err(());
+        }
         Ok(arguments)
-    }
-    fn contract_arguments_ahead(&self) -> bool {
-        if !self.at(T::Less) {
-            return false;
-        }
-        let mut depth = 0_i32;
-        let mut at = 0;
-        loop {
-            match self.peek(at) {
-                T::Less => depth += 1,
-                T::Greater => depth -= 1,
-                T::ShiftRight => depth -= 2,
-                T::Eof | T::Semicolon | T::LeftBrace | T::Keyword(K::Because) => return false,
-                _ => {}
-            }
-            at += 1;
-            if depth <= 0 {
-                return depth == 0 && self.peek(at) == T::LeftParen;
-            }
-        }
     }
     fn array_or_closure(&mut self, mode: Mode) -> Parsed<ExprId> {
         let start = self.current().span;
@@ -1441,47 +1447,7 @@ impl Parser<'_> {
             .is_some_and(|end| self.peek(end) == T::LeftParen);
         self.bump();
         if closure {
-            let mut captures = Vec::new();
-            while !self.at(T::RightBracket) && !self.at(T::Eof) {
-                let mode = if self.eat_kw(K::Move) {
-                    CaptureMode::Move
-                } else {
-                    self.expect(T::Amp)?;
-                    if self.eat_kw(K::Mut) {
-                        CaptureMode::Mutable
-                    } else {
-                        CaptureMode::Shared
-                    }
-                };
-                captures.push(Capture {
-                    name: self.name()?,
-                    mode,
-                });
-                if !self.eat(T::Comma) {
-                    break;
-                }
-            }
-            self.expect(T::RightBracket)?;
-            let (parameters, variadic) = self.parameters()?;
-            if variadic {
-                self.error("E-PARSE-001", "closures cannot be variadic");
-                return Err(());
-            }
-            let result = if self.eat(T::Arrow) {
-                Some(self.ty()?)
-            } else {
-                None
-            };
-            let body = self.block()?;
-            return Ok(self.ast.add_expr(
-                ExprKind::Closure {
-                    captures,
-                    parameters,
-                    result,
-                    body,
-                },
-                self.span_from(start),
-            ));
+            return self.closure_expression(start);
         }
         let mut elements = Vec::new();
         while !self.at(T::RightBracket) && !self.at(T::Eof) {
@@ -1508,16 +1474,13 @@ impl Parser<'_> {
     }
     fn match_expression(&mut self, mode: Mode) -> Parsed<ExprId> {
         let start = self.bump().span;
-        let value = self.expression_mode(Mode {
-            record: false,
-            ..mode
-        })?;
+        let value = self.required_parentheses(ParenthesisSite::MatchSubject)?;
         self.expect(T::LeftBrace)?;
         let mut arms = Vec::new();
         while !self.at(T::RightBrace) && !self.at(T::Eof) {
             let pattern = self.pattern()?;
             let guard = if self.eat_kw(K::If) {
-                Some(self.expression_mode(mode)?)
+                Some(self.required_parentheses(ParenthesisSite::MatchGuard)?)
             } else {
                 None
             };
@@ -1544,11 +1507,40 @@ impl Parser<'_> {
         result
     }
     fn pattern_inner(&mut self) -> Parsed<Pattern> {
+        let first = self.range_pattern()?;
+        if !self.eat(T::Pipe) {
+            return Ok(first);
+        }
+        let start = first.span;
+        let mut alternatives = vec![first];
+        loop {
+            alternatives.push(self.range_pattern()?);
+            if !self.eat(T::Pipe) {
+                break;
+            }
+        }
+        Ok(Pattern {
+            kind: PatternKind::Or(alternatives),
+            span: self.span_from(start),
+        })
+    }
+    fn atomic_pattern(&mut self) -> Parsed<Pattern> {
         let start = self.current().span;
-        let kind = if self.eat(T::Underscore) {
+        let kind = if self.eat_kw(K::Ref) {
+            let mutable = self.eat_kw(K::Mut);
+            PatternKind::Ref {
+                name: self.name()?,
+                mutable,
+            }
+        } else if self.eat(T::Minus) {
+            PatternKind::Negative(self.expect(T::Integer)?.span)
+        } else if self.eat(T::Underscore) {
             PatternKind::Wildcard
         } else if matches!(self.current().kind, T::Ident(_)) {
             let path = self.path()?;
+            if self.at(T::LeftBrace) {
+                return self.named_pattern(path, start);
+            }
             let mut fields = Vec::new();
             if self.eat(T::LeftParen) {
                 while !self.at(T::RightParen) && !self.at(T::Eof) {

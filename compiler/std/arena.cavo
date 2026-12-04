@@ -1,0 +1,87 @@
+module std::arena;
+import std::sync;
+
+const usize VACANT = usize::MAX;
+
+pub struct Handle { sync::Arc<u8> identity; usize index; u64 generation; }
+
+impl Clone for Handle {
+    Self clone(&self) {
+        return Self { identity: self.identity.clone(), index: self.index, generation: self.generation };
+    }
+}
+
+struct Slot<T> { Option<T> value; u64 generation; usize next; }
+pub struct Arena<T> { sync::Arc<u8> identity; Vec<Slot<T>> slots; usize free; }
+
+impl<T> Arena<T> {
+    @effects(alloc, write_memory, free_memory, poll, cancel, drop(T))
+    pub Result<Self, AllocError> new() {
+        auto identity = sync::Arc::new(0u8)?;
+        return Result::Ok(Self { identity: move identity, slots: Vec::<Slot<T>>::new(), free: VACANT });
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel, drop(T))
+    pub Result<Self, AllocError> with_capacity(usize capacity) {
+        auto arena = Self::new()?;
+        arena.slots.reserve(capacity)?;
+        return Result::Ok(move arena);
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel, drop(T))
+    pub Result<Handle, AllocFailed<T>> insert(&mut self, T value) {
+        auto identity = self.identity.clone();
+        usize index = self.free;
+        if (index == VACANT) {
+            index = self.slots.len();
+            if (self.slots.push(Slot { value: Option::None, generation: 0, next: VACANT }).is_err()) {
+                return Result::Err(AllocFailed { value: move value });
+            }
+        } else {
+            self.free = self.slots.as_slice()[index].next;
+        }
+        auto slot = &mut self.slots.as_mut_slice()[index];
+        auto prior = mem::replace(&mut slot.value, Option::Some(move value));
+        return Result::Ok(Handle { identity: move identity, index, generation: slot.generation });
+    }
+
+    @effects() @bounded
+    bool current(&self, &Handle handle) {
+        return self.identity.ptr_eq(&handle.identity)
+            && handle.index < self.slots.len()
+            && handle.generation == self.slots.as_slice()[handle.index].generation;
+    }
+
+    @effects() @bounded
+    pub Option<&'a T> get<'a>(&'a self, &Handle handle) {
+        if (!self.current(handle)) { return Option::None; }
+        return match (self.slots.as_slice()[handle.index].value) {
+            Option::Some(ref value) => Option::Some(value),
+            Option::None => Option::None,
+        };
+    }
+
+    @effects(write_memory) @bounded
+    pub Option<&'a mut T> get_mut<'a>(&'a mut self, &Handle handle) {
+        if (!self.current(handle)) { return Option::None; }
+        return match (self.slots.as_mut_slice()[handle.index].value) {
+            Option::Some(ref mut value) => Option::Some(value),
+            Option::None => Option::None,
+        };
+    }
+
+    @effects(write_memory, free_memory, poll, cancel, drop(T))
+    pub Option<T> remove(&mut self, &Handle handle) {
+        if (!self.current(handle)) { return Option::None; }
+        usize index = handle.index;
+        usize next = self.free;
+        auto slot = &mut self.slots.as_mut_slice()[index];
+        auto value = mem::replace(&mut slot.value, Option::None);
+        if (value.is_some() && slot.generation < u64::MAX) {
+            slot.generation += 1;
+            slot.next = next;
+            self.free = index;
+        }
+        return move value;
+    }
+}

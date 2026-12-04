@@ -93,7 +93,7 @@ impl fmt::Display for ConstError {
 }
 impl std::error::Error for ConstError {}
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Constants {
     values: Vec<ConstTerm>,
     indices: HashMap<ConstTerm, ConstId>,
@@ -174,6 +174,18 @@ impl TypeContext {
         parameters: &[(Symbol, GenericParamKind)],
     ) {
         self.generic_parameters.insert(owner, parameters.to_vec());
+        for (index, (_, kind)) in parameters.iter().enumerate() {
+            if *kind == GenericParamKind::Type {
+                let ty = self.intern(Ty::Parameter {
+                    owner,
+                    index: index as u32,
+                });
+                self.intern_effect_row(super::EffectRow {
+                    fixed: Default::default(),
+                    terms: std::collections::BTreeSet::from([super::EffectTerm::Drop(ty)]),
+                });
+            }
+        }
     }
     pub fn generic_parameters(&self, owner: DefId) -> &[(Symbol, GenericParamKind)] {
         self.generic_parameters
@@ -194,6 +206,9 @@ impl TypeContext {
                     GenericArg::Const(self.const_parameter(owner, index as u32))
                 }
                 GenericParamKind::Lifetime => GenericArg::Lifetime(Region::Named { owner, name }),
+                GenericParamKind::Effect => {
+                    GenericArg::Effect(self.effect_parameter(owner, index as u32))
+                }
             })
             .collect()
     }
@@ -291,6 +306,7 @@ impl TypeContext {
                 .map(|_| ())
                 .ok_or(ConstError::InvalidId),
             GenericArg::Lifetime(_) => Ok(()),
+            GenericArg::Effect(id) => self.validate_effect_row(id),
         }
     }
     fn validate_binary(
@@ -387,6 +403,7 @@ impl TypeContext {
                 .copied()
                 .unwrap_or(true),
             GenericArg::Lifetime(region) => matches!(region, Region::Bound { .. }),
+            GenericArg::Effect(id) => self.effect_rows().get(id.0 as usize).is_none_or(|row| row.terms.iter().any(|term| matches!(term, super::EffectTerm::Drop(ty) if self.argument_has_bound(GenericArg::Type(*ty))))),
         }
     }
     pub(super) fn argument_depth(&self, argument: GenericArg) -> u16 {
@@ -399,6 +416,23 @@ impl TypeContext {
                 .copied()
                 .unwrap_or(u16::MAX),
             GenericArg::Lifetime(_) => 1,
+            GenericArg::Effect(id) => self
+                .effect_rows()
+                .get(id.0 as usize)
+                .map(|row| {
+                    row.terms
+                        .iter()
+                        .filter_map(|term| match term {
+                            super::EffectTerm::Drop(ty) => {
+                                Some(self.argument_depth(GenericArg::Type(*ty)))
+                            }
+                            _ => None,
+                        })
+                        .max()
+                        .unwrap_or(1)
+                        .saturating_add(1)
+                })
+                .unwrap_or(u16::MAX),
         }
     }
     pub fn generic_arguments_concrete(&self, arguments: &[GenericArg]) -> Result<bool, ConstError> {
@@ -412,6 +446,20 @@ impl TypeContext {
             }
             match argument {
                 GenericArg::Lifetime(_) => {}
+                GenericArg::Effect(id) => {
+                    let row = self
+                        .effect_rows()
+                        .get(id.0 as usize)
+                        .ok_or(ConstError::InvalidId)?;
+                    if row
+                        .terms
+                        .iter()
+                        .any(|term| matches!(term, super::EffectTerm::Parameter { .. }))
+                    {
+                        return Ok(false);
+                    }
+                    row.visit_arguments(|arg| pending.push(arg));
+                }
                 GenericArg::Type(ty) => match self
                     .values()
                     .get(ty.0 as usize)
@@ -430,7 +478,12 @@ impl TypeContext {
                         pending.push(GenericArg::Type(*inner));
                         pending.push(GenericArg::Const(*length));
                     }
-                    Ty::Function { parameters, result } => {
+                    Ty::Function {
+                        parameters,
+                        result,
+                        effects,
+                    } => {
+                        pending.extend(effects.row.map(GenericArg::Effect));
                         pending.extend(parameters.iter().copied().map(GenericArg::Type));
                         pending.push(GenericArg::Type(*result));
                     }
@@ -619,8 +672,79 @@ impl<'a> Instantiation<'a> {
             GenericArg::Type(ty) => GenericArg::Type(self.ty(ty, depth)?),
             GenericArg::Const(id) => GenericArg::Const(self.constant(id, depth)?),
             GenericArg::Lifetime(region) => GenericArg::Lifetime(self.region(region)?),
+            GenericArg::Effect(id) => GenericArg::Effect(self.effect(id, depth)?),
         })
     }
+    fn effect(
+        &mut self,
+        id: super::EffectRowId,
+        depth: usize,
+    ) -> Result<super::EffectRowId, ConstError> {
+        charge(&mut self.remaining, depth)?;
+        let row = self
+            .types
+            .effect_rows()
+            .get(id.0 as usize)
+            .cloned()
+            .ok_or(ConstError::InvalidId)?;
+        let mut result = super::EffectRow {
+            fixed: row.fixed,
+            terms: std::collections::BTreeSet::new(),
+        };
+        for term in row.terms {
+            match term {
+                super::EffectTerm::Parameter { owner, index } if owner == self.owner => {
+                    let Some(GenericArg::Effect(actual)) = self.arguments.get(index as usize)
+                    else {
+                        return Err(ConstError::Kind);
+                    };
+                    let actual = self
+                        .types
+                        .effect_rows()
+                        .get(actual.0 as usize)
+                        .cloned()
+                        .ok_or(ConstError::InvalidId)?;
+                    self.remaining = self
+                        .remaining
+                        .checked_sub(actual.terms.len() + actual.fixed.len())
+                        .ok_or(ConstError::Limit)?;
+                    result.fixed.extend(actual.fixed);
+                    for term in actual.terms {
+                        result.terms.insert(match term {
+                            super::EffectTerm::Drop(ty) => super::EffectTerm::Drop(
+                                self.types
+                                    .shift_bound_regions(ty, self.binders)
+                                    .ok_or(ConstError::Limit)?,
+                            ),
+                            other => other,
+                        });
+                    }
+                }
+                super::EffectTerm::Drop(ty) => {
+                    let ty = self.ty(ty, depth + 1)?;
+                    result.terms.insert(super::EffectTerm::Drop(ty));
+                }
+                other => {
+                    result.terms.insert(other);
+                }
+            }
+            if result.terms.len() > 4096 {
+                return Err(ConstError::Limit);
+            }
+        }
+        let id_result = self.types.intern_effect_row(result);
+        if self.binders == 0 {
+            let key = (id, self.owner, self.arguments.to_vec());
+            let instances = &mut self.types.effect_rows.instances;
+            // Verification replays these substitutions after contracts are
+            // sealed. Reinserting the same entry can still grow the table.
+            if instances.get(&key) != Some(&id_result) {
+                instances.insert(key, id_result);
+            }
+        }
+        Ok(id_result)
+    }
+
     fn region(&self, region: Region) -> Result<Region, ConstError> {
         let Region::Named { owner, name } = region else {
             return Ok(region);
@@ -726,7 +850,20 @@ impl<'a> Instantiation<'a> {
                     inner: inner?,
                 }
             }
-            Ty::Function { parameters, result } => Ty::Function {
+            Ty::Function {
+                parameters,
+                result,
+                mut effects,
+            } => Ty::Function {
+                effects: {
+                    effects.row = effects.row.map(|id| self.effect(id, depth)).transpose()?;
+                    effects.requires_outlives = effects
+                        .requires_outlives
+                        .into_iter()
+                        .map(|(a, b)| Ok((self.region(a)?, self.region(b)?)))
+                        .collect::<Result<_, ConstError>>()?;
+                    effects
+                },
                 parameters: parameters
                     .into_iter()
                     .map(|ty| self.ty(ty, depth))

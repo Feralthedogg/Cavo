@@ -1,5 +1,9 @@
 use super::*;
-use crate::{external::digest::sha256, native as backend};
+use crate::{
+    external::{Digest, digest::sha256},
+    native as backend,
+    packages::Graph,
+};
 use std::{
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
@@ -26,6 +30,158 @@ struct Invocation {
     compiler: backend::Compiler,
     store: outputs::Store,
     path: PathBuf,
+    publish: Option<PathBuf>,
+}
+
+impl Invocation {
+    fn final_path(&self) -> &Path {
+        self.publish.as_deref().unwrap_or(&self.path)
+    }
+}
+
+struct CachePlan {
+    input: Digest,
+    toolchain: Digest,
+    directory: PathBuf,
+    previous: outputs::BuildReceipt,
+}
+
+pub(super) fn package_build(
+    options: &options::Options,
+    graph: &Graph,
+    output: &mut dyn Write,
+    error: &mut dyn Write,
+) -> io::Result<Option<u8>> {
+    if !can_cache(options) || graph.validate_namespaces().is_err() {
+        return Ok(None);
+    }
+    let started = std::time::Instant::now();
+    let Ok(invocation) = invocation_with_cache(options, Some(graph), true) else {
+        return Ok(None);
+    };
+    let Some(cache) = cache_plan(options, graph, &invocation) else {
+        return Ok(None);
+    };
+    incremental::timing("prepare", "native", started.elapsed());
+    if cache.previous.input == Some(cache.input) {
+        if incremental::trace() {
+            writeln!(error, "cavo cache: executable hit")?;
+        }
+        if let Err(problem) = publish_output(&invocation) {
+            return report(problem, None, error).map(Some);
+        }
+        return finish(options.mode, &invocation, output, error).map(Some);
+    }
+    if let Some(receipt) = separate_build(&invocation, graph, &cache, options.no_std, error)? {
+        record_build(&invocation, receipt).map_err(io::Error::other)?;
+        if let Err(problem) = publish_output(&invocation) {
+            return report(problem, None, error).map(Some);
+        }
+        return finish(options.mode, &invocation, output, error).map(Some);
+    }
+    let started = std::time::Instant::now();
+    let Some((mut compilation, _)) = load_inputs(options, Some(graph), None, output, error)? else {
+        return Ok(Some(2));
+    };
+    let Some(program) = checked_program(&mut compilation, options, error)? else {
+        return Ok(Some(1));
+    };
+    incremental::timing("whole-check-mono", "fallback", started.elapsed());
+    let native = Some((graph, &cache));
+    let result = build_checked(
+        &mut compilation,
+        program,
+        options,
+        &invocation,
+        native,
+        output,
+        error,
+    )?;
+    Ok(Some(result))
+}
+
+fn separate_build(
+    invocation: &Invocation,
+    graph: &Graph,
+    cache: &CachePlan,
+    no_std: bool,
+    error: &mut dyn Write,
+) -> io::Result<Option<outputs::BuildReceipt>> {
+    let Ok(interfaces) = invocation.store.cache_directory("incremental") else {
+        return Ok(None);
+    };
+    let build = incremental::native::Build {
+        compiler: &invocation.compiler,
+        graph,
+        interfaces: &interfaces,
+        objects: &cache.directory,
+        output: &invocation.path,
+        toolchain: cache.toolchain,
+        previous_link: cache.previous.link,
+        no_std,
+    };
+    match build.execute() {
+        Ok(link) => {
+            incremental::frontend::record_native_check(&interfaces, graph, no_std);
+            Ok(Some(outputs::BuildReceipt {
+                input: Some(cache.input),
+                link,
+            }))
+        }
+        Err(message) => {
+            if incremental::trace() {
+                writeln!(error, "cavo cache: separate native fallback ({message})")?;
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn can_cache(options: &options::Options) -> bool {
+    incremental::enabled()
+        && matches!(options.mode, Mode::Build | Mode::Run)
+        && options.emit == Emit::None
+        && options.native.backend.c_objects.is_empty()
+        && options.native.managed_libraries.is_empty()
+        && !options.native.backend.sanitizer.uses_fibers()
+        && !options.native.link.enabled()
+        && options.contract_report.is_none()
+        && !options.deny_local_assume
+        && options.modules.is_empty()
+        && options.summary_paths.is_empty()
+        && options.trusted.is_empty()
+}
+
+fn cache_plan(
+    options: &options::Options,
+    graph: &Graph,
+    invocation: &Invocation,
+) -> Option<CachePlan> {
+    let toolchain = invocation.compiler.cache_identity()?;
+    let directory = invocation.store.cache_directory("deps").ok()?;
+    let runtime = if options.native.backend.runtime == backend::Runtime::Llam {
+        "llam"
+    } else {
+        "none"
+    };
+    let std = [u8::from(!options.no_std)];
+    let mut fields = vec![
+        toolchain.0.as_slice(),
+        options.native.backend.optimization.profile().as_bytes(),
+        runtime.as_bytes(),
+        &std,
+    ];
+    fields.extend(incremental::graph_fields(graph));
+    let input = incremental::identity("cavo.native.executable.v1", &fields);
+    Some(CachePlan {
+        input,
+        toolchain,
+        directory,
+        previous: invocation
+            .store
+            .build_receipt(&invocation.path)
+            .unwrap_or_default(),
+    })
 }
 
 pub(super) fn compile(
@@ -35,53 +191,249 @@ pub(super) fn compile(
     output: &mut dyn Write,
     error: &mut dyn Write,
 ) -> io::Result<u8> {
-    let program = compilation.check_executable();
-    if emit_diagnostics(compilation, error)? {
-        return Ok(1);
+    if options.mode == Mode::CObject {
+        return compile_c_object(compilation, options, package, output, error);
     }
-    let Some(mut program) = program else {
-        return simple_error("E-NATIVE-INPUT", "no checked executable artifact", error);
+    let Some(mut program) = checked_program(compilation, options, error)? else {
+        return Ok(1);
     };
+    if options.mode == Mode::Test {
+        return match test_executable(options, &mut program, &compilation.symbols) {
+            Ok(status) => Ok(status),
+            Err(problem) => report(problem, Some(compilation), error),
+        };
+    }
     let invocation = match invocation(options, package) {
         Ok(invocation) => invocation,
         Err(problem) => return report(problem, Some(compilation), error),
     };
-    if let Err(problem) = emit_artifact(
+    build_checked(
+        compilation,
+        program,
+        options,
         &invocation,
+        None,
+        output,
+        error,
+    )
+}
+
+fn build_checked(
+    compilation: &mut Compilation,
+    mut program: crate::mono::Program,
+    options: &options::Options,
+    invocation: &Invocation,
+    cached: Option<(&Graph, &CachePlan)>,
+    output: &mut dyn Write,
+    error: &mut dyn Write,
+) -> io::Result<u8> {
+    compilation.contract_context.target = invocation.compiler.target().into();
+    compilation.contract_context.profile = options.native.backend.optimization.profile().into();
+    let package = cached.map(|(graph, config)| backend::PackageBuild {
+        directory: &config.directory,
+        toolchain: config.toolchain,
+        namespaces: graph
+            .packages
+            .iter()
+            .map(|package| package.namespace.as_str())
+            .collect(),
+        root: &graph.packages[graph.root].namespace,
+        previous_link: config.previous.link,
+    });
+    let input = cached
+        .filter(|_| compilation.warnings.is_empty())
+        .map(|(_, config)| config.input);
+    let emitted = emit_artifact(
+        invocation,
         &mut program,
         &compilation.symbols,
         options.emit,
-    ) {
+        package,
+        input,
+    );
+    if options.contract_report.is_some() {
+        retain_contract_report(compilation, program);
+    }
+    if let Err(problem) = emitted {
         return report(problem, Some(compilation), error);
     }
-    if options.mode == Mode::Run {
-        // Inherit terminal streams without unbounded buffering. The owning
-        // invocation keeps the output lock until the child has exited.
-        return match Command::new(&invocation.path).status() {
+    if let Err(problem) = publish_output(invocation) {
+        return report(problem, Some(compilation), error);
+    }
+    finish(options.mode, invocation, output, error)
+}
+
+fn finish(
+    mode: Mode,
+    invocation: &Invocation,
+    output: &mut dyn Write,
+    error: &mut dyn Write,
+) -> io::Result<u8> {
+    let path = invocation.final_path();
+    if mode == Mode::Run {
+        // The owning invocation keeps the output lock until the child exits.
+        let mut command = Command::new(path);
+        match invocation.compiler.managed_loader_path() {
+            Ok(Some(path)) => {
+                command.env("PATH", path);
+            }
+            Ok(None) => {}
+            Err(problem) => return report(problem, None, error),
+        }
+        return match command.status() {
             Ok(status) => Ok(status_code(status)),
             Err(problem) => simple_error("E-NATIVE-RUN", &problem.to_string(), error),
         };
     }
-    writeln!(output, "built {}", invocation.path.display())?;
+    writeln!(output, "built {}", path.display())?;
     Ok(0)
+}
+
+fn test_executable(
+    options: &options::Options,
+    program: &mut crate::mono::Program,
+    symbols: &crate::symbol::Interner,
+) -> Result<u8, backend::Error> {
+    let root =
+        project_root(options, None).map_err(|message| native_error("E-NATIVE-PROJECT", message))?;
+    let compiler = backend::Compiler::new(&settings(options, &root))?
+        .with_selector(options.native.selector)
+        .with_link_optimization(options.native.link)?;
+    compiler
+        .run_temporary(program, symbols, &root)
+        .map(status_code)
+}
+
+fn checked_program(
+    compilation: &mut Compilation,
+    options: &options::Options,
+    error: &mut dyn Write,
+) -> io::Result<Option<crate::mono::Program>> {
+    let program = if matches!(options.emit, Emit::Object | Emit::Shared) {
+        compilation.check_monomorphized()
+    } else {
+        compilation.check_executable()
+    };
+    if emit_diagnostics(compilation, error)? {
+        return Ok(None);
+    }
+    let Some(program) = program else {
+        simple_error("E-NATIVE-INPUT", "no checked executable artifact", error)?;
+        return Ok(None);
+    };
+    let untrusted: Vec<_> =
+        crate::external::native::untrusted_calls(&program.mir, &program.external)
+            .into_iter()
+            .map(|finding| {
+                finding.diagnostic(&program.hir, &compilation.symbols, &compilation.sources)
+            })
+            .collect();
+    if !untrusted.is_empty() {
+        compilation.diagnostics.extend(untrusted);
+        retain_contract_report(compilation, program);
+        emit_diagnostics(compilation, error)?;
+        return Ok(None);
+    }
+    Ok(Some(program))
+}
+
+fn compile_c_object(
+    compilation: &mut Compilation,
+    options: &options::Options,
+    package: Option<&crate::packages::Graph>,
+    output: &mut dyn Write,
+    error: &mut dyn Write,
+) -> io::Result<u8> {
+    let invocation = match invocation(options, package) {
+        Ok(invocation) => invocation,
+        Err(problem) => return report(problem, Some(compilation), error),
+    };
+    let result = invocation.compiler.c_object(
+        compilation,
+        options
+            .native
+            .c_source
+            .as_ref()
+            .expect("validated C source"),
+        &invocation.path,
+    );
+    if emit_diagnostics(compilation, error)? {
+        return Ok(1);
+    }
+    let artifact = match result {
+        Ok(artifact) => artifact,
+        Err(problem) => return report(problem, Some(compilation), error),
+    };
+    invocation
+        .store
+        .record(&invocation.path)
+        .map_err(io::Error::other)?;
+    writeln!(
+        output,
+        "compiled C object {}\nartifact {}\ninterface {}",
+        invocation.path.display(),
+        artifact.identity,
+        artifact.interface
+    )?;
+    Ok(0)
+}
+
+fn retain_contract_report(compilation: &mut Compilation, program: crate::mono::Program) {
+    compilation.contract_context.snapshot = Some(crate::contracts::audit_snapshot(
+        &program.mir,
+        &program.hir,
+        &compilation.sources,
+        &compilation.symbols,
+        &[],
+    ));
+    compilation.contract_audit.dependencies(
+        &program.analysis.contracts,
+        &program.hir,
+        &compilation.symbols,
+    );
+    compilation.mir_analysis = Some(program.analysis);
 }
 
 fn invocation(
     options: &options::Options,
     package: Option<&crate::packages::Graph>,
 ) -> Result<Invocation, backend::Error> {
+    invocation_with_cache(options, package, false)
+}
+
+fn invocation_with_cache(
+    options: &options::Options,
+    package: Option<&crate::packages::Graph>,
+    use_cache: bool,
+) -> Result<Invocation, backend::Error> {
     let root = project_root(options, package)
         .map_err(|message| native_error("E-NATIVE-PROJECT", message))?;
-    let compiler = backend::Compiler::new(&settings(options, &root))?;
     let store =
         outputs::Store::open(&root).map_err(|message| native_error("E-NATIVE-OUTPUT", message))?;
-    let path = output_path(options, package, &compiler, &store)
+    let tool_cache = use_cache
+        .then(|| store.cache_directory("deps").ok())
+        .flatten()
+        .map(|dir| dir.join("llvm-tools"));
+    let compiler = backend::Compiler::new_cached(&settings(options, &root), tool_cache.as_deref())?
+        .with_selector(options.native.selector)
+        .with_link_optimization(options.native.link)?
+        .with_managed_libraries(&options.native.managed_libraries)?;
+    let (path, publish) = resolve_outputs(options, package, &compiler, &store, use_cache)
         .map_err(|message| native_error("E-NATIVE-OUTPUT", message))?;
     Ok(Invocation {
         compiler,
         store,
         path,
+        publish,
     })
+}
+
+fn publish_output(invocation: &Invocation) -> Result<(), backend::Error> {
+    let Some(destination) = &invocation.publish else {
+        return Ok(());
+    };
+    outputs::publish_executable(&invocation.path, destination)
+        .map_err(|message| native_error("E-NATIVE-OUTPUT", message))
 }
 
 fn emit_artifact(
@@ -89,24 +441,35 @@ fn emit_artifact(
     program: &mut crate::mono::Program,
     symbols: &crate::symbol::Interner,
     emit: Emit,
+    package: Option<backend::PackageBuild<'_>>,
+    input: Option<Digest>,
 ) -> Result<(), backend::Error> {
-    if emit == Emit::LlvmIr {
+    let link = if emit == Emit::LlvmIr {
         let text = invocation.compiler.llvm_ir(program, symbols)?;
         outputs::atomic_text(&invocation.path, &text)
             .map_err(|message| native_error("E-NATIVE-OUTPUT", message))?;
+        None
     } else {
-        let kind = if emit == Emit::Object {
-            backend::OutputKind::Object
-        } else {
-            backend::OutputKind::Executable
+        let kind = match emit {
+            Emit::Object => backend::OutputKind::Object,
+            Emit::Shared => backend::OutputKind::Shared,
+            _ => backend::OutputKind::Executable,
         };
         invocation
             .compiler
-            .build(program, symbols, kind, &invocation.path)?;
-    }
+            .build_cached(program, symbols, kind, &invocation.path, package)?
+            .1
+    };
+    record_build(invocation, outputs::BuildReceipt { input, link })
+}
+
+fn record_build(
+    invocation: &Invocation,
+    receipt: outputs::BuildReceipt,
+) -> Result<(), backend::Error> {
     invocation
         .store
-        .record(&invocation.path)
+        .record_build(&invocation.path, receipt)
         .map_err(|message| {
             native_error(
                 "E-NATIVE-OWNERSHIP",
@@ -123,6 +486,9 @@ fn native_error(code: &'static str, message: String) -> backend::Error {
         code,
         span: None,
         message,
+        notes: Vec::new(),
+        helps: Vec::new(),
+        stack_frame: None,
     }
 }
 
@@ -153,26 +519,58 @@ fn project_root(
 fn settings(options: &options::Options, root: &Path) -> backend::Options {
     let mut settings = options.native.backend.clone();
     if settings.llam_sdk.is_none() && std::env::var_os("CAVO_LLAM_SDK").is_none() {
-        settings.llam_sdk = Some(root.join("target/cavo-native-sdk/llam-3.0.0"));
+        settings.llam_sdk = Some(
+            root.join("target/cavo-native-sdk")
+                .join(backend::LLAM_SDK_DIRECTORY),
+        );
     }
     settings
 }
 
-fn output_path(
+fn resolve_outputs(
+    options: &options::Options,
+    package: Option<&crate::packages::Graph>,
+    compiler: &backend::Compiler,
+    store: &outputs::Store,
+    use_cache: bool,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let explicit = explicit_output_path(options)?;
+    if !use_cache {
+        let path = match explicit {
+            Some(path) => path,
+            None => default_output_path(options, package, compiler, store)?,
+        };
+        return Ok((path, None));
+    }
+    let cached = default_output_path(options, package, compiler, store)?;
+    let Some(explicit) = explicit else {
+        return Ok((cached, None));
+    };
+    let explicit_canonical = outputs::canonical_explicit(&explicit)?;
+    let cached_canonical = outputs::canonical_explicit(&cached)?;
+    let publish = (explicit_canonical != cached_canonical).then_some(explicit);
+    Ok((cached, publish))
+}
+
+fn explicit_output_path(options: &options::Options) -> Result<Option<PathBuf>, String> {
+    let Some(path) = &options.native.output else {
+        return Ok(None);
+    };
+    if path.is_absolute() {
+        Ok(Some(path.clone()))
+    } else {
+        std::env::current_dir()
+            .map(|root| Some(root.join(path)))
+            .map_err(|error| error.to_string())
+    }
+}
+
+fn default_output_path(
     options: &options::Options,
     package: Option<&crate::packages::Graph>,
     compiler: &backend::Compiler,
     store: &outputs::Store,
 ) -> Result<PathBuf, String> {
-    if let Some(path) = &options.native.output {
-        return if path.is_absolute() {
-            Ok(path.clone())
-        } else {
-            std::env::current_dir()
-                .map(|root| root.join(path))
-                .map_err(|error| error.to_string())
-        };
-    }
     let name = if let Some(package) = package {
         package.packages[package.root].manifest.name.clone()
     } else {
@@ -189,6 +587,7 @@ fn output_path(
     let extension = match options.emit {
         Emit::LlvmIr => Some("ll"),
         Emit::Object => Some(if cfg!(windows) { "obj" } else { "o" }),
+        Emit::Shared => Some(std::env::consts::DLL_EXTENSION),
         _ if cfg!(windows) => Some("exe"),
         _ => None,
     };
@@ -210,23 +609,68 @@ fn prepare(
         .native
         .output
         .clone()
-        .unwrap_or_else(|| root.join("target/cavo-native-sdk/llam-3.0.0"));
-    match backend::prepare_sdk(
-        options.native.source.as_deref().expect("validated source"),
-        options.native.build.as_deref().expect("validated build"),
-        &destination,
-    ) {
-        Ok(()) => {
-            writeln!(
-                output,
-                "prepared LLAM {} SDK: {}",
-                backend::LLAM_RELEASE,
-                destination.display()
-            )?;
-            Ok(0)
+        .or_else(|| {
+            (options.native.source.is_none() && options.native.archive.is_none())
+                .then(|| std::env::var_os("CAVO_LLAM_SDK").map(PathBuf::from))
+                .flatten()
+        })
+        .unwrap_or_else(|| {
+            root.join("target/cavo-native-sdk")
+                .join(backend::LLAM_SDK_DIRECTORY)
+        });
+    if let Some(prepared) = prepare_sdk_files(&options.native, &destination) {
+        if let Err(problem) = prepared {
+            return report(problem, None, error);
         }
-        Err(problem) => report(problem, None, error),
+        writeln!(
+            output,
+            "prepared LLAM {} SDK: {}",
+            backend::LLAM_RELEASE,
+            destination.display()
+        )?;
     }
+    if options.native.prebuild_std {
+        let settings = backend::Options {
+            llam_sdk: Some(destination.clone()),
+            ..backend::Options::default()
+        };
+        let compiler = match backend::Compiler::new(&settings) {
+            Ok(compiler) => compiler,
+            Err(problem) => return report(problem, None, error),
+        };
+        match incremental::native::prebuild_standard(&compiler, &destination) {
+            Ok(path) => writeln!(
+                output,
+                "prebuilt release standard library: {}",
+                path.display()
+            )?,
+            Err(message) => return simple_error("E-NATIVE-STDLIB", &message, error),
+        }
+    }
+    Ok(0)
+}
+
+fn prepare_sdk_files(
+    native: &options::Native,
+    destination: &Path,
+) -> Option<Result<(), backend::Error>> {
+    if let Some(archive) = native.archive.as_deref() {
+        return Some(backend::prepare_sdk_archive(archive, destination));
+    }
+    let (source, build) = (native.source.as_deref()?, native.build.as_deref()?);
+    let sanitizers = [
+        (backend::Sanitizer::Address, native.address_build.as_deref()),
+        (backend::Sanitizer::Thread, native.thread_build.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(kind, path)| path.map(|path| (kind, path)))
+    .collect::<Vec<_>>();
+    Some(backend::prepare_sdk_with_sanitizers(
+        source,
+        build,
+        destination,
+        &sanitizers,
+    ))
 }
 
 fn doctor(
@@ -244,10 +688,11 @@ fn doctor(
     } else {
         None
     };
-    match backend::diagnose(
+    match backend::diagnose_with_selector(
         &settings,
         store.as_ref().map_or(root, |store| store.root.as_path()),
         options.native.probe,
+        options.native.selector,
     ) {
         Ok(report) => {
             print_doctor(&report, settings.runtime, output)?;
@@ -285,7 +730,11 @@ fn print_doctor(
         backend::LLAM_RELEASE,
         backend::LLAM_REVISION
     )?;
-    writeln!(output, "public ABI: 2.4\nmanaged compiler ABI: 1.0 / LLPM2")?;
+    writeln!(
+        output,
+        "public ABI: {}\nmanaged compiler ABI: 1.0 / LLPM2",
+        backend::LLAM_PUBLIC_ABI
+    )?;
     if let Some(sdk) = &report.sdk {
         writeln!(output, "SDK: {}", sdk.display())?;
     }
@@ -326,6 +775,9 @@ fn clean(root: &Path, output: &mut dyn Write, error: &mut dyn Write) -> io::Resu
         Err(message) => return simple_error("E-NATIVE-OUTPUT", &message, error),
     };
     writeln!(output, "removed {} owned output(s)", result.removed)?;
+    if result.cached > 0 {
+        writeln!(output, "removed {} owned cache file(s)", result.cached)?;
+    }
     for (path, message) in &result.preserved {
         writeln!(error, "preserved {}: {message}", path.display())?;
     }
@@ -338,13 +790,19 @@ fn report(
     error: &mut dyn Write,
 ) -> io::Result<u8> {
     if let (Some(span), Some(compilation)) = (problem.span, compilation) {
-        error.write_all(
-            crate::diagnostic::Diagnostic::error(problem.code, problem.message, span)
-                .render(&compilation.sources)
-                .as_bytes(),
-        )?;
+        let mut diagnostic =
+            crate::diagnostic::Diagnostic::error(problem.code, problem.message, span);
+        diagnostic.notes = problem.notes;
+        diagnostic.helps = problem.helps;
+        error.write_all(diagnostic.render(&compilation.sources).as_bytes())?;
     } else {
         writeln!(error, "error[{}]: {}", problem.code, problem.message)?;
+        for note in problem.notes {
+            writeln!(error, "  = note: {note}")?;
+        }
+        for help in problem.helps {
+            writeln!(error, "  = help: {help}")?;
+        }
     }
     Ok(1)
 }

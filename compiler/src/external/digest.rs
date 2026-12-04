@@ -11,7 +11,7 @@ impl Digest {
             return None;
         }
         let mut bytes = [0; 32];
-        for (out, pair) in bytes.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+        for (out, pair) in bytes.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
             let digit = |byte| match byte {
                 b'0'..=b'9' => Some(byte - b'0'),
                 b'a'..=b'f' => Some(byte - b'a' + 10),
@@ -70,8 +70,8 @@ pub fn sha256(input: &[u8]) -> Digest {
             bytes[56..].copy_from_slice(&(input.len() as u64).wrapping_mul(8).to_be_bytes());
         }
         let mut w = [0u32; 64];
-        for (out, word) in w.iter_mut().zip(bytes.chunks_exact(4)) {
-            *out = u32::from_be_bytes(word.try_into().expect("four bytes"));
+        for (out, word) in w.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *out = u32::from_be_bytes(*word);
         }
         for i in 16..64 {
             let x = w[i - 15];
@@ -109,7 +109,7 @@ pub fn sha256(input: &[u8]) -> Digest {
         }
     }
     let mut bytes = [0; 32];
-    for (out, word) in bytes.chunks_exact_mut(4).zip(state) {
+    for (out, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(state) {
         out.copy_from_slice(&word.to_be_bytes());
     }
     Digest(bytes)

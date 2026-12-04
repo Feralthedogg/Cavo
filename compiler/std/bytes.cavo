@@ -1,0 +1,304 @@
+module std::bytes;
+import std::bit;
+
+// Each function uses an exact-width array and a defined byte order.
+
+@effects() @bounded
+pub u8[1] to_le_bytes_u8(u8 value) {
+    return [value];
+}
+
+@effects() @bounded
+pub u8 from_le_bytes_u8(u8[1] bytes) {
+    return ((bytes[0] as u8) << 0);
+}
+
+@effects() @bounded
+pub u8[1] to_be_bytes_u8(u8 value) {
+    return to_le_bytes_u8(bit::swap_bytes(value));
+}
+
+@effects() @bounded
+pub u8 from_be_bytes_u8(u8[1] bytes) {
+    return bit::swap_bytes(from_le_bytes_u8(bytes));
+}
+
+@effects() @bounded
+u8 bits_i8(i8 value) {
+    return if (value >= 0) { value as u8 } else { ~((-1i8 - value) as u8) };
+}
+
+@effects() @bounded
+i8 signed_i8(u8 bits) {
+    return if (bits <= (i8::MAX as u8)) { bits as i8 } else { -1 - ((~bits) as i8) };
+}
+
+@effects() @bounded
+pub u8[1] to_le_bytes_i8(i8 value) {
+    return to_le_bytes_u8(bits_i8(value));
+}
+
+@effects() @bounded
+pub i8 from_le_bytes_i8(u8[1] bytes) {
+    return signed_i8(from_le_bytes_u8(bytes));
+}
+
+@effects() @bounded
+pub u8[1] to_be_bytes_i8(i8 value) {
+    return to_be_bytes_u8(bits_i8(value));
+}
+
+@effects() @bounded
+pub i8 from_be_bytes_i8(u8[1] bytes) {
+    return signed_i8(from_be_bytes_u8(bytes));
+}
+
+@effects() @bounded
+pub u8[2] to_le_bytes_u16(u16 value) {
+    return [((value >> 0) & 255) as u8, ((value >> 8) & 255) as u8];
+}
+
+@effects() @bounded
+pub u16 from_le_bytes_u16(u8[2] bytes) {
+    return ((bytes[0] as u16) << 0) | ((bytes[1] as u16) << 8);
+}
+
+@effects() @bounded
+pub u8[2] to_be_bytes_u16(u16 value) {
+    return to_le_bytes_u16(bit::swap_bytes(value));
+}
+
+@effects() @bounded
+pub u16 from_be_bytes_u16(u8[2] bytes) {
+    return bit::swap_bytes(from_le_bytes_u16(bytes));
+}
+
+@effects() @bounded
+u16 bits_i16(i16 value) {
+    return if (value >= 0) { value as u16 } else { ~((-1i16 - value) as u16) };
+}
+
+@effects() @bounded
+i16 signed_i16(u16 bits) {
+    return if (bits <= (i16::MAX as u16)) { bits as i16 } else { -1 - ((~bits) as i16) };
+}
+
+@effects() @bounded
+pub u8[2] to_le_bytes_i16(i16 value) {
+    return to_le_bytes_u16(bits_i16(value));
+}
+
+@effects() @bounded
+pub i16 from_le_bytes_i16(u8[2] bytes) {
+    return signed_i16(from_le_bytes_u16(bytes));
+}
+
+@effects() @bounded
+pub u8[2] to_be_bytes_i16(i16 value) {
+    return to_be_bytes_u16(bits_i16(value));
+}
+
+@effects() @bounded
+pub i16 from_be_bytes_i16(u8[2] bytes) {
+    return signed_i16(from_be_bytes_u16(bytes));
+}
+
+@effects() @bounded
+pub u8[4] to_le_bytes_u32(u32 value) {
+    return [((value >> 0) & 255) as u8, ((value >> 8) & 255) as u8, ((value >> 16) & 255) as u8, ((value >> 24) & 255) as u8];
+}
+
+@effects() @bounded
+pub u32 from_le_bytes_u32(u8[4] bytes) {
+    return ((bytes[0] as u32) << 0) | ((bytes[1] as u32) << 8) | ((bytes[2] as u32) << 16) | ((bytes[3] as u32) << 24);
+}
+
+@effects() @bounded
+pub u8[4] to_be_bytes_u32(u32 value) {
+    return to_le_bytes_u32(bit::swap_bytes(value));
+}
+
+@effects() @bounded
+pub u32 from_be_bytes_u32(u8[4] bytes) {
+    return bit::swap_bytes(from_le_bytes_u32(bytes));
+}
+
+@effects() @bounded
+u32 bits_i32(i32 value) {
+    return if (value >= 0) { value as u32 } else { ~((-1i32 - value) as u32) };
+}
+
+@effects() @bounded
+i32 signed_i32(u32 bits) {
+    return if (bits <= (i32::MAX as u32)) { bits as i32 } else { -1 - ((~bits) as i32) };
+}
+
+@effects() @bounded
+pub u8[4] to_le_bytes_i32(i32 value) {
+    return to_le_bytes_u32(bits_i32(value));
+}
+
+@effects() @bounded
+pub i32 from_le_bytes_i32(u8[4] bytes) {
+    return signed_i32(from_le_bytes_u32(bytes));
+}
+
+@effects() @bounded
+pub u8[4] to_be_bytes_i32(i32 value) {
+    return to_be_bytes_u32(bits_i32(value));
+}
+
+@effects() @bounded
+pub i32 from_be_bytes_i32(u8[4] bytes) {
+    return signed_i32(from_be_bytes_u32(bytes));
+}
+
+@effects() @bounded
+pub u8[8] to_le_bytes_u64(u64 value) {
+    return [((value >> 0) & 255) as u8, ((value >> 8) & 255) as u8, ((value >> 16) & 255) as u8, ((value >> 24) & 255) as u8, ((value >> 32) & 255) as u8, ((value >> 40) & 255) as u8, ((value >> 48) & 255) as u8, ((value >> 56) & 255) as u8];
+}
+
+@effects() @bounded
+pub u64 from_le_bytes_u64(u8[8] bytes) {
+    return ((bytes[0] as u64) << 0) | ((bytes[1] as u64) << 8) | ((bytes[2] as u64) << 16) | ((bytes[3] as u64) << 24) | ((bytes[4] as u64) << 32) | ((bytes[5] as u64) << 40) | ((bytes[6] as u64) << 48) | ((bytes[7] as u64) << 56);
+}
+
+@effects() @bounded
+pub u8[8] to_be_bytes_u64(u64 value) {
+    return to_le_bytes_u64(bit::swap_bytes(value));
+}
+
+@effects() @bounded
+pub u64 from_be_bytes_u64(u8[8] bytes) {
+    return bit::swap_bytes(from_le_bytes_u64(bytes));
+}
+
+@effects() @bounded
+u64 bits_i64(i64 value) {
+    return if (value >= 0) { value as u64 } else { ~((-1i64 - value) as u64) };
+}
+
+@effects() @bounded
+i64 signed_i64(u64 bits) {
+    return if (bits <= (i64::MAX as u64)) { bits as i64 } else { -1 - ((~bits) as i64) };
+}
+
+@effects() @bounded
+pub u8[8] to_le_bytes_i64(i64 value) {
+    return to_le_bytes_u64(bits_i64(value));
+}
+
+@effects() @bounded
+pub i64 from_le_bytes_i64(u8[8] bytes) {
+    return signed_i64(from_le_bytes_u64(bytes));
+}
+
+@effects() @bounded
+pub u8[8] to_be_bytes_i64(i64 value) {
+    return to_be_bytes_u64(bits_i64(value));
+}
+
+@effects() @bounded
+pub i64 from_be_bytes_i64(u8[8] bytes) {
+    return signed_i64(from_be_bytes_u64(bytes));
+}
+
+@effects() @bounded
+pub u8[16] to_le_bytes_u128(u128 value) {
+    return [((value >> 0) & 255) as u8, ((value >> 8) & 255) as u8, ((value >> 16) & 255) as u8, ((value >> 24) & 255) as u8, ((value >> 32) & 255) as u8, ((value >> 40) & 255) as u8, ((value >> 48) & 255) as u8, ((value >> 56) & 255) as u8, ((value >> 64) & 255) as u8, ((value >> 72) & 255) as u8, ((value >> 80) & 255) as u8, ((value >> 88) & 255) as u8, ((value >> 96) & 255) as u8, ((value >> 104) & 255) as u8, ((value >> 112) & 255) as u8, ((value >> 120) & 255) as u8];
+}
+
+@effects() @bounded
+pub u128 from_le_bytes_u128(u8[16] bytes) {
+    return ((bytes[0] as u128) << 0) | ((bytes[1] as u128) << 8) | ((bytes[2] as u128) << 16) | ((bytes[3] as u128) << 24) | ((bytes[4] as u128) << 32) | ((bytes[5] as u128) << 40) | ((bytes[6] as u128) << 48) | ((bytes[7] as u128) << 56) | ((bytes[8] as u128) << 64) | ((bytes[9] as u128) << 72) | ((bytes[10] as u128) << 80) | ((bytes[11] as u128) << 88) | ((bytes[12] as u128) << 96) | ((bytes[13] as u128) << 104) | ((bytes[14] as u128) << 112) | ((bytes[15] as u128) << 120);
+}
+
+@effects() @bounded
+pub u8[16] to_be_bytes_u128(u128 value) {
+    return to_le_bytes_u128(bit::swap_bytes(value));
+}
+
+@effects() @bounded
+pub u128 from_be_bytes_u128(u8[16] bytes) {
+    return bit::swap_bytes(from_le_bytes_u128(bytes));
+}
+
+@effects() @bounded
+u128 bits_i128(i128 value) {
+    return if (value >= 0) { value as u128 } else { ~((-1i128 - value) as u128) };
+}
+
+@effects() @bounded
+i128 signed_i128(u128 bits) {
+    return if (bits <= (i128::MAX as u128)) { bits as i128 } else { -1 - ((~bits) as i128) };
+}
+
+@effects() @bounded
+pub u8[16] to_le_bytes_i128(i128 value) {
+    return to_le_bytes_u128(bits_i128(value));
+}
+
+@effects() @bounded
+pub i128 from_le_bytes_i128(u8[16] bytes) {
+    return signed_i128(from_le_bytes_u128(bytes));
+}
+
+@effects() @bounded
+pub u8[16] to_be_bytes_i128(i128 value) {
+    return to_be_bytes_u128(bits_i128(value));
+}
+
+@effects() @bounded
+pub i128 from_be_bytes_i128(u8[16] bytes) {
+    return signed_i128(from_be_bytes_u128(bytes));
+}
+
+@effects() @bounded
+pub u8[8] to_le_bytes_usize(usize value) {
+    return [((value >> 0) & 255) as u8, ((value >> 8) & 255) as u8, ((value >> 16) & 255) as u8, ((value >> 24) & 255) as u8, ((value >> 32) & 255) as u8, ((value >> 40) & 255) as u8, ((value >> 48) & 255) as u8, ((value >> 56) & 255) as u8];
+}
+
+@effects() @bounded
+pub usize from_le_bytes_usize(u8[8] bytes) {
+    return ((bytes[0] as usize) << 0) | ((bytes[1] as usize) << 8) | ((bytes[2] as usize) << 16) | ((bytes[3] as usize) << 24) | ((bytes[4] as usize) << 32) | ((bytes[5] as usize) << 40) | ((bytes[6] as usize) << 48) | ((bytes[7] as usize) << 56);
+}
+
+@effects() @bounded
+pub u8[8] to_be_bytes_usize(usize value) {
+    return to_le_bytes_usize(bit::swap_bytes(value));
+}
+
+@effects() @bounded
+pub usize from_be_bytes_usize(u8[8] bytes) {
+    return bit::swap_bytes(from_le_bytes_usize(bytes));
+}
+
+@effects() @bounded
+usize bits_isize(isize value) {
+    return if (value >= 0) { value as usize } else { ~((-1isize - value) as usize) };
+}
+
+@effects() @bounded
+isize signed_isize(usize bits) {
+    return if (bits <= (isize::MAX as usize)) { bits as isize } else { -1 - ((~bits) as isize) };
+}
+
+@effects() @bounded
+pub u8[8] to_le_bytes_isize(isize value) {
+    return to_le_bytes_usize(bits_isize(value));
+}
+
+@effects() @bounded
+pub isize from_le_bytes_isize(u8[8] bytes) {
+    return signed_isize(from_le_bytes_usize(bytes));
+}
+
+@effects() @bounded
+pub u8[8] to_be_bytes_isize(isize value) {
+    return to_be_bytes_usize(bits_isize(value));
+}
+
+@effects() @bounded
+pub isize from_be_bytes_isize(u8[8] bytes) {
+    return signed_isize(from_be_bytes_usize(bytes));
+}

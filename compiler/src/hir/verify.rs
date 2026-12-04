@@ -27,8 +27,20 @@ impl Program {
             self.validate_function(function, types)?;
         }
         crate::tasks::validate_hir(self)?;
+        crate::owned::validate_hir(self)?;
+        crate::vector::validate_hir(self)?;
+        crate::atomic::validate_hir(self)?;
+        crate::cell::validate_hir(self)?;
+        crate::shared::validate_hir(self)?;
+        crate::locks::validate_hir(self)?;
+        crate::channel::validate_hir(self)?;
+        crate::select::validate_hir(self)?;
+        crate::task_local::validate_hir(self)?;
+        crate::supervised::validate_hir(self)?;
         crate::hir::traits::validate(self)?;
         self.validate_closures()?;
+        crate::hir::callables::validate(self)?;
+        crate::hir::function_values::validate(self)?;
         self.constants
             .validate(self)
             .map_err(|error| InvariantError(error.to_string()))?;
@@ -48,6 +60,17 @@ impl Program {
             "function has an invalid result type",
         )?;
         body::locals_and_clauses(self, function)?;
+        require(
+            function.contract_calls.iter().all(|id| {
+                function.expressions.get(id.0 as usize).is_some_and(|expr| {
+                    matches!(
+                        expr.kind,
+                        ExprKind::Call { .. } | ExprKind::DynCall { .. } | ExprKind::Spawn { .. }
+                    )
+                })
+            }),
+            "contract call metadata refers to a non-call expression",
+        )?;
         for expression in &function.expressions {
             require(
                 expression.ty != TyId::ERROR && (expression.ty.0 as usize) < types,
@@ -117,8 +140,11 @@ fn expr_children(kind: &ExprKind, visit: &mut dyn FnMut(ExprId)) {
     match kind {
         ExprKind::Unary { operand, .. }
         | ExprKind::Group(operand)
+        | ExprKind::TryScope { body: operand, .. }
         | ExprKind::Old(operand)
         | ExprKind::CoerceArrayToSlice(operand)
+        | ExprKind::CoercePointerConst(operand)
+        | ExprKind::IntegerCast(operand)
         | ExprKind::DynCoerce { value: operand, .. } => visit(*operand),
         ExprKind::Binary { left, right, .. } => {
             visit(*left);
@@ -192,6 +218,7 @@ fn stmt_expressions(kind: &StmtKind, visit: &mut dyn FnMut(ExprId)) {
             ..
         }
         | StmtKind::Return(Some(value))
+        | StmtKind::TryExit { value, .. }
         | StmtKind::Expression(value) => visit(*value),
         StmtKind::Assign { target, value, .. } => {
             visit(*target);

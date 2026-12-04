@@ -1,0 +1,112 @@
+module std::alloc;
+import std::arena;
+import std::sync;
+
+pub struct BumpAllocator { Vec<u8> bytes; sync::Arc<u8> identity; usize end; u64 generation; }
+pub struct BumpBlock { sync::Arc<u8> identity; usize offset; usize size; u64 generation; }
+
+impl BumpBlock {
+    @effects() @bounded
+    pub usize offset(&self) { return self.offset; }
+
+    @effects() @bounded
+    pub usize len(&self) { return self.size; }
+}
+
+impl BumpAllocator {
+    @effects(alloc, free_memory, write_memory, poll, cancel)
+    pub Result<Self, AllocError> with_capacity(usize capacity) {
+        auto bytes = std::vec::zeroed_bytes(capacity)?;
+        auto identity = sync::Arc::new(0u8)?;
+        return Result::Ok(Self { bytes: move bytes, identity: move identity, end: 0, generation: 0 });
+    }
+
+    @effects() @bounded
+    pub usize capacity(&self) { return self.bytes.len(); }
+
+    @effects() @bounded
+    pub usize used(&self) { return self.end; }
+
+    // Alignment applies to the byte offset. A returned slice contains bytes.
+    @effects(write_memory, free_memory, poll, cancel)
+    pub Option<BumpBlock> allocate(&mut self, usize size, usize alignment) {
+        if (alignment == 0 || (alignment & (alignment - 1)) != 0) { return none; }
+        usize mask = alignment - 1;
+        if (mask > usize::MAX - self.end) { return none; }
+        usize offset = (self.end + mask) & ~mask;
+        usize capacity = self.bytes.len();
+        if (offset > capacity || size > capacity - offset) { return none; }
+        auto identity = self.identity.clone();
+        self.end = offset + size;
+        return some(BumpBlock { identity: move identity, offset, size, generation: self.generation });
+    }
+
+    @effects() @bounded
+    bool owns(&self, &BumpBlock block) {
+        return self.identity.ptr_eq(&block.identity) && self.generation == block.generation &&
+               block.offset <= self.end && block.size <= self.end - block.offset;
+    }
+
+    @effects() @bounded
+    pub Option<&'a [u8]> get<'a>(&'a self, &BumpBlock block) {
+        if (!self.owns(block)) { return none; }
+        return slice::range(self.bytes.as_slice(), block.offset, block.offset + block.size);
+    }
+
+    @effects(write_memory) @bounded
+    pub Option<&'a mut [u8]> get_mut<'a>(&'a mut self, &BumpBlock block) {
+        if (!self.owns(block)) { return none; }
+        auto first = match (slice::split_at_mut(self.bytes.as_mut_slice(), block.offset)) {
+            Option::Some(first) => move first,
+            Option::None => { return none; },
+        };
+        return match (slice::split_at_mut(move first.right, block.size)) {
+            Option::Some(value) => some(move value.left),
+            Option::None => none,
+        };
+    }
+
+    @effects(write_memory) @bounded
+    pub bool reset(&mut self) {
+        if (self.generation == u64::MAX) { return false; }
+        self.generation += 1;
+        self.end = 0;
+        return true;
+    }
+}
+
+pub struct FixedPool<T> { arena::Arena<T> arena; usize limit; usize count; }
+
+impl<T> FixedPool<T> {
+    @effects(alloc, free_memory, write_memory, poll, cancel, drop(T))
+    pub Result<Self, AllocError> new(usize capacity) {
+        return Result::Ok(Self { arena: arena::Arena::with_capacity(capacity)?, limit: capacity, count: 0 });
+    }
+
+    @effects() @bounded
+    pub usize len(&self) { return self.count; }
+
+    @effects() @bounded
+    pub usize capacity(&self) { return self.limit; }
+
+    @effects(alloc, free_memory, write_memory, poll, cancel, drop(T))
+    pub Result<arena::Handle, AllocFailed<T>> insert(&mut self, T value) {
+        if (self.count == self.limit) { return Result::Err(AllocFailed { value: move value }); }
+        auto handle = self.arena.insert(move value)?;
+        self.count += 1;
+        return Result::Ok(move handle);
+    }
+
+    @effects() @bounded
+    pub Option<&'a T> get<'a>(&'a self, &arena::Handle handle) { return self.arena.get(handle); }
+
+    @effects(write_memory) @bounded
+    pub Option<&'a mut T> get_mut<'a>(&'a mut self, &arena::Handle handle) { return self.arena.get_mut(handle); }
+
+    @effects(write_memory, free_memory, poll, cancel, drop(T))
+    pub Option<T> remove(&mut self, &arena::Handle handle) {
+        auto value = self.arena.remove(handle);
+        if (value.is_some()) { self.count -= 1; }
+        return move value;
+    }
+}

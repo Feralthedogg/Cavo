@@ -1,0 +1,82 @@
+module http_db;
+import std::db;
+import std::env;
+import std::io;
+import std::net;
+import std::num;
+import std::signal;
+import std::http;
+
+struct App { db::Database store; http::Router<u8> routes; }
+
+@effects(*)
+Result<http::Handled, http::Error> send_value(http::ResponseWriter writer, &db::Database store, &[u8] key) {
+    auto headers = http::Headers::new();
+    return match (store.get_bytes(key)) {
+        Result::Ok(Option::Some(value)) => writer.send(200, &headers, value.as_slice()),
+        Result::Ok(Option::None) => writer.send(404, &headers, std::str::as_bytes("missing key")),
+        Result::Err(_) => writer.send(500, &headers, std::str::as_bytes("database read failed")),
+    };
+}
+
+@effects(*)
+Result<http::Handled, http::Error> save_value(http::ResponseWriter writer, &db::Database store, &[u8] key) {
+    auto data = match (writer.collect_body()) {
+        Result::Ok(data) => move data,
+        Result::Err(error) => { auto closed = writer.abort(); return Result::Err(move error); },
+    };
+    auto headers = http::Headers::new();
+    if (store.put_bytes(key, data.as_slice()).is_err()) {
+        return writer.send(500, &headers, std::str::as_bytes("database write failed"));
+    }
+    return writer.send(204, &headers, std::str::as_bytes(""));
+}
+
+impl http::Handler for App {
+    @effects(*)
+    Result<http::Handled, http::Error> handle(&self, &http::Request request, http::ResponseWriter writer) {
+        auto route = match (self.routes.route(request.method.as_str(), request.target.as_str())) {
+            Result::Ok(Option::Some(route)) => move route,
+            Result::Ok(Option::None) => { return writer.send(404, &http::Headers::new(), std::str::as_bytes("missing route")); },
+            Result::Err(error) => { auto closed = writer.abort(); return Result::Err(move error); },
+        };
+        auto key = match (route.param("key")) {
+            Option::Some(key) => key, _ => { return writer.send(400, &http::Headers::new(), std::str::as_bytes("missing key")); },
+        };
+        if (route.id == 1) { return send_value(move writer, &self.store, key); }
+        return save_value(move writer, &self.store, key);
+    }
+}
+
+@effects(*)
+Option<u16> port() {
+    return match (env::arg(1)) {
+        Result::Ok(Option::None) => some(8080u16),
+        Result::Ok(Option::Some(text)) => match (num::parse_u64(text.as_str(), 10)) {
+            Result::Ok(value) => if (value <= 65535) { some(value as u16) } else { none }, _ => none,
+        },
+        _ => none,
+    };
+}
+
+@effects(*)
+Result<void, http::Error> run(&net::TcpListener listener, db::Database store) {
+    auto routes = http::Router::<u8>::new();
+    routes.add("GET", "/kv/:key", 1)?;
+    routes.add("PUT", "/kv/:key", 2)?;
+    auto app = App { store: move store, routes: move routes };
+    auto signals = signal::SignalSet::subscribe()?;
+    io::println_i32(listener.local_port()? as i32)?;
+    return http::serve_with_signals(listener, &app, &mut signals, http::ServerOptions::defaults());
+}
+
+i32 main() {
+    u16 selected = match (port()) { Option::Some(selected) => selected, _ => { return 1; } };
+    auto listener = match (net::TcpListener::bind_loopback(selected)) {
+        Result::Ok(listener) => move listener, _ => { return 2; },
+    };
+    auto store = match (db::Database::new()) {
+        Result::Ok(store) => move store, _ => { return 3; },
+    };
+    return if (run(&listener, move store).is_ok()) { 0 } else { 4 };
+}

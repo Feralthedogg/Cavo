@@ -46,7 +46,10 @@ pub(super) fn function_header(
         .definitions
         .get(function.definition.0 as usize)
         .ok_or_else(|| InvariantError("function has an invalid definition".into()))?;
-    let Ty::Function { parameters, result } = program.types.get(definition.ty) else {
+    let Ty::Function {
+        parameters, result, ..
+    } = program.types.get(definition.ty)
+    else {
         return Err(InvariantError(
             "function declaration is not callable".into(),
         ));
@@ -81,6 +84,16 @@ pub(super) fn expression(
     expression: &Expr,
 ) -> Result<(), InvariantError> {
     match &expression.kind {
+        ExprKind::TryScope { body, .. } => {
+            let body = function
+                .expressions
+                .get_id(*body)
+                .ok_or_else(|| InvariantError("try has an invalid body expression".into()))?;
+            require(
+                program.types.compatible(expression.ty, body.ty),
+                "try result differs from its body",
+            )?;
+        }
         ExprKind::Local(id) => local(function, *id)?,
         ExprKind::Definition(id) | ExprKind::Record { definition: id, .. } => {
             definition(program, *id)?
@@ -110,6 +123,25 @@ pub(super) fn expression(
         ExprKind::DynCoerce { vtable, .. } => require(
             (*vtable as usize) < program.vtables.len(),
             "invalid dynamic vtable",
+        )?,
+        ExprKind::IntegerCast(value) => require(
+            program.types.integer(expression.ty)
+                && function
+                    .expressions
+                    .get(value.0 as usize)
+                    .is_some_and(|source| program.types.integer(source.ty)),
+            "integer conversion requires integer types",
+        )?,
+        ExprKind::CoercePointerConst(value) => require(
+            function
+                .expressions
+                .get(value.0 as usize)
+                .is_some_and(|source| {
+                    program
+                        .types
+                        .pointer_const_coercion(source.ty, expression.ty)
+                }),
+            "pointer const conversion must preserve the exact pointee type",
         )?,
         ExprKind::IsVariant { variant, .. } | ExprKind::VariantField { variant, .. } => {
             variant_definition(program, *variant)?
@@ -211,6 +243,11 @@ fn pattern(program: &Program, function: &Function, root: &Pattern) -> Result<(),
             "pattern has an invalid type",
         )?;
         match &pattern.kind {
+            PatternKind::Record(fields) | PatternKind::Or(fields) => {
+                for field in fields {
+                    pending.push((field, depth + 1));
+                }
+            }
             PatternKind::Binding { local: id, .. } => local(function, *id)?,
             PatternKind::Variant { definition, fields } => {
                 variant_definition(program, *definition)?;

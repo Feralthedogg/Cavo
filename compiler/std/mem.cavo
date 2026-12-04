@@ -1,0 +1,36 @@
+module std::mem;
+
+@intrinsic(mem_replace) @effects(write_memory) pub T replace<T>(&mut T target, T value);
+@intrinsic(mem_swap) @effects(write_memory) pub void swap<T>(&mut T left, &mut T right);
+
+pub trait Default { @effects(*) Self default(); }
+impl Default for u8 { @effects() @bounded Self default() { return 0; } }
+impl Default for u16 { @effects() @bounded Self default() { return 0; } }
+impl Default for u32 { @effects() @bounded Self default() { return 0; } }
+impl Default for u64 { @effects() @bounded Self default() { return 0; } }
+impl Default for u128 { @effects() @bounded Self default() { return 0; } }
+impl Default for usize { @effects() @bounded Self default() { return 0; } }
+impl Default for i8 { @effects() @bounded Self default() { return 0; } }
+impl Default for i16 { @effects() @bounded Self default() { return 0; } }
+impl Default for i32 { @effects() @bounded Self default() { return 0; } }
+impl Default for i64 { @effects() @bounded Self default() { return 0; } }
+impl Default for i128 { @effects() @bounded Self default() { return 0; } }
+impl Default for isize { @effects() @bounded Self default() { return 0; } }
+impl Default for bool { @effects() @bounded Self default() { return false; } }
+impl Default for f32 { @effects() @bounded Self default() { return 0.0; } }
+impl Default for f64 { @effects() @bounded Self default() { return 0.0; } }
+impl<T> Default for Option<T> { @effects(free_memory, poll, cancel, drop(T)) Self default() { return none; } }
+impl<T> Default for Vec<T> { @effects(free_memory, poll, cancel, drop(T)) Self default() { return Self::new(); } }
+impl Default for String { @effects(free_memory, poll, cancel) Self default() { return Self::new(); } }
+
+@effects(*)
+pub T take<T: Default>(&mut T target) { return replace(target, T::default()); }
+
+@effects(write_memory, free_memory, drop(T)) @bounded
+pub void drop<T>(T value) {}
+
+@intrinsic(mem_size_of) @effects() @bounded
+pub usize size_of<T>();
+
+@intrinsic(mem_align_of) @effects() @bounded
+pub usize align_of<T>();

@@ -1,0 +1,207 @@
+module std::http;
+
+const u32 MODE_DONE = 0;
+const u32 MODE_FIXED = 1;
+const u32 MODE_CHUNKS = 2;
+const u32 MODE_EOF = 3;
+
+struct BodyState {
+    u32 mode;
+    usize left;
+    usize used;
+    usize extension_left;
+    bool chunk_break;
+    Limits limits;
+}
+impl Copy for BodyState {}
+
+@effects() @bounded
+BodyState empty_body() {
+    return BodyState { mode: MODE_DONE, left: 0, used: 0, extension_left: 0,
+        chunk_break: false, limits: Limits::defaults() };
+}
+
+@effects(write_memory) @bounded
+Result<BodyState, Error> message_body(Framing framing, Limits limits, bool response) {
+    auto body = empty_body();
+    body.limits = limits;
+    if (framing.chunked) {
+        body.mode = MODE_CHUNKS;
+        body.extension_left = limits.header_bytes;
+    } else {
+        match (framing.length) {
+            Option::Some(length) => {
+                if (length > limits.body_bytes) { return Result::Err(Error::BodyLimit); }
+                body.left = length;
+                if (length > 0) { body.mode = MODE_FIXED; }
+            },
+            Option::None => { if (response) { body.mode = MODE_EOF; } },
+        };
+    }
+    return Result::Ok(body);
+}
+
+@effects() @bounded
+Option<usize> hex_digit(u8 value) {
+    if (value >= 48 && value <= 57) { return some((value - 48) as usize); }
+    u8 lower = ascii_lower(value);
+    if (lower >= 97 && lower <= 102) { return some((lower - 87) as usize); }
+    return none;
+}
+
+struct ChunkLine { usize size; usize extension_bytes; }
+impl Copy for ChunkLine {}
+
+@effects(write_memory, poll, cancel)
+Result<ChunkLine, Error> chunk_line(&[u8] line) {
+    usize end = find_byte(line, 0, 59);
+    if (end == 0 || !field_value(bytes_part(line, end, slice::len(line)))) {
+        return Result::Err(Error::InvalidMessage);
+    }
+    usize size = 0;
+    auto digits = trim_field(bytes_part(line, 0, end));
+    if (slice::len(digits) == 0 || digits[0] != line[0]) { return Result::Err(Error::InvalidMessage); }
+    for (usize index = 0; index < slice::len(digits); index += 1) {
+        usize digit = match (hex_digit(digits[index])) {
+            Option::Some(value) => value, _ => { return Result::Err(Error::InvalidMessage); },
+        };
+        if (size > (usize::MAX - digit) / 16) { return Result::Err(Error::BodyLimit); }
+        size = size * 16 + digit;
+    }
+    return Result::Ok(ChunkLine { size, extension_bytes: slice::len(line) - slice::len(digits) });
+}
+
+@effects(*)
+Result<Vec<u8>, Error> required_line<S, effect R>(
+    &mut io::BufferedReader<S, 4096, effect(R)> input, &mut usize budget, time::Deadline deadline
+) where S: io::Reader<effect(R)> {
+    return match (read_line(input, budget, deadline)) {
+        Result::Err(Error::EndOfStream) => Result::Err(Error::Truncated),
+        Result::Err(error) => Result::Err(move error),
+        Result::Ok(bytes) => Result::Ok(move bytes),
+    };
+}
+
+@effects(*)
+Result<void, Error> trailers<S, effect R>(
+    &mut io::BufferedReader<S, 4096, effect(R)> input, Limits limits, time::Deadline deadline
+) where S: io::Reader<effect(R)> {
+    usize budget = limits.header_bytes;
+    usize count = 0;
+    while (true) {
+        auto line = required_line(input, &mut budget, deadline)?;
+        if (line.is_empty()) { return Result::Ok(()); }
+        if (count == limits.header_fields) { return Result::Err(Error::HeaderLimit); }
+        auto field = parse_field(line.as_slice())?;
+        auto name = bytes_part(line.as_slice(), 0, field.colon);
+        if (equals_name(name, "content-length") || equals_name(name, "transfer-encoding") ||
+            equals_name(name, "connection") || equals_name(name, "host")) {
+            return Result::Err(Error::InvalidMessage);
+        }
+        count += 1;
+    }
+    return Result::Err(Error::InvalidState);
+}
+
+@effects(*)
+Result<void, Error> next_chunk<S, effect R>(
+    &mut io::BufferedReader<S, 4096, effect(R)> input, &mut BodyState body, time::Deadline deadline
+) where S: io::Reader<effect(R)> {
+    if (body.chunk_break) {
+        u8[2] line_end = [0; 2];
+        match (input.read_exact(&mut line_end, some(deadline))) {
+            Result::Ok(_) => {},
+            Result::Err(error) => {
+                if (error.code == io::UNEXPECTED_EOF) { return Result::Err(Error::Truncated); }
+                return Result::Err(if (net::is_timeout(error)) { Error::Deadline } else { Error::Io(error) });
+            },
+        };
+        if (line_end[0] != 13 || line_end[1] != 10) { return Result::Err(Error::InvalidMessage); }
+    }
+    usize budget = 1024;
+    auto line = required_line(input, &mut budget, deadline)?;
+    auto chunk = chunk_line(line.as_slice())?;
+    if (chunk.extension_bytes > body.extension_left) { return Result::Err(Error::BodyLimit); }
+    body.extension_left -= chunk.extension_bytes;
+    usize size = chunk.size;
+    if (size == 0) {
+        trailers(input, body.limits, deadline)?;
+        body.mode = MODE_DONE;
+    } else {
+        if (size > body.limits.body_bytes - body.used) { return Result::Err(Error::BodyLimit); }
+        body.left = size;
+        body.chunk_break = true;
+    }
+    return Result::Ok(());
+}
+
+@effects(*)
+Result<usize, Error> eof_at_limit<S, effect R>(
+    &mut io::BufferedReader<S, 4096, effect(R)> input, &mut BodyState body, time::Deadline deadline
+) where S: io::Reader<effect(R)> {
+    u8[1] extra = [0];
+    if (input.read_chunk(&mut extra, 0, some(deadline))? != 0) { return Result::Err(Error::BodyLimit); }
+    body.mode = MODE_DONE;
+    return Result::Ok(0);
+}
+
+@effects(*)
+Result<usize, Error> read_body_part<S, effect R>(
+    &mut io::BufferedReader<S, 4096, effect(R)> input, &mut BodyState body,
+    &mut [u8] bytes, time::Deadline deadline
+) where S: io::Reader<effect(R)> {
+    usize size = slice::len(&*bytes);
+    if (size == 0 || body.mode == MODE_DONE) { return Result::Ok(0); }
+    if (body.mode == MODE_CHUNKS && body.left == 0) {
+        next_chunk(input, body, deadline)?;
+        if (body.mode == MODE_DONE) { return Result::Ok(0); }
+    }
+    bool indefinite = body.mode == MODE_EOF;
+    usize allowed = if (indefinite) { body.limits.body_bytes - body.used } else { body.left };
+    if (indefinite && allowed == 0) { return eof_at_limit(input, body, deadline); }
+    usize count = if (size < allowed) { size } else { allowed };
+    auto split = match (slice::split_at_mut(bytes, count)) {
+        Option::Some(split) => move split, _ => { return Result::Err(Error::InvalidState); },
+    };
+    usize read = input.read_chunk(move split.left, 0, some(deadline))?;
+    if (read == 0) {
+        if (!indefinite) { return Result::Err(Error::Truncated); }
+        body.mode = MODE_DONE;
+        return Result::Ok(0);
+    }
+    if (read > count) { return Result::Err(Error::InvalidMessage); }
+    body.used += read;
+    if (!indefinite) { body.left -= read; }
+    if (body.left == 0 && body.mode == MODE_FIXED) { body.mode = MODE_DONE; }
+    return Result::Ok(read);
+}
+
+impl<S, effect R> Connection<S, effect(R)> where S: io::Reader<effect(R)> {
+    @effects(*)
+    pub Result<usize, Error> read_body(&mut self, &mut [u8] bytes, time::Deadline deadline) {
+        if (self.broken) { return Result::Err(Error::InvalidState); }
+        match (read_body_part(&mut self.input, &mut self.body, bytes, deadline)) {
+            Result::Ok(read) => { return Result::Ok(read); },
+            Result::Err(error) => { self.fail(); return Result::Err(move error); },
+        };
+    }
+
+    @effects(*)
+    pub Result<void, Error> discard_body(&mut self, time::Deadline deadline) {
+        u8[4096] bytes = [0; 4096];
+        while (self.read_body(&mut bytes, deadline)? != 0) {}
+        return Result::Ok(());
+    }
+
+    @effects(*)
+    pub Result<Vec<u8>, Error> collect_body(&mut self, time::Deadline deadline) {
+        auto result = Vec::<u8>::new();
+        u8[4096] bytes = [0; 4096];
+        while (true) {
+            usize count = self.read_body(&mut bytes, deadline)?;
+            if (count == 0) { return Result::Ok(move result); }
+            std::vec::extend_bytes(&mut result, &bytes, 0, count)?;
+        }
+        return Result::Ok(move result);
+    }
+}

@@ -1,0 +1,91 @@
+module std::collections;
+import std::cmp;
+
+pub struct BinaryHeap<T> { Vec<T> items; bool ordered; }
+
+impl<T: cmp::Ord> BinaryHeap<T> {
+    @effects(free_memory, drop(T), poll, cancel)
+    pub Self new() { return Self { items: Vec::new(), ordered: true }; }
+
+    @effects() @bounded
+    pub usize len(&self) { return self.items.len(); }
+
+    @effects() @bounded
+    pub bool is_empty(&self) { return self.items.is_empty(); }
+
+    @effects(*)
+    pub Option<&'a T> peek<'a>(&'a self) {
+        auto values = self.items.as_slice();
+        usize length = slice::len(values);
+        if (length == 0) { return none; }
+        if (self.ordered) { return some(&values[0]); }
+        usize largest = 0;
+        for (usize index = 1; index < length; index += 1) {
+            if (cmp::is_less(cmp::compare(&values[largest], &values[index]))) { largest = index; }
+        }
+        return some(&values[largest]);
+    }
+
+    @effects(*)
+    pub Result<void, AllocFailed<T>> push(&mut self, T value) {
+        self.repair();
+        usize index = self.items.len();
+        self.items.push(move value)?;
+        self.ordered = false;
+        self.sift_up(index);
+        self.ordered = true;
+        return Result::Ok(());
+    }
+
+    @effects(*)
+    pub Option<T> pop(&mut self) {
+        if (self.items.is_empty()) { return none; }
+        self.repair();
+        usize last = self.items.len() - 1;
+        slice::swap(self.items.as_mut_slice(), 0, last);
+        auto result = self.items.pop();
+        self.ordered = false;
+        self.sift_down(0, last);
+        self.ordered = true;
+        return move result;
+    }
+
+    @effects(*)
+    void repair(&mut self) {
+        if (self.ordered) { return; }
+        usize length = self.items.len();
+        usize parent = length / 2;
+        while (parent != 0) {
+            parent -= 1;
+            self.sift_down(parent, length);
+        }
+        self.ordered = true;
+    }
+
+    @effects(*)
+    void sift_up(&mut self, usize child) {
+        while (child != 0) {
+            usize parent = (child - 1) / 2;
+            if (!self.less(parent, child)) { return; }
+            slice::swap(self.items.as_mut_slice(), child, parent);
+            child = parent;
+        }
+    }
+
+    @effects(*)
+    void sift_down(&mut self, usize parent, usize length) {
+        while (parent < length / 2) {
+            usize child = parent * 2 + 1;
+            if (child + 1 < length && self.less(child, child + 1)) { child += 1; }
+            if (!self.less(parent, child)) { return; }
+            slice::swap(self.items.as_mut_slice(), parent, child);
+            parent = child;
+        }
+    }
+
+    @effects(*)
+    bool less(&self, usize left, usize right) {
+        auto values = self.items.as_slice();
+        return cmp::is_less(cmp::compare(&values[left], &values[right]));
+    }
+}

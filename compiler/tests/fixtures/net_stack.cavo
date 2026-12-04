@@ -1,0 +1,74 @@
+import std::net;
+import std::fs;
+
+time::Deadline after(u64 ns) {
+    return match (time::Deadline::after(time::Duration::from_nanos(ns))) {
+        Option::Some(deadline) => deadline, _ => time::Deadline::at(time::Instant::now()),
+    };
+}
+
+bool parses() {
+    auto scoped = net::parse_socket_addr("[::ffff:192.0.2.5%12]:65535");
+    if (!match (scoped) {
+        Option::Some(net::SocketAddr::V6(ip, port, scope_id)) =>
+            ip[10] == 255 && ip[11] == 255 && ip[12] == 192 && ip[15] == 5 && port == 65535 && scope_id == 12,
+        _ => false,
+    }) { return false; }
+    if (!match (net::parse_ip("127.0.0.1")) {
+        Option::Some(net::IpAddr::V4(ip)) => ip[0] == 127 && ip[3] == 1, _ => false,
+    }) { return false; }
+    return net::parse_ip("::").is_some() && net::parse_ip("1:2:3:4:5:6:7:8").is_some()
+        && net::parse_ip("1::3::4").is_none() && net::parse_ip("1:::4").is_none()
+        && net::parse_ip("01.0.0.1").is_none() && net::parse_ip("256.0.1.2").is_none()
+        && net::parse_socket_addr("127.0.0.1:65536").is_none() && net::parse_socket_addr("::1:80").is_none()
+        && net::parse_socket_addr("[::1%]:80").is_none() && net::parse_socket_addr("[::1]:").is_none();
+}
+
+Result<i32, io::Error> tcp() {
+    auto listener = net::TcpListener::bind_loopback(0)?;
+    auto advertised = listener.local_addr()?;
+    u16 port = advertised.port();
+    if (port == 0) { return Result::Ok(10); }
+    if (!match (listener.accept_until(after(10000000))) {
+        Result::Err(error) => net::is_timeout(error), _ => false,
+    }) { return Result::Ok(11); }
+    if (!match (net::TcpStream::connect_until(advertised, time::Deadline::at(time::Instant::now()))) {
+        Result::Err(error) => net::is_timeout(error), _ => false,
+    }) { return Result::Ok(12); }
+    auto client = match (net::TcpStream::connect_host("localhost", port, after(2000000000))) {
+        Result::Ok(client) => move client, _ => { return Result::Ok(13); },
+    };
+    auto server = listener.accept_until(after(2000000000))?;
+    if (client.peer_addr()?.port() != port || server.peer_addr()?.port() != client.local_addr()?.port()) {
+        return Result::Ok(14);
+    }
+    client.set_nodelay(true)?;
+    client.set_keepalive(true)?;
+    client.write_all(&[0u8, 255])?;
+    client.shutdown(net::Shutdown::Write)?;
+    u8[2] data = [1; 2];
+    server.read_exact(&mut data, some(after(2000000000)))?;
+    if (data[0] != 0 || data[1] != 255 || server.read_until(&mut data, after(2000000000))? != 0) {
+        return Result::Ok(15);
+    }
+    return Result::Ok(0);
+}
+
+Result<i32, io::Error> unix_socket() {
+    auto listener = net::UnixListener::bind("endpoint.sock")?;
+    auto client = net::UnixStream::connect_until("endpoint.sock", after(2000000000))?;
+    auto server = listener.accept_until(after(2000000000))?;
+    client.write_fully(&[7u8, 0, 255], some(after(2000000000)))?;
+    u8[3] data = [0; 3];
+    server.read_exact(&mut data, some(after(2000000000)))?;
+    listener.close()?;
+    fs::remove_file("endpoint.sock")?;
+    return Result::Ok(if (data[0] == 7 && data[1] == 0 && data[2] == 255) { 0 } else { 21 });
+}
+
+i32 main() {
+    if (!parses()) { return 1; }
+    i32 result = match (tcp()) { Result::Ok(code) => code, _ => 2 };
+    if (result != 0) { return result; }
+    return match (unix_socket()) { Result::Ok(code) => code, _ => 3 };
+}

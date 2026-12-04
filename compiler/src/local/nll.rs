@@ -343,9 +343,11 @@ impl Walker<'_> {
                 op: UnaryOp::Dereference,
                 ..
             } => self.access(id, true, live)?,
-            H::Group(inner) | H::CoerceArrayToSlice(inner) | H::Old(inner) => {
-                self.expr(*inner, live)?
-            }
+            H::Group(inner)
+            | H::CoerceArrayToSlice(inner)
+            | H::CoercePointerConst(inner)
+            | H::IntegerCast(inner)
+            | H::Old(inner) => self.expr(*inner, live)?,
             H::Unary {
                 op: UnaryOp::Borrow | UnaryOp::BorrowMut,
                 operand,
@@ -390,6 +392,7 @@ impl Walker<'_> {
             | H::RepeatConst { .. }
             | H::Match { .. }
             | H::BlockValue { .. }
+            | H::TryScope { .. }
             | H::IsVariant { .. }
             | H::VariantField { .. }
             | H::DynCoerce { .. }

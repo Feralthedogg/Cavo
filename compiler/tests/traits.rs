@@ -32,9 +32,9 @@ fn associated_functions_use_type_paths_and_infer_nominal_arguments() {
 #[test]
 fn inherent_and_trait_methods_resolve_to_real_function_bodies() {
     let (_, program) = typed(
-        "struct Counter { i32 value; } trait Read { i32 read(&Self self); }
-         impl Counter { void increment(&mut Self self) { self.value += 1; } }
-         impl Read for Counter { i32 read(&Self self) { return self.value; } }
+        "struct Counter { i32 value; } trait Read { i32 read(&self); }
+         impl Counter { void increment(&mut self) { self.value += 1; } }
+         impl Read for Counter { i32 read(&self) { return self.value; } }
          i32 f() { Counter value = Counter { value: 4 }; value.increment(); return value.read(); }",
     );
     assert_eq!(program.traits.len(), 1);
@@ -52,11 +52,38 @@ fn inherent_and_trait_methods_resolve_to_real_function_bodies() {
 }
 
 #[test]
+fn trait_index_tracks_mutable_impl_headers_without_affecting_debug_identity() {
+    use hir::traits::{TraitRef, select_trait};
+
+    let (_, mut program) =
+        typed("trait First {} trait Second {} struct Entry {} impl First for Entry {}");
+    let first = program.implementations[0].trait_ref.clone().unwrap();
+    let second = TraitRef {
+        definition: program.traits[1].definition,
+        arguments: Vec::new(),
+    };
+    let target = program.implementations[0].target;
+    let debug = format!("{:?}", program.implementations);
+    assert_eq!(
+        select_trait(&program, target, &first).unwrap().unwrap().0,
+        0
+    );
+    assert!(select_trait(&program, target, &second).unwrap().is_none());
+    assert_eq!(format!("{:?}", program.implementations), debug);
+    program.implementations[0].trait_ref = Some(second.clone());
+    assert!(select_trait(&program, target, &first).unwrap().is_none());
+    assert_eq!(
+        select_trait(&program, target, &second).unwrap().unwrap().0,
+        0
+    );
+}
+
+#[test]
 fn generic_bound_calls_preserve_the_declared_trait_witness() {
     let (_, program) = typed(
-        "trait Read { i32 read(&Self self); }
+        "trait Read { i32 read(&self); }
          struct Cell { i32 value; }
-         impl Read for Cell { i32 read(&Self self) { return self.value; } }
+         impl Read for Cell { i32 read(&self) { return self.value; } }
          i32 read<T: Read>(&T value) { return value.read(); }
          i32 f() { Cell value = Cell { value: 6 }; return read(&value); }",
     );
@@ -74,10 +101,10 @@ fn generic_bound_calls_preserve_the_declared_trait_witness() {
 #[test]
 fn missing_wrong_and_overlapping_implementations_are_rejected() {
     for source in [
-        "trait Read { i32 read(&Self self); } struct Cell {} impl Read for Cell {}",
-        "trait Read { i32 read(&Self self); } struct Cell {} impl Read for Cell { bool read(&Self self) { return true; } }",
-        "trait Read { i32 read(&Self self); } struct Cell {} impl Read for Cell { i32 read(&Self self) { return 1; } } impl Read for Cell { i32 read(&Self self) { return 2; } }",
-        "trait Read { i32 read(&Self self); } i32 f<T: Read>(&T value) { return value.read(); } i32 g() { i32 x = 1; return f(&x); }",
+        "trait Read { i32 read(&self); } struct Cell {} impl Read for Cell {}",
+        "trait Read { i32 read(&self); } struct Cell {} impl Read for Cell { bool read(&self) { return true; } }",
+        "trait Read { i32 read(&self); } struct Cell {} impl Read for Cell { i32 read(&self) { return 1; } } impl Read for Cell { i32 read(&self) { return 2; } }",
+        "trait Read { i32 read(&self); } i32 f<T: Read>(&T value) { return value.read(); } i32 g() { i32 x = 1; return f(&x); }",
     ] {
         let mut compilation = parse(source);
         assert!(compilation.check_types().is_none(), "accepted {source}");
@@ -104,8 +131,8 @@ fn copy_bounds_derive_from_structure_and_never_override_a_destructor() {
         Some(hir::traits::LanguageItem::Copy)
     );
     let mut compilation = parse(
-        "@lang(copy) trait Copy {} @lang(drop) trait Drop { void drop(&mut Self self); }
-         struct Owned {} impl Drop for Owned { void drop(&mut Self self) {} }
+        "@lang(copy) trait Copy {} @lang(drop) trait Drop { void drop(&mut self); }
+         struct Owned {} impl Drop for Owned { void drop(&mut self) {} }
          impl Copy for Owned {}",
     );
     assert!(compilation.check_types().is_none());
@@ -120,7 +147,7 @@ fn copy_bounds_derive_from_structure_and_never_override_a_destructor() {
 #[test]
 fn callable_traits_select_real_closure_helpers() {
     let (_, program) = typed(
-        "@lang(fn) trait Call<A, R> { R call(&Self self, A argument); }
+        "@lang(fn) trait Call<A, R> { R call(&self, A argument); }
          i32 apply<F: Call<i32, i32>>(F function) { return function(3); }
          i32 f() { auto closure = [](i32 value) -> i32 { return value + 1; }; return apply(closure); }",
     );
@@ -136,10 +163,10 @@ fn callable_traits_select_real_closure_helpers() {
 #[test]
 fn explicit_language_roles_reject_wrong_shapes_and_duplicates() {
     for source in [
-        "@lang(drop) trait Wrong { i32 drop(&Self self); }",
-        "@lang(drop) trait A { void drop(&mut Self self); } @lang(drop) trait B { void drop(&mut Self self); }",
+        "@lang(drop) trait Wrong { i32 drop(&self); }",
+        "@lang(drop) trait A { void drop(&mut self); } @lang(drop) trait B { void drop(&mut self); }",
         "@lang(from) trait Wrong<T> { bool from(T value); }",
-        "@lang(copy) trait Wrong { void grant(&Self self); }",
+        "@lang(copy) trait Wrong { void grant(&self); }",
     ] {
         let mut compilation = parse(source);
         assert!(compilation.check_types().is_none());
@@ -169,10 +196,10 @@ fn cyclic_supertraits_do_not_become_evidence() {
 #[test]
 fn default_methods_have_bodies_and_supertrait_obligations_are_checked() {
     let (_, program) = typed(
-        "trait Base { i32 base(&Self self); }
-         trait Derived: Base { i32 twice(&Self self) { return self.base() + self.base(); } }
+        "trait Base { i32 base(&self); }
+         trait Derived: Base { i32 twice(&self) { return self.base() + self.base(); } }
          struct Value { i32 number; }
-         impl Base for Value { i32 base(&Self self) { return self.number; } }
+         impl Base for Value { i32 base(&self) { return self.number; } }
          impl Derived for Value {}
          i32 use<T: Derived>(&T value) { return value.base(); }
          i32 f() { Value value = Value { number: 4 }; return value.twice() + use(&value); }",
@@ -198,11 +225,11 @@ fn default_methods_have_bodies_and_supertrait_obligations_are_checked() {
 #[test]
 fn generic_fnonce_calls_keep_the_explicit_move_boundary() {
     let (_, _) = typed(
-        "@lang(fn_once) trait Once<A,R> { R call(move Self self, A argument); }
+        "@lang(fn_once) trait Once<A,R> { R call(move self, A argument); }
          i32 invoke<F: Once<i32,i32>>(F function) { return (move function)(3); }",
     );
     let mut invalid = parse(
-        "@lang(fn_once) trait Once<A,R> { R call(move Self self, A argument); }
+        "@lang(fn_once) trait Once<A,R> { R call(move self, A argument); }
          i32 invoke<F: Once<i32,i32>>(F function) { return function(3); }",
     );
     assert!(invalid.check_types().is_none());
@@ -217,9 +244,9 @@ fn generic_fnonce_calls_keep_the_explicit_move_boundary() {
 #[test]
 fn coherence_distinguishes_trait_arguments_and_detects_two_sided_intersections() {
     let (_, program) = typed(
-        "trait Convert<T> { T convert(&Self self); } struct Value {}
-         impl Convert<i32> for Value { i32 convert(&Self self) { return 1; } }
-         impl Convert<u32> for Value { u32 convert(&Self self) { return 1; } }",
+        "trait Convert<T> { T convert(&self); } struct Value {}
+         impl Convert<i32> for Value { i32 convert(&self) { return 1; } }
+         impl Convert<u32> for Value { u32 convert(&self) { return 1; } }",
     );
     assert_eq!(program.implementations.len(), 2);
     let mut invalid = parse(

@@ -1,0 +1,96 @@
+module std::time;
+
+@intrinsic(time_now) @effects(ffi) @bounded
+u64 monotonic_ns();
+@intrinsic(time_sleep) @effects(park,cancel)
+void sleep_absolute(u64 deadline);
+
+pub struct Duration {u64 nanos;}
+pub struct Instant {u64 ticks;}
+pub struct Deadline {u64 ticks;}
+impl Copy for Duration {}
+impl Copy for Instant {}
+impl Copy for Deadline {}
+
+impl Duration {
+    @effects() @bounded
+    pub Self from_nanos(u64 nanos){return Self{nanos:nanos};}
+    @effects() @bounded
+    pub Option<Self> from_millis(u64 millis){
+        if(millis>18446744073709){return Option::None;}
+        return Option::Some(Self{nanos:millis*1000000});
+    }
+    @effects() @bounded
+    pub Option<Self> from_secs(u64 seconds){
+        if(seconds>18446744073){return Option::None;}
+        return Option::Some(Self{nanos:seconds*1000000000});
+    }
+    @effects() @bounded
+    pub u64 as_nanos(&self){return self.nanos;}
+}
+impl Instant {
+    @effects(ffi) @bounded
+    pub Self now(){return Self{ticks:monotonic_ns()};}
+    @effects() @bounded
+    pub u64 as_nanos(&self){return self.ticks;}
+    @effects(ffi) @bounded
+    pub Duration elapsed(&self){
+        u64 now=monotonic_ns();
+        return Duration{nanos:if(now>=self.ticks){now-self.ticks}else{0}};
+    }
+}
+impl Deadline {
+    @effects() @bounded
+    pub Self at(Instant instant){return Self{ticks:instant.ticks};}
+    @effects(ffi) @bounded
+    pub Option<Self> after(Duration duration){
+        u64 now=monotonic_ns();
+        if(duration.nanos>18446744073709551615-now){return Option::None;}
+        return Option::Some(Self{ticks:now+duration.nanos});
+    }
+    @effects() @bounded
+    pub u64 as_nanos(&self){return self.ticks;}
+    @effects(ffi) @bounded
+    pub bool elapsed(&self){return monotonic_ns()>=self.ticks;}
+}
+@effects(poll,park,cancel)
+pub void sleep_until(Deadline deadline){sleep_absolute(deadline.ticks);}
+
+@intrinsic(system_wall_time) @effects(write_memory, ffi) @bounded
+i32 realtime(&mut i64 seconds, &mut u32 nanoseconds);
+
+pub struct SystemTime { i64 seconds; u32 nanoseconds; }
+impl Copy for SystemTime {}
+
+impl SystemTime {
+    @effects(write_memory, ffi) @bounded
+    pub Result<Self, IoError> now() {
+        i64 seconds = 0;
+        u32 nanoseconds = 0;
+        i32 code = realtime(&mut seconds, &mut nanoseconds);
+        if (code != 0) { return Result::Err(IoError { code }); }
+        return Result::Ok(Self { seconds, nanoseconds });
+    }
+
+    @effects() @bounded
+    pub Self unix_epoch() { return Self { seconds: 0, nanoseconds: 0 }; }
+
+    @effects() @bounded
+    pub Option<Self> from_unix_parts(i64 seconds, u32 nanoseconds) {
+        return if (nanoseconds < 1000000000) { some(Self { seconds, nanoseconds }) } else { none };
+    }
+
+    @effects() @bounded
+    pub i64 unix_seconds(&self) { return self.seconds; }
+
+    @effects() @bounded
+    pub u32 subsec_nanos(&self) { return self.nanoseconds; }
+
+    @effects() @bounded
+    pub Option<Duration> duration_since(&self, SystemTime earlier) {
+        i128 seconds = (self.seconds as i128) - (earlier.seconds as i128);
+        i128 nanos = seconds * 1000000000 + (self.nanoseconds as i128) - (earlier.nanoseconds as i128);
+        if (nanos < 0 || nanos > (u64::MAX as i128)) { return none; }
+        return some(Duration::from_nanos(nanos as u64));
+    }
+}

@@ -1,0 +1,16 @@
+module std::cell;
+
+@lang(shared_cell) pub struct Cell<T: Copy> { T value; }
+
+impl<T: Copy> Cell<T> {
+    @intrinsic(cell_new) @effects() @bounded
+    pub Self new(T value);
+    @intrinsic(cell_get) @effects(write_memory) @bounded
+    pub T get(&self);
+    @intrinsic(cell_set) @effects(write_memory) @bounded
+    pub void set(&self, T value);
+    @intrinsic(cell_replace) @effects(write_memory) @bounded
+    pub T replace(&self, T value);
+    @intrinsic(cell_into_inner) @effects() @bounded
+    pub T into_inner(move self);
+}

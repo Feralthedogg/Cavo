@@ -92,6 +92,7 @@ fn dependent_enum_tag_collisions_are_checked_at_concrete_layout() {
 fn the_combined_frontend_example_has_concrete_layout_and_destructor_instances() {
     let source = include_str!("../../examples/frontend/features.cavo");
     let mut compilation = parse(source);
+    compilation.load_std();
     let program = compilation
         .check_monomorphized()
         .unwrap_or_else(|| panic!("{:#?}", compilation.diagnostics));

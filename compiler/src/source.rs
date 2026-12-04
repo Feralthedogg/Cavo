@@ -69,6 +69,22 @@ impl SourceFile {
             .map_or(self.text.len(), |&n| n as usize);
         self.text[start as usize..end].trim_end_matches(['\r', '\n'])
     }
+
+    pub(crate) fn utf16_offset(&self, line: usize, character: usize) -> Option<u32> {
+        let start = *self.line_starts.get(line)?;
+        let text = self.line(line + 1);
+        let mut column = 0;
+        for (byte, scalar) in text.char_indices() {
+            if column == character {
+                return Some(start + byte as u32);
+            }
+            column += scalar.len_utf16();
+            if column > character {
+                return None;
+            }
+        }
+        (column == character).then_some(start + text.len() as u32)
+    }
 }
 
 #[derive(Debug, Default)]

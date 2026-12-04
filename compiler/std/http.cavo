@@ -1,0 +1,211 @@
+module std::http;
+import std::io;
+import std::str;
+import std::time;
+import std::net;
+import std::url;
+import std::tls;
+
+pub enum Error {
+    Io(io::Error), Url(url::Error), Dial(net::ConnectError), Allocation,
+    InvalidMessage, InvalidState, Unsupported, EndOfStream, Truncated,
+    HeaderLimit, BodyLimit, Deadline, RedirectLimit, Admission,
+    Tls(tls::Error), InsecureRedirect,
+}
+
+impl From<io::Error> for Error {
+    @effects() @bounded
+    Self from(io::Error failure) {
+        return if (net::is_timeout(failure)) { Error::Deadline } else { Error::Io(failure) };
+    }
+}
+
+impl From<url::Error> for Error {
+    @effects() @bounded
+    Self from(url::Error failure) { return Error::Url(failure); }
+}
+
+impl From<tls::Error> for Error {
+    @effects() @bounded
+    Self from(tls::Error failure) {
+        return match (move failure) {
+            tls::Error::Deadline => Error::Deadline,
+            tls::Error::Io(error) => if (net::is_timeout(error)) { Error::Deadline } else { Error::Io(error) },
+            error => Error::Tls(move error),
+        };
+    }
+}
+
+impl From<AllocError> for Error {
+    @effects() @bounded
+    Self from(AllocError failure) { return Error::Allocation; }
+}
+
+pub struct Limits {
+    pub usize header_bytes;
+    pub usize header_fields;
+    pub usize body_bytes;
+}
+impl Copy for Limits {}
+
+impl Limits {
+    @effects() @bounded
+    pub Self defaults() {
+        return Self { header_bytes: 16384, header_fields: 64, body_bytes: 8 * 1024 * 1024 };
+    }
+}
+
+pub struct Timeouts {
+    pub u64 connect_ns;
+    pub u64 read_ns;
+    pub u64 write_ns;
+}
+impl Copy for Timeouts {}
+
+impl Timeouts {
+    @effects() @bounded
+    pub Self defaults() {
+        return Self { connect_ns: 5000000000, read_ns: 10000000000, write_ns: 10000000000 };
+    }
+}
+
+@effects(ffi) @bounded
+Result<time::Deadline, Error> deadline_after(u64 nanos) {
+    if (nanos == 0) { return Result::Err(Error::Deadline); }
+    return match (time::Deadline::after(time::Duration::from_nanos(nanos))) {
+        Option::Some(end) => Result::Ok(end), _ => Result::Err(Error::Deadline),
+    };
+}
+
+@effects() @bounded
+time::Deadline sooner(time::Deadline left, time::Deadline right) {
+    return if (left.as_nanos() <= right.as_nanos()) { left } else { right };
+}
+
+pub struct Header { pub String name; pub Vec<u8> value; }
+pub struct Headers { Vec<Header> fields; }
+
+impl Headers {
+    @effects(free_memory, poll, cancel)
+    pub Self new() { return Self { fields: Vec::new() }; }
+
+    @effects() @bounded
+    pub &'a [Header] entries<'a>(&'a self) { return self.fields.as_slice(); }
+
+    @effects(write_memory, poll, cancel)
+    pub Option<&'a [u8]> get<'a>(&'a self, &str name) {
+        auto fields = self.fields.as_slice();
+        for (usize i = 0; i < slice::len(fields); i += 1) {
+            if (ascii_equal(std::str::as_bytes(fields[i].name.as_str()), std::str::as_bytes(name))) {
+                return some(fields[i].value.as_slice());
+            }
+        }
+        return none;
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    pub Result<void, Error> append(&mut self, &str name, &[u8] value) {
+        if (!token(std::str::as_bytes(name)) || !field_value(value)) { return Result::Err(Error::InvalidMessage); }
+        auto field = Header { name: String::from_str(name)?, value: copy_bytes(value)? };
+        if (self.fields.push(move field).is_err()) { return Result::Err(Error::Allocation); }
+        return Result::Ok(());
+    }
+}
+
+@effects(alloc, write_memory, free_memory, poll, cancel)
+Result<Vec<u8>, Error> copy_bytes(&[u8] source) {
+    auto output = Vec::<u8>::new();
+    std::vec::extend_bytes(&mut output, source, 0, slice::len(source))?;
+    return Result::Ok(move output);
+}
+
+@effects() @bounded
+u8 ascii_lower(u8 value) {
+    return if (value >= 65 && value <= 90) { value + 32 } else { value };
+}
+
+@effects(write_memory, poll, cancel)
+bool ascii_equal(&[u8] left, &[u8] right) {
+    usize length = slice::len(left);
+    if (length != slice::len(right)) { return false; }
+    for (usize at = 0; at < length; at += 1) {
+        if (ascii_lower(left[at]) != ascii_lower(right[at])) { return false; }
+    }
+    return true;
+}
+
+@effects(write_memory, poll, cancel)
+bool equals_name(&[u8] value, &str expected) { return ascii_equal(value, std::str::as_bytes(expected)); }
+
+@effects(write_memory, poll, cancel)
+bool same_text(&str left, &str right) { return std::str::cmp(left, right) == 0; }
+
+@effects() @bounded
+&'a [u8] bytes_part<'a>(&'a [u8] bytes, usize start, usize end) {
+    return match (slice::range(bytes, start, end)) {
+        Option::Some(part) => part, _ => std::str::as_bytes(""),
+    };
+}
+
+@effects(write_memory, poll, cancel)
+Result<&'a str, Error> text_of<'a>(&'a [u8] bytes) {
+    return match (std::str::from_utf8(bytes)) {
+        Result::Ok(text) => Result::Ok(text),
+        Result::Err(_) => Result::Err(Error::InvalidMessage),
+    };
+}
+
+@effects(alloc, write_memory, free_memory, poll, cancel)
+Result<String, Error> own_text(&[u8] bytes) { return Result::Ok(String::from_str(text_of(bytes)?)?); }
+
+pub struct Request {
+    pub String method;
+    pub String target;
+    pub Headers headers;
+    bool expect_continue;
+}
+
+pub struct Response { pub u16 status; pub Headers headers; }
+
+pub struct Connection<S, effect R> {
+    io::BufferedReader<S, 4096, effect(R)> input;
+    BodyState body;
+    bool reusable;
+    bool broken;
+    bool request_close;
+}
+
+impl<S, effect R> Connection<S, effect(R)> {
+    @effects(*)
+    pub Self new(S stream) {
+        return Self {
+            input: io::buffered::<4096, effect(R), S>(move stream),
+            body: empty_body(), reusable: true, broken: false, request_close: false,
+        };
+    }
+
+    @effects() @bounded
+    bool ready_for_head(&self) {
+        return self.reusable && !self.broken && self.body.mode == MODE_DONE;
+    }
+
+    @effects() @bounded
+    pub bool can_reuse(&self) { return !self.request_close && self.ready_for_head(); }
+
+    @effects(*)
+    pub Result<S, Error> into_stream(move self) {
+        if (!self.can_reuse() || self.input.buffered_len() != 0) { return Result::Err(Error::InvalidState); }
+        return Result::Ok((move self.input).into_inner());
+    }
+
+    @effects(write_memory) @bounded
+    void fail(&mut self) { self.broken = true; self.reusable = false; }
+}
+
+impl<S, effect R> Connection<S, effect(R)> where S: io::Reader<effect(R)> {
+    @effects(*)
+    Result<bool, io::Error> has_input(&mut self, time::Deadline deadline) {
+        auto bytes = self.input.fill_buf(some(deadline))?;
+        return Result::Ok(slice::len(bytes) != 0);
+    }
+}

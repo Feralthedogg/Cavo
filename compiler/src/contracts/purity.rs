@@ -18,7 +18,12 @@ pub(crate) fn eligible(program: &hir::Program, root: hir::DefId) -> bool {
         if let Some(intrinsic) = program.contracts.intrinsics.get(&definition) {
             if matches!(
                 intrinsic,
-                super::Intrinsic::Length | super::Intrinsic::Read | super::Intrinsic::ReadUnaligned
+                super::Intrinsic::Length
+                    | super::Intrinsic::VectorLength
+                    | super::Intrinsic::VectorCapacity
+                    | super::Intrinsic::Read
+                    | super::Intrinsic::ReadUnaligned
+                    | super::Intrinsic::CharCodepoint
             ) {
                 continue;
             }

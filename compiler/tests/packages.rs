@@ -210,3 +210,232 @@ fn cli_lock_check_and_capsule_round_trip_work_without_source_dependencies() {
         .is_ok()
     );
 }
+
+#[test]
+fn compact_package_headers_cut_off_private_builds_and_recover_corruption() {
+    let project = Project::new();
+    project.setup("pub");
+    let library = |body: &str, ty: &str| {
+        format!(
+            "module math; i32 helper() {{ {body} }} @effects(bounded, pure) pub {ty} value() {{ return helper() as {ty}; }}"
+        )
+    };
+    project.put("lib/src/lib.cavo", &library("return 7;", "i32"));
+    let check = || {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_cavoite"))
+            .args(["check", "--offline", "--no-std", "--manifest-path"])
+            .arg(project.manifest())
+            .env("CAVO_CACHE_TRACE", "1")
+            .output()
+            .unwrap();
+        (
+            result.status.success(),
+            String::from_utf8(result.stderr).unwrap(),
+        )
+    };
+    let (success, first) = check();
+    assert!(
+        success && first.contains("library checked") && first.contains("app checked"),
+        "{first}"
+    );
+    let (success, warm) = check();
+    assert!(
+        success && warm.contains("library hit") && warm.contains("app hit"),
+        "{warm}"
+    );
+    project.put("lib/src/lib.cavo", &library("return 13;", "i32"));
+    let (success, private) = check();
+    assert!(
+        success && private.contains("library checked") && private.contains("app hit"),
+        "{private}"
+    );
+    let graph = packages::resolve(&project.manifest(), false, true).unwrap();
+    let cached = project
+        .0
+        .join("app/target/cavo/incremental")
+        .join(format!("{}.cavi", graph.packages[0].namespace));
+    let bytes = std::fs::read(&cached).unwrap();
+    assert_eq!(&bytes[..5], b"CAVI\x01");
+    std::fs::write(&cached, &bytes[..bytes.len() / 2]).unwrap();
+    let (success, recovered) = check();
+    assert!(
+        success && recovered.contains("library checked") && recovered.contains("app hit"),
+        "{recovered}"
+    );
+    project.put("lib/src/lib.cavo", &library("return true;", "i32"));
+    assert!(!check().0);
+    project.put("lib/src/lib.cavo", &library("return 7;", "i64"));
+    let (success, public) = check();
+    assert!(
+        !success && public.contains("library checked") && !public.contains("app hit"),
+        "{public}"
+    );
+}
+
+#[test]
+fn changing_generic_body_invalidates_downstream_package_checks() {
+    let project = Project::new();
+    project.setup("pub");
+    let source = |body| {
+        format!("module math; @effects() @bounded pub T identity<T: Copy>(T value) {{ {body} }}")
+    };
+    project.put("lib/src/lib.cavo", &source("return value;"));
+    project.put(
+        "app/src/main.cavo",
+        "module app; import library::math; i32 main() { return math::identity::<i32>(8); }",
+    );
+    let check = || {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_cavoite"))
+            .args(["check", "--offline", "--manifest-path"])
+            .arg(project.manifest())
+            .env("CAVO_CACHE_TRACE", "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{log}");
+        log
+    };
+    assert!(check().contains("app checked"));
+    project.put("lib/src/lib.cavo", &source("T temp = value; return temp;"));
+    let changed = check();
+    assert!(
+        changed.contains("library checked") && changed.contains("app checked"),
+        "{changed}"
+    );
+}
+
+#[test]
+fn native_incremental_reuses_package_and_runtime_objects() {
+    native_incremental_case("--runtime=none");
+}
+
+#[test]
+fn managed_incremental_reuses_package_and_runtime_objects() {
+    if std::env::var_os("CAVO_LLAM_SDK").is_some() {
+        native_incremental_case("--runtime=llam");
+    }
+}
+
+fn native_incremental_case(runtime: &str) {
+    let project = Project::new();
+    project.setup("pub");
+    let code = |n, preceding| {
+        format!(
+            "module math; {preceding} i32 helper() {{ return {n}; }} @effects(bounded, pure) pub i32 value() {{ return helper(); }}"
+        )
+    };
+    project.put("lib/src/lib.cavo", &code(7, ""));
+    let invoke = |mode| {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_cavoite"))
+            .args([mode, runtime, "--offline", "--no-std", "--manifest-path"])
+            .arg(project.manifest())
+            .env("CAVO_CACHE_TRACE", "1")
+            .env_remove("DYLD_FALLBACK_LIBRARY_PATH")
+            .env_remove("LD_LIBRARY_PATH")
+            .output()
+            .unwrap();
+        (
+            result.status.code(),
+            String::from_utf8(result.stderr).unwrap(),
+        )
+    };
+    let (first, cold) = invoke("build");
+    if std::env::var_os("CAVO_NATIVE_REQUIRED").is_none()
+        && ["E-LLVM-TOOLS", "E-LLVM-VERSION"]
+            .iter()
+            .any(|code| cold.contains(code))
+    {
+        return;
+    }
+    assert_eq!(first, Some(0), "{cold}");
+    let graph = packages::resolve(&project.manifest(), false, true).unwrap();
+    let library = &graph.packages[0].namespace;
+    let app = &graph.packages[graph.root].namespace;
+    assert!(
+        cold.contains(&format!("object {library} built"))
+            && cold.contains(&format!("object {app} built")),
+        "{cold}"
+    );
+    let (run, warm) = invoke("run");
+    assert_eq!(run, Some(7), "{warm}");
+    assert!(
+        warm.contains("executable hit") && !warm.contains("object"),
+        "{warm}"
+    );
+    // An unrelated declaration shifts DefIds. Cross-object Cavo symbols
+    // retain their package-qualified identities and the caller stays cached.
+    project.put("lib/src/lib.cavo", &code(9, "i32 unused() { return 101; }"));
+    let (run, changed) = invoke("run");
+    assert_eq!(run, Some(9), "{changed}");
+    assert!(
+        changed.contains(&format!("object {library} built"))
+            && changed.contains(&format!("object {app} hit")),
+        "{changed}"
+    );
+    assert!(
+        changed.contains("host.c hit") && changed.contains("support.c hit"),
+        "{changed}"
+    );
+    assert!(!changed.contains("fallback"), "{changed}");
+}
+
+#[test]
+fn package_workspace_imports_std_db_and_exported_effect_aliases() {
+    let project = Project::new();
+    project.put(
+        "app/Cavo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nstore = { path = \"../store\" }\n",
+    );
+    project.put(
+        "store/Cavo.toml",
+        "[package]\nname = \"store\"\nversion = \"0.1.0\"\n",
+    );
+    project.put(
+        "store/src/lib.cavo",
+        r#"
+module kv;
+import std::db;
+
+pub effect KvWrite = effect(db::StoreIo);
+
+@effects(KvWrite)
+pub Result<u64, db::DbError> put_pair(&db::Database handle, &str k, &str v) {
+    return handle.put(k, v);
+}
+"#,
+    );
+    project.put(
+        "app/src/main.cavo",
+        r#"
+module app;
+import std::db;
+import store::kv;
+
+i32 main() {
+    auto handle = match (db::Database::new()) { Result::Ok(v) => move v, Result::Err(_) => { return 1; } };
+    return match (kv::put_pair(&handle, "pkg", "ok")) { Result::Ok(_) => 0, Result::Err(_) => 2 };
+}
+"#,
+    );
+    let binary = env!("CARGO_BIN_EXE_cavoite");
+    let run = |args: &[&str]| {
+        std::process::Command::new(binary)
+            .args(args)
+            .arg("--manifest-path")
+            .arg(project.manifest())
+            .output()
+            .unwrap()
+    };
+    let lock = run(&["lock", "--offline"]);
+    assert!(
+        lock.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lock.stderr)
+    );
+    let check = run(&["check", "--locked", "--offline"]);
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+}

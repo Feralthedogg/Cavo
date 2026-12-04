@@ -1,12 +1,19 @@
 use super::*;
+mod named;
 use crate::types::{GenericArg, GenericParamKind};
 
 struct Construction {
+    kind: Constructor,
     definition: DefId,
     fields: HashMap<Symbol, (usize, TyId, ast::Visibility)>,
     initialized: Vec<bool>,
     inferred: Vec<Option<GenericArg>>,
+    fixed: Vec<bool>,
     alias: Option<(DefId, TyId)>,
+}
+enum Constructor {
+    Record,
+    Variant(DefId),
 }
 impl Construction {
     fn new(
@@ -15,9 +22,12 @@ impl Construction {
         alias: Option<(DefId, TyId)>,
         fields: &[hir::Field],
     ) -> Self {
+        let fixed = inferred.iter().map(Option::is_some).collect();
         Self {
+            kind: Constructor::Record,
             definition,
             inferred,
+            fixed,
             alias,
             initialized: vec![false; fields.len()],
             fields: fields
@@ -34,44 +44,43 @@ enum Seed {
     Fixed,
     Infer,
 }
-struct Origin {
+struct NominalOrigin {
     ty: TyId,
     alias: Option<(DefId, TyId)>,
     seed: Seed,
 }
 
+enum Origin {
+    Nominal(NominalOrigin),
+    Variant {
+        definition: DefId,
+        instance: Option<TyId>,
+    },
+}
+
 impl Body<'_, '_> {
     pub(super) fn record(
         &mut self,
-        path: &[ast::Name],
+        syntax: &ast::RecordTarget,
         fields: &[(ast::Name, ast::ExprId)],
         expected: Option<TyId>,
         span: Span,
     ) -> ExprId {
-        let Some(mut construction) = self.record_target(path, expected, span) else {
+        let target = match self.record_literal_origin(syntax) {
+            Some(Origin::Variant {
+                definition,
+                instance,
+            }) => self.named_target(definition, instance.or(expected), span),
+            Some(Origin::Nominal(origin)) => self.record_target(origin, expected, span),
+            None => None,
+        };
+        let Some(mut construction) = target else {
             for &(_, value) in fields {
                 self.expression(value, None);
             }
             return self.add_expr(H::Error, TyId::ERROR, span);
         };
-        let mut values = Vec::with_capacity(fields.len());
-        // Keep source evaluation order; the declaration index selects storage.
-        for &(name, value) in fields {
-            if let Some(field) = self.record_field(&mut construction, name) {
-                let hint = self.record_hint(field.1, &construction, span);
-                let value = self.expression(value, hint);
-                self.infer_generic(
-                    field.1,
-                    self.ty(value),
-                    construction.definition,
-                    &mut construction.inferred,
-                    span,
-                );
-                values.push((field.0 as u32, value, field.1));
-            } else {
-                self.expression(value, None);
-            }
-        }
+        let values = self.record_values(fields, &mut construction, span);
         let union =
             self.context.definition(construction.definition).kind == hir::DefinitionKind::Union;
         if union && values.len() != 1 {
@@ -99,15 +108,15 @@ impl Body<'_, '_> {
 
     fn record_target(
         &mut self,
-        path: &[ast::Name],
+        origin: NominalOrigin,
         expected: Option<TyId>,
         span: Span,
     ) -> Option<Construction> {
-        let Origin {
+        let NominalOrigin {
             ty: template,
             alias,
             seed,
-        } = self.record_origin(path)?;
+        } = origin;
         let Ty::Named {
             definition,
             arguments: template_arguments,
@@ -142,6 +151,30 @@ impl Body<'_, '_> {
             );
             return None;
         }
+        if self.context.program.thread_executor == Some(definition)
+            || self.context.program.local_spawner == Some(definition)
+            || self.context.program.supervisor == Some(definition)
+            || self.context.program.observation == Some(definition)
+            || self.context.program.local_key == Some(definition)
+            || self.context.program.sender == Some(definition)
+            || self.context.program.receiver == Some(definition)
+            || self.context.program.mutex == Some(definition)
+            || self.context.program.mutex_guard == Some(definition)
+            || self.context.program.condvar == Some(definition)
+            || self.context.program.arc == Some(definition)
+            || self.context.program.weak == Some(definition)
+            || self.context.program.cell == Some(definition)
+            || self.context.program.atomic == Some(definition)
+            || self.context.program.owned == Some(definition)
+            || self.context.program.vector == Some(definition)
+        {
+            self.context.error(
+                "E-OWNED-CONSTRUCT",
+                "owned storage can only be created by its checked constructors",
+                span,
+            );
+            return None;
+        }
         let mut inferred = self.record_parameters(definition);
         if seed == Seed::Fixed {
             inferred
@@ -165,6 +198,31 @@ impl Body<'_, '_> {
     }
 
     fn record_origin(&mut self, path: &[ast::Name]) -> Option<Origin> {
+        if path.len() > 1
+            && let Some(owner) = self.context.lookup(self.module, &path[..path.len() - 1])
+            && let Ty::Named { definition, .. } = self.type_kind(self.context.definition(owner).ty)
+            && let Some(&variant) = self
+                .context
+                .variants
+                .get(&(*definition, path.last()?.symbol))
+        {
+            let prefix = self.context.definition(owner);
+            if prefix.kind == hir::DefinitionKind::TypeAlias
+                && !prefix.generic_parameter_kinds.is_empty()
+            {
+                self.context.error(
+                    "E-TYPE-INFER",
+                    "a generic enum alias requires explicit owner arguments here",
+                    path[0].span,
+                );
+                return None;
+            }
+            let instance = (prefix.kind == hir::DefinitionKind::TypeAlias).then_some(prefix.ty);
+            return Some(Origin::Variant {
+                definition: variant,
+                instance,
+            });
+        }
         if path.len() == 1
             && self.context.symbols.get(path[0].symbol) == "Self"
             && let Some(&ty) = self.generic_types.get(&path[0].symbol)
@@ -172,14 +230,32 @@ impl Body<'_, '_> {
             if self.type_is_error(ty) {
                 return None;
             }
-            return Some(Origin {
+            return Some(Origin::Nominal(NominalOrigin {
                 ty,
                 alias: None,
                 seed: Seed::Fixed,
-            });
+            }));
         }
         let owner = self.context.resolve(self.module, path)?;
         let definition = self.context.definition(owner);
+        if matches!(definition.kind, hir::DefinitionKind::Variant { .. }) {
+            let instance = if path.len() > 1 {
+                self.context
+                    .resolve(self.module, &path[..path.len() - 1])
+                    .and_then(|id| {
+                        let prefix = self.context.definition(id);
+                        (prefix.kind == hir::DefinitionKind::TypeAlias
+                            && prefix.generic_parameter_kinds.is_empty())
+                        .then_some(prefix.ty)
+                    })
+            } else {
+                None
+            };
+            return Some(Origin::Variant {
+                definition: owner,
+                instance,
+            });
+        }
         let ty = definition.ty;
         if self.type_is_error(ty) {
             return None;
@@ -190,7 +266,7 @@ impl Body<'_, '_> {
         } else {
             Seed::Infer
         };
-        Some(Origin { ty, alias, seed })
+        Some(Origin::Nominal(NominalOrigin { ty, alias, seed }))
     }
 
     fn record_parameters(&mut self, definition: DefId) -> Vec<Option<GenericArg>> {
@@ -239,7 +315,53 @@ impl Body<'_, '_> {
         Some((index, ty))
     }
 
+    fn record_values(
+        &mut self,
+        fields: &[(ast::Name, ast::ExprId)],
+        construction: &mut Construction,
+        span: Span,
+    ) -> Vec<(u32, ExprId, TyId)> {
+        let mut values = Vec::with_capacity(fields.len());
+        let mut effects = generics::EffectInference::default();
+        // Keep source evaluation order; the declaration index selects storage.
+        for &(name, value) in fields {
+            let Some((index, ty)) = self.record_field(construction, name) else {
+                self.expression(value, None);
+                continue;
+            };
+            if self.context.navigation.is_some()
+                && matches!(construction.kind, Constructor::Record)
+                && let Some(slot) = self.context.record_indices[construction.definition.0 as usize]
+            {
+                let field = self.context.program.records[slot].fields[index].span;
+                let shorthand = self.context.ast.expr(value).span == name.span;
+                self.context
+                    .field_reference(name.span, field, ty, shorthand);
+            }
+            let hint = self.record_hint(ty, construction, span);
+            let value = self.expression(value, hint);
+            let mut slots = generics::GenericSlots::new(
+                &mut construction.inferred,
+                &construction.fixed,
+                &mut effects,
+            );
+            self.infer_generic_with(
+                ty,
+                self.ty(value),
+                construction.definition,
+                &mut slots,
+                1,
+                span,
+            );
+            values.push((index as u32, value, ty));
+        }
+        values
+    }
+
     fn record_hint(&mut self, ty: TyId, construction: &Construction, span: Span) -> Option<TyId> {
+        if self.mentions_unfixed_effect(ty, construction.definition, &construction.fixed) {
+            return None;
+        }
         let arguments = construction
             .inferred
             .iter()
@@ -304,6 +426,9 @@ impl Body<'_, '_> {
         });
         if let Some((owner, template)) = construction.alias {
             self.check_record_alias(owner, template, ty, span);
+        }
+        if let Constructor::Variant(variant) = construction.kind {
+            return self.named_constructor(variant, checked, ty, span);
         }
         self.add_expr(
             H::Record {

@@ -189,48 +189,7 @@ pub(super) fn validate_callable_identities(context: &mut Context<'_>) {
     let mut failures = Vec::new();
     let mut affinity_failures = Vec::new();
     for function in &context.program.functions {
-        let protected = context
-            .program
-            .modular
-            .functions
-            .get(&function.definition)
-            .is_some_and(|contract| contract.affinity)
-            || context
-                .definition(function.definition)
-                .attributes
-                .iter()
-                .any(|attribute| context.symbols.get(attribute.name) == "nopreempt");
-        let (direct, spawned) = callable_uses(function);
-        for (index, expression) in function.expressions.iter().enumerate() {
-            let hir::ExprKind::Definition(definition) = expression.kind else {
-                continue;
-            };
-            let id = hir::ExprId(index as u32);
-            let item = context.definition(definition);
-            let affinity = context
-                .program
-                .modular
-                .functions
-                .get(&definition)
-                .is_some_and(|c| c.affinity);
-            if affinity && direct.contains(&id) && !spawned.contains(&id) && !protected {
-                affinity_failures.push(expression.span);
-            }
-            let special = affinity
-                || has_required_contract(&context.program, definition)
-                || item.foreign_abi.is_some()
-                || context
-                    .program
-                    .contracts
-                    .intrinsics
-                    .contains_key(&definition);
-            if special
-                && (!direct.contains(&id)
-                    || spawned.contains(&id) && (affinity || item.foreign_abi.is_some()))
-            {
-                failures.push(expression.span);
-            }
-        }
+        collect_identity_failures(context, function, &mut failures, &mut affinity_failures);
     }
     for span in failures {
         context.error("E-CALLABLE-IDENTITY", "this function carries compiler, contract, ABI or thread-affinity obligations; use its direct checked call boundary", span);
@@ -238,6 +197,106 @@ pub(super) fn validate_callable_identities(context: &mut Context<'_>) {
     for span in affinity_failures {
         context.error("E-CALLABLE-AFFINITY", "a freely movable function cannot call thread-bound code; declare a compatible thread-bound or nopreempt context", span);
     }
+}
+
+fn collect_identity_failures(
+    context: &Context<'_>,
+    function: &hir::Function,
+    failures: &mut Vec<Span>,
+    affinity_failures: &mut Vec<Span>,
+) {
+    let protected = affinity_protected(context, function.definition);
+    let (direct, spawned) = callable_uses(function);
+    for (index, expression) in function.expressions.iter().enumerate() {
+        let hir::ExprKind::Definition(definition) = expression.kind else {
+            continue;
+        };
+        let id = hir::ExprId(index as u32);
+        let affinity = context
+            .program
+            .modular
+            .functions
+            .get(&definition)
+            .is_some_and(|c| c.affinity);
+        let direct = direct.contains(&id);
+        let spawned = spawned.contains(&id);
+        if affinity && direct && !spawned && !protected {
+            affinity_failures.push(expression.span);
+        }
+        let use_kind = if spawned {
+            CallableUse::Spawn
+        } else if direct {
+            CallableUse::Direct
+        } else {
+            CallableUse::Value
+        };
+        if requires_direct_identity(context, function.definition, expression, use_kind, affinity) {
+            failures.push(expression.span);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CallableUse {
+    Value,
+    Direct,
+    Spawn,
+}
+
+fn requires_direct_identity(
+    context: &Context<'_>,
+    owner: DefId,
+    expression: &hir::Expr,
+    use_kind: CallableUse,
+    affinity: bool,
+) -> bool {
+    let hir::ExprKind::Definition(definition) = expression.kind else {
+        unreachable!("definition identity")
+    };
+    let item = context.definition(definition);
+    let boundary = has_required_contract(&context.program, definition)
+        || item.foreign_abi.is_some()
+        || context
+            .program
+            .contracts
+            .intrinsics
+            .contains_key(&definition);
+    if !affinity && !boundary {
+        return false;
+    }
+    match use_kind {
+        CallableUse::Direct => false,
+        CallableUse::Value => {
+            !(affinity
+                && !boundary
+                && context
+                    .program
+                    .types
+                    .callable_bound(expression.ty)
+                    .is_some_and(|e| e.execution == crate::types::ExecutionClass::ThreadBound))
+        }
+        CallableUse::Spawn => {
+            let local = affinity
+                && !boundary
+                && crate::tasks::TransferMode::for_spawn(&context.program, owner, expression.ty)
+                    == crate::tasks::TransferMode::Local;
+            !local && (affinity || item.foreign_abi.is_some())
+        }
+    }
+}
+
+fn affinity_protected(context: &Context<'_>, definition: DefId) -> bool {
+    context
+        .program
+        .modular
+        .functions
+        .get(&definition)
+        .is_some_and(|c| c.affinity)
+        || context
+            .definition(definition)
+            .attributes
+            .iter()
+            .any(|a| context.symbols.get(a.name) == "nopreempt")
 }
 
 fn callable_uses(function: &hir::Function) -> (HashSet<hir::ExprId>, HashSet<hir::ExprId>) {
@@ -265,18 +324,5 @@ fn collect_callee(function: &hir::Function, mut id: hir::ExprId, sites: &mut Has
 }
 
 fn has_required_contract(program: &hir::Program, definition: DefId) -> bool {
-    let required = |definition: DefId| {
-        program.definitions[definition]
-            .declaration_clauses
-            .iter()
-            .any(|(kind, _)| *kind == ast::ClauseKind::Requires)
-    };
-    required(definition)
-        || program
-            .implementations
-            .iter()
-            .flat_map(|item| &item.methods)
-            .filter(|method| method.implementation == definition)
-            .filter_map(|method| method.declaration)
-            .any(required)
+    hir::function_values::has_required_contract(program, definition)
 }

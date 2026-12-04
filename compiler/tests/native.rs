@@ -199,6 +199,84 @@ fn raw_llvm_ir_does_not_invent_alias_range_or_arithmetic_facts() {
     }
 }
 
+const AGGREGATE_ALIASES: &str = r#"
+    struct Packet { u8[8] bytes; }
+
+    bool overlaps(&[u8] bytes) {
+        auto left = match (slice::range(bytes, 0, 4)) {
+            Option::Some(value) => value, _ => { return false; },
+        };
+        auto right = match (slice::range(bytes, 2, 6)) {
+            Option::Some(value) => value, _ => { return false; },
+        };
+        return left[2] == right[0] && right[1] == left[3] &&
+               !slice::eq_bytes(left, right) && !slice::eq_bytes(right, left) &&
+               slice::eq_bytes(left, left);
+    }
+
+    i32 main() {
+        auto data = [Packet { bytes: [1, 2, 3, 4, 5, 6, 7, 8] },
+                     Packet { bytes: [8, 7, 6, 5, 4, 3, 2, 1] }];
+        slice::swap(&mut data, 0, 0);
+        slice::swap(&mut data, 0, 1);
+        if (data[0].bytes[0] != 8 || !overlaps(&data[1].bytes)) { return 1; }
+        slice::swap(&mut data, 1, 0);
+        return if (overlaps(&data[0].bytes) && data[1].bytes[0] == 8) { 42 } else { 2 };
+    }
+"#;
+
+#[test]
+fn aliasing_slices_and_aggregate_moves_preserve_defined_values() {
+    let mut compilation = parsed_standard(AGGREGATE_ALIASES);
+    let mut program = compilation
+        .check_executable()
+        .unwrap_or_else(|| panic!("{:#?}", compilation.diagnostics));
+    let ir = cavo_compiler::codegen::emit(
+        &mut program,
+        &compilation.symbols,
+        "x86_64-unknown-linux-gnu",
+    )
+    .unwrap()
+    .llvm_ir;
+    assert!(ir.contains("call void @llvm.memmove."));
+    assert!(!ir.contains("llvm.memcpy") && !ir.contains(" noalias "));
+
+    for optimization in [native::Optimization::O0, native::Optimization::O2] {
+        let fixture = Fixture::new();
+        if standard_build(AGGREGATE_ALIASES, &fixture, optimization) {
+            let result = Command::new(fixture.executable()).output().unwrap();
+            assert_eq!(result.status.code(), Some(42), "{optimization:?}");
+        }
+    }
+}
+
+#[test]
+fn overlapping_mutable_aggregate_references_and_untyped_clones_are_rejected() {
+    let cases = [
+        (
+            "auto bytes = [1u8, 2, 3]; mem::swap(&mut bytes, &mut bytes); return 0;",
+            "E-BORROW-CONFLICT",
+        ),
+        (
+            "auto packet = Packet { bytes: [1, 2, 3, 4] };
+             contract { auto duplicate = ptr::read(ptr::as_ptr(&packet));
+                        return (packet.bytes[0] + duplicate.bytes[0]) as i32; }",
+            "E-TRAIT-BOUND",
+        ),
+    ];
+    for (body, code) in cases {
+        let mut compilation = parsed_standard(&format!(
+            "struct Packet {{ u8[4] bytes; }} i32 main() {{ {body} }}"
+        ));
+        assert!(compilation.check_executable().is_none());
+        assert!(
+            compilation.diagnostics.iter().any(|d| d.code == code),
+            "{:#?}",
+            compilation.diagnostics
+        );
+    }
+}
+
 #[test]
 fn native_nominal_moves_and_explicit_copies_preserve_value_storage() {
     run(
@@ -214,7 +292,7 @@ fn native_nominal_moves_and_explicit_copies_preserve_value_storage() {
 #[test]
 fn native_user_drop_and_owned_iteration_reclaim_each_initialized_element_once() {
     run(
-        "@lang(drop) trait Drop { void drop(&mut Self self); } struct Mark<'a> { &'a mut i32 counter; } impl<'a> Drop for Mark<'a> { void drop(&mut Self self) { *self.counter += 1; } } i32 main() { i32 a = 0; i32 b = 0; i32 c = 0; { Mark[3] marks = [Mark { counter: &mut a }, Mark { counter: &mut b }, Mark { counter: &mut c }]; for (auto mark in move marks) { break; } } return a + b + c; }",
+        "@lang(drop) trait Drop { void drop(&mut self); } struct Mark<'a> { &'a mut i32 counter; } impl<'a> Drop for Mark<'a> { void drop(&mut self) { *self.counter += 1; } } i32 main() { i32 a = 0; i32 b = 0; i32 c = 0; { Mark[3] marks = [Mark { counter: &mut a }, Mark { counter: &mut b }, Mark { counter: &mut c }]; for (auto mark in move marks) { break; } } return a + b + c; }",
         3,
     );
 }
@@ -227,6 +305,167 @@ fn native_heap_intrinsics_preserve_typed_initialization_and_free() {
     );
 }
 
+fn parsed_standard(source: &str) -> Compilation {
+    let mut compilation = Compilation::with_std();
+    let file = compilation
+        .sources
+        .add("stdlib-native.cavo", source.into())
+        .unwrap();
+    compilation.parse(file);
+    compilation
+}
+
+fn standard_build(source: &str, fixture: &Fixture, optimization: native::Optimization) -> bool {
+    let Some(llvm_bin) = llvm() else {
+        return false;
+    };
+    let mut compilation = parsed_standard(source);
+    let mut program = compilation
+        .check_executable()
+        .unwrap_or_else(|| panic!("{:#?}", compilation.diagnostics));
+    native::build(
+        &mut program,
+        &compilation.symbols,
+        &Options {
+            llvm_bin: Some(llvm_bin),
+            runtime: Runtime::None,
+            optimization,
+            ..Options::default()
+        },
+        OutputKind::Executable,
+        &fixture.executable(),
+    )
+    .unwrap();
+    true
+}
+
+fn run_standard_managed(source: &str, expected: i32, optimization: native::Optimization) {
+    let (Some(llvm_bin), Some(llam_sdk)) = (llvm(), managed_sdk()) else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let mut compilation = parsed_standard(source);
+    let mut program = compilation
+        .check_executable()
+        .unwrap_or_else(|| panic!("{:#?}", compilation.diagnostics));
+    let options = Options {
+        llvm_bin: Some(llvm_bin),
+        llam_sdk: Some(llam_sdk),
+        optimization,
+        ..Options::default()
+    };
+    native::build(
+        &mut program,
+        &compilation.symbols,
+        &options,
+        OutputKind::Executable,
+        &fixture.executable(),
+    )
+    .unwrap();
+    let result = Command::new(fixture.executable()).output().unwrap();
+    assert_eq!(
+        result.status.code(),
+        Some(expected),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn standard_managed_mutable_slices_heap_ownership_and_pointer_const_execute() {
+    for optimization in [native::Optimization::O0, native::Optimization::O2] {
+        run_standard_managed(
+            "i32 main() { i32[1] data = [0]; match (slice::get_mut(&mut data, 0)) { Option::Some(value) => { *value = 50; }, Option::None => {} }; return data[0]; }",
+            50,
+            optimization,
+        );
+        run_standard_managed(
+            "@intrinsic(allocate) ptr<T> allocate<T>(usize count); @intrinsic(deallocate) void release<T>(ptr<T> p); i32 main() { contract { auto p = allocate::<i32>(1); ptr::initialize(p, 50); auto q = ptr::offset(p, 0); i32 copy = ptr::read(ptr::offset_const(q, 0)); i32 value = ptr::take(p); release(p); return value + copy - 50; } }",
+            50,
+            optimization,
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn standard_managed_exit_status_keeps_the_platform_low_byte() {
+    run_standard_managed("i32 main() { return 1233; }", 209, native::Optimization::O2);
+}
+
+#[test]
+fn managed_frame_heap_facts_do_not_make_raw_inputs_or_non_send_contents_transferable() {
+    let (Some(llvm_bin), Some(llam_sdk)) = (llvm(), managed_sdk()) else {
+        return;
+    };
+    for source in [
+        "ptr<i32> unknown(ptr<i32> p) { return p; } i32 main() { return 0; }",
+        "@intrinsic(allocate) ptr<T> allocate<T>(usize count); @intrinsic(deallocate) void release<T>(ptr<T> p); i32 main() { contract { auto p = allocate::<i32>(1); release(p); ptr<const i32> stale = p; return 0; } }",
+        "@thread_bound struct Local { i32 n; } @intrinsic(allocate) ptr<T> allocate<T>(usize count); @intrinsic(deallocate) void release<T>(ptr<T> p); i32 main() { contract { auto p = allocate::<Local>(1); ptr::initialize(p, Local { n: 50 }); Local value = ptr::take(p); release(p); return value.n; } }",
+    ] {
+        let fixture = Fixture::new();
+        std::fs::write(fixture.executable(), b"previous artifact").unwrap();
+        let mut compilation = parsed_standard(source);
+        let mut program = compilation
+            .check_monomorphized()
+            .unwrap_or_else(|| panic!("{:#?}", compilation.diagnostics));
+        let options = Options {
+            llvm_bin: Some(llvm_bin.clone()),
+            llam_sdk: Some(llam_sdk.clone()),
+            ..Options::default()
+        };
+        let error = native::build(
+            &mut program,
+            &compilation.symbols,
+            &options,
+            OutputKind::Executable,
+            &fixture.executable(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.code, "E-CODEGEN-FRAME", "{error}");
+        assert_eq!(
+            std::fs::read(fixture.executable()).unwrap(),
+            b"previous artifact"
+        );
+    }
+}
+
+#[test]
+fn native_standard_core_moves_optional_slices_and_reports_assertion_locations() {
+    for optimization in [native::Optimization::O0, native::Optimization::O2] {
+        let fixture = Fixture::new();
+        if !standard_build(
+            "struct Token { i32 value; } i32 main() { Token a = Token { value: 20 }; Token b = Token { value: 42 }; mem::swap(&mut a, &mut b); Token old = mem::replace(&mut b, Token { value: 7 }); assert(old.value == 20, \"exchange lost its input\"); i32[2] data = [0, a.value]; return match (slice::get(&data, 1)) { Option::Some(value) => *value, Option::None => 0 }; }",
+            &fixture,
+            optimization,
+        ) {
+            return;
+        }
+        let result = Command::new(fixture.executable()).output().unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(42),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let fixture = Fixture::new();
+        assert!(standard_build(
+            "i32 main() {\n    assert(false, \"assertion from user source\");\n    return 0;\n}",
+            &fixture,
+            optimization
+        ));
+        let result = Command::new(fixture.executable()).output().unwrap();
+        assert!(!result.status.success());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            error.contains("assertion from user source")
+                && error.contains("stdlib-native.cavo:2:5"),
+            "{error}"
+        );
+    }
+}
+
 const TASKS: &str = "@lang(result) enum Outcome<T,E> { Ok(T), Err(E) } @lang(task) struct Work<'scope,T> {} @lang(spawn_error) struct Admission<F> { F capture; } @lang(task_error) enum Fault { Cancelled, Panicked }";
 
 fn scoped_program() -> Compilation {
@@ -236,7 +475,7 @@ fn scoped_program() -> Compilation {
 }
 
 #[test]
-fn missing_scope_lifetime_barrier_preserves_the_previous_artifact() {
+fn scoped_tasks_without_the_runtime_preserve_the_previous_artifact() {
     let Some(llvm_bin) = llvm() else {
         return;
     };
@@ -247,7 +486,9 @@ fn missing_scope_lifetime_barrier_preserves_the_previous_artifact() {
         .check_executable()
         .unwrap_or_else(|| panic!("{:#?}", compilation.diagnostics));
     let options = Options {
+        c_objects: Vec::new(),
         llvm_bin: Some(llvm_bin),
+        runtime: Runtime::None,
         ..Options::default()
     };
     let error = native::build(
@@ -259,7 +500,7 @@ fn missing_scope_lifetime_barrier_preserves_the_previous_artifact() {
     )
     .err()
     .unwrap();
-    assert_eq!(error.code, "E-RUNTIME-SCOPE-DRAIN");
+    assert_eq!(error.code, "E-RUNTIME-SCOPE");
     assert_eq!(
         std::fs::read(fixture.executable()).unwrap(),
         b"previous artifact"
@@ -267,13 +508,14 @@ fn missing_scope_lifetime_barrier_preserves_the_previous_artifact() {
 }
 
 #[test]
-#[ignore = "0.1 release gate: pinned LLAM 3.0.0 lacks a cancellation-immune managed group barrier"]
 fn scoped_borrows_require_runtime_barrier() {
     let options = Options {
+        c_objects: Vec::new(),
         llvm_bin: Some(llvm().expect("required LLVM producer")),
         llam_sdk: Some(managed_sdk().expect("required LLAM SDK")),
         runtime: Runtime::Llam,
         optimization: native::Optimization::O2,
+        sanitizer: native::Sanitizer::None,
     };
     let fixture = Fixture::new();
     let mut compilation = scoped_program();
@@ -314,8 +556,10 @@ fn incompatible_sdk_profile_is_rejected_before_any_output_is_published() {
     let options = Options {
         llvm_bin: Some(llvm_bin),
         llam_sdk: Some(sdk),
+        c_objects: Vec::new(),
         runtime: Runtime::Llam,
         optimization: native::Optimization::O2,
+        sanitizer: native::Sanitizer::None,
     };
     let error = native::build(
         &mut program,
@@ -333,7 +577,7 @@ fn incompatible_sdk_profile_is_rejected_before_any_output_is_published() {
 #[test]
 fn native_aggregate_and_enum_layouts_preserve_payload_offsets() {
     run(
-        "enum Choice { No, Yes(i32) } struct Pair { byte tag; Choice choice; } i32 main() { Pair pair = Pair { tag: 1, choice: Choice::Yes(37) }; return match pair.choice { Choice::Yes(value) => value, Choice::No => 0 }; }",
+        "enum Choice { No, Yes(i32) } struct Pair { byte tag; Choice choice; } i32 main() { Pair pair = Pair { tag: 1, choice: Choice::Yes(37) }; return match (pair.choice) { Choice::Yes(value) => value, Choice::No => 0 }; }",
         37,
     );
 }
@@ -353,7 +597,7 @@ fn native_scalar_contract_failure_is_fatal() {
     };
     let fixture = Fixture::new();
     let mut compilation = parsed(
-        "i32 positive(i32 n) requires n > 0 { return n; } i32 main() { return positive(0); }",
+        "i32 positive(i32 n) requires (n > 0) { return n; } i32 main() { return positive(0); }",
     );
     let mut program = compilation
         .check_executable()
@@ -394,7 +638,9 @@ fn managed_sdk() -> Option<PathBuf> {
     }
     Some(
         SDK.get_or_init(|| {
-            let destination = root.join("target/cavo-native-sdk/llam-3.0.0");
+            let destination = root
+                .join("target/cavo-native-sdk")
+                .join(native::LLAM_SDK_DIRECTORY);
             native::prepare_sdk(&source, &build, &destination).unwrap();
             destination
         })
@@ -417,7 +663,9 @@ fn qualified_llam_runs_the_generated_entry_without_a_compatibility_fallback() {
         runtime: Runtime::Llam,
         llvm_bin: Some(llvm_bin),
         llam_sdk: Some(llam_sdk),
+        c_objects: Vec::new(),
         optimization: native::Optimization::O2,
+        sanitizer: native::Sanitizer::None,
     };
     native::build(
         &mut program,

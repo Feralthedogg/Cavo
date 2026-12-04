@@ -1,0 +1,81 @@
+module std::regex;
+
+impl<'a> Parser<'a> {
+    @effects(write_memory) @bounded
+    Result<Op, Error> escape(&mut self) {
+        u32 code = self.take();
+        if (code == END) { return Result::Err(Error::Syntax(self.next)); }
+        return Result::Ok(match (code) {
+            100 => Op::Digit,
+            119 => Op::Word,
+            115 => Op::Space,
+            110 => Op::Literal(10),
+            114 => Op::Literal(13),
+            116 => Op::Literal(9),
+            _ => Op::Literal(code),
+        });
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<void, Error> add_span(&mut self, u32 first, u32 last) {
+        if (last < first) { return Result::Err(Error::Syntax(self.next)); }
+        if (self.spans.push(Span { first, last }).is_err()) { return Result::Err(Error::Allocation); }
+        return Result::Ok(());
+    }
+
+    @effects(write_memory) @bounded
+    Result<Op, Error> class_symbol(&mut self) {
+        u32 code = self.take();
+        if (code == END) { return Result::Err(Error::Syntax(self.next)); }
+        if (code == 92) { return self.escape(); }
+        return Result::Ok(Op::Literal(code));
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<void, Error> class_part(&mut self, Op part) {
+        return match (part) {
+            Op::Digit => self.add_span(48, 57),
+            Op::Word => {
+                self.add_span(48, 57)?;
+                self.add_span(65, 90)?;
+                self.add_span(95, 95)?;
+                self.add_span(97, 122)
+            },
+            Op::Space => {
+                self.add_span(9, 13)?;
+                self.add_span(32, 32)
+            },
+            Op::Literal(first) => self.literal_span(first),
+            _ => Result::Err(Error::Syntax(self.next)),
+        };
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<void, Error> literal_span(&mut self, u32 first) {
+        if (self.peek() != 45) { return self.add_span(first, first); }
+        self.take();
+        if (self.peek() == 93) {
+            self.add_span(first, first)?;
+            return self.add_span(45, 45);
+        }
+        return match (self.class_symbol()?) {
+            Op::Literal(last) => self.add_span(first, last),
+            _ => Result::Err(Error::Syntax(self.next)),
+        };
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<Class, Error> character_class(&mut self) {
+        usize start = self.spans.len();
+        bool negative = self.peek() == 94;
+        if (negative) { self.take(); }
+        while (self.peek() != 93) {
+            auto part = self.class_symbol()?;
+            self.class_part(part)?;
+        }
+        self.take();
+        usize end = self.spans.len();
+        if (start == end) { return Result::Err(Error::Syntax(self.next)); }
+        return Result::Ok(Class { first: start, end, negative });
+    }
+}

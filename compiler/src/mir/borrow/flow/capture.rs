@@ -8,8 +8,8 @@ impl State {
         let returned = &self.values[context.body.return_local.0 as usize];
         let mut roots = returned.loans();
         for location in self.writes.keys() {
-            if let Root::External(input) = location.root {
-                roots.extend(self.memory[input as usize].project(&location.path).loans());
+            if let Some(value) = location.stored(self) {
+                roots.extend(value.loans());
             }
         }
         let mut capture = Capture {
@@ -28,7 +28,7 @@ impl State {
             let Root::External(input) = location.root else {
                 return None;
             };
-            let value = capture.value(&self.memory[input as usize].project(&location.path))?;
+            let value = capture.value(&location.stored(self)?)?;
             writes.push(summary::Write {
                 target: summary::Footprint {
                     input,
@@ -39,6 +39,7 @@ impl State {
             });
         }
         Some(summary::Outcome {
+            observed_tasks: self.observed_tasks.clone(),
             returned,
             writes,
             loans: capture.loans,
@@ -108,6 +109,7 @@ impl Capture<'_> {
             fields.insert(path.clone(), origins);
         }
         Some(summary::Value {
+            empty_sequences: value.empty_sequences.clone(),
             parameters: value.parameters.clone(),
             fields,
             functions: value.functions.clone(),

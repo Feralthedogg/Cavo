@@ -161,7 +161,8 @@ impl<'a> Trace<'a> {
 
     fn successor(&self, core: &mir::Terminator) -> usize {
         match core {
-            mir::Terminator::Goto(_)
+            mir::Terminator::Poll { .. }
+            | mir::Terminator::Goto(_)
             | mir::Terminator::Checked { .. }
             | mir::Terminator::Bounds { .. } => 0,
             mir::Terminator::Call {

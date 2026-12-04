@@ -1,5 +1,5 @@
 use super::*;
-use crate::{local::properties::Properties, types::Region};
+use crate::types::Region;
 
 impl Body<'_, '_> {
     pub(super) fn closure_body(
@@ -26,9 +26,6 @@ impl Body<'_, '_> {
         checker.prepare_closure_bindings(parent, captures, syntax);
         let (body, falls) = checker.block(syntax.body);
         checker.function.body = body;
-        if matches!(checker.return_mode, ReturnMode::InferClosure) {
-            checker.infer_closure_result(syntax.body.span);
-        }
         if falls && !matches!(checker.function.result, TyId::VOID | TyId::ERROR) {
             checker.context.error(
                 "E-RETURN-MISSING",
@@ -63,12 +60,7 @@ impl Body<'_, '_> {
         captures: &[Capture],
         syntax: &Syntax<'_>,
     ) {
-        self.function.result = syntax
-            .result
-            .map_or(TyId::ERROR, |ty| self.resolve_type(ty));
-        if syntax.result.is_none() {
-            self.return_mode = ReturnMode::InferClosure;
-        }
+        self.function.result = self.resolve_type(syntax.result);
         let arguments = self
             .context
             .program
@@ -90,34 +82,6 @@ impl Body<'_, '_> {
             let local = self.bind(parameter.name, ty, true, Init::Initialized);
             self.function.parameters.push(local);
         }
-    }
-
-    fn infer_closure_result(&mut self, span: Span) {
-        let returned: Vec<_> = self
-            .function
-            .statements
-            .iter()
-            .filter_map(|statement| match statement.kind {
-                S::Return(value) => Some(value),
-                _ => None,
-            })
-            .collect();
-        let result = returned
-            .first()
-            .copied()
-            .flatten()
-            .map_or(TyId::VOID, |value| self.ty(value));
-        for value in returned {
-            let actual = value.map_or(TyId::VOID, |value| self.ty(value));
-            if !self.context.program.types.compatible(actual, result) {
-                self.mismatch(
-                    actual,
-                    result,
-                    value.map_or(span, |value| self.expr(value).span),
-                );
-            }
-        }
-        self.function.result = result;
     }
 
     fn consumes_capture(&mut self, captures: usize) -> bool {
@@ -143,8 +107,7 @@ impl Body<'_, '_> {
         if moved.is_empty() {
             return false;
         }
-        let properties = Properties::compute(&mut self.context.program);
-        moved.into_iter().any(|ty| !properties.get(ty).copy)
+        moved.into_iter().any(|ty| !self.context.is_copy(ty))
     }
 
     fn closure_borrow_kind(&self, captures: usize) -> ClosureKind {
@@ -198,6 +161,8 @@ impl Body<'_, '_> {
                 }
                 H::Group(inner)
                 | H::CoerceArrayToSlice(inner)
+                | H::CoercePointerConst(inner)
+                | H::IntegerCast(inner)
                 | H::DynCoerce { value: inner, .. }
                 | H::Unary { operand: inner, .. } => inner,
                 H::Field { base, .. } | H::Index { base, .. } => base,
@@ -241,10 +206,28 @@ impl Body<'_, '_> {
             .map(|local| self.function.locals[local].ty)
             .collect();
         let signature = self.context.program.types.intern(Ty::Function {
+            effects: self
+                .context
+                .program
+                .modular
+                .functions
+                .get(&self.definition)
+                .map_or_else(Default::default, |c| crate::types::CallableEffects {
+                    upper: c.upper.clone(),
+                    row: c.row,
+                    bounded: c.bounded,
+                    execution: if c.affinity {
+                        crate::types::ExecutionClass::ThreadBound
+                    } else {
+                        crate::types::ExecutionClass::Managed
+                    },
+                    ..Default::default()
+                }),
             parameters,
             result: self.function.result,
         });
         self.context.program.definitions[self.definition].ty = signature;
+        self.context.attach_callable_premises(self.definition);
     }
 
     fn rewrite_environment(

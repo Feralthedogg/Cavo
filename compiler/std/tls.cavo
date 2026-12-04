@@ -1,0 +1,96 @@
+module std::tls;
+import std::io;
+import std::net;
+import std::time;
+import std::tls_backend;
+
+pub effect Record = effect(tls_backend::Operation);
+pub const i32 TRUNCATED = -31;
+pub const i32 PROTOCOL_ERROR = -32;
+
+pub enum Error {
+    Unavailable, Configuration, Certificate, Protocol, Allocation, Io(io::Error),
+    Deadline, Truncated, Closed,
+}
+
+impl From<tls_backend::Error> for Error {
+    @effects() @bounded
+    Self from(tls_backend::Error error) {
+        return match (move error) {
+            tls_backend::Error::Unavailable => Error::Unavailable,
+            tls_backend::Error::Configuration => Error::Configuration,
+            tls_backend::Error::Certificate => Error::Certificate,
+            tls_backend::Error::Protocol => Error::Protocol,
+            tls_backend::Error::Allocation => Error::Allocation,
+            tls_backend::Error::Io(error) => network_failure(error),
+        };
+    }
+}
+
+impl From<io::Error> for Error {
+    @effects() @bounded
+    Self from(io::Error error) { return network_failure(error); }
+}
+
+@effects() @bounded
+Error network_failure(io::Error error) {
+    return if (net::is_timeout(error)) { Error::Deadline } else { Error::Io(error) };
+}
+
+@effects() @bounded
+io::Error transport_error(Error error) {
+    i32 code = match (move error) {
+        Error::Deadline => io::DEADLINE_EXPIRED,
+        Error::Truncated => TRUNCATED,
+        Error::Io(value) => value.code,
+        _ => PROTOCOL_ERROR,
+    };
+    // Socket progress counts ciphertext. It cannot acknowledge plaintext.
+    return io::Error { code, written: 0 };
+}
+
+@effects(ffi) @bounded
+Result<void, Error> check_time(Option<time::Deadline> deadline) {
+    return match (deadline) {
+        Option::Some(end) => if (end.elapsed()) { Result::Err(Error::Deadline) } else { Result::Ok(()) },
+        _ => Result::Ok(()),
+    };
+}
+
+@effects() @bounded
+Result<&'a [u8], Error> prefix<'a>(&'a [u8] data, usize count) {
+    return match (slice::range(data, 0, count)) {
+        Option::Some(bytes) => Result::Ok(bytes), _ => Result::Err(Error::Protocol),
+    };
+}
+
+pub enum Alpn { None, Http11 }
+impl Copy for Alpn {}
+
+@effects() @bounded
+bool negotiate_http11(Alpn mode) { return match (mode) { Alpn::Http11 => true, _ => false }; }
+
+pub struct ClientConfig { tls_backend::ClientContext context; }
+pub struct ServerConfig { tls_backend::ServerContext context; }
+
+impl ClientConfig {
+    @effects(Record)
+    pub Result<Self, Error> system() {
+        return Result::Ok(Self { context: tls_backend::ClientContext::open("")? });
+    }
+
+    @effects(Record)
+    pub Result<Self, Error> with_ca_file(&str pem) {
+        if (std::str::is_empty(pem)) { return Result::Err(Error::Configuration); }
+        return Result::Ok(Self { context: tls_backend::ClientContext::open(pem)? });
+    }
+}
+
+impl ServerConfig {
+    @effects(Record)
+    pub Result<Self, Error> from_pem(&str chain, &str private_key, Alpn mode) {
+        return Result::Ok(Self {
+            context: tls_backend::ServerContext::open(chain, private_key, negotiate_http11(mode))?,
+        });
+    }
+}

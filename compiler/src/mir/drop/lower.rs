@@ -33,9 +33,12 @@ impl<'a> Builder<'a> {
             let source = CoreBlock(index as u32);
             let mut instructions = Instructions::default();
             for (statement, operation) in block.statements.iter().enumerate() {
-                self.statement(source, statement as u32, &operation.kind, &mut instructions)?;
+                self.statement(source, statement as u32, &operation.kind, &mut instructions)
+                    .map_err(|error| error.at(operation.span))?;
             }
-            let terminator = self.terminator(source, &block.terminator, &mut instructions)?;
+            let terminator = self
+                .terminator(source, &block.terminator, &mut instructions)
+                .map_err(|error| error.at(block.span))?;
             self.charge_instructions(instructions.cost)?;
             self.blocks[index] = Block {
                 instructions: instructions.values,
@@ -57,7 +60,7 @@ impl<'a> Builder<'a> {
     ) -> Result<(), Error> {
         let flags = self.paths.affected(place, value)?;
         if output.cost.saturating_add(flags.len()) > LIMIT {
-            return Err(Error("drop instruction limit exceeded".into()));
+            return Err(Error::new("drop instruction limit exceeded".into()));
         }
         for flag in flags {
             output.push(Instruction::SetFlag { flag, value })?;
@@ -135,7 +138,7 @@ impl<'a> Builder<'a> {
         terminator: Terminator,
     ) -> Result<BlockId, Error> {
         if self.blocks.len() >= LIMIT {
-            return Err(Error("drop elaboration block limit exceeded".into()));
+            return Err(Error::new("drop elaboration block limit exceeded".into()));
         }
         self.charge_instructions(instructions.iter().map(instruction_cost).sum())?;
         let id = BlockId(self.blocks.len() as u32);
@@ -148,7 +151,7 @@ impl<'a> Builder<'a> {
     fn charge_instructions(&mut self, count: usize) -> Result<(), Error> {
         self.instructions = self.instructions.saturating_add(count);
         if self.instructions > LIMIT {
-            return Err(Error("drop instruction limit exceeded".into()));
+            return Err(Error::new("drop instruction limit exceeded".into()));
         }
         Ok(())
     }
@@ -172,6 +175,7 @@ impl<'a> Builder<'a> {
     ) -> Result<Terminator, Error> {
         use super::super::Terminator as T;
         let successors = match kind {
+            T::Poll { normal, cancel, .. } => vec![BlockId(normal.0), BlockId(cancel.0)],
             T::Call { .. } | T::DynCall { .. } | T::Spawn { .. } => {
                 self.call_edges(kind, output)?
             }
@@ -349,7 +353,7 @@ impl Instructions {
             .cost
             .checked_add(instruction_cost(&instruction))
             .filter(|cost| *cost <= LIMIT)
-            .ok_or_else(|| Error("drop instruction work limit exceeded".into()))?;
+            .ok_or_else(|| Error::new("drop instruction work limit exceeded".into()))?;
         self.values.push(instruction);
         Ok(())
     }

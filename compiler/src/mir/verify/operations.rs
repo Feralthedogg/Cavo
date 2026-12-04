@@ -56,26 +56,47 @@ impl Verifier<'_> {
         expected: TyId,
     ) -> Result<(), InvariantError> {
         let actual = self.operand(value)?;
-        let (
-            Ty::Reference {
-                inner: source,
-                mutable: a,
-                ..
-            },
-            Ty::Reference {
-                inner: target,
-                mutable: b,
-                ..
-            },
-        ) = (self.ty(actual)?, self.ty(expected)?)
-        else {
-            return fail("dynamic coercion requires reference operands");
+        let (source, target, owned) = match (self.ty(actual)?, self.ty(expected)?) {
+            (
+                Ty::Reference {
+                    inner: source,
+                    mutable: a,
+                    ..
+                },
+                Ty::Reference {
+                    inner: target,
+                    mutable: b,
+                    ..
+                },
+            ) => {
+                require(a == b, "dynamic coercion changes reference mutability")?;
+                (*source, *target, false)
+            }
+            _ => {
+                let source = crate::owned::element(self.program, actual).ok_or_else(|| {
+                    InvariantError::new("dynamic coercion requires a reference or Box".into())
+                })?;
+                let target =
+                    crate::owned::dynamic_element(self.program, expected).ok_or_else(|| {
+                        InvariantError::new(
+                            "owning dynamic coercion requires Box<dyn Trait>".into(),
+                        )
+                    })?;
+                require(
+                    matches!(value, Operand::Move(_)),
+                    "owning dynamic coercion must consume its source",
+                )?;
+                require(
+                    crate::owned::erasable_payload(self.program, self.properties, source),
+                    "owning dynamic coercion erases tracked storage origins",
+                )?;
+                (source, target, true)
+            }
         };
-        require(a == b, "dynamic coercion changes reference mutability")?;
         let Ty::Dynamic {
             trait_definition,
             arguments,
-        } = self.ty(*target)?
+        } = self.ty(target)?
         else {
             return fail("dynamic coercion has non-dynamic target");
         };
@@ -85,13 +106,14 @@ impl Verifier<'_> {
             .get(table as usize)
             .ok_or_else(|| InvariantError::new("invalid vtable ID".into()))?;
         require(
-            table.trait_ref.definition == *trait_definition
+            table.owned == owned
+                && table.trait_ref.definition == *trait_definition
                 && table.trait_ref.arguments == *arguments,
             "dynamic coercion uses a different trait witness",
         )?;
-        self.compatible(*source, table.concrete)?;
+        self.compatible(source, table.concrete)?;
         require(
-            self.program.types.region_invariant(*source, table.concrete),
+            self.program.types.region_invariant(source, table.concrete),
             "dynamic coercion changes concrete storage regions",
         )
     }

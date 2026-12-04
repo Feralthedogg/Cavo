@@ -3,6 +3,7 @@ use super::*;
 struct Entry {
     parameters: Vec<(Symbol, TyId)>,
     result: TyId,
+    effects: crate::types::CallableEffects,
 }
 
 impl Body<'_, '_> {
@@ -30,6 +31,15 @@ impl Body<'_, '_> {
                 })
                 .collect(),
             result: function.result,
+            effects: match self
+                .context
+                .program
+                .types
+                .get(self.context.program.definitions[declaration.function].ty)
+            {
+                Ty::Function { effects, .. } => effects.clone(),
+                _ => unreachable!("checked closure signature"),
+            },
         };
         let mut adapters = Vec::new();
         for requested in [ClosureKind::FnMut, ClosureKind::FnOnce] {
@@ -62,6 +72,7 @@ impl Body<'_, '_> {
         );
         self.inherit_closure_generics(owner, span);
         let placeholder = self.context.program.types.intern(Ty::Function {
+            effects: Default::default(),
             parameters: Vec::new(),
             result: TyId::VOID,
         });
@@ -81,29 +92,93 @@ impl Body<'_, '_> {
         let receiver = checker.adapter_receiver(environment, source, requested, span);
         let values = checker.adapter_arguments(receiver, span);
         let callee = checker.adapter_callee(declaration.function, span);
+        let effects = checker.adapter_effects(entry, declaration.function, &arguments, span);
         let target = ResolvedCall {
             callee,
             leading_arguments: values,
             generic_arguments: arguments,
             prelude: Vec::new(),
         };
-        let value = checker.call_resolved(target, &[], &[], Some(checker.function.result), span);
+        let expected = ExpectedType::exact(checker.function.result);
+        let value = checker.call_resolved(target, &[], &[], Some(expected), span);
         let returned = checker.add_stmt(S::Return(Some(value)), span);
         checker.function.body.statements.push(returned);
-        let parameters = checker
+        let function = checker.finish_adapter(effects, span);
+        self.context.program.functions.push(function);
+        owner
+    }
+
+    fn finish_adapter(
+        mut self,
+        effects: crate::types::CallableEffects,
+        span: Span,
+    ) -> hir::Function {
+        let owner = self.definition;
+        let parameters = self
             .function
             .parameters
             .iter()
-            .map(|local| checker.function.locals[local].ty)
+            .map(|local| self.function.locals[local].ty)
             .collect();
-        let signature = checker.context.program.types.intern(Ty::Function {
+        let signature = self.context.program.types.intern(Ty::Function {
+            effects,
             parameters,
-            result: checker.function.result,
+            result: self.function.result,
         });
-        checker.context.program.definitions[owner].ty = signature;
-        let function = checker.function;
-        self.context.program.functions.push(function);
-        owner
+        self.context.program.definitions[owner].ty = signature;
+        self.context.attach_callable_premises(owner);
+        self.register_adapter_contract(owner, span);
+        self.function
+    }
+
+    fn adapter_effects(
+        &mut self,
+        entry: &Entry,
+        source: DefId,
+        arguments: &[GenericArg],
+        span: Span,
+    ) -> crate::types::CallableEffects {
+        let signature = self.context.program.types.intern(Ty::Function {
+            parameters: Vec::new(),
+            result: TyId::VOID,
+            effects: entry.effects.clone(),
+        });
+        let signature = self.closure_substitute(signature, source, arguments, span);
+        match self.type_kind(signature) {
+            Ty::Function { effects, .. } => effects.clone(),
+            _ => Default::default(),
+        }
+    }
+
+    fn register_adapter_contract(&mut self, owner: DefId, span: Span) {
+        let mut contract = crate::modular::Contract::conservative(span);
+        let Ty::Function { effects, .. } = self
+            .context
+            .program
+            .types
+            .get(self.context.program.definitions[owner].ty)
+        else {
+            unreachable!("closure adapter signature");
+        };
+        // Top without a termination promise is valid for every body. Retain
+        // inferred local-call precision when the source supplied no narrower API.
+        if effects.upper == crate::mir::effects::all_effects()
+            && effects.row.is_none()
+            && !effects.bounded
+            && effects.execution == crate::types::ExecutionClass::Managed
+        {
+            return;
+        }
+        contract.affinity = effects.execution == crate::types::ExecutionClass::ThreadBound;
+        contract.upper = effects.upper.clone();
+        contract.row = effects.row;
+        contract.bounded = effects.bounded;
+        contract.explicit = true;
+        self.context
+            .program
+            .modular
+            .functions
+            .insert(owner, contract);
     }
 
     fn adapter_parameters(

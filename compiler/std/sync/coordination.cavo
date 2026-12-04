@@ -1,0 +1,292 @@
+module std::sync;
+
+const u64 ONCE_EMPTY = 0;
+const u64 ONCE_BUSY = 1;
+const u64 ONCE_READY = 2;
+
+// The runtime checks the observed state again when registering the waiter.
+@intrinsic(system_coordination_wait) @effects(write_memory, park, cancel)
+void wait_for_change(&atomic::Atomic<u64> state, u64 observed);
+
+@intrinsic(system_coordination_notify) @effects(write_memory) @bounded
+void notify_change(&atomic::Atomic<u64> state);
+
+pub effect Coordination = effect(write_memory, free_memory, poll, park, cancel);
+
+pub struct Once { atomic::Atomic<u64> phase; }
+struct Initialization<'a> { &'a Once once; bool published; }
+
+impl<'a> Drop for Initialization<'a> {
+    @effects(write_memory) @bounded
+    void drop(&mut self) {
+        if (!self.published) {
+            self.once.phase.store(ONCE_EMPTY, atomic::Ordering::Release);
+            notify_change(&self.once.phase);
+        }
+    }
+}
+
+impl<'a> Initialization<'a> {
+    @effects(write_memory) @bounded
+    void publish(&mut self) {
+        self.once.phase.store(ONCE_READY, atomic::Ordering::Release);
+        self.published = true;
+        notify_change(&self.once.phase);
+    }
+}
+
+impl Once {
+    @effects() @bounded
+    pub Self new() { return Self { phase: atomic::Atomic::new(ONCE_EMPTY) }; }
+
+    @effects(write_memory) @bounded
+    pub bool is_completed(&self) { return self.phase.load(atomic::Ordering::Acquire) == ONCE_READY; }
+
+    @effects(Coordination)
+    Option<Initialization<'a>> claim<'a>(&'a self) {
+        u64 phase = self.phase.load(atomic::Ordering::Acquire);
+        while (phase != ONCE_READY) {
+            if (phase == ONCE_EMPTY &&
+                self.phase.compare_exchange(ONCE_EMPTY, ONCE_BUSY, atomic::Ordering::AcqRel,
+                                            atomic::Ordering::Acquire).is_ok()) {
+                return some(Initialization { once: self, published: false });
+            }
+            if (phase == ONCE_BUSY) { wait_for_change(&self.phase, phase); }
+            phase = self.phase.load(atomic::Ordering::Acquire);
+        }
+        return none;
+    }
+
+    // A panic or cancellation releases the claim for a later caller.
+    @effects(E, Coordination)
+    pub bool call_once<effect E>(&self, fn() -> void @effects(E) action) {
+        auto permit = match (self.claim()) {
+            Option::Some(permit) => move permit,
+            Option::None => { return false; },
+        };
+        action();
+        permit.publish();
+        return true;
+    }
+}
+
+pub struct OnceLock<T> { Once once; Mutex<Option<T>> value; }
+pub struct OnceValue<'a, T> { MutexGuard<'a, Option<T>> guard; }
+
+impl<'a, T> OnceValue<'a, T> {
+    @effects() @bounded
+    pub Option<&'b T> get<'b>(&'b self) {
+        return initialized_ref(self.guard.get());
+    }
+}
+
+@effects() @bounded
+Option<&'a T> initialized_ref<'a, T>(&'a Option<T> option) {
+    return match (*option) {
+        Option::Some(ref value) => some(value),
+        Option::None => none,
+    };
+}
+
+impl<T> OnceLock<T> {
+    @effects(alloc, free_memory, write_memory, ffi, poll, cancel, drop(T))
+    pub Result<Self, AllocError> new() {
+        return Result::Ok(Self { once: Once::new(), value: Mutex::<Option<T>>::new(none)? });
+    }
+
+    @effects(Coordination)
+    pub Option<OnceValue<'a, T>> get<'a>(&'a self) {
+        if (!self.once.is_completed()) { return none; }
+        return some(OnceValue { guard: self.value.lock() });
+    }
+
+    @effects(Coordination, drop(T))
+    void store_value(&self, T value) {
+        auto slot = self.value.lock();
+        auto previous = mem::replace(slot.get_mut(), some(move value));
+    }
+
+    @effects(Coordination, drop(T))
+    pub Result<void, T> set(&self, T value) {
+        auto permit = match (self.once.claim()) {
+            Option::Some(permit) => move permit,
+            Option::None => { return Result::Err(move value); },
+        };
+        self.store_value(move value);
+        permit.publish();
+        return Result::Ok(());
+    }
+
+    @effects(E, Coordination, drop(T))
+    pub OnceValue<'a, T> get_or_init<'a, effect E>(&'a self, fn() -> T @effects(E) initialize) {
+        match (self.once.claim()) {
+            Option::Some(permit) => {
+                auto claim = move permit;
+                auto value = initialize();
+                self.store_value(move value);
+                claim.publish();
+            },
+            Option::None => {},
+        };
+        return OnceValue { guard: self.value.lock() };
+    }
+}
+
+pub struct Semaphore { atomic::Atomic<u64> permits; u64 capacity; }
+pub struct Permit<'a> { &'a Semaphore owner; u64 count; }
+
+// Keeps the semaphore alive when the permit moves through an owned queue.
+pub struct OwnedPermit { Arc<Semaphore> owner; u64 count; }
+
+impl<'a> Drop for Permit<'a> {
+    @effects(write_memory) @bounded
+    void drop(&mut self) { self.owner.release(self.count); }
+}
+
+impl Drop for OwnedPermit {
+    @effects(write_memory) @bounded
+    void drop(&mut self) { self.owner.get().release(self.count); }
+}
+
+impl Semaphore {
+    @effects() @bounded
+    pub Self new(u64 capacity) { return Self { permits: atomic::Atomic::new(capacity), capacity }; }
+
+    @effects(write_memory) @bounded
+    pub u64 available(&self) { return self.permits.load(atomic::Ordering::Acquire); }
+
+    @effects(write_memory) @bounded
+    void release(&self, u64 count) {
+        if (count != 0) {
+            self.permits.fetch_add(count, atomic::Ordering::Release);
+            notify_change(&self.permits);
+        }
+    }
+
+    @effects(write_memory, free_memory, poll, cancel)
+    Result<void, u64> take_available(&self, u64 count, &mut u64 acquired) {
+        u64 before = self.available();
+        while (count <= before) {
+            match (self.permits.compare_exchange(before, before - count, atomic::Ordering::AcqRel,
+                                                  atomic::Ordering::Acquire)) {
+                Result::Ok(_) => { *acquired = count; return Result::Ok(()); },
+                Result::Err(current) => { before = current; },
+            };
+        }
+        return Result::Err(before);
+    }
+
+    @effects(write_memory, free_memory, poll, cancel)
+    pub Option<Permit<'a>> try_acquire<'a>(&'a self, u64 count) {
+        auto permit = Permit { owner: self, count: 0 };
+        return match (self.take_available(count, &mut permit.count)) {
+            Result::Ok(_) => some(move permit),
+            Result::Err(_) => none,
+        };
+    }
+
+    @effects(write_memory, free_memory, ffi, poll, cancel)
+    pub Option<OwnedPermit> try_acquire_owned(&Arc<Semaphore> owner, u64 count) {
+        auto permit = OwnedPermit { owner: owner.clone(), count: 0 };
+        return match (permit.owner.get().take_available(count, &mut permit.count)) {
+            Result::Ok(_) => some(move permit),
+            Result::Err(_) => none,
+        };
+    }
+
+    @effects(Coordination)
+    pub Option<Permit<'a>> acquire<'a>(&'a self, u64 count) {
+        if (count > self.capacity) { return none; }
+        while (true) {
+            auto permit = Permit { owner: self, count: 0 };
+            match (self.take_available(count, &mut permit.count)) {
+                Result::Ok(_) => { return some(move permit); },
+                Result::Err(observed) => { wait_for_change(&self.permits, observed); },
+            };
+        }
+        return none;
+    }
+}
+
+pub struct Latch { atomic::Atomic<u64> remaining; }
+
+impl Latch {
+    @effects() @bounded
+    pub Self new(u64 count) { return Self { remaining: atomic::Atomic::new(count) }; }
+
+    @effects(write_memory) @bounded
+    pub bool is_ready(&self) { return self.remaining.load(atomic::Ordering::Acquire) == 0; }
+
+    @effects(write_memory, poll, cancel)
+    pub bool count_down(&self, u64 count) {
+        u64 old = self.remaining.load(atomic::Ordering::Acquire);
+        while (count <= old) {
+            match (self.remaining.compare_exchange(old, old - count, atomic::Ordering::AcqRel,
+                                                   atomic::Ordering::Acquire)) {
+                Result::Ok(_) => {
+                    if (old != 0 && count == old) { notify_change(&self.remaining); }
+                    return true;
+                },
+                Result::Err(current) => { old = current; },
+            };
+        }
+        return false;
+    }
+
+    @effects(Coordination)
+    pub void wait(&self) {
+        u64 count = self.remaining.load(atomic::Ordering::Acquire);
+        while (count != 0) {
+            wait_for_change(&self.remaining, count);
+            count = self.remaining.load(atomic::Ordering::Acquire);
+        }
+    }
+}
+
+// State packs the phase in the upper word and the remaining arrivals below.
+pub struct Barrier { atomic::Atomic<u64> state; u64 parties; }
+
+struct Arrival { u64 phase; bool leader; }
+impl Copy for Arrival {}
+
+impl Barrier {
+    @effects() @bounded
+    pub Option<Self> new(u32 parties) {
+        if (parties == 0) { return none; }
+        u64 count = parties as u64;
+        return some(Self { state: atomic::Atomic::new(count), parties: count });
+    }
+
+    @effects(write_memory, poll, cancel)
+    Arrival arrive(&self) {
+        u64 before = self.state.load(atomic::Ordering::Acquire);
+        while (true) {
+            u64 phase = before >> 32;
+            bool leader = (before & 0xffffffffu64) == 1;
+            u64 next = if (leader) { (((phase + 1) & 0xffffffffu64) << 32) | self.parties }
+                       else { before - 1 };
+            match (self.state.compare_exchange(before, next, atomic::Ordering::AcqRel,
+                                               atomic::Ordering::Acquire)) {
+                Result::Ok(_) => {
+                    if (leader) { notify_change(&self.state); }
+                    return Arrival { phase, leader };
+                },
+                Result::Err(current) => { before = current; },
+            };
+        }
+        return Arrival { phase: 0, leader: false };
+    }
+
+    // An arrival remains counted if a waiting task is cancelled.
+    @effects(Coordination)
+    pub bool wait(&self) {
+        auto arrival = self.arrive();
+        if (arrival.leader) { return true; }
+        u64 state = self.state.load(atomic::Ordering::Acquire);
+        while ((state >> 32) == arrival.phase) {
+            wait_for_change(&self.state, state);
+            state = self.state.load(atomic::Ordering::Acquire);
+        }
+        return false;
+    }
+}

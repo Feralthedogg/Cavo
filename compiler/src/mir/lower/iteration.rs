@@ -29,6 +29,7 @@ impl Builder<'_> {
         let stopped = self.cleanup_to(self.scopes.len() - 1, exit, ExitKind::Normal)?;
         self.goto(header);
         self.current = Some(header);
+        self.poll(PollReason::Loop, span)?;
         self.iteration_condition(&iteration, entered, stopped, span)?;
         self.loops.push(Loop {
             exit,

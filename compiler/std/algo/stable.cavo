@@ -1,0 +1,81 @@
+module std::algo;
+
+@effects(alloc, write_memory, free_memory, poll, cancel)
+Result<Vec<usize>, AllocError> permutation(usize length) {
+    auto order = Vec::<usize>::with_capacity(length)?;
+    for (usize index = 0; index < length; index += 1) { order.push(index)?; }
+    return Result::Ok(move order);
+}
+
+@effects(C, write_memory, poll, cancel)
+void merge_run<T, effect C>(&[T] values, &[usize] order, &mut [usize] output,
+                            usize start, usize middle, usize end,
+                            fn(&T, &T) -> cmp::Ordering @effects(C) compare) {
+    usize left = start;
+    usize right = middle;
+    for (usize index = start; index < end; index += 1) {
+        bool take_right = left == middle || (right < end &&
+            cmp::is_greater(compare(&values[order[left]], &values[order[right]])));
+        if (take_right) {
+            output[index] = order[right];
+            right += 1;
+        } else {
+            output[index] = order[left];
+            left += 1;
+        }
+    }
+}
+
+@effects(C, write_memory, poll, cancel)
+void merge_pass<T, effect C>(&[T] values, &[usize] order, &mut [usize] output,
+                             usize width, fn(&T, &T) -> cmp::Ordering @effects(C) compare) {
+    usize length = slice::len(values);
+    usize start = 0;
+    while (start < length) {
+        usize middle = start + smaller(width, length - start);
+        usize end = middle + smaller(width, length - middle);
+        merge_run(values, order, output, start, middle, end, compare);
+        start = end;
+    }
+}
+
+@effects() @bounded
+usize smaller(usize left, usize right) { return if (left < right) { left } else { right }; }
+
+@effects(write_memory, poll, cancel)
+void apply_permutation<T>(&mut [T] values, &[usize] order, &mut [usize] destination) {
+    usize length = slice::len(order);
+    for (usize i = 0; i < length; i += 1) { destination[order[i]] = i; }
+    for (usize i = 0; i < length; i += 1) {
+        while (destination[i] != i) {
+            usize other = destination[i];
+            slice::swap(values, i, other);
+            slice::swap(destination, i, other);
+        }
+    }
+}
+
+// Allocate all scratch space before altering the input. Equal keys retain
+// their original order, and each value stays initialized during every swap.
+@effects(C, alloc, write_memory, free_memory, poll, cancel)
+pub Result<void, AllocError> stable_sort_by<T, effect C>(
+    &mut [T] values, fn(&T, &T) -> cmp::Ordering @effects(C) compare
+) {
+    usize length = slice::len(&*values);
+    if (length < 2) { return Result::Ok(()); }
+    auto order = permutation(length)?;
+    auto scratch = permutation(length)?;
+    usize width = 1;
+    while (width < length) {
+        merge_pass(&*values, order.as_slice(), scratch.as_mut_slice(), width, compare);
+        mem::swap(&mut order, &mut scratch);
+        width += smaller(width, length - width);
+    }
+    apply_permutation(values, order.as_slice(), scratch.as_mut_slice());
+    return Result::Ok(());
+}
+
+@effects(*)
+pub Result<void, AllocError> stable_sort<T: cmp::Ord>(&mut [T] values) {
+    return stable_sort_by(values, cmp::compare::<T>);
+}

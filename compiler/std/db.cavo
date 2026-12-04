@@ -1,0 +1,260 @@
+module std::db;
+
+// Public types, effects, limits, and entry points for std::db.
+// The files under db/ implement their associated methods.
+
+import std::sync;
+import std::sync::atomic;
+import std::channel;
+import std::task;
+import std::task_local;
+import std::time;
+import std::cell;
+import std::collections;
+import std::iter;
+import std::net;
+
+pub const usize DEFAULT_SHARDS = 4;
+pub const usize DEFAULT_BUCKETS = 64;
+pub const usize DEFAULT_READERS = 64;
+pub const usize MAX_SHARDS = 64;
+pub const usize MAX_BUCKETS = 65536;
+pub const usize MAX_READERS = 4096;
+pub const usize RETRY_LIMIT = 16;
+
+pub effect ReadCore = effect(write_memory, poll, cancel);
+pub effect StoreMut = effect(write_memory, free_memory, poll, cancel);
+pub effect StoreAlloc = effect(alloc, write_memory, free_memory, poll, cancel);
+pub effect StorePark = effect(alloc, write_memory, free_memory, poll, park, cancel);
+pub effect StoreIo = effect(alloc, write_memory, free_memory, ffi, poll, park, cancel);
+pub effect ScanFull = effect(alloc, write_memory, free_memory, ffi, poll, park, cancel, panic, async_preempt);
+pub effect DurableIo = effect(alloc, write_memory, free_memory, ffi, block, poll, park, cancel);
+
+@derive(Debug, PartialEq, Eq)
+pub enum DbError {
+    Capacity,
+    Conflict { u64 version; },
+    Busy,
+    Nested,
+    Invalid,
+    Timeout,
+    Closed,
+    Failed,
+    Exhausted,
+    Io { i32 code; },
+    Corrupt,
+    Locked,
+    TooLarge,
+    Uncertain,
+    NotUtf8,
+    Serialization { u64 version; },
+}
+impl Copy for DbError {}
+
+@derive(Debug, PartialEq, Eq, Hash, TryClone)
+pub struct Row { pub String key; pub String value; pub u64 version; }
+
+@derive(Debug, PartialEq, Eq)
+pub struct Context { pub u64 transaction; pub u64 snapshot; }
+impl Copy for Context {}
+
+@derive(Debug, PartialEq, Eq, Clone, Hash)
+pub struct Stats {
+    pub u64 version;
+    pub u64 keys;
+    pub u64 versions;
+    pub u64 commits;
+    pub u64 aborts;
+    pub u64 conflicts;
+    pub u64 compactions;
+    pub u64 pruned;
+    pub u64 readers;
+}
+impl Copy for Stats {}
+
+// horizon is the oldest open snapshot, or the clock when none is open.
+@derive(Debug, PartialEq, Eq, Clone, Hash)
+pub struct Compaction { pub u64 horizon; pub u64 pruned; pub u64 retired; }
+impl Copy for Compaction {}
+
+// live and tombstones are exact at the pinned snapshot `version`. keys,
+// versions and pending count the physical chains batch by batch, so commits
+// and compactions running meanwhile can move them; readers is instantaneous.
+@derive(Debug, PartialEq, Eq, Clone, Hash)
+pub struct Audit {
+    pub u64 version;
+    pub u64 shards;
+    pub u64 keys;
+    pub u64 versions;
+    pub u64 live;
+    pub u64 tombstones;
+    pub u64 pending;
+    pub u64 readers;
+    pub u64 violations;
+}
+impl Copy for Audit {}
+
+// A cheap shared handle: clones refer to the same store, and the store lives
+// until the last handle and the last open transaction are gone.
+pub struct Database { sync::Arc<Engine> engine; }
+
+// Memory-only writes stay on Database. The durable handle exposes writes only
+// through the connection whose writer owns the log and directory lock.
+pub struct PersistentDatabase {
+    Database memory;
+    sync::Arc<WalConnection> connection;
+}
+
+pub struct MaintenancePolicy {
+    pub u64 checkpoint_every;
+    pub bool compact_after_checkpoint;
+}
+impl Copy for MaintenancePolicy {}
+
+pub enum Isolation { Snapshot, Serializable }
+impl Copy for Isolation {}
+
+@must_finish
+pub struct Transaction {
+    sync::Arc<Engine> engine;
+    u64 serial;
+    u64 view;
+    usize slot;
+    Isolation isolation;
+    StagedWrites writes;
+}
+
+// Staged writes and the ambient context belong to the task that began the
+// transaction.
+impl !TaskTransfer for Transaction {}
+
+pub struct ByteRow { pub Vec<u8> key; pub Vec<u8> value; pub u64 version; }
+
+// Range bounds are inclusive at the start and exclusive at the end.
+pub enum ScanBounds<'a> { Prefix(&'a [u8]), Range(&'a [u8], &'a [u8]) }
+impl<'a> Copy for ScanBounds<'a> {}
+
+// Visits staged entries, then index batches from each shard.
+pub struct ScanIter<'a> {
+    &'a Transaction tx;
+    &'a [u8] prefix;
+    Option<ScanPosition> position;
+}
+impl<'a> !TaskTransfer for ScanIter<'a> {}
+
+// Filters run outside every shard lock, so they may be arbitrary checked code
+// within this row; they cannot park or allocate.
+pub trait Filter: Sync + SuspendSafe + TaskTransfer {
+    @effects(write_memory, poll, cancel)
+    bool accept(&self, &Row row);
+}
+
+pub struct Everything {}
+
+// low <= key < high, byte-lexicographically.
+pub struct KeyRange<'a> { pub &'a str low; pub &'a str high; }
+
+pub struct ValueIs<'a> { pub &'a str value; }
+
+// A supervised background compactor. `start` owns a fresh Supervisor, which
+// is one runtime control for the life of the process; `start_on` admits the
+// loop into a caller's Supervisor, so many compactors share one control.
+@must_finish
+pub struct Compactor { Option<task::Supervisor> owned; Option<task::Observation<u64>> worker; }
+
+// A long-lived auditor: one ThreadExecutor and one admitted job serve every
+// audit, so repeated audits use no further runtime controls or admissions.
+@must_finish
+pub struct Auditor {
+    task::ThreadExecutor executor;
+    channel::Sender<AuditRequest> requests;
+    Option<task::Observation<u64>> worker;
+}
+
+@derive(Debug, PartialEq, Eq)
+pub enum Command {
+    Get { String key; },
+    Put { String key; String value; },
+    Delete { String key; },
+    Scan { String prefix; usize limit; },
+    Stats,
+    Shutdown,
+}
+
+pub enum Reply {
+    Value { Option<String> value; },
+    Written { u64 version; },
+    Rows { Vec<Row> rows; },
+    Report { Stats stats; },
+    Failed { DbError error; },
+    Stopped,
+}
+
+pub struct Request { pub Command command; pub channel::Sender<Reply> reply; }
+
+// A cloneable handle that sends typed requests and waits for each reply.
+pub struct Client { channel::Sender<Request> requests; }
+
+pub struct Service { pub Client client; pub channel::Receiver<Request> inbox; }
+
+// TCP frame bodies retain the 1 MiB cap. A logical binary row carries up to 64 MiB.
+pub const usize TCP_MAX_FRAME_BYTES = 1048576;
+pub const usize TCP_MAX_SCAN_ROWS = 64;
+pub const usize TCP_MAX_WORKERS = 64;
+pub const usize TCP_MAX_POINT_BYTES = MAX_STORED_ROW_BYTES;
+pub const usize TCP_MAX_SCAN_ROW_BYTES = MAX_STORED_ROW_BYTES;
+
+@derive(Debug)
+pub enum TcpError {
+    Io(io::Error),
+    Database(DbError),
+    Closed,
+    Protocol,
+    FrameTooLarge,
+    TransactionTooLarge,
+    SessionActive,
+    NoSession,
+}
+
+// PUT and DELETE return a version outside a transaction and a staging
+// acknowledgement inside one. COMMIT returns the final transaction version.
+pub enum TcpWrite { Staged, Committed(u64) }
+
+// One request and reply at a time. Dropping the client closes its connection
+// and discards any transaction that has not received a COMMIT request.
+pub struct TcpClient { Option<net::TcpStream> stream; }
+
+pub struct TcpServerOptions {
+    // Separate absolute deadlines for reading a request (including idle time)
+    // and writing its reply. Each covers the header, body and all fragments.
+    pub time::Duration request_timeout;
+    // Shared capacity for inbound fragmented request bodies. Zero disables
+    // fragmented requests. A timeout or insufficient capacity closes the peer
+    // and aborts any open transaction whose COMMIT has not been processed.
+    pub usize max_reassembly_bytes;
+}
+
+// The fixed worker pool bounds concurrent sessions. Further accepted peers
+// wait in a channel of the same size until a worker finishes its session.
+pub struct TcpServer {
+    TcpServerTasks tasks;
+    task::Observation<Result<void, TcpError>> acceptor;
+    u16 port;
+}
+
+pub struct TcpScanPage {
+    pub Vec<ByteRow> rows;
+    bool more;
+}
+
+// Audits every shard using one short-lived executor. For repeated audits use Auditor.
+@effects(alloc, write_memory, free_memory, ffi, poll, park, cancel)
+pub Result<Audit, DbError> audit(&Database db) { return run_database_audit(db); }
+
+@effects(alloc, write_memory, free_memory, ffi, poll, cancel)
+pub Result<Service, DbError> service(usize capacity) { return open_local_service(capacity); }
+
+@effects(alloc, write_memory, free_memory, ffi, poll, park, cancel, panic, async_preempt)
+pub Result<u64, DbError> serve(&Database db, channel::Receiver<Request> inbox) {
+    return run_local_service(db, move inbox);
+}

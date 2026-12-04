@@ -1,0 +1,77 @@
+module bf_compiler;
+
+@effects(PureCompute)
+Result<Vec<usize>, VmError> reference_jumps(&[u8] commands) {
+    usize count = slice::len(commands);
+    auto jumps = match (Vec::<usize>::with_capacity(count)) {
+        Result::Ok(indices) => move indices,
+        Result::Err(_) => { return Result::Err(VmError::Allocation); },
+    };
+    auto stack = Vec::<usize>::new();
+    for (usize i = 0; i < count; i += 1) {
+        if (jumps.push(0).is_err()) { return Result::Err(VmError::Allocation); }
+        if (commands[i] == 91 && stack.push(i).is_err()) {
+            return Result::Err(VmError::Allocation);
+        }
+        if (commands[i] != 93) { continue; }
+        usize open = match (stack.pop()) {
+            Option::Some(index) => index,
+            Option::None => { return Result::Err(VmError::InvalidProgram); },
+        };
+        auto indices = jumps.as_mut_slice();
+        indices[open] = i + 1;
+        indices[i] = open + 1;
+    }
+    if (!stack.is_empty()) { return Result::Err(VmError::InvalidProgram); }
+    return Result::Ok(move jumps);
+}
+
+// One dispatch for each filtered source command. This interpreter uses its own
+// jump table and pointer checks and never looks at the optimized instructions.
+@effects(PureCompute)
+pub Result<RunResult, VmError> run_reference(&[u8] commands, &[u8] input, u64 step_limit) {
+    auto jumps = reference_jumps(commands)?;
+    auto indices = jumps.as_slice();
+    auto owned_tape = new_tape()?;
+    auto tape = owned_tape.as_mut_slice();
+    auto output = Vec::<u8>::new();
+    usize pc = 0;
+    usize dp = 0;
+    usize max_cell = 0;
+    usize input_pos = 0;
+    u64 executed = 0;
+    while (pc < slice::len(commands)) {
+        if (executed == step_limit) { return Result::Err(VmError::StepLimit); }
+        executed += 1;
+        u8 command = commands[pc];
+        usize jump = indices[pc];
+        pc += 1;
+        match (command) {
+            43 => { tape[dp] = (((tape[dp] as u16) + 1) & 255) as u8; },
+            45 => { tape[dp] = (((tape[dp] as u16) + 255) & 255) as u8; },
+            62 => {
+                if (dp == TAPE_SIZE - 1) { return Result::Err(VmError::PointerOverflow); }
+                dp += 1;
+                if (dp > max_cell) { max_cell = dp; }
+            },
+            60 => {
+                if (dp == 0) { return Result::Err(VmError::PointerUnderflow); }
+                dp -= 1;
+            },
+            46 => {
+                if (output.push(tape[dp]).is_err()) { return Result::Err(VmError::Allocation); }
+            },
+            44 => {
+                tape[dp] = 0;
+                if (input_pos < slice::len(input)) {
+                    tape[dp] = input[input_pos];
+                    input_pos += 1;
+                }
+            },
+            91 => { if (tape[dp] == 0) { pc = jump; } },
+            93 => { if (tape[dp] != 0) { pc = jump; } },
+            _ => { return Result::Err(VmError::InvalidProgram); },
+        };
+    }
+    return Result::Ok(RunResult { output: move output, ops_executed: executed, max_cell });
+}

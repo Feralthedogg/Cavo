@@ -8,6 +8,12 @@ pub const SEMANTICS: &str = "cavo.contracts.1";
 
 #[derive(Debug, Default)]
 pub struct Report {
+    /// Frame migration facts, never a blanket implementation of a transfer trait.
+    pub(crate) frame_permissions: std::collections::BTreeSet<(
+        hir::DefId,
+        crate::mir::LocalId,
+        crate::tasks::transfer::Property,
+    )>,
     pub(crate) dependencies:
         std::collections::BTreeMap<hir::DefId, std::collections::BTreeSet<Trust>>,
     pub evidence: EvidenceGraph,
@@ -29,7 +35,7 @@ impl Report {
                 "contract certificates are stale for this MIR and declaration snapshot".into(),
             );
         }
-        super::checks::verify(mir, &self.guards, &self.certificates)
+        super::checks::verify(mir, hir, &self.guards, &self.certificates)
     }
     pub fn validate(&self) -> Result<(), String> {
         self.evidence.validate()?;

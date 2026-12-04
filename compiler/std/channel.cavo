@@ -1,0 +1,103 @@
+module std::channel;
+
+import std::mem;
+
+@lang(channel_sender) pub struct Sender<T: Send + TaskTransfer> {}
+@lang(channel_receiver) pub struct Receiver<T: Send + TaskTransfer> {}
+pub struct Endpoints<T: Send + TaskTransfer> {
+    pub Sender<T> sender;
+    pub Receiver<T> receiver;
+}
+pub enum SendErrorKind { Closed, Allocation }
+impl Copy for SendErrorKind {}
+pub struct SendError<T> {
+    pub T value;
+    pub SendErrorKind kind;
+}
+
+@intrinsic(channel_new) @effects(alloc,write_memory) @bounded
+pub Result<Endpoints<T>, AllocError> bounded<T: Send + TaskTransfer>(usize capacity);
+impl<T: Send + TaskTransfer> Sender<T> {
+    @intrinsic(channel_send) @effects(alloc, write_memory, free_memory, ffi, park, cancel)
+    pub Result<void, SendError<T>> send(&self, T value);
+    @intrinsic(channel_close) @effects(write_memory) @bounded
+    pub void close(&self);
+}
+impl<T: Send + TaskTransfer> Receiver<T> {
+    @intrinsic(channel_recv) @effects(write_memory, free_memory, park, cancel)
+    pub Option<T> recv(&self);
+    @intrinsic(channel_close) @effects(write_memory) @bounded
+    pub void close(&self);
+}
+impl<T: Send + TaskTransfer> Clone for Sender<T> {
+    @intrinsic(channel_clone) @effects(write_memory, poll, cancel)
+    Self clone(&self);
+}
+impl<T: Send + TaskTransfer> Clone for Receiver<T> {
+    @intrinsic(channel_clone) @effects(write_memory, poll, cancel)
+    Self clone(&self);
+}
+
+@lang(select_operation) enum SelectOp<T: Send + TaskTransfer> {
+    Send(Sender<T>,Option<T>), Recv(Receiver<T>)
+}
+@lang(select_result) pub enum Selection<T> {
+    Sent(usize), Received(usize,T), Closed(usize), TimedOut
+}
+pub enum SelectError { Empty, TooMany, Allocation, Runtime }
+pub struct SelectSendError<T> {
+    pub T value;
+    pub SelectError kind;
+}
+
+@intrinsic(select_wait) @effects(alloc,write_memory,free_memory,park,cancel)
+Result<Selection<T>,SelectError> select_wait<T:Send+TaskTransfer>(&mut Vec<SelectOp<T>> ops,u64 deadline);
+
+pub struct SelectSet<T:Send+TaskTransfer> { Vec<SelectOp<T>> ops; }
+impl<T:Send+TaskTransfer> SelectSet<T> {
+    @effects(write_memory,free_memory,ffi,poll,cancel) @bounded
+    pub Self new(){return Self{ops:Vec::<SelectOp<T>>::new()};}
+
+    @effects(alloc,write_memory,free_memory,ffi,poll,cancel,panic)
+    pub Result<usize,SelectSendError<T>> send(&mut self,&Sender<T> sender,T value){
+        usize index=self.ops.len();
+        if(index>=4096){
+            return Result::Err(SelectSendError{value:move value,kind:SelectError::TooMany});
+        }
+        auto op=SelectOp::Send(sender.clone(),Option::Some(move value));
+        return match(self.ops.push(move op)){
+            Result::Ok(_)=>Result::Ok(index),
+            Result::Err(e)=>match(move e.value){
+                SelectOp::Send(_,Option::Some(v))=>Result::Err(SelectSendError{value:move v,kind:SelectError::Allocation}),
+                _=>{panic("invalid pending send");return Result::Ok(index);}
+            }
+        };
+    }
+    @effects(alloc,write_memory,free_memory,ffi,poll,cancel)
+    pub Result<usize,AllocError> recv(&mut self,&Receiver<T> receiver){
+        usize index=self.ops.len();
+        if(index>=4096){return Result::Err(AllocError{});}
+        match(self.ops.push(SelectOp::Recv(receiver.clone()))){
+            Result::Ok(_)=>{return Result::Ok(index);},
+            Result::Err(_)=>{return Result::Err(AllocError{});}
+        };
+    }
+    @effects(write_memory,free_memory,ffi,poll,cancel) @bounded
+    pub Option<T> take_send(&mut self,usize index){
+        return match(self.ops.get_mut(index)){
+            Option::Some(op)=>match(*op){
+                SelectOp::Send(_,ref mut value)=>mem::replace(value,Option::None),
+                _=>Option::None
+            },
+            Option::None=>Option::None
+        };
+    }
+    @effects(write_memory,free_memory,ffi) @bounded
+    pub void clear(&mut self){self.ops.clear();}
+    @effects(alloc,write_memory,free_memory,ffi,poll,park,cancel)
+    pub Result<Selection<T>,SelectError> wait(&mut self){return select_wait(&mut self.ops,18446744073709551615);}
+    @effects(alloc,write_memory,free_memory,ffi,poll,park,cancel)
+    pub Result<Selection<T>,SelectError> wait_until(&mut self,u64 deadline){return select_wait(&mut self.ops,deadline);}
+    @effects(alloc,write_memory,free_memory,ffi,poll,park,cancel)
+    pub Result<Selection<T>,SelectError> try_wait(&mut self){return select_wait(&mut self.ops,0);}
+}

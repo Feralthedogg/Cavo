@@ -1,0 +1,130 @@
+module std::tls_backend;
+import std::io;
+
+pub effect Operation = effect(ffi, write_memory, alloc, free_memory, poll, park, cancel);
+
+@intrinsic(system_tls_open) @effects(Operation)
+i32 open_raw(&str first, &str second, u32 flags, u64 owner, &mut u64 result);
+@intrinsic(system_tls_read) @effects(Operation)
+i32 read_raw(u64 handle, u32 action, &mut [u8] bytes, usize start, &mut usize used);
+@intrinsic(system_tls_write) @effects(Operation)
+i32 write_raw(u64 handle, u32 action, &[u8] bytes, &mut usize used);
+@intrinsic(system_tls_free) @effects(ffi, write_memory, free_memory) @bounded
+void free_raw(u64 handle, u32 session);
+
+pub enum Error { Unavailable, Configuration, Certificate, Protocol, Allocation, Io(io::Error) }
+pub enum Step { Ready(usize), WantInput, WantOutput, Closed }
+pub struct ClientContext { u64 handle; }
+pub struct ServerContext { u64 handle; }
+pub struct Session { u64 handle; }
+
+impl Drop for ClientContext {
+    @effects(ffi, write_memory, free_memory) @bounded
+    void drop(&mut self) { free_raw(self.handle, 0); }
+}
+impl Drop for ServerContext {
+    @effects(ffi, write_memory, free_memory) @bounded
+    void drop(&mut self) { free_raw(self.handle, 0); }
+}
+impl Drop for Session {
+    @effects(ffi, write_memory, free_memory) @bounded
+    void drop(&mut self) { free_raw(self.handle, 1); }
+}
+
+@effects() @bounded
+Error failure(i32 code) {
+    return match (code) {
+        -13 => Error::Unavailable, -14 => Error::Configuration, -15 => Error::Certificate,
+        -16 => Error::Protocol, -17 => Error::Allocation,
+        _ => Error::Io(io::Error { code, written: 0 }),
+    };
+}
+
+@effects() @bounded
+Result<Step, Error> outcome(i32 code, usize count) {
+    return match (code) {
+        0 => Result::Ok(Step::Ready(count)), -10 => Result::Ok(Step::WantInput),
+        -11 => Result::Ok(Step::WantOutput), -12 => Result::Ok(Step::Closed),
+        _ => Result::Err(failure(code)),
+    };
+}
+
+impl ClientContext {
+    @effects(Operation)
+    pub Result<Self, Error> open(&str trust_file) {
+        auto owner = Self { handle: 0 };
+        i32 code = open_raw(trust_file, "", 0, 0, &mut owner.handle);
+        if (code != 0) { return Result::Err(failure(code)); }
+        return Result::Ok(move owner);
+    }
+}
+
+impl ServerContext {
+    @effects(Operation)
+    pub Result<Self, Error> open(&str chain, &str key, bool http11) {
+        auto owner = Self { handle: 0 };
+        i32 code = open_raw(chain, key, if (http11) { 5 } else { 1 }, 0, &mut owner.handle);
+        if (code != 0) { return Result::Err(failure(code)); }
+        return Result::Ok(move owner);
+    }
+}
+
+impl Session {
+    @effects(Operation)
+    pub Result<Self, Error> client(&ClientContext owner, &str host, bool http11) {
+        auto session = Self { handle: 0 };
+        i32 code = open_raw(host, "", if (http11) { 6 } else { 2 }, owner.handle, &mut session.handle);
+        if (code != 0) { return Result::Err(failure(code)); }
+        return Result::Ok(move session);
+    }
+
+    @effects(Operation)
+    pub Result<Self, Error> server(&ServerContext owner) {
+        auto session = Self { handle: 0 };
+        i32 code = open_raw("", "", 3, owner.handle, &mut session.handle);
+        if (code != 0) { return Result::Err(failure(code)); }
+        return Result::Ok(move session);
+    }
+
+    @effects(Operation)
+    pub Result<Step, Error> handshake(&mut self) {
+        u8[1] unused = [0];
+        usize used = 0;
+        return outcome(read_raw(self.handle, 2, &mut unused, 0, &mut used), 0);
+    }
+
+    @effects(Operation)
+    pub Result<Step, Error> close_notify(&mut self) {
+        u8[1] unused = [0];
+        usize used = 0;
+        return outcome(read_raw(self.handle, 3, &mut unused, 0, &mut used), 0);
+    }
+
+    @effects(Operation)
+    pub Result<usize, Error> drain(&mut self, &mut [u8] output) {
+        usize used = 0;
+        i32 code = read_raw(self.handle, 1, output, 0, &mut used);
+        return if (code == 0) { Result::Ok(used) } else { Result::Err(failure(code)) };
+    }
+
+    @effects(Operation)
+    pub Result<void, Error> feed(&mut self, &[u8] input) {
+        usize used = 0;
+        i32 code = write_raw(self.handle, 1, input, &mut used);
+        return if (code == 0) { Result::Ok(()) } else { Result::Err(failure(code)) };
+    }
+
+    @effects(Operation)
+    pub Result<Step, Error> read(&mut self, &mut [u8] output, usize start) {
+        usize used = 0;
+        i32 code = read_raw(self.handle, 0, output, start, &mut used);
+        return outcome(code, used);
+    }
+
+    @effects(Operation)
+    pub Result<Step, Error> write(&mut self, &[u8] input) {
+        usize used = 0;
+        i32 code = write_raw(self.handle, 0, input, &mut used);
+        return outcome(code, used);
+    }
+}

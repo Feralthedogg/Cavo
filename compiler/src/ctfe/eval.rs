@@ -10,6 +10,7 @@ pub(super) enum Binding {
     Type(TyId),
     Const(Value),
     Lifetime(Region),
+    Effect(crate::types::EffectRowId),
 }
 #[derive(Clone, Debug, Default)]
 pub(super) struct Bindings {
@@ -36,25 +37,28 @@ pub(super) struct Frame<'a> {
     result: Option<Value>,
 }
 
-#[derive(Clone, Copy)]
-struct View<'a> {
-    expressions: &'a [Expr],
-    locals: &'a [Option<Value>],
-    entry: &'a [Option<Value>],
-    bindings: &'a Bindings,
-    result: Option<&'a Value>,
+enum Interrupt {
+    Error(Error),
+    Flow(control::Flow),
 }
-impl Frame<'_> {
-    fn view(&self) -> View<'_> {
-        View {
-            expressions: self.expressions,
-            locals: &self.locals,
-            entry: &self.entry,
-            bindings: &self.bindings,
-            result: self.result.as_ref(),
+impl From<Error> for Interrupt {
+    fn from(error: Error) -> Self {
+        Self::Error(error)
+    }
+}
+impl Interrupt {
+    fn diagnostic(self, span: Span) -> Error {
+        match self {
+            Self::Error(error) => error,
+            Self::Flow(_) => Error::new(
+                "E-CONST-CONTEXT",
+                "nonlocal control flow is not allowed in this constant context",
+                span,
+            ),
         }
     }
 }
+type EvalResult<T> = Result<T, Interrupt>;
 
 pub(super) struct Evaluator<'a> {
     pub program: &'a hir::Program,
@@ -94,14 +98,16 @@ impl<'a> Evaluator<'a> {
             return Ok(value);
         }
         let start = self.begin(query.clone(), global.span)?;
-        let frame = Frame {
+        let mut frame = Frame {
             expressions: &global.expressions,
             locals: Vec::new(),
             entry: Vec::new(),
             bindings: Bindings::default(),
             result: None,
         };
-        let result = self.eval(global.initializer, &frame);
+        let result = self
+            .eval(global.initializer, &mut frame)
+            .map_err(|error| error.diagnostic(global.span));
         self.finish(query, start, result)
     }
     pub fn call(
@@ -119,14 +125,15 @@ impl<'a> Evaluator<'a> {
         root: ExprId,
         locals: Vec<Option<Value>>,
     ) -> Result<Value, Error> {
-        let frame = Frame {
+        let mut frame = Frame {
             expressions,
             entry: locals.clone(),
             locals,
             bindings: Bindings::default(),
             result: None,
         };
-        self.eval(root, &frame)
+        self.eval(root, &mut frame)
+            .map_err(|error| error.diagnostic(expressions[root].span))
     }
     pub(in crate::ctfe) fn invoke(
         &mut self,
@@ -202,7 +209,12 @@ impl<'a> Evaluator<'a> {
         frame: &mut Frame<'_>,
         message: &str,
     ) -> Result<(), Error> {
-        if self.eval(expression, frame)?.boolean() == Some(true) {
+        if self
+            .eval(expression, frame)
+            .map_err(|error| error.diagnostic(frame.expressions[expression].span))?
+            .boolean()
+            == Some(true)
+        {
             return Ok(());
         }
         Err(Error::new(

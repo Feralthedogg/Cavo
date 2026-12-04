@@ -1,0 +1,232 @@
+module std::db;
+
+// -------------------------------------------------------------------- audit
+
+// Counters shared by local tasks on one executor thread: plain Cells, no
+// atomic traffic. !Send keeps the tally on that thread.
+struct Tally {
+    cell::Cell<u64> keys;
+    cell::Cell<u64> versions;
+    cell::Cell<u64> live;
+    cell::Cell<u64> tombstones;
+    cell::Cell<u64> pending;
+    cell::Cell<u64> violations;
+}
+impl !Send for Tally {}
+
+struct AuditPlan { usize index; usize shards; u64 at; }
+impl Copy for AuditPlan {}
+
+@thread_bound @effects(write_memory) @bounded
+void bump(&cell::Cell<u64> counter, u64 amount) { counter.set(counter.get() + amount); }
+
+// Checks shard placement, commit order and the pending position.
+@thread_bound @effects(write_memory, free_memory, ffi, poll, cancel)
+void audit_chain(&Chain chain, AuditPlan plan, &Tally tally) {
+    auto versions = chain.versions.as_slice();
+    usize count = slice::len(versions);
+    if (count == 0) { return; }
+    bump(&tally.keys, 1);
+    u64 hash = fingerprint(chain.key.as_slice());
+    if (position(hash, plan.shards) != plan.index) {
+        bump(&tally.violations, 1);
+    }
+    u64 previous = 0;
+    for (usize v = 0; v < count; v += 1) {
+        u64 stamp = commit_of(&versions[v]);
+        if (stamp == ABORTED) { continue; }
+        if (stamp == PENDING) {
+            bump(&tally.pending, 1);
+            if (v + 1 != count) { bump(&tally.violations, 1); }
+            continue;
+        }
+        if (stamp <= previous) { bump(&tally.violations, 1); }
+        previous = stamp;
+        bump(&tally.versions, 1);
+    }
+    match (visible(chain, plan.at)) {
+        Option::Some(version) => {
+            match (version.value) {
+                Option::Some(_) => { bump(&tally.live, 1); },
+                Option::None => { bump(&tally.tombstones, 1); }
+            };
+        },
+        Option::None => {}
+    };
+}
+
+@thread_bound @effects(write_memory, free_memory, ffi, poll, park, cancel)
+void audit_shard(&Shard shard, AuditPlan plan, &Tally tally) {
+    usize start = 0;
+    usize length = arena_len(shard);
+    while (start < length) {
+        auto guard = shard.table.read();
+        auto nodes = guard.get().nodes.as_slice();
+        usize end = batch_end(start, length);
+        for (usize i = start; i < end; i += 1) { audit_chain(&nodes[i].chain, plan, tally); }
+        start = end;
+    }
+}
+
+@thread_bound @effects(write_memory, free_memory, ffi, poll, cancel)
+u64 census(sync::Arc<Engine> engine) { return engine.get().open_readers(); }
+
+// Runs on an executor thread: one local child per shard shares the !Send
+// tally by reference. Local scoped children need no runtime admission. The
+// audit holds a reader slot like a transaction, so compaction keeps every
+// version its snapshot reaches; with every slot taken it reports Busy.
+@thread_bound @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel, panic, async_preempt)
+Result<Audit, DbError> audit_shards(&Engine engine) {
+    auto pin = engine.pin()?;
+    u64 at = pin.claim.snapshot;
+    auto tally = Tally {
+        keys: cell::Cell::new(0u64),
+        versions: cell::Cell::new(0u64),
+        live: cell::Cell::new(0u64),
+        tombstones: cell::Cell::new(0u64),
+        pending: cell::Cell::new(0u64),
+        violations: cell::Cell::new(0u64)
+    };
+    auto view = &tally;
+    auto shards = engine.shards.as_slice();
+    scope {
+        for (usize i = 0; i < slice::len(shards); i += 1) {
+            AuditPlan plan = AuditPlan { index: i, shards: slice::len(shards), at };
+            // A local child that cannot start audits its shard inline, so an
+            // allocation failure never reads as a violation.
+            match (spawn audit_shard(&shards[i], plan, view)) {
+                Result::Ok(child) => { child.ignore_result(); },
+                Result::Err(_) => { audit_shard(&shards[i], plan, view); }
+            };
+        }
+    }
+    // The audit's own slot is not an open reader.
+    u64 open = engine.open_readers();
+    return Result::Ok(Audit {
+        version: at,
+        shards: slice::len(shards) as u64,
+        keys: tally.keys.get(),
+        versions: tally.versions.get(),
+        live: tally.live.get(),
+        tombstones: tally.tombstones.get(),
+        pending: tally.pending.get(),
+        readers: if (open > 1) { open - 1 } else { 0 },
+        violations: tally.violations.get()
+    });
+}
+
+// The one-shot job also counts open readers from a LocalSpawner job, after
+// the audit released its own slot.
+@thread_bound @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel, panic, async_preempt)
+Result<Audit, DbError> audit_job(sync::Arc<Engine> shared) {
+    auto report = audit_shards(shared.get())?;
+    match (task::LocalSpawner::current()) {
+        Option::Some(spawner) => {
+            match (spawner.spawn_local_fn(census, shared.clone(), NO_DEADLINE)) {
+                Result::Ok(child) => { match (child.join()) { Result::Ok(count) => { report.readers = count; }, Result::Err(_) => {} }; },
+                Result::Err(_) => {}
+            };
+        },
+        Option::None => {}
+    };
+    return Result::Ok(report);
+}
+
+// Audits every shard on a fresh ThreadExecutor and retires it before
+// returning. Each call uses one runtime control for the life of the process;
+// repeated audits belong on an Auditor.
+@effects(alloc, write_memory, free_memory, ffi, poll, park, cancel)
+Result<Audit, DbError> run_database_audit(&Database db) {
+    auto executor = match (task::ThreadExecutor::new()) {
+        Result::Ok(created) => move created,
+        Result::Err(_) => { return Result::Err(DbError::Exhausted); }
+    };
+    auto observation = match (executor.spawn_fn(audit_job, db.engine.clone(), NO_DEADLINE)) {
+        Result::Ok(admitted) => move admitted,
+        Result::Err(_) => { return Result::Err(DbError::Exhausted); }
+    };
+    auto outcome = observation.join();
+    bool retired = match (executor.shutdown()) { Result::Ok(_) => true, Result::Err(_) => false };
+    if (!retired) { return Result::Err(DbError::Failed); }
+    return match (outcome) {
+        Result::Ok(report) => report,
+        Result::Err(_) => Result::Err(DbError::Failed)
+    };
+}
+
+struct AuditRequest { channel::Sender<Result<Audit, DbError>> reply; }
+struct AuditJob { sync::Weak<Engine> engine; channel::Receiver<AuditRequest> inbox; }
+
+// Serves audit requests on one executor thread until the request channel
+// closes. A dropped database answers Closed instead of staying alive.
+@thread_bound @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel, panic, async_preempt)
+u64 audit_loop(AuditJob job) {
+    u64 served = 0;
+    while (true) {
+        auto request = match (job.inbox.recv()) {
+            Option::Some(next) => move next,
+            Option::None => { return served; }
+        };
+        Result<Audit, DbError> report = match (job.engine.upgrade()) {
+            Option::Some(engine) => audit_shards(engine.get()),
+            Option::None => Result::Err(DbError::Closed)
+        };
+        auto delivered = send_reply(&request.reply, move report);
+        served += 1;
+    }
+    return served;
+}
+
+impl Drop for Auditor {
+    @effects(write_memory) @bounded
+    void drop(&mut self) {
+        self.requests.close();
+        self.executor.cancel();
+    }
+}
+
+impl Auditor {
+    @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel)
+    pub Result<Self, DbError> start(&Database db) {
+        auto pipe = channel::bounded::<AuditRequest>(1)?;
+        auto executor = match (task::ThreadExecutor::new()) {
+            Result::Ok(created) => move created,
+            Result::Err(_) => { return Result::Err(DbError::Exhausted); }
+        };
+        auto job = AuditJob { engine: db.engine.downgrade(), inbox: move pipe.receiver };
+        auto worker = match (executor.spawn_fn(audit_loop, move job, NO_DEADLINE)) {
+            Result::Ok(admitted) => move admitted,
+            Result::Err(_) => { return Result::Err(DbError::Exhausted); }
+        };
+        return Result::Ok(Self { executor: move executor, requests: move pipe.sender, worker: Option::Some(move worker) });
+    }
+
+    @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel)
+    pub Result<Audit, DbError> audit(&self) {
+        auto pipe = channel::bounded::<Result<Audit, DbError>>(1)?;
+        match (self.requests.send(AuditRequest { reply: move pipe.sender })) {
+            Result::Ok(_) => {},
+            Result::Err(failed) => { return Result::Err(send_failure(failed.kind)); }
+        };
+        return match (pipe.receiver.recv()) {
+            Option::Some(report) => report,
+            Option::None => Result::Err(DbError::Failed)
+        };
+    }
+
+    // Closes the request channel, joins the job and retires the executor.
+    // Returns the number of audits served.
+    @finishes @effects(write_memory, free_memory, ffi, poll, park, cancel)
+    pub Result<u64, DbError> stop(move self) {
+        self.requests.close();
+        auto outcome = match (mem::replace(&mut self.worker, Option::None)) {
+            Option::Some(worker) => worker.join(),
+            Option::None => { return Result::Err(DbError::Failed); }
+        };
+        if (self.executor.shutdown().is_err()) { return Result::Err(DbError::Failed); }
+        return match (outcome) {
+            Result::Ok(served) => Result::Ok(served),
+            Result::Err(_) => Result::Err(DbError::Failed)
+        };
+    }
+}

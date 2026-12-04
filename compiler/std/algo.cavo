@@ -1,0 +1,252 @@
+module std::algo;
+import std::bit;
+import std::cmp;
+
+struct Partition { usize lower; usize upper; }
+impl Copy for Partition {}
+
+@effects(C, write_memory, poll, cancel)
+Partition partition_pivot<T, effect C>(&mut [T] values, usize start, usize end,
+                                       fn(&T, &T) -> cmp::Ordering @effects(C) compare) {
+    usize pivot = end - 1;
+    slice::swap(values, start + (end - start) / 2, pivot);
+    usize lower = start;
+    usize upper = pivot;
+    usize next = start;
+    while (next < upper) {
+        auto order = compare(&values[next], &values[pivot]);
+        match (order) {
+            cmp::Ordering::Less => {
+                slice::swap(values, next, lower);
+                next += 1;
+                lower += 1;
+            },
+            cmp::Ordering::Equal => { next += 1; },
+            cmp::Ordering::Greater => {
+                upper -= 1;
+                slice::swap(values, next, upper);
+            },
+        };
+    }
+    slice::swap(values, upper, pivot);
+    return Partition { lower, upper: upper + 1 };
+}
+
+@effects(C, write_memory, poll, cancel)
+void sift<T, effect C>(&mut [T] values, usize start, usize root, usize length,
+                      fn(&T, &T) -> cmp::Ordering @effects(C) compare) {
+    while (root < length / 2) {
+        usize child = root * 2 + 1;
+        usize right = child + 1;
+        if (right < length && cmp::is_less(compare(&values[start + child], &values[start + right]))) {
+            child = right;
+        }
+        if (!cmp::is_less(compare(&values[start + root], &values[start + child]))) { return; }
+        slice::swap(values, start + root, start + child);
+        root = child;
+    }
+}
+
+@effects(C, write_memory, poll, cancel)
+void heap_sort<T, effect C>(&mut [T] values, usize start, usize end,
+                           fn(&T, &T) -> cmp::Ordering @effects(C) compare) {
+    usize length = end - start;
+    usize root = length / 2;
+    while (root != 0) {
+        root -= 1;
+        sift(values, start, root, length, compare);
+    }
+    while (length > 1) {
+        length -= 1;
+        slice::swap(values, start, start + length);
+        sift(values, start, 0usize, length, compare);
+    }
+}
+
+@effects(C, write_memory, poll, cancel)
+void introsort<T, effect C>(&mut [T] values, usize start, usize end, usize depth,
+                           fn(&T, &T) -> cmp::Ordering @effects(C) compare) {
+    while (end - start > 1) {
+        if (depth == 0) {
+            heap_sort(values, start, end, compare);
+            return;
+        }
+        depth -= 1;
+        auto middle = partition_pivot(values, start, end, compare);
+        if (middle.lower - start < end - middle.upper) {
+            introsort::<T, effect(C)>(values, start, middle.lower, depth, compare);
+            start = middle.upper;
+        } else {
+            introsort::<T, effect(C)>(values, middle.upper, end, depth, compare);
+            end = middle.lower;
+        }
+    }
+}
+
+@effects(C, write_memory, poll, cancel)
+pub void sort_by<T, effect C>(&mut [T] values, fn(&T, &T) -> cmp::Ordering @effects(C) compare) {
+    usize length = slice::len(&*values);
+    usize depth = 2 * (64 - bit::leading_zeros(length) as usize);
+    introsort(values, 0usize, length, depth, compare);
+}
+
+@effects(*)
+pub void sort<T: cmp::Ord>(&mut [T] values) { sort_by(values, cmp::compare::<T>); }
+
+@effects(C, write_memory, poll, cancel)
+pub bool nth_element_by<T, effect C>(&mut [T] values, usize index,
+                                   fn(&T, &T) -> cmp::Ordering @effects(C) compare) {
+    usize start = 0;
+    usize end = slice::len(&*values);
+    if (index >= end) { return false; }
+    usize depth = 2 * (64 - bit::leading_zeros(end) as usize);
+    while (end - start > 1) {
+        if (depth == 0) {
+            heap_sort(values, start, end, compare);
+            return true;
+        }
+        depth -= 1;
+        auto middle = partition_pivot(values, start, end, compare);
+        if (index < middle.lower) {
+            end = middle.lower;
+        } else if (index >= middle.upper) {
+            start = middle.upper;
+        } else {
+            return true;
+        }
+    }
+    return true;
+}
+
+@effects(*)
+pub bool nth_element<T: cmp::Ord>(&mut [T] values, usize index) {
+    return nth_element_by(values, index, cmp::compare::<T>);
+}
+
+@effects(C, write_memory, poll, cancel)
+usize bound<T, effect C>(&[T] values, &T key, bool upper,
+                        fn(&T, &T) -> cmp::Ordering @effects(C) compare) {
+    usize start = 0;
+    usize end = slice::len(values);
+    while (start < end) {
+        usize middle = start + (end - start) / 2;
+        auto order = compare(&values[middle], key);
+        bool advance = if (upper) { !cmp::is_greater(order) } else { cmp::is_less(order) };
+        if (advance) { start = middle + 1; } else { end = middle; }
+    }
+    return start;
+}
+
+@effects(*)
+pub usize lower_bound<T: cmp::Ord>(&[T] values, &T key) {
+    return bound(values, key, false, cmp::compare::<T>);
+}
+
+@effects(*)
+pub usize upper_bound<T: cmp::Ord>(&[T] values, &T key) {
+    return bound(values, key, true, cmp::compare::<T>);
+}
+
+@effects(*)
+pub Result<usize, usize> binary_search<T: cmp::Ord>(&[T] values, &T key) {
+    usize found = lower_bound(values, key);
+    if (found != slice::len(values)) {
+        match (cmp::compare(&values[found], key)) {
+            cmp::Ordering::Equal => { return Result::Ok(found); },
+            _ => {},
+        };
+    }
+    return Result::Err(found);
+}
+
+@effects(P, write_memory, poll, cancel)
+pub usize partition<T, effect P>(&mut [T] values, fn(&T) -> bool @effects(P) predicate) {
+    usize kept = 0;
+    usize length = slice::len(&*values);
+    for (usize index = 0; index < length; index += 1) {
+        if (predicate(&values[index])) {
+            if (index != kept) { slice::swap(values, index, kept); }
+            kept += 1;
+        }
+    }
+    return kept;
+}
+
+@effects(write_memory, poll, cancel)
+void reverse_range<T>(&mut [T] values, usize first, usize end) {
+    while (end - first > 1) {
+        end -= 1;
+        slice::swap(values, first, end);
+        first += 1;
+    }
+}
+
+@effects(write_memory, poll, cancel)
+pub void reverse<T>(&mut [T] values) {
+    usize length = slice::len(&*values);
+    reverse_range(values, 0, length);
+}
+
+// Rotate left by middle positions; an out-of-range split leaves values intact.
+@effects(write_memory, poll, cancel)
+pub bool rotate<T>(&mut [T] values, usize middle) {
+    usize length = slice::len(&*values);
+    if (middle > length) { return false; }
+    if (middle != 0 && middle != length) {
+        reverse_range(values, 0, middle);
+        reverse_range(values, middle, length);
+        reverse_range(values, 0, length);
+    }
+    return true;
+}
+
+// Move adjacent unique values to the prefix. The returned index is its length.
+@effects(*)
+pub usize dedup<T: PartialEq>(&mut [T] values) {
+    usize length = slice::len(&*values);
+    if (length == 0) { return 0; }
+    usize kept = 1;
+    for (usize index = 1; index < length; index += 1) {
+        if (!PartialEq::eq(&values[kept - 1], &values[index])) {
+            if (kept != index) { slice::swap(values, kept, index); }
+            kept += 1;
+        }
+    }
+    return kept;
+}
+
+@effects(*)
+pub &'a T min<'a, T: cmp::Ord>(&'a T left, &'a T right) {
+    return if (cmp::is_greater(cmp::compare(left, right))) { right } else { left };
+}
+
+@effects(*)
+pub &'a T max<'a, T: cmp::Ord>(&'a T left, &'a T right) {
+    return if (cmp::is_less(cmp::compare(left, right))) { right } else { left };
+}
+
+@effects(*)
+pub Option<&'a T> clamp<'a, T: cmp::Ord>(&'a T value, &'a T lower, &'a T upper) {
+    if (cmp::is_greater(cmp::compare(lower, upper))) { return none; }
+    return some(min(max(value, lower), upper));
+}
+
+@effects(E, write_memory, free_memory, poll, cancel, drop(A))
+pub A fold<T, A, effect E>(&[T] values, A state, fn(A, &T) -> A @effects(E) combine) {
+    for (usize index = 0; index < slice::len(values); index += 1) {
+        state = combine(move state, &values[index]);
+    }
+    return move state;
+}
+
+@effects(E, alloc, write_memory, free_memory, poll, cancel, drop(A))
+pub Result<Vec<A>, AllocError> scan<T, A: Copy, effect E>(&[T] values, A state,
+                                                       fn(A, &T) -> A @effects(E) combine) {
+    usize length = slice::len(values);
+    auto prefixes = Vec::<A>::with_capacity(length)?;
+    for (usize index = 0; index < length; index += 1) {
+        state = combine(state, &values[index]);
+        if (prefixes.push(state).is_err()) { return Result::Err(AllocError {}); }
+    }
+    return Result::Ok(move prefixes);
+}

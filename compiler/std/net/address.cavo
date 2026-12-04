@@ -1,0 +1,204 @@
+module std::net;
+
+pub enum IpAddr { V4(u8[4]), V6(u8[16]) }
+impl Copy for IpAddr {}
+
+impl SocketAddr {
+    @effects() @bounded
+    pub Self from_ip(IpAddr address, u16 port) {
+        return match (address) {
+            IpAddr::V4(ip) => SocketAddr::V4(ip, port),
+            IpAddr::V6(ip) => SocketAddr::V6(ip, port, 0),
+        };
+    }
+
+    @effects() @bounded
+    pub IpAddr ip(&self) {
+        return match (*self) {
+            SocketAddr::V4(ip, _) => IpAddr::V4(ip),
+            SocketAddr::V6(ip, _, _) => IpAddr::V6(ip),
+        };
+    }
+
+    @effects() @bounded
+    pub u16 port(&self) {
+        return match (*self) { SocketAddr::V4(_, port) | SocketAddr::V6(_, port, _) => port };
+    }
+
+    @effects() @bounded
+    pub u32 scope_id(&self) {
+        return match (*self) { SocketAddr::V4(_, _) => 0, SocketAddr::V6(_, _, scope_id) => scope_id };
+    }
+}
+
+@effects(write_memory, poll, cancel)
+Option<u32> decimal_address_part(&[u8] input, usize start, usize end, u32 limit) {
+    if (start == end) { return none; }
+    u32 number = 0;
+    for (usize i = start; i < end; i += 1) {
+        if (input[i] < 48 || input[i] > 57) { return none; }
+        u32 digit = (input[i] - 48) as u32;
+        if (number > (limit - digit) / 10u32) { return none; }
+        number = number * 10u32 + digit;
+    }
+    return some(number);
+}
+
+@effects(write_memory, poll, cancel)
+Option<u8[4]> ipv4_octets(&[u8] input, usize start, usize end) {
+    u8[4] octets = [0; 4];
+    usize cursor = start;
+    for (usize slot = 0; slot < 4; slot += 1) {
+        usize first = cursor;
+        while (cursor < end && input[cursor] != 46) { cursor += 1; }
+        if (cursor - first > 1 && input[first] == 48) { return none; }
+        match (decimal_address_part(input, first, cursor, 255)) {
+            Option::Some(number) => { octets[slot] = number as u8; },
+            Option::None => { return none; },
+        };
+        if (slot == 3) { return if (cursor == end) { some(octets) } else { none }; }
+        if (cursor == end) { return none; }
+        cursor += 1;
+    }
+    return none;
+}
+
+@effects() @bounded
+Option<u16> address_hex(u8 value) {
+    if (value >= 48 && value <= 57) { return some((value - 48) as u16); }
+    u8 lower = value | 32;
+    if (lower >= 97 && lower <= 102) { return some((lower - 87) as u16); }
+    return none;
+}
+
+@effects(write_memory, poll, cancel)
+Option<u16> ipv6_word(&[u8] input, usize start, usize end) {
+    if (end == start || end - start > 4) { return none; }
+    u16 word = 0;
+    for (usize i = start; i < end; i += 1) {
+        match (address_hex(input[i])) {
+            Option::Some(digit) => { word = (word << 4) | digit; },
+            Option::None => { return none; },
+        };
+    }
+    return some(word);
+}
+
+@effects(write_memory, poll, cancel)
+Option<usize> ipv6_half(&[u8] input, usize start, usize end, bool final_half, &mut [u8] output) {
+    usize used = 0;
+    while (start < end) {
+        usize stop = start;
+        bool dotted = false;
+        while (stop < end && input[stop] != 58) {
+            dotted = dotted || input[stop] == 46;
+            stop += 1;
+        }
+        if (dotted) {
+            if (!final_half || stop != end || used > 12) { return none; }
+            match (ipv4_octets(input, start, stop)) {
+                Option::Some(ip) => {
+                    for (usize i = 0; i < 4; i += 1) { output[used + i] = ip[i]; }
+                    return some(used + 4);
+                },
+                Option::None => { return none; },
+            };
+        }
+        if (used == 16) { return none; }
+        match (ipv6_word(input, start, stop)) {
+            Option::Some(word) => {
+                output[used] = (word >> 8) as u8;
+                output[used + 1] = (word & 255u16) as u8;
+                used += 2;
+            },
+            Option::None => { return none; },
+        };
+        if (stop == end) { return some(used); }
+        start = stop + 1;
+        if (start == end) { return none; }
+    }
+    return some(used);
+}
+
+@effects(write_memory, poll, cancel)
+Option<u8[16]> ipv6_octets(&str text) {
+    auto input = std::str::as_bytes(text);
+    usize end = slice::len(input);
+    u8[16] octets = [0; 16];
+    match (std::str::find(text, "::")) {
+        Option::None => {
+            return match (ipv6_half(input, 0, end, true, &mut octets)) {
+                Option::Some(16) => some(octets), _ => none,
+            };
+        },
+        Option::Some(at) => {
+            u8[16] tail = [0; 16];
+            usize first = match (ipv6_half(input, 0, at, false, &mut octets)) {
+                Option::Some(count) => count, Option::None => { return none; },
+            };
+            usize last = match (ipv6_half(input, at + 2, end, true, &mut tail)) {
+                Option::Some(count) => count, Option::None => { return none; },
+            };
+            if (first + last >= 16) { return none; }
+            for (usize i = 0; i < last; i += 1) { octets[16 - last + i] = tail[i]; }
+            return some(octets);
+        },
+    };
+}
+
+@effects(write_memory, poll, cancel)
+pub Option<IpAddr> parse_ip(&str text) {
+    if (std::str::contains(text, ":")) {
+        return match (ipv6_octets(text)) { Option::Some(ip) => some(IpAddr::V6(ip)), _ => none };
+    }
+    auto input = std::str::as_bytes(text);
+    return match (ipv4_octets(input, 0, slice::len(input))) {
+        Option::Some(ip) => some(IpAddr::V4(ip)), _ => none,
+    };
+}
+
+@effects(write_memory, poll, cancel)
+Option<SocketAddr> parse_v6_endpoint(&str text, usize close) {
+    auto input = std::str::as_bytes(text);
+    usize end = slice::len(input);
+    if (close + 1 >= end || input[close + 1] != 58) { return none; }
+    u16 port = match (decimal_address_part(input, close + 2, end, 65535)) {
+        Option::Some(value) => value as u16, Option::None => { return none; },
+    };
+    usize address_end = close;
+    u32 scope_id = 0;
+    for (usize pos = 1; pos < close; pos += 1) {
+        if (input[pos] != 37) { continue; }
+        match (decimal_address_part(input, pos + 1, close, u32::MAX)) {
+            Option::Some(value) => { scope_id = value; },
+            Option::None => { return none; },
+        };
+        address_end = pos;
+        break;
+    }
+    auto address = match (std::str::range(text, 1, address_end)) {
+        Option::Some(address) => address, Option::None => { return none; },
+    };
+    return match (ipv6_octets(address)) {
+        Option::Some(ip) => some(SocketAddr::V6(ip, port, scope_id)), _ => none,
+    };
+}
+
+@effects(write_memory, poll, cancel)
+pub Option<SocketAddr> parse_socket_addr(&str text) {
+    if (std::str::starts_with(text, "[")) {
+        return match (std::str::find(text, "]")) {
+            Option::Some(close) => parse_v6_endpoint(text, close), Option::None => none,
+        };
+    }
+    auto input = std::str::as_bytes(text);
+    usize split = match (std::str::find(text, ":")) {
+        Option::Some(index) => index, Option::None => { return none; },
+    };
+    auto ip = match (ipv4_octets(input, 0, split)) {
+        Option::Some(ip) => ip, Option::None => { return none; },
+    };
+    return match (decimal_address_part(input, split + 1, slice::len(input), 65535)) {
+        Option::Some(port) => some(SocketAddr::V4(ip, port as u16)), _ => none,
+    };
+}

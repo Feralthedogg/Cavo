@@ -21,6 +21,7 @@ pub enum Keyword {
     Const,
     StaticAssert,
     Auto,
+    As,
     Mut,
     Move,
     Scope,
@@ -40,10 +41,15 @@ pub enum Keyword {
     Null,
     Dyn,
     Fn,
+    Let,
+    Ref,
+    Try,
+    Where,
+    Effect,
 }
 
 impl Keyword {
-    fn spelling(self) -> &'static str {
+    pub(crate) fn spelling(self) -> &'static str {
         match self {
             Self::Module => "module",
             Self::Import => "import",
@@ -64,6 +70,7 @@ impl Keyword {
             Self::Const => "const",
             Self::StaticAssert => "static_assert",
             Self::Auto => "auto",
+            Self::As => "as",
             Self::Mut => "mut",
             Self::Move => "move",
             Self::Scope => "scope",
@@ -83,6 +90,11 @@ impl Keyword {
             Self::Null => "null",
             Self::Dyn => "dyn",
             Self::Fn => "fn",
+            Self::Let => "let",
+            Self::Ref => "ref",
+            Self::Try => "try",
+            Self::Where => "where",
+            Self::Effect => "effect",
         }
     }
     pub fn from_text(text: &str) -> Option<Self> {
@@ -106,6 +118,7 @@ impl Keyword {
             "const" => Self::Const,
             "static_assert" => Self::StaticAssert,
             "auto" => Self::Auto,
+            "as" => Self::As,
             "mut" => Self::Mut,
             "move" => Self::Move,
             "scope" => Self::Scope,
@@ -125,6 +138,11 @@ impl Keyword {
             "null" => Self::Null,
             "dyn" => Self::Dyn,
             "fn" => Self::Fn,
+            "let" => Self::Let,
+            "ref" => Self::Ref,
+            "try" => Self::Try,
+            "where" => Self::Where,
+            "effect" => Self::Effect,
             _ => return None,
         })
     }
@@ -139,6 +157,12 @@ pub enum TokenKind {
     Integer,
     Float,
     String,
+    FormatStart,
+    FormatText,
+    FormatSpec(super::format::Spec),
+    FormatOpen,
+    FormatClose,
+    FormatEnd,
     Char,
     LeftParen,
     RightParen,
@@ -173,6 +197,7 @@ pub enum TokenKind {
     BangEqual,
     AmpAmp,
     PipePipe,
+    PipeGreater,
     ShiftLeft,
     ShiftRight,
     Arrow,
@@ -199,6 +224,12 @@ impl std::fmt::Display for TokenKind {
             Self::Integer => "an integer literal",
             Self::Float => "a floating-point literal",
             Self::String => "a string literal",
+            Self::FormatStart => "a format string",
+            Self::FormatText => "format string text",
+            Self::FormatSpec(_) => "a format specification",
+            Self::FormatOpen => "an interpolation opening brace",
+            Self::FormatClose => "an interpolation closing brace",
+            Self::FormatEnd => "the end of a format string",
             Self::Char => "a character literal",
             Self::Eof => "end of file",
             Self::Keyword(keyword) => return write!(f, "`{}`", keyword.spelling()),
@@ -236,6 +267,7 @@ impl std::fmt::Display for TokenKind {
             Self::BangEqual => "`!=`",
             Self::AmpAmp => "`&&`",
             Self::PipePipe => "`||`",
+            Self::PipeGreater => "`|>`",
             Self::ShiftLeft => "`<<`",
             Self::ShiftRight => "`>>`",
             Self::Arrow => "`->`",

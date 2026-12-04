@@ -1,0 +1,205 @@
+module std::regex;
+import std::iter;
+
+pub enum Error { Syntax(usize), TooComplex, Allocation }
+impl Copy for Error {}
+
+impl From<AllocError> for Error {
+    @effects() @bounded
+    Self from(AllocError cause) { return Error::Allocation; }
+}
+
+struct Span { u32 first; u32 last; }
+impl Copy for Span {}
+
+struct Class { usize first; usize end; bool negative; }
+impl Copy for Class {}
+
+enum Op { Literal(u32), Any, Digit, Word, Space, Class(Class), Jump, Split, Start, End, Accept }
+impl Copy for Op {}
+
+struct Instruction { Op op; usize first; usize second; }
+impl Copy for Instruction {}
+
+pub struct Regex { Vec<Instruction> instructions; Vec<Span> spans; usize entry; }
+
+// A half-open range of UTF-8 byte offsets in the searched text.
+pub struct Match { pub usize start; pub usize end; }
+impl Copy for Match {}
+
+struct Seed { usize instruction; usize start; }
+impl Copy for Seed {}
+
+struct Frontier {
+    Vec<Seed> current;
+    Vec<Seed> next;
+    Vec<usize> pending;
+    Vec<usize> seen;
+    usize epoch;
+}
+
+struct Position { Option<u32> scalar; usize offset; bool last; }
+impl Copy for Position {}
+
+impl Frontier {
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<void, AllocError> allocate(&mut self, usize count) {
+        self.current.reserve(count)?;
+        self.next.reserve(count)?;
+        self.pending.reserve(count)?;
+        self.seen.reserve(count)?;
+        for (usize index = 0; index < count; index += 1) { self.seen.push(0usize)?; }
+        return Result::Ok(());
+    }
+
+    @effects(write_memory, free_memory, poll, cancel)
+    void advance(&mut self) {
+        self.current.clear();
+        mem::swap(&mut self.current, &mut self.next);
+    }
+}
+
+@effects() @bounded
+Position position(Option<std::str::IndexedChar> character, usize length) {
+    return match (character) {
+        Option::Some(item) => Position { scalar: some(char_codepoint(item.value)), offset: item.index, last: false },
+        Option::None => Position { scalar: none, offset: length, last: true },
+    };
+}
+
+impl Regex {
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    pub Result<bool, AllocError> is_match(&self, &str text) {
+        return Result::Ok(self.search(text, true)?.is_some());
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    pub Result<Option<Match>, AllocError> find(&self, &str text) {
+        return self.search(text, false);
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<Option<Match>, AllocError> search(&self, &str text, bool first_hit) {
+        auto frontier = Frontier {
+            current: Vec::new(), next: Vec::new(), pending: Vec::new(), seen: Vec::new(), epoch: 0,
+        };
+        frontier.allocate(self.instructions.len())?;
+        auto input = std::str::char_indices(text);
+        usize length = std::str::len(text);
+        Option<Match> best = none;
+        while (true) {
+            auto point = position(input.next(), length);
+            frontier.epoch += 1;
+            best = self.search_point(&mut frontier, point, best, first_hit)?;
+            if (point.last || (best.is_some() && (first_hit || frontier.next.is_empty()))) {
+                return Result::Ok(best);
+            }
+            frontier.advance();
+        }
+        return Result::Ok(best);
+    }
+
+    // Seeds arrive in start order. Completing each epsilon closure before the
+    // next seed lets an earlier start dominate every shared instruction.
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<Option<Match>, AllocError> search_point(
+        &self, &mut Frontier frontier, Position point, Option<Match> best, bool first_hit
+    ) {
+        for (usize index = 0; index < frontier.current.len(); index += 1) {
+            auto seed = frontier.current.as_slice()[index];
+            if (match (best) { Option::Some(found) => found.start < seed.start, _ => false }) { break; }
+            if (self.advance_seed(frontier, point, seed, first_hit)?) {
+                best = some(Match { start: seed.start, end: point.offset });
+                if (first_hit) { return Result::Ok(best); }
+            }
+        }
+        if (best.is_none()) {
+            auto seed = Seed { instruction: self.entry, start: point.offset };
+            if (self.advance_seed(frontier, point, seed, first_hit)?) {
+                best = some(Match { start: point.offset, end: point.offset });
+            }
+        }
+        return Result::Ok(best);
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<bool, AllocError> advance_seed(&self, &mut Frontier frontier, Position point, Seed seed, bool first_hit) {
+        bool matched = false;
+        frontier.pending.push(seed.instruction)?;
+        while (!frontier.pending.is_empty()) {
+            usize index = match (frontier.pending.pop()) {
+                Option::Some(index) => index,
+                Option::None => { return Result::Ok(matched); },
+            };
+            if (frontier.seen.as_slice()[index] == frontier.epoch) { continue; }
+            frontier.seen.as_mut_slice()[index] = frontier.epoch;
+            auto instruction = self.instructions.as_slice()[index];
+            match (instruction.op) {
+                Op::Accept => {
+                    if (first_hit) { return Result::Ok(true); }
+                    matched = true;
+                },
+                _ => { self.step(frontier, point, instruction, seed.start)?; },
+            };
+        }
+        return Result::Ok(matched);
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<void, AllocError> step(&self, &mut Frontier frontier, Position point, Instruction instruction, usize start) {
+        match (instruction.op) {
+            Op::Accept => {},
+            Op::Jump => { frontier.pending.push(instruction.first)?; },
+            Op::Split => {
+                frontier.pending.push(instruction.first)?;
+                frontier.pending.push(instruction.second)?;
+            },
+            Op::Start => { if (point.offset == 0) { frontier.pending.push(instruction.first)?; } },
+            Op::End => { if (point.last) { frontier.pending.push(instruction.first)?; } },
+            _ => {
+                match (point.scalar) {
+                    Option::Some(code) => {
+                        if (self.consumes(instruction.op, code)) {
+                            frontier.next.push(Seed { instruction: instruction.first, start })?;
+                        }
+                    },
+                    Option::None => {},
+                };
+            },
+        };
+        return Result::Ok(());
+    }
+
+    @effects(write_memory, poll, cancel)
+    bool consumes(&self, Op op, u32 code) {
+        return match (op) {
+            Op::Literal(value) => value == code,
+            Op::Any => code != 10,
+            Op::Digit => digit(code),
+            Op::Word => word(code),
+            Op::Space => space(code),
+            Op::Class(class) => self.in_class(class, code),
+            _ => false,
+        };
+    }
+
+    @effects(write_memory, poll, cancel)
+    bool in_class(&self, Class class, u32 code) {
+        for (usize index = class.first; index < class.end; index += 1) {
+            auto span = self.spans.as_slice()[index];
+            if (span.first <= code && code <= span.last) { return !class.negative; }
+        }
+        return class.negative;
+    }
+}
+
+@effects() @bounded
+bool digit(u32 code) { return code >= 48 && code <= 57; }
+
+@effects() @bounded
+bool word(u32 code) {
+    return digit(code) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code == 95;
+}
+
+@effects() @bounded
+bool space(u32 code) { return (code >= 9 && code <= 13) || code == 32; }

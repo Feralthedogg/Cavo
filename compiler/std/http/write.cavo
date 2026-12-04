@@ -1,0 +1,247 @@
+module std::http;
+
+struct WireHead { Vec<u8> bytes; usize limit; }
+
+impl WireHead {
+    @effects(*)
+    Self new(usize limit) { return Self { bytes: Vec::new(), limit }; }
+
+    @effects(*)
+    Result<void, Error> add(&mut self, &[u8] bytes) {
+        if (slice::len(bytes) > self.limit - self.bytes.len()) { return Result::Err(Error::HeaderLimit); }
+        std::vec::extend_bytes(&mut self.bytes, bytes, 0, slice::len(bytes))?;
+        return Result::Ok(());
+    }
+
+    @effects(*)
+    Result<void, Error> text(&mut self, &str text) { return self.add(std::str::as_bytes(text)); }
+
+    @effects(*)
+    Result<void, Error> number(&mut self, usize value, usize base) {
+        u8[32] digits = [0; 32];
+        usize start = number_digits(value, base, &mut digits);
+        return self.add(bytes_part(&digits, start, 32));
+    }
+}
+
+@effects(write_memory, poll, cancel)
+usize number_digits(usize value, usize base, &mut [u8] output) {
+    auto alphabet = std::str::as_bytes("0123456789abcdef");
+    usize start = slice::len(&*output);
+    while (true) {
+        start -= 1;
+        output[start] = alphabet[value % base];
+        value /= base;
+        if (value == 0) { return start; }
+    }
+    return start;
+}
+
+@effects(*)
+Result<void, Error> user_headers(&mut WireHead output, &Headers headers, usize limit) {
+    auto fields = headers.entries();
+    if (slice::len(fields) > limit) { return Result::Err(Error::HeaderLimit); }
+    for (usize i = 0; i < slice::len(fields); i += 1) {
+        auto name = std::str::as_bytes(fields[i].name.as_str());
+        if (equals_name(name, "content-length") || equals_name(name, "transfer-encoding") ||
+            equals_name(name, "connection") || equals_name(name, "host") || equals_name(name, "expect")) {
+            return Result::Err(Error::InvalidMessage);
+        }
+        output.add(name)?;
+        output.text(": ")?;
+        output.add(fields[i].value.as_slice())?;
+        output.text("\r\n")?;
+    }
+    return Result::Ok(());
+}
+
+@effects(*)
+Result<void, Error> framing_headers(&mut WireHead output, Option<usize> length, bool chunked, bool close) {
+    if (chunked) { output.text("Transfer-Encoding: chunked\r\n")?; }
+    match (length) {
+        Option::Some(count) => {
+            output.text("Content-Length: ")?;
+            output.number(count, 10)?;
+            output.text("\r\n")?;
+        },
+        _ => {},
+    };
+    if (close) { output.text("Connection: close\r\n")?; }
+    return output.text("\r\n");
+}
+
+pub struct RequestOutput<'a> {
+    pub &'a str method; pub &'a str target; pub &'a str host; pub &'a Headers headers; pub bool close;
+}
+
+pub struct ResponseOutput<'a> {
+    pub u16 status; pub &'a Headers headers; pub bool head; pub bool close;
+}
+
+@effects(*)
+Result<WireHead, Error> encode_request(&RequestOutput request, Option<usize> length, bool chunked, Limits limits) {
+    if (!token(std::str::as_bytes(request.method)) || !valid_target(request.method, request.target)
+        || !valid_host(std::str::as_bytes(request.host))) { return Result::Err(Error::InvalidMessage); }
+    auto wire = WireHead::new(limits.header_bytes);
+    wire.text(request.method)?;
+    wire.text(" ")?;
+    wire.text(request.target)?;
+    wire.text(" HTTP/1.1\r\nHost: ")?;
+    wire.text(request.host)?;
+    wire.text("\r\n")?;
+    usize generated = 2 + (if (request.close) { 1 } else { 0 });
+    if (limits.header_fields < generated) { return Result::Err(Error::HeaderLimit); }
+    user_headers(&mut wire, request.headers, limits.header_fields - generated)?;
+    framing_headers(&mut wire, length, chunked, request.close)?;
+    return Result::Ok(move wire);
+}
+
+@effects(*)
+Result<WireHead, Error> encode_response(
+    &ResponseOutput response, Option<usize> length, bool chunked, Limits limits
+) {
+    if (response.status < 200 || response.status > 599) { return Result::Err(Error::InvalidMessage); }
+    if ((response.status == 204 || response.status == 304) && (length.is_some() || chunked)) {
+        return Result::Err(Error::InvalidMessage);
+    }
+    auto wire = WireHead::new(limits.header_bytes);
+    wire.text("HTTP/1.1 ")?;
+    wire.number(response.status as usize, 10)?;
+    wire.text(" \r\n")?;
+    usize generated = (if (chunked || length.is_some()) { 1 } else { 0 })
+        + (if (response.close) { 1 } else { 0 });
+    if (limits.header_fields < generated) { return Result::Err(Error::HeaderLimit); }
+    user_headers(&mut wire, response.headers, limits.header_fields - generated)?;
+    framing_headers(&mut wire, length, chunked, response.close)?;
+    return Result::Ok(move wire);
+}
+
+// The complete bounded head is assembled before the first transport write.
+@effects(*)
+Result<void, Error> send_head<effect W, D>(&mut D output, &WireHead wire, time::Deadline deadline)
+where D: io::Writer<effect(W)> {
+    output.write_fully(wire.bytes.as_slice(), some(deadline))?;
+    return Result::Ok(());
+}
+
+@effects(*)
+Result<void, Error> send_fixed<effect W, D>(&mut D output, &WireHead wire, &[u8] body, time::Deadline deadline)
+where D: io::Writer<effect(W)> {
+    send_head::<effect(W)>(&mut *output, wire, deadline)?;
+    output.write_fully(body, some(deadline))?;
+    return Result::Ok(());
+}
+
+const usize CHUNK_DATA = 4096;
+const usize CHUNK_PREFIX = 18;
+
+@effects(*)
+Result<usize, Error> fill_chunk<effect E, S>(
+    &mut S source, &mut [u8] frame, time::Deadline deadline
+) where S: io::Reader<effect(E)> {
+    auto split = match (slice::split_at_mut(frame, CHUNK_PREFIX + CHUNK_DATA)) {
+        Option::Some(split) => move split, _ => { return Result::Err(Error::InvalidState); },
+    };
+    return Result::Ok(source.read_chunk(move split.left, CHUNK_PREFIX, some(deadline))?);
+}
+
+@effects(*)
+Result<usize, Error> complete_chunk(&mut [u8] frame, usize size) {
+    usize end = CHUNK_PREFIX + size;
+    frame[end] = 13;
+    frame[end + 1] = 10;
+    frame[CHUNK_PREFIX - 2] = 13;
+    frame[CHUNK_PREFIX - 1] = 10;
+    auto split = match (slice::split_at_mut(frame, CHUNK_PREFIX - 2)) {
+        Option::Some(split) => move split, _ => { return Result::Err(Error::InvalidState); },
+    };
+    return Result::Ok(number_digits(size, 16, move split.left));
+}
+
+@effects(*)
+Result<void, Error> send_chunked<effect W, effect R, D, S>(
+    &mut D output, &mut S reader, Limits limits, time::Deadline deadline
+) where D: io::Writer<effect(W)>, S: io::Reader<effect(R)> {
+    u8[CHUNK_PREFIX + CHUNK_DATA + 2] frame = [0; CHUNK_PREFIX + CHUNK_DATA + 2];
+    usize sent = 0;
+    while (true) {
+        usize count = fill_chunk::<effect(R)>(&mut *reader, &mut frame, deadline)?;
+        if (count == 0) { break; }
+        if (count > CHUNK_DATA || count > limits.body_bytes - sent) { return Result::Err(Error::BodyLimit); }
+        usize start = complete_chunk(&mut frame, count)?;
+        output.write_fully(bytes_part(&frame, start, CHUNK_PREFIX + count + 2), some(deadline))?;
+        sent += count;
+    }
+    output.write_fully(std::str::as_bytes("0\r\n\r\n"), some(deadline))?;
+    return Result::Ok(());
+}
+
+@effects(*)
+pub Result<void, Error> write_request<effect R, effect W, S>(
+    &mut Connection<S, effect(R)> connection, &RequestOutput request,
+    &[u8] body, Limits limits, time::Deadline deadline
+) where S: io::Writer<effect(W)> {
+    if (!connection.can_reuse()) { return Result::Err(Error::InvalidState); }
+    if (slice::len(body) > limits.body_bytes) { return Result::Err(Error::BodyLimit); }
+    auto wire = encode_request(request, some(slice::len(body)), false, limits)?;
+    match (send_fixed::<effect(W)>(connection.input.source_mut(), &wire, body, deadline)) {
+        Result::Ok(_) => {
+            connection.request_close = request.close;
+            return Result::Ok(());
+        },
+        Result::Err(error) => { connection.fail(); return Result::Err(move error); },
+    };
+}
+
+@effects(*)
+pub Result<void, Error> write_request_from<effect R, effect W, effect BR, S, B>(
+    &mut Connection<S, effect(R)> connection, &RequestOutput request, &mut B body,
+    Limits limits, time::Deadline deadline
+) where S: io::Writer<effect(W)>, B: io::Reader<effect(BR)> {
+    if (!connection.can_reuse()) { return Result::Err(Error::InvalidState); }
+    auto wire = encode_request(request, none, true, limits)?;
+    connection.broken = true;
+    send_head::<effect(W)>(connection.input.source_mut(), &wire, deadline)?;
+    send_chunked::<effect(W), effect(BR)>(connection.input.source_mut(), body, limits, deadline)?;
+    connection.broken = false;
+    connection.request_close = request.close;
+    return Result::Ok(());
+}
+
+@effects(*)
+pub Result<void, Error> write_response<effect R, effect W, S>(
+    &mut Connection<S, effect(R)> connection, &ResponseOutput response,
+    &[u8] body, Limits limits, time::Deadline deadline
+) where S: io::Writer<effect(W)> {
+    if (connection.broken) { return Result::Err(Error::InvalidState); }
+    usize size = slice::len(body);
+    if (size > limits.body_bytes) { return Result::Err(Error::BodyLimit); }
+    bool no_body = response.status == 204 || response.status == 304;
+    if (no_body && size != 0) { return Result::Err(Error::InvalidMessage); }
+    auto wire = encode_response(response, if (no_body) { none } else { some(size) }, false, limits)?;
+    auto bytes = if (response.head) { std::str::as_bytes("") } else { body };
+    match (send_fixed::<effect(W)>(connection.input.source_mut(), &wire, bytes, deadline)) {
+        Result::Ok(_) => {
+            if (response.close) { connection.reusable = false; }
+            return Result::Ok(());
+        },
+        Result::Err(error) => { connection.fail(); return Result::Err(move error); },
+    };
+}
+
+@effects(*)
+pub Result<void, Error> write_response_from<effect R, effect W, effect BR, S, B>(
+    &mut Connection<S, effect(R)> connection, &ResponseOutput response, &mut B body,
+    Limits limits, time::Deadline deadline
+) where S: io::Writer<effect(W)>, B: io::Reader<effect(BR)> {
+    if (connection.broken) { return Result::Err(Error::InvalidState); }
+    auto wire = encode_response(response, none, !response.head, limits)?;
+    connection.broken = true;
+    send_head::<effect(W)>(connection.input.source_mut(), &wire, deadline)?;
+    if (!response.head) {
+        send_chunked::<effect(W), effect(BR)>(connection.input.source_mut(), body, limits, deadline)?;
+    }
+    connection.broken = false;
+    if (response.close) { connection.reusable = false; }
+    return Result::Ok(());
+}

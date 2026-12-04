@@ -1,0 +1,87 @@
+module std::db;
+
+
+impl Transaction {
+    @effects() @bounded
+    Option<u64> serialization_snapshot(&self) {
+        return match (self.isolation) {
+            Isolation::Snapshot => Option::None,
+            Isolation::Serializable => Option::Some(self.view)
+        };
+    }
+}
+
+impl Engine {
+    @effects(write_memory, poll, park, cancel)
+    Result<u64, DbError> publish_serializable(&self, &atomic::Atomic<u64> ticket, u64 snapshot) {
+        auto guard = self.publication.lock();
+        u64 current = self.version();
+        if (snapshot != current) {
+            self.counters.conflicts.fetch_add(1, atomic::Ordering::Relaxed);
+            return Result::Err(DbError::Serialization { version: current });
+        }
+        return Result::Ok(self.publish_locked(ticket, guard.get_mut()));
+    }
+}
+
+// The only WAL writer accepts requests in queue order. A preceding accepted
+// write in this group would supersede every snapshot the clients could have
+// observed before the group started.
+@effects(StoreIo)
+void validate_wal_order(&mut Vec<WalAppend> batch, &Counters counters, u64 current) {
+    auto items = batch.as_mut_slice();
+    usize accepted = 0;
+    for (usize i = 0; i < slice::len(&*items); i += 1) {
+        bool stale = match (items[i].record.snapshot) {
+            Option::Some(snapshot) => snapshot != current || accepted > 0,
+            Option::None => false
+        };
+        if (stale) {
+            auto ticket = items[i].record.ticket.state.get();
+            auto aborted = ticket.compare_exchange(PENDING, ABORTED, atomic::Ordering::SeqCst, atomic::Ordering::SeqCst);
+            counters.conflicts.fetch_add(1, atomic::Ordering::Relaxed);
+            counters.aborts.fetch_add(1, atomic::Ordering::Relaxed);
+            auto sent = send_reply(&items[i].reply, Result::Err(DbError::Serialization { version: current }));
+            continue;
+        }
+        if (accepted != i) { slice::swap(items, accepted, i); }
+        accepted += 1;
+    }
+    batch.truncate(accepted);
+}
+
+impl Database {
+    @effects(E, StoreIo, drop(T), drop(F))
+    pub Result<T, DbError> transact_with<T, F, effect E>(&self, Isolation isolation, F body)
+        where F: FnMut(&mut Transaction) -> Result<T, DbError> @effects(E)
+    {
+        auto committed = self.transact_commit::<T, F, effect(E)>(isolation, move body)?;
+        return Result::Ok(move committed.value);
+    }
+
+    @effects(E, StoreIo, drop(F))
+    pub Result<u64, DbError> transact_version_with<F, effect E>(&self, Isolation isolation, F body)
+        where F: FnMut(&mut Transaction) -> Result<void, DbError> @effects(E)
+    {
+        auto committed = self.transact_commit::<void, F, effect(E)>(isolation, move body)?;
+        return Result::Ok(committed.version);
+    }
+}
+
+impl PersistentDatabase {
+    @effects(E, StoreIo, drop(T), drop(F))
+    pub Result<T, DbError> transact_with<T, F, effect E>(&self, Isolation isolation, F body)
+        where F: FnMut(&mut Transaction) -> Result<T, DbError> @effects(E)
+    {
+        auto committed = self.transact_commit::<T, F, effect(E)>(isolation, move body)?;
+        return Result::Ok(move committed.value);
+    }
+
+    @effects(E, StoreIo, drop(F))
+    pub Result<u64, DbError> transact_version_with<F, effect E>(&self, Isolation isolation, F body)
+        where F: FnMut(&mut Transaction) -> Result<void, DbError> @effects(E)
+    {
+        auto committed = self.transact_commit::<void, F, effect(E)>(isolation, move body)?;
+        return Result::Ok(committed.version);
+    }
+}

@@ -60,7 +60,7 @@ fn generic_constructor_paths_preserve_const_arguments_and_enum_variants() {
         "enum Choice<T> { Some(T), None } i32 main() { auto value = Choice::<i32>::Some(7); return match (move value) { Choice::Some(n) => n, Choice::None => 0 }; }",
     );
     checked(
-        "enum Choice<T> { Some(T), None } i32 main() { auto value = Choice::<i32>::None; return match value { Choice::Some(n) => n, Choice::None => 0 }; }",
+        "enum Choice<T> { Some(T), None } i32 main() { auto value = Choice::<i32>::None; return match (value) { Choice::Some(n) => n, Choice::None => 0 }; }",
     );
 }
 
@@ -70,7 +70,7 @@ fn qualified_generic_constructor_paths_resolve_the_owner_module() {
     for (path, source) in [
         (
             "cell.cavo",
-            "module util::cell; pub struct Cell<T> { T value; } impl<T> Cell<T> { pub Self new(T value) { return Self { value: move value }; } }",
+            "module util::cell; pub struct Cell<T> { T value; } impl<T> Cell<T> { @effects(*) pub Self new(T value) { return Self { value: move value }; } }",
         ),
         (
             "app.cavo",
@@ -92,7 +92,7 @@ fn qualified_generic_constructor_paths_resolve_the_owner_module() {
 const PRODUCTIONS: &[(&[&str], &str)] = &[
     (
         &["module", "import", "path"],
-        "module app::main; i32 f(); import app::other;",
+        "module app::main; import app::other; extern \"C\" { @effects(*) i32 f(); }",
     ),
     (
         &[
@@ -102,15 +102,15 @@ const PRODUCTIONS: &[(&[&str], &str)] = &[
             "attribute",
             "attribute-token",
         ],
-        "@custom(one, [two], {three}) pub(package) struct S {};",
+        "@custom(one, [two], {three}) pub(package) struct S {}",
     ),
     (
         &["record", "field", "type", "identifier"],
-        "struct S<T> { pub T value; &mut i32 view; i32[4] data; } union U { i32 value; };",
+        "struct S<T> { pub T value; &mut i32 view; i32[4] data; } union U { i32 value; }",
     ),
     (
         &["enumeration", "variants", "variant", "types"],
-        "enum E { Empty, Tuple(i32, bool,), Named { i32 value; }, Tag = 4 };",
+        "enum E { Empty, Tuple(i32, bool,), Named { i32 value; }, Tag = 4 }",
     ),
     (
         &["alias", "callable", "lifetime", "bounds"],
@@ -118,7 +118,7 @@ const PRODUCTIONS: &[(&[&str], &str)] = &[
     ),
     (
         &["trait", "generics", "generic"],
-        "trait Trait<T: Other, const usize N, 'a>: Parent { void f(Self self); }",
+        "trait Trait<T: Other, const usize N, 'a>: Parent { void f(move self); }",
     ),
     (
         &["implementation"],
@@ -126,7 +126,7 @@ const PRODUCTIONS: &[(&[&str], &str)] = &[
     ),
     (
         &["function", "parameters", "parameter", "clause"],
-        "const i32 f(move i32 n, ...) requires n > 0 ensures result > 0 { return n; }",
+        "const i32 f( i32 n, ...) requires (n > 0) ensures (result > 0) { return n; }",
     ),
     (
         &[
@@ -134,12 +134,15 @@ const PRODUCTIONS: &[(&[&str], &str)] = &[
             "generic-arguments",
             "generic-argument",
         ],
-        "contract Valid<T>(ptr<T> p) { requires Readable<T>(p, 1); }",
+        "contract Valid<T>(ptr<T> p) { requires (Readable::<T>(p, 1)); }",
     ),
-    (&["extern-block"], "extern \"C\" { i32 f(i32 n); }"),
+    (
+        &["extern-block"],
+        "extern \"C\" { @effects(*) i32 f(i32 n); }",
+    ),
     (
         &["block", "statement", "variable", "if-statement"],
-        "void f() { const i32 n = 1; { ; } if (n > 0) {} else if (n < 0) {} else {} while (false) { break; } scope named { defer {} contract {} } assume true because \"reviewed\"; return; }",
+        "void f() { const i32 n = 1; { ; } if (n > 0) {} else if (n < 0) {} else {} while (false) { break; } scope named { defer {} contract {} } assume (true) because \"reviewed\"; return; }",
     ),
     (
         &["assignment", "assign-op", "for-statement"],
@@ -170,7 +173,7 @@ const PRODUCTIONS: &[(&[&str], &str)] = &[
     ),
     (
         &["match", "arm", "pattern"],
-        "i32 f(E e) { return match e { E::Some(n) if n > 0 => n, E::None => 0, _ => 1 }; }",
+        "i32 f(E e) { return match (e) { E::Some(n) if (n > 0) => n, E::None => 0, _ => 1 }; }",
     ),
     (
         &["literal", "integer", "floating", "string", "character"],
@@ -179,8 +182,8 @@ const PRODUCTIONS: &[(&[&str], &str)] = &[
 ];
 
 #[test]
-fn every_frozen_production_has_a_parser_conformance_example() {
-    assert_eq!(syntax::GRAMMAR_VERSION, "cavo-0.1");
+fn legacy_productions_keep_their_parser_compatibility_examples() {
+    assert_eq!(syntax::GRAMMAR_VERSION, "S1.1");
     let mut covered = BTreeSet::new();
     for &(productions, source) in PRODUCTIONS {
         let compilation = parsed(source);
@@ -191,7 +194,9 @@ fn every_frozen_production_has_a_parser_conformance_example() {
         );
         covered.extend(productions.iter().copied());
     }
-    for line in syntax::GRAMMAR.lines() {
+    // This historical corpus covers the original production names. The S1
+    // extensions have their own source/semantic regression tests.
+    for line in include_str!("../grammar/cavo-0.1.ebnf").lines() {
         if let Some((name, _)) = line.split_once(" = ") {
             assert!(covered.contains(name), "missing parser fixture for {name}");
         }

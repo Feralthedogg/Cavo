@@ -5,6 +5,7 @@ mod namespace;
 mod resolve;
 use crate::modular::capsule::Source;
 pub use manifest::{Dependency, Manifest};
+pub(crate) use namespace::{MappedSource, Offsets};
 pub use resolve::{Graph, Package};
 use std::path::Path;
 
@@ -22,7 +23,33 @@ pub fn resolve(path: &Path, locked: bool, offline: bool) -> Result<Graph, String
 
 impl Graph {
     pub fn sources(&self) -> Result<Vec<Source>, String> {
-        namespace::sources(self)
+        namespace::sources(self, None, false)
+            .map(|files| files.into_iter().map(|f| f.source).collect())
+    }
+    pub(crate) fn test_sources(&self, test: &Source) -> Result<Vec<Source>, String> {
+        namespace::sources(self, Some(test), false)
+            .map(|files| files.into_iter().map(|f| f.source).collect())
+    }
+    pub(crate) fn editor_sources(&self) -> Result<Vec<MappedSource>, String> {
+        namespace::sources(self, None, true)
+    }
+    pub(crate) fn validate_namespaces(&self) -> Result<(), String> {
+        namespace::validate(self)
+    }
+    pub(crate) fn package_sources(&self, index: usize) -> Result<Vec<Source>, String> {
+        namespace::package_sources(self, index, None, false)
+            .map(|files| files.into_iter().map(|file| file.source).collect())
+    }
+    pub(crate) fn tests(&self) -> Result<Vec<Source>, String> {
+        let package = &self.packages[self.root];
+        let tests = resolve::collect_tests(&package.directory)?;
+        if tests
+            .iter()
+            .any(|test| package.sources.iter().any(|s| s.name == test.name))
+        {
+            return Err("a package test is already listed as a production source".into());
+        }
+        Ok(tests)
     }
     pub fn write_lock(&self) -> Result<(), String> {
         // The deterministic lock is the requested result, never a disposable

@@ -1,6 +1,7 @@
 module frontend::external_memory;
 
 extern "C" {
+    @effects(*)
     void external_replace<'a>(&mut &'a i32 slot, &'a i32 value);
 }
 

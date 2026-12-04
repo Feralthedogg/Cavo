@@ -407,7 +407,7 @@ fn loop_exit_cleanup_releases_iteration_borrows() {
 #[test]
 fn unsupported_reference_sensitive_cases_have_explicit_analysis_gaps() {
     let compilation = fails(
-        "extern \"C\" { void retain(&i32 value); } void f() { i32 value = 0; retain(&value); }",
+        "extern \"C\" { @effects(*) void retain(&i32 value); } void f() { i32 value = 0; retain(&value); }",
         "E-FRONTEND-STAGE",
     );
     assert!(

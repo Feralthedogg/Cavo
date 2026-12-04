@@ -13,9 +13,13 @@ pub(crate) fn implementations(program: &Program, definition: DefId) -> impl Iter
         .iter()
         .find(|item| item.language_item == Some(LanguageItem::Copy))
         .map(|item| item.definition);
-    program.implementations.iter().filter(move |implementation|
-        implementation.trait_ref.as_ref().is_some_and(|reference|Some(reference.definition)==role)
-            && matches!(program.types.get(implementation.target),Ty::Named {definition:target,..} if *target==definition))
+    role.into_iter()
+        .flat_map(move |role| program.implementations.for_trait(role))
+        .map(|(_, implementation)| implementation)
+        .filter(move |implementation| {
+            matches!(program.types.get(implementation.target),
+                Ty::Named { definition: target, .. } if *target == definition)
+        })
 }
 
 pub(crate) struct Ineligible {
@@ -36,9 +40,42 @@ pub(crate) fn eligibility(program: &mut Program, target: TyId) -> Result<(), Ine
             destructor: None,
         });
     };
+    if crate::supervised::affine(program, target)
+        || crate::channel::element(program, target).is_some()
+        || crate::locks::storage(program, target)
+    {
+        return Err(Ineligible {
+            reason: "locks and guards cannot implement Copy",
+            fields: Vec::new(),
+            destructor: None,
+        });
+    }
+    if crate::cell::element(program, target).is_some() {
+        return Err(Ineligible {
+            reason: "interior-mutable storage cannot implement Copy; get a snapshot instead",
+            fields: Vec::new(),
+            destructor: None,
+        });
+    }
+    if crate::atomic::element(program, target).is_some() {
+        return Err(Ineligible {
+            reason: "atomic storage cannot implement Copy; load a snapshot instead",
+            fields: Vec::new(),
+            destructor: None,
+        });
+    }
     if crate::tasks::task_arguments(program, target).is_some() {
         return Err(Ineligible {
             reason: "task observation handles belong to one owning task and cannot implement Copy",
+            fields: Vec::new(),
+            destructor: None,
+        });
+    }
+    if crate::shared::logical_element(program, target).is_some()
+        || crate::vector::element(program, target).is_some()
+    {
+        return Err(Ineligible {
+            reason: "opaque owned storage has one allocation owner and cannot implement Copy",
             fields: Vec::new(),
             destructor: None,
         });

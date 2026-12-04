@@ -5,13 +5,45 @@ use crate::{
     mir::*,
     source::SourceMap,
     symbol::Interner,
+    tasks::availability::{Availability, Replay},
     types::{Ty, TyId},
 };
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+};
 
+pub(crate) mod editor;
 mod flow;
+mod frames;
+mod numeric;
 mod obligations;
 mod operations;
+
+#[derive(Debug)]
+pub(crate) struct AnalysisError {
+    pub message: String,
+    pub span: Option<Span>,
+}
+
+impl AnalysisError {
+    fn in_function(message: String, definition: &hir::Definition, symbols: &Interner) -> Self {
+        Self {
+            message: format!("{message} in `{}`", symbols.get(definition.name)),
+            span: Some(definition.span),
+        }
+    }
+}
+
+impl From<String> for AnalysisError {
+    fn from(message: String) -> Self {
+        // Whole-program validation can fail outside any particular function.
+        Self {
+            message,
+            span: None,
+        }
+    }
+}
 
 pub(crate) fn analyze(
     mir: &Program,
@@ -19,7 +51,7 @@ pub(crate) fn analyze(
     symbols: &Interner,
     sources: &SourceMap,
     external: &[crate::external::SummaryReport],
-) -> Result<Report, String> {
+) -> Result<Report, AnalysisError> {
     let mut report = if needs_memory_analysis(hir) {
         memory_findings(mir, hir, symbols, sources, external)?
     } else {
@@ -61,17 +93,80 @@ fn memory_findings(
     symbols: &Interner,
     sources: &SourceMap,
     external: &[crate::external::SummaryReport],
-) -> Result<Report, String> {
-    let properties = Properties::compute(hir);
-    let dependencies = super::trust_dependencies(mir, hir, external, &properties)?;
-    let layouts = memory_layouts(mir, hir, symbols, sources);
-    let call_names = source_call_names(hir, sources);
+) -> Result<Report, AnalysisError> {
+    let memory = Memory::new(mir, hir, symbols, sources, external)?;
     let mut report = Report::default();
     for body in &mir.functions {
-        let liveness = crate::mir::borrow::live::Liveness::compute(body, &properties)
-            .ok_or("contract liveness budget exceeded")?;
+        memory.check(body, &mut report, None)?;
+    }
+    report.dependencies = memory.dependencies;
+    Ok(report)
+}
+
+struct Memory<'a> {
+    hir: &'a hir::Program,
+    symbols: &'a Interner,
+    properties: Properties,
+    layouts: HashMap<TyId, Size>,
+    dependencies: BTreeMap<hir::DefId, BTreeSet<Trust>>,
+    call_names: HashMap<Span, &'a str>,
+    purity: RefCell<HashMap<hir::DefId, bool>>,
+    has_unions: bool,
+}
+
+impl<'a> Memory<'a> {
+    fn new(
+        mir: &Program,
+        hir: &'a mut hir::Program,
+        symbols: &'a Interner,
+        sources: &'a SourceMap,
+        external: &[crate::external::SummaryReport],
+    ) -> Result<Self, AnalysisError> {
+        let properties = Properties::compute(hir);
+        let dependencies = super::trust_dependencies(mir, hir, external, &properties)?;
+        let layouts = memory_layouts(mir, hir, symbols, sources);
+        let call_names = source_call_names(hir, sources);
+        let has_unions = hir
+            .definitions
+            .iter()
+            .any(|d| d.kind == hir::DefinitionKind::Union);
+        Ok(Self {
+            hir,
+            symbols,
+            properties,
+            layouts,
+            dependencies,
+            call_names,
+            purity: RefCell::default(),
+            has_unions,
+        })
+    }
+
+    fn pure(&self, id: hir::DefId) -> bool {
+        *self
+            .purity
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(|| super::purity::eligible(self.hir, id))
+    }
+
+    fn check(
+        &self,
+        body: &Body,
+        report: &mut Report,
+        reads: Option<&RefCell<ReadKeys>>,
+    ) -> Result<(), AnalysisError> {
+        let error = |message| body_error(self.hir, self.symbols, body, message);
+        if body.locals.len().saturating_mul(body.blocks.len()) > 2_000_000 {
+            return Err(error("contract state budget exceeded".into()));
+        }
+        if !body_needs_memory_analysis(body, self.hir, &self.properties, self.has_unions) {
+            return Ok(());
+        }
+        let liveness = crate::mir::borrow::live::Liveness::compute(body, &self.properties)
+            .ok_or_else(|| error("contract liveness budget exceeded".into()))?;
         let mut offset = 0u64;
-        let events: Vec<_> = body
+        let events = body
             .blocks
             .iter()
             .map(|block| {
@@ -79,23 +174,96 @@ fn memory_findings(
                 offset += block.statements.len() as u64 + 1;
                 start
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let address_taken = numeric::address_taken(body);
         let context = Context {
+            address_taken: &address_taken,
             body,
-            hir,
-            symbols,
-            properties: &properties,
-            layouts: &layouts,
+            hir: self.hir,
+            symbols: self.symbols,
+            properties: &self.properties,
             events: &events,
             liveness: &liveness,
-            dependencies: &dependencies,
-            call_names: &call_names,
+            memory: self,
+            reads,
         };
-        let inputs = solve(&context)?;
-        collect(&context, &inputs, &mut report)?;
+        let inputs = solve(&context).map_err(error)?;
+        collect(&context, &inputs, report).map_err(error)
     }
-    report.dependencies = dependencies;
-    Ok(report)
+}
+
+fn body_error(
+    hir: &hir::Program,
+    symbols: &Interner,
+    body: &Body,
+    message: String,
+) -> AnalysisError {
+    let mut error = AnalysisError::in_function(message, &hir.definitions[body.definition], symbols);
+    if error.message.starts_with("contract state budget exceeded") {
+        error.message.push_str(&format!(
+            " ({} locals x {} blocks exceeds the 2,000,000 state-slot limit)",
+            body.locals.len(),
+            body.blocks.len()
+        ));
+    }
+    error
+}
+
+fn body_needs_memory_analysis(
+    body: &Body,
+    hir: &hir::Program,
+    properties: &Properties,
+    has_unions: bool,
+) -> bool {
+    if has_unions {
+        return true;
+    }
+    if body.locals.iter().any(|local| {
+        matches!(hir.types.get(local.ty), Ty::Pointer { .. }) || properties.raw_pointers(local.ty)
+    }) {
+        return true;
+    }
+    for block in &body.blocks {
+        if block
+            .statements
+            .iter()
+            .any(|stmt| matches!(stmt.kind, StatementKind::Contract(_)))
+        {
+            return true;
+        }
+        if let Terminator::Call {
+            callee: Operand::Function { definition, .. },
+            ..
+        } = &block.terminator
+            && hir
+                .contracts
+                .intrinsics
+                .get(definition)
+                .is_some_and(|role| is_raw_memory_intrinsic(*role))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_raw_memory_intrinsic(role: Intrinsic) -> bool {
+    matches!(
+        role,
+        Intrinsic::AsPtr
+            | Intrinsic::SlicePtr
+            | Intrinsic::AsMutPtr
+            | Intrinsic::Read
+            | Intrinsic::ReadUnaligned
+            | Intrinsic::Take
+            | Intrinsic::Initialize
+            | Intrinsic::Replace
+            | Intrinsic::Exchange
+            | Intrinsic::WriteUnaligned
+            | Intrinsic::Allocate
+            | Intrinsic::Deallocate
+            | Intrinsic::Offset
+    )
 }
 
 fn source_call_names<'a>(hir: &hir::Program, sources: &'a SourceMap) -> HashMap<Span, &'a str> {
@@ -126,22 +294,64 @@ fn source_call_names<'a>(hir: &hir::Program, sources: &'a SourceMap) -> HashMap<
     names
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Size {
     bytes: u64,
     alignment: u64,
 }
 
 struct Context<'a> {
-    call_names: &'a HashMap<Span, &'a str>,
-    dependencies: &'a std::collections::BTreeMap<hir::DefId, BTreeSet<Trust>>,
+    address_taken: &'a BTreeSet<LocalId>,
     liveness: &'a crate::mir::borrow::live::Liveness,
     body: &'a Body,
     hir: &'a hir::Program,
     symbols: &'a Interner,
     properties: &'a Properties,
-    layouts: &'a HashMap<TyId, Size>,
+    memory: &'a Memory<'a>,
+    reads: Option<&'a RefCell<ReadKeys>>,
     events: &'a [u64],
+}
+
+#[derive(Default)]
+struct ReadKeys {
+    trust: BTreeSet<hir::DefId>,
+    purity: BTreeSet<hir::DefId>,
+    layouts: BTreeSet<TyId>,
+    names: HashSet<Span>,
+}
+
+impl Context<'_> {
+    fn trust(&self, id: hir::DefId) -> BTreeSet<Trust> {
+        if let Some(reads) = self.reads {
+            reads.borrow_mut().trust.insert(id);
+        }
+        self.memory
+            .dependencies
+            .get(&id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn pure(&self, id: hir::DefId) -> bool {
+        if let Some(reads) = self.reads {
+            reads.borrow_mut().purity.insert(id);
+        }
+        self.memory.pure(id)
+    }
+
+    fn size(&self, ty: TyId) -> Option<Size> {
+        if let Some(reads) = self.reads {
+            reads.borrow_mut().layouts.insert(ty);
+        }
+        self.memory.layouts.get(&ty).copied()
+    }
+
+    fn call_name(&self, span: Span) -> Option<&str> {
+        if let Some(reads) = self.reads {
+            reads.borrow_mut().names.insert(span);
+        }
+        self.memory.call_names.get(&span).copied()
+    }
 }
 
 fn memory_layouts(
@@ -160,21 +370,23 @@ fn memory_layouts(
             }
         }
     }
-    let mut layouts = HashMap::new();
-    for ty in types {
-        if let Ok(table) = layout::compute(hir, layout::TargetLayout::LP64, symbols, sources, &[ty])
-            && let Some(layout) = table.get(ty)
-        {
-            layouts.insert(
+    let types: Vec<_> = types.into_iter().collect();
+    let Ok(table) = layout::available(hir, symbols, sources, &types) else {
+        return HashMap::new();
+    };
+    types
+        .into_iter()
+        .filter_map(|ty| {
+            let storage = table.get(ty)?;
+            Some((
                 ty,
                 Size {
-                    bytes: layout.size,
-                    alignment: layout.alignment,
+                    bytes: storage.size,
+                    alignment: storage.alignment,
                 },
-            );
-        }
-    }
-    layouts
+            ))
+        })
+        .collect()
 }
 
 struct Engine<'a> {
@@ -201,7 +413,9 @@ fn solve(context: &Context<'_>) -> Result<Vec<Option<State>>, String> {
     let mut budget = 2_000_000usize;
     while let Some(block) = queue.pop_front() {
         queued[block] = false;
-        let mut state = inputs[block].clone().expect("queued contract block");
+        let Some(mut state) = inputs[block].clone() else {
+            continue;
+        };
         let data = &context.body.blocks[block];
         budget = budget
             .checked_sub(data.statements.len() + 1)
@@ -216,7 +430,8 @@ fn solve(context: &Context<'_>) -> Result<Vec<Option<State>>, String> {
             engine.statement(&statement.kind, statement.span, &mut state);
         }
         engine.statement = data.statements.len();
-        for (successor, state) in engine.edges(&data.terminator, state) {
+        for (successor, mut state) in engine.edges(&data.terminator, state) {
+            state.canonicalize();
             let target = successor.0 as usize;
             let changed = match &mut inputs[target] {
                 Some(input) => input.merge(&state),
@@ -239,10 +454,20 @@ fn collect(
     inputs: &[Option<State>],
     report: &mut Report,
 ) -> Result<(), String> {
+    let mut frame = frames::Candidates::new(context);
+    let availability = if frame.needs_availability() {
+        Some(Availability::compute(context.body, frame.locals())?)
+    } else {
+        None
+    };
+    let mut available = availability.as_ref().map(Availability::replay);
     for (block, input) in inputs.iter().enumerate() {
         let Some(mut state) = input.clone() else {
             continue;
         };
+        if let Some(available) = &mut available {
+            available.enter(block);
+        }
         let mut engine = Engine {
             context,
             block,
@@ -250,21 +475,42 @@ fn collect(
         };
         for (index, statement) in context.body.blocks[block].statements.iter().enumerate() {
             engine.statement = index;
-            engine.statement_obligations(&statement.kind, statement.span, &state, report)?;
+            engine.collect_point(&state, report, &mut frame, available.as_ref())?;
             engine.statement(&statement.kind, statement.span, &mut state);
+            if let Some(available) = &mut available {
+                available.advance(&statement.kind);
+            }
         }
         engine.statement = context.body.blocks[block].statements.len();
-        engine.exit_obligations(
-            &context.body.blocks[block].terminator,
-            context.body.blocks[block].span,
-            &state,
-            report,
-        )?;
+        engine.collect_point(&state, report, &mut frame, available.as_ref())?;
     }
+    frame.finish(context.body.definition, report);
     Ok(())
 }
 
 impl Engine<'_> {
+    fn collect_point(
+        &self,
+        state: &State,
+        report: &mut Report,
+        frame: &mut frames::Candidates,
+        available: Option<&Replay<'_>>,
+    ) -> Result<(), String> {
+        if let Some(available) = available {
+            frame.observe(
+                &self.context.liveness.before[self.block][self.statement],
+                available,
+                state,
+            );
+        }
+        let block = &self.context.body.blocks[self.block];
+        if let Some(statement) = block.statements.get(self.statement) {
+            self.statement_obligations(&statement.kind, statement.span, state, report)
+        } else {
+            self.exit_obligations(&block.terminator, block.span, state, report)
+        }
+    }
+
     fn basis(&self, span: Span) -> Basis {
         Basis {
             event: EventId(
@@ -277,7 +523,7 @@ impl Engine<'_> {
     }
 
     fn size(&self, ty: TyId) -> Option<Size> {
-        self.context.layouts.get(&ty).copied()
+        self.context.size(ty)
     }
 
     fn operand_type(&self, operand: &Operand) -> TyId {

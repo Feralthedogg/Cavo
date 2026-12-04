@@ -36,10 +36,15 @@ impl Builder<'_> {
             specialize_expression(&mut mapper, expression, &mut vtables)?;
         }
         remap_task_scopes(&mut mapper, &mut function)?;
-        self.copy_modular_contract(source.definition, instance.definition);
+        let values = super::function_values::instances(&mut mapper, source)?;
+        self.copy_modular_contract(
+            source.definition,
+            instance.definition,
+            &instance.key.arguments,
+        )?;
         self.instantiate_contract_signature(source, instance, mapping)?;
         for index in 0..source.expressions.len() {
-            self.retarget_expression(source, &mut function, index)?;
+            self.retarget_expression(source, &mut function, index, &values)?;
         }
         for &vtable in vtables.values() {
             self.retarget_vtable(vtable, source.body.span)?;
@@ -47,8 +52,23 @@ impl Builder<'_> {
         Ok(function)
     }
 
-    fn copy_modular_contract(&mut self, source: hir::DefId, destination: hir::DefId) {
-        if let Some(contract) = self.source.modular.functions.get(&source).cloned() {
+    pub(super) fn copy_modular_contract(
+        &mut self,
+        source: hir::DefId,
+        destination: hir::DefId,
+        arguments: &[GenericArg],
+    ) -> Result<(), Error> {
+        if let Some(mut contract) = self.source.modular.functions.get(&source).cloned() {
+            if let Some(row) = contract.row {
+                contract.row = Some(
+                    self.program
+                        .types
+                        .substitute_effect_row(row, source, arguments)
+                        .map_err(|error| {
+                            problem(contract.span, "E-MONO-TYPE", error.to_string())
+                        })?,
+                );
+            }
             self.program.modular.functions.insert(destination, contract);
         }
         if let Some(module) = self.source.modular.imported.get(&source).cloned() {
@@ -57,6 +77,7 @@ impl Builder<'_> {
         if let Some(trust) = self.source.modular.assumptions.get(&source).cloned() {
             self.program.modular.assumptions.insert(destination, trust);
         }
+        Ok(())
     }
 
     fn retarget_expression(
@@ -64,6 +85,7 @@ impl Builder<'_> {
         source: &hir::Function,
         function: &mut hir::Function,
         index: usize,
+        values: &HashMap<hir::DefId, InstanceKey>,
     ) -> Result<(), Error> {
         let original = &source.expressions[index];
         match &original.kind {
@@ -71,7 +93,13 @@ impl Builder<'_> {
                 let Some(definition) = direct_target(source, *callee) else {
                     return Ok(());
                 };
+                if let Some(key) = values.get(&definition) {
+                    return self.retarget_value_call(function, index, key.clone());
+                }
                 self.retarget_call(function, index, definition)
+            }
+            hir::ExprKind::Definition(definition) if values.contains_key(definition) => {
+                self.retarget_function_value(function, index, values[definition].clone())
             }
             hir::ExprKind::Definition(definition)
                 if self
@@ -120,9 +148,19 @@ impl Builder<'_> {
         else {
             unreachable!();
         };
+        let original_definition = definition;
         let mut arguments = type_arguments.clone();
         if self.program.contracts.predicates.contains_key(&definition) {
             return Ok(());
+        }
+        if self.program.modular.callables.contains_key(&definition) {
+            let Some(selected) =
+                self.resolve_bound_call(function, index, definition, &arguments)?
+            else {
+                return Ok(());
+            };
+            definition = selected.definition;
+            arguments = selected.type_arguments;
         }
         if let Some(selected) = hir::traits::select_method(&self.program, definition, &arguments)
             .map_err(|error| problem(span, "E-MONO-METHOD", error.to_string()))?
@@ -130,10 +168,11 @@ impl Builder<'_> {
             definition = selected.definition;
             arguments = selected.type_arguments;
         }
-        if self
-            .source_bodies
-            .get(definition.0 as usize)
-            .is_none_or(Option::is_none)
+        if !self.linked.contains(&definition)
+            && self
+                .source_bodies
+                .get(definition.0 as usize)
+                .is_none_or(Option::is_none)
         {
             if self.program.contracts.intrinsics.contains_key(&definition) {
                 let specialized = self.specialize_intrinsic(definition, &arguments, span)?;
@@ -148,6 +187,13 @@ impl Builder<'_> {
                     "E-MONO-CALL",
                     "generic external call requires a concrete ABI specialization",
                 ));
+            }
+            if definition != original_definition {
+                let lifetimes = arguments
+                    .into_iter()
+                    .filter(|argument| matches!(argument, GenericArg::Lifetime(_)))
+                    .collect();
+                return self.replace_call_target(function, index, definition, lifetimes);
             }
             return Ok(());
         }
@@ -167,7 +213,7 @@ impl Builder<'_> {
         )
     }
 
-    fn replace_call_target(
+    pub(super) fn replace_call_target(
         &mut self,
         function: &mut hir::Function,
         index: usize,
@@ -243,8 +289,9 @@ impl Builder<'_> {
         for expression in &mut header.expressions {
             specialize_expression(&mut mapper, expression, &mut tables)?;
         }
+        let values = super::function_values::instances(&mut mapper, &original)?;
         for index in 0..original.expressions.len() {
-            self.retarget_expression(&original, &mut header, index)?;
+            self.retarget_expression(&original, &mut header, index, &values)?;
         }
         self.program
             .contracts
@@ -306,7 +353,7 @@ fn specialize_expression(
 ) -> Result<(), Error> {
     let span = expression.span;
     let map_error = |message| problem(span, "E-MONO-TYPE", message);
-    let callable_definition = matches!(&expression.kind, hir::ExprKind::Definition(_))
+    let callable_definition = matches!(&expression.kind, hir::ExprKind::Definition(definition) if !mapper.program.modular.function_values.contains_key(definition))
         && matches!(
             mapper.program.types.get(expression.ty),
             crate::types::Ty::Function { .. } | crate::types::Ty::ForAll { .. }
@@ -455,7 +502,10 @@ fn specialize_pattern(
         return Err("pattern specialization depth limit exceeded".into());
     }
     pattern.ty = mapper.ty(pattern.ty)?;
-    if let hir::PatternKind::Variant { fields, .. } = &mut pattern.kind {
+    if let hir::PatternKind::Variant { fields, .. }
+    | hir::PatternKind::Record(fields)
+    | hir::PatternKind::Or(fields) = &mut pattern.kind
+    {
         for field in fields {
             specialize_pattern(mapper, field, depth + 1)?;
         }

@@ -1,0 +1,116 @@
+module std::math;
+
+pub const f64 PI = 3.141592653589793238462643383279502884;
+pub const f32 PI_F32 = 3.141592653589793238462643383279502884;
+pub const f64 E = 2.718281828459045235360287471352662498;
+pub const f32 E_F32 = 2.718281828459045235360287471352662498;
+pub const f64 SQRT_2 = 1.414213562373095048801688724209698079;
+pub const f32 SQRT_2_F32 = 1.414213562373095048801688724209698079;
+
+@intrinsic(math_sqrt) @effects() @bounded
+pub f64 sqrt(f64 x);
+
+@intrinsic(math_pow) @effects(ffi) @bounded
+pub f64 pow(f64 x, f64 y);
+
+@intrinsic(math_exp) @effects(ffi) @bounded
+pub f64 exp(f64 x);
+
+@intrinsic(math_ln) @effects(ffi) @bounded
+pub f64 ln(f64 x);
+
+@intrinsic(math_log2) @effects(ffi) @bounded
+pub f64 log2(f64 x);
+
+@intrinsic(math_log10) @effects(ffi) @bounded
+pub f64 log10(f64 x);
+
+@intrinsic(math_sin) @effects(ffi) @bounded
+pub f64 sin(f64 x);
+
+@intrinsic(math_cos) @effects(ffi) @bounded
+pub f64 cos(f64 x);
+
+@intrinsic(math_tan) @effects(ffi) @bounded
+pub f64 tan(f64 x);
+
+@intrinsic(math_atan2) @effects(ffi) @bounded
+pub f64 atan2(f64 x, f64 y);
+
+@intrinsic(math_floor) @effects(ffi) @bounded
+pub f64 floor(f64 x);
+
+@intrinsic(math_ceil) @effects(ffi) @bounded
+pub f64 ceil(f64 x);
+
+@intrinsic(math_round) @effects(ffi) @bounded
+pub f64 round(f64 x);
+
+@intrinsic(math_trunc) @effects(ffi) @bounded
+pub f64 trunc(f64 x);
+
+@intrinsic(math_abs) @effects() @bounded
+pub f64 abs(f64 x);
+
+@intrinsic(math_fma) @effects(ffi) @bounded
+pub f64 fma(f64 x, f64 y, f64 z);
+
+@intrinsic(math_is_nan) @effects() @bounded
+pub bool is_nan(f64 x);
+
+@intrinsic(math_is_infinite) @effects() @bounded
+pub bool is_infinite(f64 x);
+
+@intrinsic(math_sqrt) @effects() @bounded
+pub f32 sqrt_f32(f32 x);
+
+@intrinsic(math_pow) @effects(ffi) @bounded
+pub f32 pow_f32(f32 x, f32 y);
+
+@intrinsic(math_exp) @effects(ffi) @bounded
+pub f32 exp_f32(f32 x);
+
+@intrinsic(math_ln) @effects(ffi) @bounded
+pub f32 ln_f32(f32 x);
+
+@intrinsic(math_log2) @effects(ffi) @bounded
+pub f32 log2_f32(f32 x);
+
+@intrinsic(math_log10) @effects(ffi) @bounded
+pub f32 log10_f32(f32 x);
+
+@intrinsic(math_sin) @effects(ffi) @bounded
+pub f32 sin_f32(f32 x);
+
+@intrinsic(math_cos) @effects(ffi) @bounded
+pub f32 cos_f32(f32 x);
+
+@intrinsic(math_tan) @effects(ffi) @bounded
+pub f32 tan_f32(f32 x);
+
+@intrinsic(math_atan2) @effects(ffi) @bounded
+pub f32 atan2_f32(f32 x, f32 y);
+
+@intrinsic(math_floor) @effects(ffi) @bounded
+pub f32 floor_f32(f32 x);
+
+@intrinsic(math_ceil) @effects(ffi) @bounded
+pub f32 ceil_f32(f32 x);
+
+@intrinsic(math_round) @effects(ffi) @bounded
+pub f32 round_f32(f32 x);
+
+@intrinsic(math_trunc) @effects(ffi) @bounded
+pub f32 trunc_f32(f32 x);
+
+@intrinsic(math_abs) @effects() @bounded
+pub f32 abs_f32(f32 x);
+
+@intrinsic(math_fma) @effects(ffi) @bounded
+pub f32 fma_f32(f32 x, f32 y, f32 z);
+
+@intrinsic(math_is_nan) @effects() @bounded
+pub bool is_nan_f32(f32 x);
+
+@intrinsic(math_is_infinite) @effects() @bounded
+pub bool is_infinite_f32(f32 x);

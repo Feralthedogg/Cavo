@@ -1,0 +1,47 @@
+module url_fixture;
+import std::url;
+
+Result<bool, url::Error> parsing() {
+    auto value = url::parse("https://alice@[2001:db8::1]:8443/a/%E2%82%AC?q=a+b#")?;
+    auto authority = match (value.authority()) { Option::Some(item) => item, _ => { return Result::Ok(false); } };
+    auto serialized = value.serialize()?;
+    return Result::Ok(std::str::cmp(authority.host(), "2001:db8::1") == 0 && authority.ip_literal()
+        && authority.userinfo().is_some() && value.fragment().is_some()
+        && std::str::cmp(serialized.as_str(), "https://alice@[2001:db8::1]:8443/a/%E2%82%AC?q=a+b#") == 0);
+}
+
+Result<bool, url::Error> queries() {
+    auto escaped = url::encode(&[0u8, 255, 32, 43, 126])?;
+    if (std::str::cmp(escaped.as_str(), "%00%FF%20%2B~") != 0) { return Result::Ok(false); }
+    auto bytes = url::decode(escaped.as_str())?;
+    if (!slice::eq_bytes(bytes.as_slice(), &[0u8, 255, 32, 43, 126])) { return Result::Ok(false); }
+    auto builder = url::QueryBuilder::new();
+    builder.append(&[113u8], some(std::str::as_bytes("a +")))?;
+    builder.append(&[113u8], none)?;
+    if (std::str::cmp(builder.as_str(), "q=a+%2B&q") != 0) { return Result::Ok(false); }
+    auto pairs = url::parse_query(builder.as_str())?;
+    if (pairs.len() != 2) { return Result::Ok(false); }
+    auto entries = pairs.as_slice();
+    return Result::Ok(match (entries[0].value()) {
+        Option::Some(data) => slice::eq_bytes(data, std::str::as_bytes("a +")) && entries[1].value().is_none(),
+        _ => false,
+    });
+}
+
+bool resolves(&str reference, &str expected) {
+    return match (url::resolve("http://a/b/c/d;p?q", reference)) {
+        Result::Ok(text) => std::str::cmp(text.as_str(), expected) == 0, _ => false,
+    };
+}
+
+i32 main() {
+    if (!match (parsing()) { Result::Ok(true) => true, _ => false }) { return 1; }
+    if (!match (queries()) { Result::Ok(true) => true, _ => false }) { return 2; }
+    if (url::parse("1x://invalid").is_ok() || url::parse("http://[:::]/").is_ok() ||
+        url::parse("http://example/%xy").is_ok() || url::parse("http://a b").is_ok() ||
+        url::parse("http://a/#two#").is_ok() || url::decode("%2").is_ok()) { return 3; }
+    if (!resolves("../g", "http://a/b/g") || !resolves("../../../g", "http://a/g") ||
+        !resolves("?y", "http://a/b/c/d;p?y") || !resolves("#s", "http://a/b/c/d;p?q#s") ||
+        !resolves("//g/./r", "http://g/r") || !resolves("/a//b/../", "http://a/a//")) { return 4; }
+    return 0;
+}

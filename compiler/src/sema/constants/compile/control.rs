@@ -2,6 +2,48 @@ use super::*;
 use crate::ctfe::StatementKind as S;
 
 impl Compiler<'_, '_> {
+    pub(super) fn value_block(
+        &mut self,
+        block: &ast::Block,
+        tail: Option<ast::ExprId>,
+        expected: Option<TyId>,
+    ) -> Result<ExprId, Error> {
+        self.scopes.push(HashMap::new());
+        let start = self.locals.len();
+        let mut body = Vec::new();
+        let mut falls = true;
+        for &statement in &block.statements {
+            let (statement, next) = self.statement(statement)?;
+            body.push(statement);
+            falls &= next;
+        }
+        let value = tail
+            .map(|value| self.expression(value, expected))
+            .transpose()?;
+        let ty = if falls {
+            value.map_or(TyId::VOID, |id| self.ty(id))
+        } else {
+            expected.unwrap_or(self.result)
+        };
+        let locals = self
+            .locals
+            .iter()
+            .enumerate()
+            .skip(start)
+            .map(|(index, &ty)| (index as u32, ty))
+            .collect();
+        self.scopes.pop();
+        Ok(self.add(
+            ExprKind::Block {
+                body,
+                value,
+                locals,
+                result: self.result,
+            },
+            ty,
+            block.span,
+        ))
+    }
     pub(super) fn block(&mut self, block: &ast::Block) -> Result<(Vec<Statement>, bool), Error> {
         self.scopes.push(HashMap::new());
         let mut statements = Vec::with_capacity(block.statements.len());

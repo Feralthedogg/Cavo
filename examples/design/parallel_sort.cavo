@@ -1,0 +1,49 @@
+import std::parallel;
+import std::io;
+
+@effects(write_memory, poll, cancel)
+void sort_half(&mut [i32] values) {
+    usize length = slice::len(&*values);
+    for (usize index = 1; index < length; index += 1) {
+        i32 value = values[index];
+        usize position = index;
+        while (position > 0 && values[position - 1] > value) {
+            values[position] = values[position - 1];
+            position -= 1;
+        }
+        values[position] = value;
+    }
+}
+
+void merge(&[i32] values, usize midpoint, &mut [i32] output) {
+    usize left = 0;
+    usize right = midpoint;
+    usize length = slice::len(values);
+    for (usize index = 0; index < length; index += 1) {
+        if (left < midpoint && (right == length || values[left] <= values[right])) {
+            output[index] = values[left];
+            left += 1;
+        } else {
+            output[index] = values[right];
+            right += 1;
+        }
+    }
+}
+
+i32 main() {
+    Vec<i32> values = Vec::new();
+    for (i32 value in [8, -4, 9, 3, 5, 5, -2]) {
+        if (values.push(value).is_err()) { return 1; }
+    }
+    usize midpoint = values.len() / 2;
+    if (parallel::parallel_for(values.as_mut_slice(), midpoint, sort_half).is_err()) { return 2; }
+
+    i32[7] sorted = [0; 7];
+    i32[7] expected = [-4, -2, 3, 5, 5, 8, 9];
+    merge(values.as_slice(), midpoint, &mut sorted);
+    for (usize index = 0; index < 7; index += 1) {
+        if (sorted[index] != expected[index]) { return 3; }
+    }
+    io::println("parallel sort passed");
+    return 0;
+}

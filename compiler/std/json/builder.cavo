@@ -1,0 +1,182 @@
+module std::json;
+import std::math;
+
+pub enum Scalar<'a> { Null, Bool(bool), String(&'a str), Number(&'a str), I64(i64), U64(u64), F64(f64) }
+
+pub enum BuildError { InvalidState, DuplicateKey, InvalidNumber, Limit(Limit, usize), Allocation }
+
+impl From<AllocError> for BuildError {
+    @effects() @bounded
+    Self from(AllocError error) { return BuildError::Allocation; }
+}
+
+pub struct Builder { Limits limits; Document document; Vec<Frame> frames; }
+
+enum BuildKind { Null, Bool(bool), String, Number, Array, Object }
+impl Copy for BuildKind {}
+
+impl Builder {
+    @effects(*)
+    pub Self new() { return Self::with_limits(Limits::defaults()); }
+
+    @effects(*)
+    pub Self with_limits(Limits limits) {
+        return Self { limits, document: Document::empty(), frames: Vec::new() };
+    }
+
+    @effects(*)
+    pub Result<void, BuildError> begin_object(&mut self, Option<&str> key) {
+        return self.append(key, BuildKind::Object, "");
+    }
+
+    @effects(*)
+    pub Result<void, BuildError> begin_array(&mut self, Option<&str> key) {
+        return self.append(key, BuildKind::Array, "");
+    }
+
+    @effects(*)
+    pub Result<void, BuildError> add(&mut self, Option<&str> key, Scalar value) {
+        return match (move value) {
+            Scalar::Null => self.append(key, BuildKind::Null, ""),
+            Scalar::Bool(flag) => self.append(key, BuildKind::Bool(flag), ""),
+            Scalar::String(text) => self.append(key, BuildKind::String, text),
+            Scalar::Number(text) => self.add_number(key, text),
+            Scalar::I64(number) => self.formatted_number(key, f"{number}".to_string()),
+            Scalar::U64(number) => self.formatted_number(key, f"{number}".to_string()),
+            Scalar::F64(number) => {
+                if (math::is_nan(number) || math::is_infinite(number)) { return Result::Err(BuildError::InvalidNumber); }
+                self.formatted_number(key, f"{number}".to_string())
+            },
+        };
+    }
+
+    @effects(*)
+    Result<void, BuildError> add_number(&mut self, Option<&str> key, &str text) {
+        usize length = std::str::len(text);
+        if (length > self.limits.text_bytes) { return Result::Err(BuildError::Limit(Limit::Text, self.document.nodes.len())); }
+        match (number_end(text, 0)) {
+            Result::Ok(end) => { if (end != length) { return Result::Err(BuildError::InvalidNumber); } },
+            _ => { return Result::Err(BuildError::InvalidNumber); },
+        };
+        return self.append(key, BuildKind::Number, text);
+    }
+
+    @effects(*)
+    Result<void, BuildError> formatted_number(&mut self, Option<&str> key, Result<String, std::string::FormatError> number) {
+        return match (move number) {
+            Result::Ok(text) => self.add_number(key, text.as_str()),
+            Result::Err(std::string::FormatError::Allocation(_)) => Result::Err(BuildError::Allocation),
+            _ => Result::Err(BuildError::InvalidNumber),
+        };
+    }
+
+    @effects(*)
+    pub Result<void, BuildError> end(&mut self) {
+        return match (self.frames.pop()) {
+            Option::Some(frame) => { self.document.seal_container(frame); Result::Ok(()) },
+            _ => Result::Err(BuildError::InvalidState),
+        };
+    }
+
+    @effects(*)
+    pub Result<Document, BuildError> finish(move self) {
+        if (!self.frames.is_empty() || self.document.nodes.is_empty()) { return Result::Err(BuildError::InvalidState); }
+        return Result::Ok(move self.document);
+    }
+
+    @effects(*)
+    Option<Frame> parent(&self) {
+        return if (self.frames.is_empty()) { none } else { some(self.frames.as_slice()[self.frames.len() - 1]) };
+    }
+
+    @effects(*)
+    Result<void, BuildError> check_slot(&self, Option<Frame> parent, Option<&str> key, bool opens) {
+        usize index = self.document.nodes.len();
+        match (parent) {
+            Option::Some(frame) => {
+                if (frame.object != key.is_some()) { return Result::Err(BuildError::InvalidState); }
+                if (frame.count >= self.limits.items) { return Result::Err(BuildError::Limit(Limit::Items, index)); }
+                match (key) {
+                    Option::Some(name) => {
+                        if (self.document.find_member(frame.node + 1, index, frame.member_root, name).is_some()) {
+                            return Result::Err(BuildError::DuplicateKey);
+                        }
+                    }, _ => {},
+                };
+            },
+            _ => { if (index != 0 || key.is_some()) { return Result::Err(BuildError::InvalidState); } },
+        };
+        if (index >= self.limits.values) { return Result::Err(BuildError::Limit(Limit::Values, index)); }
+        if (opens && self.frames.len() >= self.limits.depth) {
+            return Result::Err(BuildError::Limit(Limit::Depth, index));
+        }
+        return Result::Ok(());
+    }
+
+    @effects(*)
+    Result<void, BuildError> reserve_text(&mut self, Option<&str> key, &str payload) {
+        usize name_bytes = match (key) { Option::Some(name) => std::str::len(name), _ => 0 };
+        usize value_bytes = std::str::len(payload);
+        if (name_bytes > self.limits.text_bytes || value_bytes > self.limits.text_bytes) {
+            return Result::Err(BuildError::Limit(Limit::Text, self.document.nodes.len()));
+        }
+        usize remaining = self.limits.input_bytes - self.document.text.len();
+        if (name_bytes > remaining || value_bytes > remaining - name_bytes) {
+            return Result::Err(BuildError::Limit(Limit::Input, self.limits.input_bytes));
+        }
+        self.document.text.reserve(name_bytes + value_bytes)?;
+        return Result::Ok(());
+    }
+
+    @effects(*)
+    Result<Span, BuildError> store_text(&mut self, &str text) {
+        usize first = self.document.text.len();
+        self.document.text.push_str(text)?;
+        return Result::Ok(Span { first, end: self.document.text.len() });
+    }
+
+    @effects(*)
+    Result<void, BuildError> append(&mut self, Option<&str> key, BuildKind kind, &str payload) {
+        auto parent = self.parent();
+        Option<bool> opens = match (kind) {
+            BuildKind::Object => some(true), BuildKind::Array => some(false), _ => none,
+        };
+        self.check_slot(parent, key, opens.is_some())?;
+        // Reserve every affected store before committing a node or frame.
+        self.reserve_text(key, payload)?;
+        self.document.nodes.reserve(1)?;
+        match (parent) { Option::Some(frame) => { self.document.reserve_members(frame)?; }, _ => {} };
+        if (opens.is_some()) { self.frames.reserve(1)?; }
+
+        Option<Span> name = match (key) { Option::Some(text) => some(self.store_text(text)?), _ => none };
+        auto data = match (kind) {
+            BuildKind::Bool(flag) => Data::Bool(flag),
+            BuildKind::String => Data::String(self.store_text(payload)?),
+            BuildKind::Number => Data::Number(self.store_text(payload)?),
+            _ => Data::Null,
+        };
+        usize index = self.document.nodes.len();
+        if (self.document.nodes.push(Node { data, key: name, next: index + 1 }).is_err()) {
+            return Result::Err(BuildError::Allocation);
+        }
+        self.commit_frame(parent, opens, index)?;
+        return Result::Ok(());
+    }
+
+    @effects(*)
+    Result<void, BuildError> commit_frame(&mut self, Option<Frame> parent, Option<bool> opens, usize index) {
+        match (parent) {
+            Option::Some(frame) => {
+                usize top = self.frames.len() - 1;
+                auto updated = self.document.record_child(frame, index)?;
+                self.frames.as_mut_slice()[top] = updated;
+            }, _ => {},
+        };
+        match (opens) {
+            Option::Some(object) => {
+                if (self.frames.push(Frame::new(index, object)).is_err()) { return Result::Err(BuildError::Allocation); }
+            }, _ => {},
+        };
+        return Result::Ok(());
+    }
+}

@@ -31,6 +31,88 @@ fn established(report: &mir::borrow::Report) {
 }
 
 #[test]
+fn typed_unknown_callbacks_have_scalar_and_reference_frames() {
+    for source in [
+        "i32 f(fn(i32) -> i32 op) { return op(42); }",
+        "i32 f(for<'a> fn(&'a mut i32) -> &'a mut i32 op) { i32 n = 0; auto p = op(&mut n); *p = 42; return n; }",
+    ] {
+        established(&analyze(source));
+    }
+}
+
+#[test]
+fn signature_returns_do_not_erase_local_owners_or_active_loans() {
+    for source in [
+        "&'a i32 bad<'a>(for<'b> fn(&'b i32) -> &'b i32 op) { i32 n = 0; return op(&n); }",
+        "i32 bad(for<'a> fn(&'a mut i32) -> &'a mut i32 op) { i32 n = 0; auto p = op(&mut n); n = 3; return *p; }",
+    ] {
+        let report = analyze(source);
+        assert!(
+            report
+                .functions
+                .iter()
+                .any(|f| f.verdict == Verdict::Rejected),
+            "{source}\n{report:#?}"
+        );
+    }
+}
+
+#[test]
+fn missing_structural_return_mapping_is_not_static_evidence() {
+    let report =
+        analyze("i32 f(for<'a> fn(&'a str) -> &'a i32 op, &str text) { return *op(text); }");
+    assert!(
+        report.functions.iter().any(|f| f
+            .gaps
+            .iter()
+            .any(|g| g.kind == GapKind::CallReferenceEffects)),
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn signature_writes_preserve_all_possible_nested_reference_owners() {
+    let base = "i32 f(for<'a> fn(&mut &'a i32, &'a i32) -> void op) { i32 old = 1; i32 fresh = 2; &i32 slot = &old; op(&mut slot, &fresh); return *slot; }";
+    established(&analyze(base));
+    for name in ["old", "fresh"] {
+        let source = base.replace("return *slot", &format!("{name} = 3; return *slot"));
+        let report = analyze(&source);
+        assert!(
+            report
+                .functions
+                .iter()
+                .any(|f| f.verdict == Verdict::Rejected),
+            "{name}: {report:#?}"
+        );
+    }
+}
+
+#[test]
+fn known_inactive_enum_payloads_need_no_reference_origin() {
+    let source = "enum Maybe<'a> { Some(&'a i32), None } struct Holder<'a> { Maybe<'a> value; } @effects() i32 inspect<'a, 'b>(&'a Holder<'b> holder) { return match (holder.value) { Maybe::Some(ref value) => **value, Maybe::None => 0 }; } i32 f() { Holder<'static> holder = Holder { value: Maybe::None }; return inspect(&holder); }";
+    established(&analyze(source));
+}
+
+#[test]
+fn variant_joins_and_reference_replacements_keep_active_loans() {
+    let definitions = "enum Maybe<'a> { Some(&'a mut i32), None } void inspect<'a>(&Maybe<'a> value) { match (*value) { Maybe::Some(ref reference) => { i32 n = **reference; }, Maybe::None => {} }; }";
+    for body in [
+        "void f<'a>(bool c, &'a mut i32 x) { Maybe<'a> value = Maybe::None; if (c) { value = Maybe::Some(&mut *x); } *x = 9; inspect(&value); }",
+        "void set<'a>(&mut Maybe<'a> slot, &'a mut i32 x) { *slot = Maybe::Some(move x); } void f<'a>(&'a mut i32 x) { Maybe<'a> value = Maybe::None; set(&mut value, &mut *x); *x = 9; inspect(&value); }",
+    ] {
+        let report = analyze(&format!("{definitions} {body}"));
+        assert!(
+            report
+                .functions
+                .iter()
+                .flat_map(|f| &f.findings)
+                .any(|f| matches!(f.kind, FindingKind::Conflict | FindingKind::LoopConflict)),
+            "{body}\n{report:#?}"
+        );
+    }
+}
+
+#[test]
 fn incomplete_generic_shapes_retain_known_local_origins() {
     for source in [
         "T identity<T>(T value) { return move value; } trait Marker {} &'a i32 bad<'a>(&'a i32 input) { i32 local = 1; return identity(&local); }",
@@ -45,7 +127,7 @@ fn incomplete_generic_shapes_retain_known_local_origins() {
             compilation
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "E-MIR-BORROW"),
+                .any(|diagnostic| diagnostic.code == "E-BORROW-RETURN"),
             "{:#?}",
             compilation.diagnostics
         );
@@ -184,7 +266,7 @@ fn trusted(source: &str, returns: &str, stores: Option<&str>) -> (Compilation, h
 #[test]
 fn trusted_external_returns_keep_assumptions_through_source_wrappers() {
     let (compilation, mut hir) = trusted(
-        "extern \"C\" { &'a i32 native<'a>(&'a i32 x); } &'a i32 wrap<'a>(&'a i32 x) { return native(x); } i32 f() { i32 x = 3; return *wrap(&x); }",
+        "extern \"C\" { @effects(*) &'a i32 native<'a>(&'a i32 x); } &'a i32 wrap<'a>(&'a i32 x) { return native(x); } i32 f() { i32 x = 3; return *wrap(&x); }",
         "\"0\"",
         None,
     );
@@ -197,7 +279,7 @@ fn trusted_external_returns_keep_assumptions_through_source_wrappers() {
 #[test]
 fn normal_only_external_stores_do_not_claim_cancel_postconditions() {
     let (compilation, mut hir) = trusted(
-        "extern \"C\" { void native<'a>(&mut &'a i32 slot, &'a i32 next); } i32 f() { i32 old = 1; i32 fresh = 2; &i32 slot = &old; native(&mut slot, &fresh); old = 3; return *slot; }",
+        "extern \"C\" { @effects(*) void native<'a>(&mut &'a i32 slot, &'a i32 next); } i32 f() { i32 old = 1; i32 fresh = 2; &i32 slot = &old; native(&mut slot, &fresh); old = 3; return *slot; }",
         "",
         Some(r#"[{"target":"0.*","sources":["1"],"when":"always"}]"#),
     );

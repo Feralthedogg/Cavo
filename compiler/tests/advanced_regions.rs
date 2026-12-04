@@ -84,6 +84,21 @@ fn higher_ranked_callbacks_are_fresh_for_each_call() {
 }
 
 #[test]
+fn grouped_higher_ranked_types_preserve_lifetime_checks() {
+    passes(
+        "(&'a i32) id<'a>((&'a i32) x) { return x; } i32 run((for<'a> fn(&'a i32) -> &'a i32) op) { i32 n = 7; return *op(&n); } i32 main() { return run(id); }",
+    );
+    fails(
+        "&'static i32 only_static(&'static i32 x) { return x; } void run((for<'a> fn(&'a i32) -> &'a i32) op) {} void f() { run(only_static); }",
+        "E-TYPE-MISMATCH",
+    );
+    fails(
+        "&'a i32 bad<'a>((for<'b> fn(&'b i32) -> &'b i32) op) { i32 local = 0; return op(&local); }",
+        "E-BORROW-RETURN",
+    );
+}
+
+#[test]
 fn a_static_only_callback_is_not_universally_callable() {
     fails(
         "&'static i32 static_only(&'static i32 x) { return x; } void run(for<'a> fn(&'a i32) -> &'a i32 callback) {} void f() { run(static_only); }",
@@ -97,7 +112,7 @@ fn a_static_only_callback_is_not_universally_callable() {
 #[test]
 fn external_function_values_cannot_masquerade_as_managed_callbacks() {
     fails(
-        "extern \"C\" { i32 native(i32 x); } void run(fn(i32) -> i32 callback) {} void f() { run(native); }",
+        "extern \"C\" { @effects(*) i32 native(i32 x); } void run(fn(i32) -> i32 callback) {} void f() { run(native); }",
         "E-CALLABLE-IDENTITY",
     );
 }

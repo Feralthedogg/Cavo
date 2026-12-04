@@ -199,7 +199,7 @@ impl<'a> Machine<'a> {
 
     fn terminator(&mut self, terminator: &mir::Terminator) -> Step {
         let next = match terminator {
-            mir::Terminator::Goto(next) => *next,
+            mir::Terminator::Goto(next) | mir::Terminator::Poll { normal: next, .. } => *next,
             mir::Terminator::Switch { condition, yes, no } => {
                 let Value::Bool(condition) = self.operand(condition) else {
                     panic!("non-bool condition");

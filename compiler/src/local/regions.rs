@@ -208,7 +208,12 @@ pub(super) fn signature(
         has_body,
         valid: true,
         body_checked: false,
-        outlives: Vec::new(),
+        outlives: program
+            .types
+            .declared_outlives(definition)
+            .iter()
+            .map(|&(a, b)| (RegionTerm::Declared(a), RegionTerm::Declared(b)))
+            .collect(),
         assumptions: Vec::new(),
     };
     for (parameter, &ty) in parameters.iter().enumerate() {
@@ -297,7 +302,10 @@ pub(super) fn contracts(
             if definition.kind != hir::DefinitionKind::Function {
                 return None;
             }
-            let Ty::Function { parameters, result } = program.types.get(definition.ty) else {
+            let Ty::Function {
+                parameters, result, ..
+            } = program.types.get(definition.ty)
+            else {
                 return None;
             };
             let (contract, problem) = signature(

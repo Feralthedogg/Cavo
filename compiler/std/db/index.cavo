@@ -1,0 +1,248 @@
+module std::db;
+
+const usize NO_NODE = usize::MAX;
+const usize INDEX_BATCH = 32;
+
+struct IndexLinks {
+    usize parent;
+    usize left;
+    usize right;
+    u64 priority;
+    bool linked;
+}
+impl Copy for IndexLinks {}
+
+struct IndexNode { Chain chain; IndexLinks links; }
+
+enum IndexRepair { Ready, Insert(usize), Remove(usize) }
+impl Copy for IndexRepair {}
+
+// The shard owns one ordered treap. Integer links survive arena growth.
+// Detached slots are reused; their keys and versions are released.
+struct Table {
+    Vec<IndexNode> nodes;
+    usize root;
+    usize free;
+    u64 random;
+    IndexRepair repair;
+}
+
+@effects() @bounded
+u64 mix_priority(u64 state) {
+    u64 a = state ^ (state >> 30);
+    u64 b = (((a as u128) * 0xbf58476d1ce4e5b9u128) & (u64::MAX as u128)) as u64;
+    u64 c = b ^ (b >> 27);
+    u64 d = (((c as u128) * 0x94d049bb133111ebu128) & (u64::MAX as u128)) as u64;
+    return d ^ (d >> 31);
+}
+
+impl Table {
+    @effects(StoreAlloc)
+    Result<Self, AllocError> new(usize capacity, usize shard) {
+        usize reserve = if (capacity < INDEX_BATCH) { capacity } else { INDEX_BATCH };
+        return Result::Ok(Self {
+            nodes: Vec::<IndexNode>::with_capacity(reserve)?, root: NO_NODE, free: NO_NODE,
+            random: shard as u64, repair: IndexRepair::Ready
+        });
+    }
+
+    @effects(ReadCore)
+    usize find(&self, &[u8] key) {
+        usize node = self.root;
+        auto nodes = self.nodes.as_slice();
+        while (node != NO_NODE) {
+            i32 cmp = order(key, nodes[node].chain.key.as_slice());
+            if (cmp == 0) { return node; }
+            node = if (cmp < 0) { nodes[node].links.left } else { nodes[node].links.right };
+        }
+        return NO_NODE;
+    }
+
+    // No link escapes the shard lock. Resume scans by key across lock releases.
+    @effects(ReadCore)
+    usize seek(&self, &[u8] key, bool exclusive) {
+        usize node = self.root;
+        usize next = NO_NODE;
+        auto nodes = self.nodes.as_slice();
+        while (node != NO_NODE) {
+            i32 cmp = order(nodes[node].chain.key.as_slice(), key);
+            if (cmp > 0 || (cmp == 0 && !exclusive)) {
+                next = node;
+                node = nodes[node].links.left;
+            } else {
+                node = nodes[node].links.right;
+            }
+        }
+        return next;
+    }
+
+    @effects(ReadCore)
+    usize successor(&self, usize from) {
+        auto nodes = self.nodes.as_slice();
+        usize node = nodes[from].links.right;
+        if (node != NO_NODE) {
+            while (nodes[node].links.left != NO_NODE) { node = nodes[node].links.left; }
+            return node;
+        }
+        usize child = from;
+        node = nodes[child].links.parent;
+        while (node != NO_NODE && nodes[node].links.right == child) {
+            child = node;
+            node = nodes[node].links.parent;
+        }
+        return node;
+    }
+
+    @effects(StoreAlloc)
+    Result<void, DbError> insert(&mut self, Chain chain) {
+        usize parent = NO_NODE;
+        usize node = self.root;
+        bool left = false;
+        auto key = chain.key.as_slice();
+        while (node != NO_NODE) {
+            parent = node;
+            auto found = &self.nodes.as_slice()[node];
+            left = order(key, found.chain.key.as_slice()) < 0;
+            node = if (left) { found.links.left } else { found.links.right };
+        }
+        self.link_new(move chain, parent, left)?;
+        self.rebalance();
+        return Result::Ok(());
+    }
+
+    // Publish the leaf and its repair obligation without a cancellation poll.
+    @effects(StoreAlloc) @bounded
+    Result<void, DbError> link_new(&mut self, Chain chain, usize parent, bool left) {
+        u128 random = (self.random as u128) + 0x9e3779b97f4a7c15u128;
+        self.random = (random & (u64::MAX as u128)) as u64;
+        auto entry = IndexNode { chain: move chain, links: IndexLinks {
+            parent, left: NO_NODE, right: NO_NODE, priority: mix_priority(self.random), linked: true
+        } };
+        usize node = self.free;
+        if (node == NO_NODE) {
+            node = self.nodes.len();
+            self.nodes.push(move entry)?;
+        } else {
+            auto old = mem::replace(&mut self.nodes.as_mut_slice()[node], move entry);
+            self.free = old.links.left;
+        }
+        if (parent == NO_NODE) { self.root = node; }
+        else if (left) { self.nodes.as_mut_slice()[parent].links.left = node; }
+        else { self.nodes.as_mut_slice()[parent].links.right = node; }
+        self.repair = IndexRepair::Insert(node);
+        return Result::Ok(());
+    }
+
+    @effects(StoreMut)
+    void retire(&mut self, usize node) {
+        self.repair = IndexRepair::Remove(node);
+        self.rebalance();
+    }
+
+    @effects(StoreMut)
+    void rebalance(&mut self) {
+        match (self.repair) {
+            IndexRepair::Ready => {},
+            IndexRepair::Insert(node) => { self.balance_insert(node); },
+            IndexRepair::Remove(node) => { self.balance_remove(node); }
+        };
+    }
+
+    @effects(StoreMut)
+    void balance_insert(&mut self, usize node) {
+        while (true) {
+            auto nodes = self.nodes.as_slice();
+            auto links = nodes[node].links;
+            if (links.parent == NO_NODE || nodes[links.parent].links.priority >= links.priority) { break; }
+            self.rotate_up(node);
+        }
+        self.repair = IndexRepair::Ready;
+    }
+
+    @effects(StoreMut)
+    void balance_remove(&mut self, usize node) {
+        while (true) {
+            auto nodes = self.nodes.as_slice();
+            auto links = nodes[node].links;
+            if (links.left == NO_NODE && links.right == NO_NODE) { break; }
+            usize child = if (links.right == NO_NODE || (links.left != NO_NODE
+                && nodes[links.left].links.priority >= nodes[links.right].links.priority)) {
+                links.left
+            } else { links.right };
+            self.rotate_up(child);
+        }
+        self.unlink_leaf(node);
+    }
+
+    // Each rotation keeps byte search order even if balancing is cancelled.
+    @effects(write_memory) @bounded
+    void rotate_up(&mut self, usize child) {
+        auto child_links = self.nodes.as_slice()[child].links;
+        usize parent = child_links.parent;
+        auto parent_links = self.nodes.as_slice()[parent].links;
+        self.replace_child(parent_links.parent, parent, child);
+        auto nodes = self.nodes.as_mut_slice();
+        nodes[child].links.parent = parent_links.parent;
+        nodes[parent].links.parent = child;
+        if (parent_links.left == child) {
+            nodes[child].links.right = parent;
+            nodes[parent].links.left = child_links.right;
+            if (child_links.right != NO_NODE) { nodes[child_links.right].links.parent = parent; }
+        } else {
+            nodes[child].links.left = parent;
+            nodes[parent].links.right = child_links.left;
+            if (child_links.left != NO_NODE) { nodes[child_links.left].links.parent = parent; }
+        }
+    }
+
+    @effects(write_memory) @bounded
+    void replace_child(&mut self, usize parent, usize previous, usize child) {
+        if (parent == NO_NODE) { self.root = child; return; }
+        auto links = &mut self.nodes.as_mut_slice()[parent].links;
+        if (links.left == previous) { links.left = child; }
+        else { links.right = child; }
+    }
+
+    @effects(StoreMut) @bounded
+    void unlink_leaf(&mut self, usize node) {
+        usize parent = self.nodes.as_slice()[node].links.parent;
+        self.replace_child(parent, node, NO_NODE);
+        auto empty = IndexNode {
+            chain: Chain { key: Vec::new(), versions: Vec::new() },
+            links: IndexLinks { parent: NO_NODE, left: self.free, right: NO_NODE, priority: 0, linked: false }
+        };
+        auto retired = mem::replace(&mut self.nodes.as_mut_slice()[node], move empty);
+        self.free = node;
+        self.repair = IndexRepair::Ready;
+    }
+}
+
+struct ShardCounts { u64 keys; u64 versions; }
+
+@effects(write_memory, free_memory, poll, park, cancel)
+usize arena_len(&Shard shard) {
+    auto guard = shard.table.read();
+    return guard.get().nodes.len();
+}
+
+@effects(write_memory, free_memory, poll, park, cancel)
+ShardCounts count_shard(&Shard shard, u64 snapshot) {
+    ShardCounts count = ShardCounts { keys: 0, versions: 0 };
+    usize length = arena_len(shard);
+    usize start = 0;
+    while (start < length) {
+        auto guard = shard.table.read();
+        auto nodes = guard.get().nodes.as_slice();
+        usize end = batch_end(start, length);
+        for (usize i = start; i < end; i += 1) {
+            auto chain = &nodes[i].chain;
+            count.versions += chain.versions.len() as u64;
+            match (visible(chain, snapshot)) {
+                Option::Some(version) => { if (version.value.is_some()) { count.keys += 1; } },
+                Option::None => {}
+            };
+        }
+        start = end;
+    }
+    return move count;
+}

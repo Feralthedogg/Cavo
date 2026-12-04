@@ -17,6 +17,9 @@ const CORE: &str = r#"
 @intrinsic(allocate) ptr<T> allocate<T>(usize count);
 @intrinsic(deallocate) void release<T>(ptr<T> address);
 @intrinsic(ptr_offset) ptr<T> offset<T>(ptr<T> address, usize count);
+@intrinsic(ptr_offset) ptr<const T> offset_const<T>(ptr<const T> address, usize count);
+@intrinsic(ptr_slice_at) ptr<const T> slice_at<T>(&[T] values, usize index);
+@intrinsic(len) usize len<T>(&[T] values);
 "#;
 
 fn parsed(source: &str) -> Compilation {
@@ -121,7 +124,7 @@ fn free_invalidates_all_pointer_aliases_and_keeps_the_witness() {
 #[test]
 fn explicit_assumptions_remain_assumptions_and_unknown_calls_invalidate_them() {
     let (compilation, _) = checked(
-        "i32 f(ptr<const i32> p) { contract { assume Readable::<i32>(p, 1) because \"driver lease\"; return read(p); } }",
+        "i32 f(ptr<const i32> p) { contract { assume (Readable::<i32>(p, 1)) because \"driver lease\"; return read(p); } }",
     );
     let report = &compilation.mir_analysis.as_ref().unwrap().contracts;
     assert!(
@@ -132,7 +135,7 @@ fn explicit_assumptions_remain_assumptions_and_unknown_calls_invalidate_them() {
             .any(|c| matches!(c.assessment, Assessment::Assumed(_)))
     );
     rejected(
-        "void opaque(); i32 f(ptr<const i32> p) { contract { assume Readable::<i32>(p, 1) because \"driver lease\"; opaque(); return read(p); } }",
+        "extern \"C\" { @effects(*) void opaque(); } i32 f(ptr<const i32> p) { contract { assume (Readable::<i32>(p, 1)) because \"driver lease\"; opaque(); return read(p); } }",
         "E-CONTRACT-003",
     );
 }
@@ -140,10 +143,10 @@ fn explicit_assumptions_remain_assumptions_and_unknown_calls_invalidate_them() {
 #[test]
 fn named_requirements_are_checked_at_calls_and_available_to_implementations() {
     checked(
-        "contract Valid<T>(ptr<const T> p) { requires Readable::<T>(p, 1); } i32 load(ptr<const i32> p) requires Valid::<i32>(p) { contract { return read(p); } } i32 f() { i32 n = 8; return load(address(&n)); }",
+        "contract Valid<T>(ptr<const T> p) { requires (Readable::<T>(p, 1)); } i32 load(ptr<const i32> p) requires (Valid::<i32>(p)) { contract { return read(p); } } i32 f() { i32 n = 8; return load(address(&n)); }",
     );
     rejected(
-        "i32 load(ptr<const i32> p) requires Readable::<i32>(p, 1) { contract { return read(p); } } i32 f(ptr<const i32> p) { return load(p); }",
+        "i32 load(ptr<const i32> p) requires (Readable::<i32>(p, 1)) { contract { return read(p); } } i32 f(ptr<const i32> p) { return load(p); }",
         "E-CONTRACT-003",
     );
 }
@@ -151,7 +154,7 @@ fn named_requirements_are_checked_at_calls_and_available_to_implementations() {
 #[test]
 fn ordinary_scalar_contracts_keep_runtime_guards_and_entry_snapshots() {
     let (_, program) = checked(
-        "i32 next(i32 value) requires value < i32::MAX ensures result == old(value) + 1 { value += 1; return value; } i32 f() { return next(4); }",
+        "i32 next(i32 value) requires (value < i32::MAX) ensures (result == old(value) + 1) { value += 1; return value; } i32 f() { return next(4); }",
     );
     assert!(
         program
@@ -209,7 +212,7 @@ fn compiler_intrinsic_permissions_cannot_be_erased_into_plain_callbacks() {
 
 #[test]
 fn audit_keys_and_retained_guard_certificates_are_deterministic_and_snapshot_bound() {
-    let mut compilation = parsed("i32 f(i32 x) requires x > 0 { return x + 1; }");
+    let mut compilation = parsed("i32 f(i32 x) requires (x > 0) { return x + 1; }");
     let (mut hir, mut program) = compilation.check_mir().unwrap();
     let report = &compilation.mir_analysis.as_ref().unwrap().contracts;
     let json = report.json(&compilation.sources);
@@ -233,14 +236,14 @@ fn audit_keys_and_retained_guard_certificates_are_deterministic_and_snapshot_bou
 #[test]
 fn substituted_scalar_clauses_read_references_and_check_pure_helpers() {
     checked(
-        "bool positive(i32 n) { return n > 0; } i32 read_positive(&i32 value) requires positive(*value) { return *value; } i32 f() { i32 n = 3; return read_positive(&n); }",
+        "bool positive(i32 n) { return n > 0; } i32 read_positive(&i32 value) requires (positive(*value)) { return *value; } i32 f() { i32 n = 3; return read_positive(&n); }",
     );
 }
 
 #[test]
 fn violations_keep_the_trust_dependency_of_their_free_witness() {
     let compilation = rejected(
-        "@lang(owned_allocation) contract Owned<T>(ptr<T> p) {} void f(ptr<i32> p) { contract { assume Owned::<i32>(p) because \"foreign allocator ownership\"; release(p); release(p); } }",
+        "@lang(owned_allocation) contract Owned<T>(ptr<T> p) {} void f(ptr<i32> p) { contract { assume (Owned::<i32>(p)) because \"foreign allocator ownership\"; release(p); release(p); } }",
         "E-CONTRACT-004",
     );
     let report = &compilation.mir_analysis.as_ref().unwrap().contracts;
@@ -253,11 +256,11 @@ fn violations_keep_the_trust_dependency_of_their_free_witness() {
 fn unaligned_permissions_do_not_forge_a_natural_alignment_proof() {
     let declarations = "@lang(readable_unaligned) contract Unaligned<T>(ptr<const T> p, usize n) {} @intrinsic(ptr_read_unaligned) i32 read_u(ptr<const i32> p);";
     checked(&format!(
-        "{declarations} i32 f(ptr<const i32> p) {{ contract {{ assume Unaligned::<i32>(p, 1) because \"packed device word\"; return read_u(p); }} }}"
+        "{declarations} i32 f(ptr<const i32> p) {{ contract {{ assume (Unaligned::<i32>(p, 1)) because \"packed device word\"; return read_u(p); }} }}"
     ));
     rejected(
         &format!(
-            "{declarations} i32 f(ptr<const i32> p) {{ contract {{ assume Unaligned::<i32>(p, 1) because \"packed device word\"; return read(p); }} }}"
+            "{declarations} i32 f(ptr<const i32> p) {{ contract {{ assume (Unaligned::<i32>(p, 1)) because \"packed device word\"; return read(p); }} }}"
         ),
         "E-CONTRACT-003",
     );
@@ -274,7 +277,7 @@ fn packed_fields_never_become_misaligned_safe_references() {
 #[test]
 fn a_raw_write_invalidates_possible_aliases_without_claiming_a_definite_violation() {
     rejected(
-        "@lang(readable) contract ReadMut<T>(ptr<T> p, usize n) {} @intrinsic(ptr_replace) void replace<T>(ptr<T> p, T value); bool f(ptr<const bool> p, ptr<u32> q) requires Readable::<bool>(p, 1) && ReadMut::<u32>(q, 1) && Writable::<u32>(q, 1) { contract { replace(q, 2); return read(p); } }",
+        "@lang(readable) contract ReadMut<T>(ptr<T> p, usize n) {} @intrinsic(ptr_replace) void replace<T>(ptr<T> p, T value); bool f(ptr<const bool> p, ptr<u32> q) requires (Readable::<bool>(p, 1) && ReadMut::<u32>(q, 1) && Writable::<u32>(q, 1)) { contract { replace(q, 2); return read(p); } }",
         "E-CONTRACT-003",
     );
 }
@@ -282,7 +285,7 @@ fn a_raw_write_invalidates_possible_aliases_without_claiming_a_definite_violatio
 #[test]
 fn generic_take_does_not_reuse_an_entry_initialization_premise() {
     rejected(
-        "@lang(readable) contract ReadMut<T>(ptr<T> p, usize n) {} @intrinsic(ptr_take) T take<T>(ptr<T> p); void f<T>(ptr<T> p) requires ReadMut::<T>(p, 1) && Writable::<T>(p, 1) { contract { T first = take(p); T second = take(p); } }",
+        "@lang(readable) contract ReadMut<T>(ptr<T> p, usize n) {} @intrinsic(ptr_take) T take<T>(ptr<T> p); void f<T>(ptr<T> p) requires (ReadMut::<T>(p, 1) && Writable::<T>(p, 1)) { contract { T first = take(p); T second = take(p); } }",
         "E-CONTRACT-004",
     );
 }
@@ -291,7 +294,7 @@ fn generic_take_does_not_reuse_an_entry_initialization_premise() {
 fn copied_raw_pointer_wrappers_preserve_their_known_borrow_origins() {
     rejected(
         "struct Wrapper { ptr<i32> p; } impl Copy for Wrapper {} void f() { i32 value = 1; auto p = address_mut(&mut value); Wrapper first = Wrapper { p: p }; Wrapper second = first; value = 2; contract { i32 n = read_mut(second.p); } }",
-        "E-MIR-BORROW",
+        "E-BORROW-CONFLICT",
     );
 }
 
@@ -309,7 +312,7 @@ fn union_writes_update_copies_and_nested_union_tags() {
 #[test]
 fn required_contracts_cannot_be_erased_by_function_pointer_assignment() {
     rejected(
-        "i32 load(ptr<const i32> p) requires Readable::<i32>(p, 1) { contract { return read(p); } } i32 f(ptr<const i32> p) { fn(ptr<const i32>) -> i32 callback = load; return callback(p); }",
+        "i32 load(ptr<const i32> p) requires (Readable::<i32>(p, 1)) { contract { return read(p); } } i32 f(ptr<const i32> p) { fn(ptr<const i32>) -> i32 callback = load; return callback(p); }",
         "E-CALLABLE-IDENTITY",
     );
 }
@@ -317,7 +320,7 @@ fn required_contracts_cannot_be_erased_by_function_pointer_assignment() {
 #[test]
 fn destructor_calls_cannot_leave_heap_evidence_current_in_the_caller() {
     rejected(
-        "@lang(drop) trait Drop { void drop(&mut Self self); } @lang(owned_allocation) contract Owned<T>(ptr<T> p) {} @effects(free_memory, bounded) void destroy(ptr<i32> p) { contract { assume Owned::<i32>(p) because \"Owner allocation invariant\"; release(p); } } struct Owner { ptr<i32> p; } impl Drop for Owner { void drop(&mut Self self) { destroy(self.p); } } i32 f() { contract { auto p = allocate::<i32>(1); initialize(p, 1); { Owner owner = Owner { p: p }; } return read_mut(p); } }",
+        "@lang(drop) trait Drop { void drop(&mut self); } @lang(owned_allocation) contract Owned<T>(ptr<T> p) {} @effects(free_memory, bounded) void destroy(ptr<i32> p) { contract { assume (Owned::<i32>(p)) because \"Owner allocation invariant\"; release(p); } } struct Owner { ptr<i32> p; } impl Drop for Owner { void drop(&mut self) { destroy(self.p); } } i32 f() { contract { auto p = allocate::<i32>(1); initialize(p, 1); { Owner owner = Owner { p: p }; } return read_mut(p); } }",
         "E-CONTRACT-003",
     );
 }
@@ -325,7 +328,7 @@ fn destructor_calls_cannot_leave_heap_evidence_current_in_the_caller() {
 #[test]
 fn memory_primitive_roles_cannot_silently_ignore_source_requirements() {
     rejected(
-        "@lang(readable) contract Extra<T>(ptr<const T> p, usize n) { requires false; }",
+        "@lang(readable) contract Extra<T>(ptr<const T> p, usize n) { requires (false); }",
         "E-LANG-CONTRACT",
     );
 }
@@ -339,6 +342,300 @@ fn guard_certificates_cannot_forget_their_operand_dependencies() {
     report.guards[0].checks[0].dependencies.clear();
     report.certificates[0].dependencies.clear();
     assert!(report.validate_for(&program, &hir).is_err());
+}
+
+#[test]
+fn retained_bounds_conversions_and_scalar_contracts_have_valid_certificates() {
+    let mut compilation = parsed(
+        "i8 convert(&[i32] values, usize index) requires (index > 0) {
+            if (index > 2) { return 0; }
+            return values[index] as i8;
+        }
+        i8 call(&[i32] values, usize index) { return convert(values, index); }",
+    );
+    let (hir, program) = compilation
+        .check_mir()
+        .unwrap_or_else(|| panic!("{:#?}", compilation.diagnostics));
+    let report = &compilation.mir_analysis.as_ref().unwrap().contracts;
+    report.validate_for(&program, &hir).unwrap();
+    let mut operations: Vec<_> = report
+        .obligations
+        .iter()
+        .filter(|check| {
+            check
+                .components
+                .iter()
+                .any(|part| matches!(part.assessment, Assessment::Guarded(_)))
+        })
+        .map(|check| check.operation.as_str())
+        .collect();
+    operations.sort_unstable();
+    assert_eq!(
+        operations,
+        [
+            "checked index bounds",
+            "checked integer conversion",
+            "scalar contract guard"
+        ]
+    );
+    assert!(
+        report
+            .guards
+            .iter()
+            .any(|plan| plan.checks[0].dependencies.len() == 2)
+    );
+}
+
+#[test]
+fn checked_element_borrow_proves_only_its_original_raw_read() {
+    checked(
+        "i32 load(&[i32] values, usize index) {
+            auto value = &values[index];
+            contract { return read(address(value)); }
+        }
+        i32 load_array(usize index) {
+            i32[2] values = [5, 8];
+            auto value = &values[index];
+            contract { return read(address(value)); }
+        }",
+    );
+    rejected(
+        "i32 load(&mut [i32] values, usize index) {
+            auto value = &mut values[index];
+            contract { return read_mut(offset(address_mut(move value), 1)); }
+        }",
+        "E-CONTRACT-003",
+    );
+}
+
+#[test]
+fn unsigned_relations_prove_dynamic_heap_and_slice_offsets() {
+    let (compilation, _) = checked(
+        r#"
+        i32 heap(usize count, usize index) {
+            contract {
+                auto base = allocate::<i32>(count);
+                usize next = index + 1;
+                if (next < count) {
+                    initialize(offset(offset(base, index), 1), 42);
+                    i32 value = read_mut(offset(base, next));
+                    release(base);
+                    return value;
+                }
+                release(base);
+                return -1;
+            }
+        }
+        i32 view(&[i32] values, usize index) {
+            contract {
+                if (index >= len(values)) { return -1; }
+                auto base = slice_at(values, 0);
+                return read(offset_const(base, index));
+            }
+        }
+        "#,
+    );
+    let report = &compilation.mir_analysis.as_ref().unwrap().contracts;
+    for operation in ["read", "read_mut"] {
+        let read = report
+            .obligations
+            .iter()
+            .find(|o| o.operation == operation)
+            .unwrap();
+        for component in [
+            "byte range",
+            "alignment",
+            "allocation lifetime",
+            "initialization and validity",
+        ] {
+            assert!(
+                read.components
+                    .iter()
+                    .any(|c| c.name == component && matches!(c.assessment, Assessment::Proven(_))),
+                "{read:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn chained_branch_facts_prove_bounds_on_a_dynamic_allocation() {
+    let source = r#"
+        i32 probe(usize count, usize middle, usize index) {
+            contract {
+                auto base = allocate::<i32>(count);
+                if (index < middle && middle <= count) {
+                    auto slot = offset(base, index);
+                    initialize(slot, 42);
+                    i32 value = read_mut(slot);
+                    release(base);
+                    return value;
+                }
+                release(base);
+                return -1;
+            }
+        }
+    "#;
+    checked(source);
+    checked(&source.replace(
+        "index < middle && middle <= count",
+        "!(index >= middle || middle > count)",
+    ));
+    rejected(
+        &source.replace("middle <= count", "middle >= count"),
+        "E-CONTRACT-003",
+    );
+    rejected(
+        &source.replace(
+            "index < middle && middle <= count",
+            "index < middle || middle <= count",
+        ),
+        "E-CONTRACT-003",
+    );
+}
+
+#[test]
+fn dynamic_heap_access_rejects_one_past_even_after_an_index_reassignment() {
+    for body in [
+        "if (index >= count) { initialize(offset(base, index), 1); }",
+        "if (index < count) { index = count; initialize(offset(base, index), 1); }",
+    ] {
+        let result = rejected(
+            &format!(
+                "void f(usize count, usize index) {{ contract {{
+                auto base = allocate::<i32>(count);
+                {body}
+                release(base);
+            }} }}"
+            ),
+            "E-CONTRACT-004",
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.notes.iter().any(|note| note.contains("byte range")))
+        );
+    }
+}
+
+#[test]
+fn a_dynamic_pointer_guard_does_not_prove_lifetime_after_release() {
+    let result = rejected(
+        r#"
+        i32 f(usize count, usize index) {
+            contract {
+                auto base = allocate::<i32>(count);
+                if (index < count) {
+                    auto slot = offset(base, index);
+                    initialize(slot, 17);
+                    auto alias = slot;
+                    release(base);
+                    return read_mut(alias);
+                }
+                release(base);
+                return 0;
+            }
+        }
+        "#,
+        "E-CONTRACT-004",
+    );
+    assert!(result.diagnostics.iter().any(|d| {
+        d.notes
+            .iter()
+            .any(|note| note.contains("allocation lifetime"))
+    }));
+}
+
+#[test]
+fn an_unchecked_path_and_a_different_dynamic_cell_are_rejected() {
+    for body in [
+        "if (index < count) {} initialize(offset(base, index), 1); return 0;",
+        "if (index < count && other < count) {
+            initialize(offset(base, index), 1);
+            return read_mut(offset(base, other));
+        }
+        return 0;",
+    ] {
+        rejected(
+            &format!(
+                "i32 f(usize count, usize index, usize other) {{ contract {{
+                auto base = allocate::<i32>(count);
+                {body}
+            }} }}"
+            ),
+            "E-CONTRACT-003",
+        );
+    }
+}
+
+#[test]
+fn an_assumed_dynamic_address_does_not_cover_another_offset() {
+    rejected(
+        r#"
+        i32 f(ptr<const i32> base, usize index, usize other) {
+            contract {
+                auto first = offset_const(base, index);
+                assume (Readable::<i32>(first, 1)) because "one specific element";
+                return read(offset_const(base, other));
+            }
+        }
+        "#,
+        "E-CONTRACT-003",
+    );
+}
+
+#[test]
+fn a_dynamic_span_contract_covers_only_proven_subranges() {
+    let loader = r#"
+        i32 load(ptr<const i32> base, usize count, usize index)
+            requires (Readable::<i32>(base, count)) {
+            contract {
+                if (index >= count) { return -1; }
+                return read(offset_const(base, index));
+            }
+        }
+    "#;
+    checked(&format!(
+        "{loader}
+        i32 caller(&[i32] values, usize index) {{
+            usize count = len(values);
+            if (count == 0) {{ return -1; }}
+            ptr<const i32> base;
+            contract {{ base = slice_at(values, 0); }}
+            return load(base, count, index);
+        }}"
+    ));
+    rejected(
+        &loader.replace("if (index >= count) { return -1; }", ""),
+        "E-CONTRACT-003",
+    );
+}
+
+#[test]
+fn a_dynamic_offset_does_not_align_an_unaligned_base() {
+    let source = r#"
+        @lang(readable_unaligned) contract Unaligned<T>(ptr<const T> base, usize count) {}
+        @intrinsic(ptr_read_unaligned) i32 read_u(ptr<const i32> p);
+        i32 f(ptr<const i32> base, usize count, usize index)
+            requires (Unaligned::<i32>(base, count)) {
+            contract {
+                if (index >= count) { return -1; }
+                return read_u(offset_const(base, index));
+            }
+        }
+    "#;
+    checked(source);
+    let result = rejected(
+        &source.replace("return read_u(", "return read("),
+        "E-CONTRACT-003",
+    );
+    assert!(result.diagnostics.iter().any(|diagnostic| {
+        diagnostic
+            .notes
+            .iter()
+            .any(|note| note.contains("alignment: not established"))
+    }));
 }
 
 #[test]

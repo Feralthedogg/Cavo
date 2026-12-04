@@ -1,0 +1,71 @@
+import std::db;
+import std::env;
+import std::net;
+import std::time;
+
+db::TcpServerOptions bounded_options() {
+    return db::TcpServerOptions {
+        request_timeout: time::Duration::from_nanos(3000000000u64),
+        max_reassembly_bytes: 4 * db::TCP_MAX_FRAME_BYTES,
+    };
+}
+
+Result<void, db::TcpError> serve_directory(&str directory, &str mode) {
+    bool bounded = std::str::cmp(mode, "bounded") == 0;
+    // The default fixture has one reader to make releasing its slot observable.
+    usize readers = if (bounded) { 4 } else { 1 };
+    auto store = db::PersistentDatabase::open_with_layout(directory, 2, 8, readers)?;
+    if (std::str::cmp(mode, "checkpoint") == 0) { store.checkpoint()?; }
+    auto bind_at = net::SocketAddr::V4([127, 0, 0, 1], 0);
+    auto server = if (bounded) {
+        db::TcpServer::start_durable_with_options(store.clone(), bind_at, 4, bounded_options())?
+    } else {
+        db::TcpServer::start_durable(store.clone(), bind_at, 3)?
+    };
+    io::println_i32(server.local_port() as i32)?;
+    server.wait()?;
+    store.close()?;
+    return Result::Ok(());
+}
+
+Result<void, db::TcpError> serve_memory(bool bounded) {
+    auto store = db::Database::with_layout(2, 8, 1)?;
+    {
+        usize length = (if (bounded) { 16 } else { 8 }) * db::TCP_MAX_FRAME_BYTES;
+        auto bytes = Vec::<u8>::with_capacity(length)?;
+        u8[4096] chunk = [128; 4096];
+        while (bytes.len() < length) { std::vec::extend_bytes(&mut bytes, &chunk, 0, 4096)?; }
+        store.put_bytes(&[250u8], bytes.as_slice())?;
+    }
+    auto bind_at = net::SocketAddr::V4([127, 0, 0, 1], 0);
+    auto server = if (bounded) {
+        db::TcpServer::start_with_options(move store, bind_at, 3, bounded_options())?
+    } else {
+        db::TcpServer::start(move store, bind_at, 3)?
+    };
+    io::println_i32(server.local_port() as i32)?;
+    return server.wait();
+}
+
+i32 main() {
+    auto result = match (env::arg(1)) {
+        Result::Ok(Option::Some(path)) if (std::str::cmp(path.as_str(), "--bounded-memory") == 0) => serve_memory(true),
+        Result::Ok(Option::Some(path)) => match (env::arg(2)) {
+            Result::Ok(Option::Some(mode)) => serve_directory(path.as_str(), mode.as_str()),
+            Result::Ok(Option::None) => serve_directory(path.as_str(), ""),
+            Result::Err(_) => { return 70; },
+        },
+        Result::Ok(Option::None) => serve_memory(false),
+        Result::Err(_) => { return 70; },
+    };
+    return match (move result) {
+        Result::Ok(_) => 0,
+        Result::Err(error) => {
+            match (fmt::try_format::<128>(f"{&error:?}")) {
+                Result::Ok(message) => { message.eprintln(); },
+                Result::Err(_) => {},
+            };
+            71
+        },
+    };
+}

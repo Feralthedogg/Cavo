@@ -1,0 +1,228 @@
+module std::simd;
+import std::slice;
+
+@lang(simd_lane) pub trait Lane: Copy {}
+impl Lane for i8 {}
+impl Lane for i16 {}
+impl Lane for i32 {}
+impl Lane for i64 {}
+impl Lane for isize {}
+impl Lane for u8 {}
+impl Lane for u16 {}
+impl Lane for u32 {}
+impl Lane for u64 {}
+impl Lane for usize {}
+impl Lane for f32 {}
+impl Lane for f64 {}
+
+@lang(simd_integer_lane) pub trait IntegerLane: Lane {}
+impl IntegerLane for i8 {}
+impl IntegerLane for i16 {}
+impl IntegerLane for i32 {}
+impl IntegerLane for i64 {}
+impl IntegerLane for isize {}
+impl IntegerLane for u8 {}
+impl IntegerLane for u16 {}
+impl IntegerLane for u32 {}
+impl IntegerLane for u64 {}
+impl IntegerLane for usize {}
+
+pub struct Vector<T: Lane, const usize N> {
+    static_assert(N > 0 && N <= 64, "SIMD lane count must be between 1 and 64");
+    T[N] lanes;
+}
+
+pub struct Mask<const usize N> {
+    static_assert(N > 0 && N <= 64, "SIMD lane count must be between 1 and 64");
+    bool[N] lanes;
+}
+
+impl<T: Lane, const usize N> Copy for Vector<T, N> {}
+impl<const usize N> Copy for Mask<N> {}
+
+impl<T: Lane, const usize N> Vector<T, N> {
+    @effects() @bounded
+    pub Self from_array(T[N] lanes) { return Self { lanes: lanes }; }
+
+    @effects() @bounded
+    pub T[N] to_array(&self) { return self.lanes; }
+}
+
+impl<const usize N> Mask<N> {
+    @effects() @bounded
+    pub Self from_array(bool[N] lanes) { return Self { lanes: lanes }; }
+
+    @effects() @bounded
+    pub bool[N] to_array(&self) { return self.lanes; }
+}
+
+@intrinsic(simd_add) @effects() @bounded
+T[N] lanes_add<T: Lane, const usize N>(&T[N] left, &T[N] right);
+
+@effects() @bounded
+pub Vector<T, N> add<T: Lane, const usize N>(Vector<T, N> left, Vector<T, N> right) {
+    return Vector { lanes: lanes_add::<T, N>(&left.lanes, &right.lanes) };
+}
+
+@intrinsic(simd_sub) @effects() @bounded
+T[N] lanes_sub<T: Lane, const usize N>(&T[N] left, &T[N] right);
+
+@effects() @bounded
+pub Vector<T, N> sub<T: Lane, const usize N>(Vector<T, N> left, Vector<T, N> right) {
+    return Vector { lanes: lanes_sub::<T, N>(&left.lanes, &right.lanes) };
+}
+
+@intrinsic(simd_mul) @effects() @bounded
+T[N] lanes_mul<T: Lane, const usize N>(&T[N] left, &T[N] right);
+
+@effects() @bounded
+pub Vector<T, N> mul<T: Lane, const usize N>(Vector<T, N> left, Vector<T, N> right) {
+    return Vector { lanes: lanes_mul::<T, N>(&left.lanes, &right.lanes) };
+}
+
+@intrinsic(simd_div) @effects() @bounded
+T[N] lanes_div<T: Lane, const usize N>(&T[N] left, &T[N] right);
+
+@effects() @bounded
+pub Vector<T, N> div<T: Lane, const usize N>(Vector<T, N> left, Vector<T, N> right) {
+    return Vector { lanes: lanes_div::<T, N>(&left.lanes, &right.lanes) };
+}
+
+@intrinsic(simd_shl) @effects() @bounded
+T[N] lanes_shl<T: IntegerLane, const usize N>(&T[N] left, &T[N] right);
+
+@effects() @bounded
+pub Vector<T, N> shl<T: IntegerLane, const usize N>(Vector<T, N> left, Vector<T, N> right) {
+    return Vector { lanes: lanes_shl::<T, N>(&left.lanes, &right.lanes) };
+}
+
+@intrinsic(simd_shr) @effects() @bounded
+T[N] lanes_shr<T: IntegerLane, const usize N>(&T[N] left, &T[N] right);
+
+@effects() @bounded
+pub Vector<T, N> shr<T: IntegerLane, const usize N>(Vector<T, N> left, Vector<T, N> right) {
+    return Vector { lanes: lanes_shr::<T, N>(&left.lanes, &right.lanes) };
+}
+
+@intrinsic(simd_wrapping_add) @effects() @bounded
+T[N] lanes_wrapping_add<T: IntegerLane, const usize N>(&T[N] left, &T[N] right);
+
+@effects() @bounded
+pub Vector<T, N> wrapping_add<T: IntegerLane, const usize N>(Vector<T, N> left, Vector<T, N> right) {
+    return Vector { lanes: lanes_wrapping_add::<T, N>(&left.lanes, &right.lanes) };
+}
+
+@intrinsic(simd_wrapping_sub) @effects() @bounded
+T[N] lanes_wrapping_sub<T: IntegerLane, const usize N>(&T[N] left, &T[N] right);
+
+@effects() @bounded
+pub Vector<T, N> wrapping_sub<T: IntegerLane, const usize N>(Vector<T, N> left, Vector<T, N> right) {
+    return Vector { lanes: lanes_wrapping_sub::<T, N>(&left.lanes, &right.lanes) };
+}
+
+@intrinsic(simd_wrapping_mul) @effects() @bounded
+T[N] lanes_wrapping_mul<T: IntegerLane, const usize N>(&T[N] left, &T[N] right);
+
+@effects() @bounded
+pub Vector<T, N> wrapping_mul<T: IntegerLane, const usize N>(Vector<T, N> left, Vector<T, N> right) {
+    return Vector { lanes: lanes_wrapping_mul::<T, N>(&left.lanes, &right.lanes) };
+}
+
+@intrinsic(simd_less_than) @effects() @bounded
+bool[N] lanes_less_than<T: Lane, const usize N>(&T[N] left, &T[N] right);
+
+@effects() @bounded
+pub Mask<N> less_than<T: Lane, const usize N>(Vector<T, N> left, Vector<T, N> right) {
+    return Mask { lanes: lanes_less_than::<T, N>(&left.lanes, &right.lanes) };
+}
+
+@intrinsic(simd_select) @effects() @bounded
+T[N] lanes_select<T: Lane, const usize N>(&bool[N] mask, &T[N] left, &T[N] right);
+
+@effects() @bounded
+pub Vector<T, N> select<T: Lane, const usize N>(Mask<N> mask, Vector<T, N> left, Vector<T, N> right) {
+    return Vector { lanes: lanes_select::<T, N>(&mask.lanes, &left.lanes, &right.lanes) };
+}
+
+pub enum AccessError { Bounds, Overlap }
+
+@effects(write_memory, poll, cancel)
+pub Result<Vector<T, N>, AccessError> gather<T: Lane, const usize N>(
+    &[T] source, Vector<usize, N> indices, Mask<N> mask, Vector<T, N> fallback
+) {
+    T[N] result = fallback.lanes;
+    usize length = slice::len(source);
+    for (usize lane = 0; lane < N; lane += 1) {
+        if (mask.lanes[lane]) {
+            usize index = indices.lanes[lane];
+            if (index >= length) { return Result::Err(AccessError::Bounds); }
+            result[lane] = source[index];
+        }
+    }
+    return Result::Ok(Vector { lanes: result });
+}
+
+@effects(write_memory, poll, cancel)
+pub Result<void, AccessError> scatter<T: Lane, const usize N>(
+    &mut [T] destination, Vector<usize, N> indices, Mask<N> mask, Vector<T, N> values
+) {
+    usize length = slice::len(&*destination);
+    for (usize lane = 0; lane < N; lane += 1) {
+        if (!mask.lanes[lane]) { continue; }
+        usize index = indices.lanes[lane];
+        if (index >= length) { return Result::Err(AccessError::Bounds); }
+        for (usize other = 0; other < lane; other += 1) {
+            if (mask.lanes[other] && indices.lanes[other] == index) {
+                return Result::Err(AccessError::Overlap);
+            }
+        }
+    }
+    for (usize lane = 0; lane < N; lane += 1) {
+        if (mask.lanes[lane]) { destination[indices.lanes[lane]] = values.lanes[lane]; }
+    }
+    return Result::Ok(());
+}
+
+@effects(write_memory, poll, cancel)
+pub Result<Vector<T, N>, AccessError> load<T: Lane, const usize N>(
+    &[T] source, usize offset, Mask<N> mask, Vector<T, N> fallback
+) {
+    T[N] result = fallback.lanes;
+    usize length = slice::len(source);
+    for (usize lane = 0; lane < N; lane += 1) {
+        if (!mask.lanes[lane]) { continue; }
+        if (offset >= length || lane >= length - offset) {
+            return Result::Err(AccessError::Bounds);
+        }
+        result[lane] = source[offset + lane];
+    }
+    return Result::Ok(Vector { lanes: result });
+}
+
+@effects(write_memory, poll, cancel)
+pub Result<void, AccessError> store<T: Lane, const usize N>(
+    &mut [T] destination, usize offset, Mask<N> mask, Vector<T, N> values
+) {
+    usize length = slice::len(&*destination);
+    for (usize lane = 0; lane < N; lane += 1) {
+        if (mask.lanes[lane] && (offset >= length || lane >= length - offset)) {
+            return Result::Err(AccessError::Bounds);
+        }
+    }
+    for (usize lane = 0; lane < N; lane += 1) {
+        if (mask.lanes[lane]) { destination[offset + lane] = values.lanes[lane]; }
+    }
+    return Result::Ok(());
+}
+
+@effects(write_memory, poll, cancel)
+pub T reduce_add<T: Lane, const usize N>(Vector<T, N> values) {
+    T total = values.lanes[0];
+    for (usize lane = 1; lane < N; lane += 1) {
+        T[1] left = [total];
+        T[1] right = [values.lanes[lane]];
+        T[1] result = lanes_add::<T, 1>(&left, &right);
+        total = result[0];
+    }
+    return total;
+}

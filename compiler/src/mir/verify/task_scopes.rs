@@ -48,7 +48,10 @@ impl Verifier<'_> {
                 _ => ty,
             }
         };
-        let Ty::Function { parameters, result } = self.ty(signature)? else {
+        let Ty::Function {
+            parameters, result, ..
+        } = self.ty(signature)?
+        else {
             return fail("task child is not callable");
         };
         require(
@@ -61,6 +64,7 @@ impl Verifier<'_> {
             self.compatible(self.operand(argument)?, *supplied)?;
             self.compatible(*supplied, *expected)?;
         }
+        self.scoped_transfer(ty, parameter_types, *child_result)?;
         self.compatible(*result, *child_result)?;
         self.verify_capture_type(*capture_type, signature, parameter_types)?;
         let destination = self.value_place(destination)?;
@@ -71,6 +75,37 @@ impl Verifier<'_> {
         self.block(*normal)?;
         self.abnormal_target(*panic, ExitKind::Panic)?;
         self.abnormal_target(*cancel, ExitKind::Cancel)
+    }
+
+    fn scoped_transfer(
+        &self,
+        callee: TyId,
+        parameters: &[TyId],
+        result: TyId,
+    ) -> Result<(), InvariantError> {
+        let mode =
+            crate::tasks::TransferMode::for_spawn(self.program, self.body.definition, callee);
+        let class = &self
+            .program
+            .types
+            .callable_bound(callee)
+            .ok_or_else(|| InvariantError::new("task has no execution class".into()))?
+            .execution;
+        require(
+            *class == crate::types::ExecutionClass::Managed
+                || mode == crate::tasks::TransferMode::Local,
+            "thread-bound child requires an affinity-preserving local scope",
+        )?;
+        for &ty in parameters.iter().chain([&result]) {
+            for &property in mode.requirements() {
+                require(
+                    crate::tasks::transfer::check(self.program, self.properties, ty, property)
+                        .is_ok(),
+                    "task capture or result loses its required transfer capability",
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn verify_capture_type(
@@ -94,10 +129,12 @@ impl Verifier<'_> {
             Ty::Function {
                 parameters: actual,
                 result: output,
+                effects: actual_effects,
             },
             Ty::Function {
                 parameters: expected,
                 result,
+                effects: expected_effects,
             },
         ) = (self.ty(fields[0])?, self.ty(callee)?)
         else {
@@ -106,6 +143,10 @@ impl Verifier<'_> {
         require(
             actual.len() == expected.len(),
             "capture code pointer arity mismatch",
+        )?;
+        require(
+            actual_effects.refines(expected_effects, &self.program.types),
+            "task capture loses the callable's effect or execution requirements",
         )?;
         for (&actual, &expected) in actual.iter().zip(expected) {
             self.compatible(actual, expected)?;

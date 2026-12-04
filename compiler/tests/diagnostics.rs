@@ -6,6 +6,88 @@ use cavo_compiler::{
     syntax::token::{Keyword, TokenKind},
 };
 
+#[test]
+fn callable_array_display_distinguishes_arrays_from_return_types() {
+    use cavo_compiler::{
+        symbol::Interner,
+        types::{Ty, TypeContext},
+    };
+    let mut types = TypeContext::new();
+    let integer = types.builtin("i32").unwrap();
+    let function = types.intern(Ty::Function {
+        effects: Default::default(),
+        parameters: vec![integer, integer],
+        result: integer,
+    });
+    let array = types.intern(Ty::Array {
+        inner: function,
+        length: 3,
+    });
+    let integers = types.intern(Ty::Array {
+        inner: integer,
+        length: 3,
+    });
+    let returning_array = types.intern(Ty::Function {
+        effects: Default::default(),
+        parameters: vec![integer, integer],
+        result: integers,
+    });
+    let symbols = Interner::default();
+    assert_eq!(
+        types.display(array, &symbols, &[]),
+        "(fn(i32, i32) -> i32)[3]"
+    );
+    assert_eq!(
+        types.display(returning_array, &symbols, &[]),
+        "fn(i32, i32) -> i32[3]"
+    );
+}
+
+#[test]
+fn higher_rank_symbolic_and_reference_array_display_keeps_precedence() {
+    use cavo_compiler::{
+        hir::DefId,
+        symbol::Interner,
+        types::{Region, Ty, TypeContext},
+    };
+    let mut types = TypeContext::new();
+    let integer = types.builtin("i32").unwrap();
+    let reference = types.intern(Ty::Reference {
+        mutable: false,
+        region: Region::Bound { depth: 0, index: 0 },
+        inner: integer,
+    });
+    let function = types.intern(Ty::Function {
+        effects: Default::default(),
+        parameters: vec![reference],
+        result: reference,
+    });
+    let universal = types.intern(Ty::ForAll {
+        parameters: 1,
+        inner: function,
+    });
+    let length = types.const_parameter(DefId(0), 0);
+    let array = types.array_type(universal, length).unwrap();
+    let references = types.intern(Ty::Array {
+        inner: reference,
+        length: 3,
+    });
+    let nested = types.intern(Ty::Array {
+        inner: array,
+        length: 2,
+    });
+    let symbols = Interner::default();
+    assert_eq!(
+        types.display(array, &symbols, &[]),
+        "(for<'r0> fn(&'r0 i32) -> &'r0 i32)[N0]"
+    );
+    assert_eq!(types.display(references, &symbols, &[]), "(&'r0 i32)[3]");
+    assert_eq!(
+        types.display(nested, &symbols, &[]),
+        "(for<'r0> fn(&'r0 i32) -> &'r0 i32)[N0][2]"
+    );
+}
+
 fn span(file: cavo_compiler::source::FileId, source: &str, needle: &str) -> Span {
     let start = source.find(needle).unwrap() as u32;
     Span::new(file, start, start + needle.len() as u32)
@@ -957,7 +1039,7 @@ fn recovery_known_nominal_shapes_keep_independent_member_errors() {
 
 #[test]
 fn recovery_unknown_match_subject_keeps_bindings_and_independent_arm_errors() {
-    let source = "i32 inspect(Missing value) { auto result = value.load()?; return match result { Some(item) => item.load(independent_missing), None => other_missing }; }";
+    let source = "i32 inspect(Missing value) { auto result = value.load()?; return match (result) { Some(item) => item.load(independent_missing), None => other_missing }; }";
     let codes = recovery_codes(source);
     assert_eq!(
         codes,
@@ -1014,7 +1096,10 @@ fn recovery_missing_roots_are_bounded_and_module_scoped() {
 fn recovery_missing_members_of_a_known_module_are_distinct_roots() {
     let mut compilation = Compilation::default();
     for (path, source) in [
-        ("known.cavo", "module known; pub i32 exists() { return 1; }"),
+        (
+            "known.cavo",
+            "module known; @effects(*) pub i32 exists() { return 1; }",
+        ),
         (
             "app.cavo",
             "module app; import known; void inspect() { known::first_missing(); known::second_missing(); }",

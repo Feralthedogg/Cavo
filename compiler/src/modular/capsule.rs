@@ -1,5 +1,12 @@
 //! Deterministic front-end modules. A capsule carries a recheckable source
 //! witness and a separate interface hash. It is not a native object or a trust bit.
+mod effects;
+mod native;
+mod package;
+pub(crate) use effects::EffectEdits;
+pub(crate) use native::NativeView;
+pub(crate) use package::{CheckedInterface, PackageProof};
+
 use crate::contracts::Trust;
 use crate::{
     Compilation,
@@ -23,6 +30,7 @@ use std::{
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const SCHEMA: u64 = 1;
+const STD_SCHEMA: u64 = 2;
 const TARGET: &str = "cavo-portable-mir-lp64";
 
 #[derive(Clone, Debug)]
@@ -33,6 +41,7 @@ pub struct Source {
 
 #[derive(Debug)]
 pub struct Module {
+    standard_library: Option<Digest>,
     interface: Digest,
     implementation: Digest,
     sources: Vec<Source>,
@@ -48,14 +57,86 @@ pub(crate) struct VerifiedImport {
 }
 
 #[derive(Debug)]
-struct Header {
-    source: Source,
-    certified_offsets: BTreeSet<u32>,
+pub(crate) struct Header {
+    pub(crate) source: Source,
+    pub(crate) certified_offsets: BTreeSet<u32>,
 }
 
 pub fn build(sources: Vec<Source>) -> Result<Module, String> {
+    build_inner(sources, false)
+}
+
+pub fn build_with_std(sources: Vec<Source>) -> Result<Module, String> {
+    build_inner(sources, true)
+}
+
+fn with_dependency(fingerprint: Digest, standard_library: Option<Digest>) -> Digest {
+    standard_library.map_or(fingerprint, |standard_library| {
+        sha256(format!("cavo.module.std.1/{fingerprint}/{standard_library}").as_bytes())
+    })
+}
+
+fn decode_dependency(object: &mut BTreeMap<String, Json>) -> Result<bool, String> {
+    match object.remove("schema") {
+        Some(Json::Number(SCHEMA)) => Ok(false),
+        Some(Json::Number(STD_SCHEMA)) => {
+            let identity = take_string(object, "standard_library")?;
+            if identity != crate::stdlib::identity().to_string() {
+                return Err("incompatible standard library identity".into());
+            }
+            Ok(true)
+        }
+        _ => Err("incompatible module schema".into()),
+    }
+}
+
+fn canonical_trust(
+    trust: BTreeSet<Trust>,
+    compilation: &Compilation,
+    implementation: Digest,
+    standard_library: Option<Digest>,
+) -> BTreeSet<Trust> {
+    trust
+        .into_iter()
+        .map(|trust| match trust {
+            Trust::Source {
+                file,
+                start,
+                reason,
+            }
+            | Trust::TrustedImpl {
+                file,
+                start,
+                reason,
+            } => {
+                let file = FileId(file);
+                let digest = if compilation.stdlib_files.contains(&file) {
+                    standard_library.expect("bundled source dependency")
+                } else {
+                    implementation
+                };
+                Trust::Module {
+                    digest,
+                    source: compilation
+                        .sources
+                        .file(file)
+                        .path
+                        .to_string_lossy()
+                        .into_owned()
+                        .into(),
+                    start,
+                    reason,
+                }
+            }
+            other => other,
+        })
+        .collect()
+}
+
+fn build_inner(sources: Vec<Source>, standard_library: bool) -> Result<Module, String> {
     validate_sources(&sources)?;
-    let mut compilation = parse_sources(&sources)?;
+    let mut compilation = parse_sources(&sources, standard_library)?;
+    compilation.capture_interface_effects = true;
     let (mut hir, mir) = compilation
         .check_mir()
         .ok_or_else(|| errors(&compilation))?;
@@ -69,8 +150,13 @@ pub fn build(sources: Vec<Source>) -> Result<Module, String> {
             .expect("checked MIR analysis")
             .effects
             .functions,
+        &compilation
+            .mir_analysis
+            .as_ref()
+            .expect("checked MIR analysis")
+            .contracts,
     )?;
-    let headers = headers(&compilation, &hir, &frames.established)?;
+    let (headers, interface) = headers(&compilation, &hir, &frames.established)?;
     let mut trust: BTreeSet<_> = compilation
         .mir_analysis
         .as_ref()
@@ -89,9 +175,17 @@ pub fn build(sources: Vec<Source>) -> Result<Module, String> {
             reason: hir.tasks.trusted[&definition].clone(),
         });
     }
+    let standard_library = standard_library.then(crate::stdlib::identity);
+    let mut implementation = Vec::new();
+    for source in &sources {
+        fingerprint_source(&mut implementation, &source.name, &source.text);
+    }
+    let implementation = with_dependency(sha256(&implementation), standard_library);
+    let trust = canonical_trust(trust, &compilation, implementation, standard_library);
     Ok(Module {
-        interface: fingerprint(headers.iter().map(|header| &header.source), true)?,
-        implementation: fingerprint(&sources, false)?,
+        standard_library,
+        interface: with_dependency(interface, standard_library),
+        implementation,
         sources,
         headers,
         trust,
@@ -109,8 +203,23 @@ impl Module {
         &self.sources
     }
     pub fn encode(&self) -> String {
+        let schema = if self.standard_library.is_some() {
+            STD_SCHEMA
+        } else {
+            SCHEMA
+        };
+        let dependency = self
+            .standard_library
+            .map(|identity| {
+                format!(
+                    ",\"standard_library\":{}",
+                    json::quote(&identity.to_string())
+                )
+            })
+            .unwrap_or_default();
         let mut output = format!(
-            "{{\"format\":\"cavo-module\",\"schema\":{SCHEMA},\"compiler\":{},\"target\":{},\"interface\":{},\"implementation\":{},\"sources\":[",
+            "{{\"format\":\"cavo-module\",\"schema\":{schema},\"syntax_revision\":{},\"compiler\":{},\"target\":{},\"interface\":{},\"implementation\":{}{dependency},\"sources\":[",
+            json::quote(crate::syntax::REVISION),
             json::quote(env!("CARGO_PKG_VERSION")),
             json::quote(TARGET),
             json::quote(&self.interface.to_string()),
@@ -135,8 +244,16 @@ impl Module {
         let Json::Object(mut object) = json::parse_bounded(text, MAX_BYTES, 8192)? else {
             return Err("module capsule must be an object".into());
         };
+        let standard_library = decode_dependency(&mut object)?;
+        if take_string(&mut object, "syntax_revision").ok().as_deref()
+            != Some(crate::syntax::REVISION)
+        {
+            return Err(format!(
+                "incompatible or missing module syntax revision: expected {}",
+                crate::syntax::REVISION
+            ));
+        }
         if take_string(&mut object, "format")? != "cavo-module"
-            || !matches!(object.remove("schema"), Some(Json::Number(SCHEMA)))
             || take_string(&mut object, "compiler")? != env!("CARGO_PKG_VERSION")
             || take_string(&mut object, "target")? != TARGET
         {
@@ -148,7 +265,7 @@ impl Module {
         if !object.is_empty() {
             return Err("unknown module capsule member".into());
         }
-        let module = build(sources)?;
+        let module = build_inner(sources, standard_library)?;
         if module.interface.to_string() != interface
             || module.implementation.to_string() != implementation
         {
@@ -158,21 +275,15 @@ impl Module {
     }
 
     pub fn load_into(&self, compilation: &mut Compilation) -> Result<(), String> {
+        if self.standard_library.is_some() {
+            if self.standard_library != Some(crate::stdlib::identity()) {
+                return Err("incompatible standard library identity".into());
+            }
+            compilation.load_std();
+        }
         let assumptions = self.imported_assumptions();
         for header in &self.headers {
-            let id = compilation
-                .sources
-                .add(&header.source.name, header.source.text.clone())
-                .map_err(str::to_owned)?;
-            compilation.verified_modules.insert(
-                id,
-                VerifiedImport {
-                    certified_offsets: header.certified_offsets.clone(),
-                    identity: self.implementation,
-                    assumptions: assumptions.clone(),
-                },
-            );
-            compilation.parse(id);
+            header.load_into(compilation, self.implementation, &assumptions)?;
         }
         if !compilation.diagnostics.is_empty() {
             return Err(errors(compilation));
@@ -181,30 +292,31 @@ impl Module {
     }
 
     fn imported_assumptions(&self) -> BTreeSet<Trust> {
-        self.trust
-            .iter()
-            .map(|trust| match trust {
-                Trust::Source {
-                    file,
-                    start,
-                    reason,
-                }
-                | Trust::TrustedImpl {
-                    file,
-                    start,
-                    reason,
-                } => Trust::Module {
-                    digest: self.implementation,
-                    source: self
-                        .sources
-                        .get(*file as usize)
-                        .map_or("<module>".into(), |source| source.name.as_str().into()),
-                    start: *start,
-                    reason: reason.clone(),
-                },
-                other => other.clone(),
-            })
-            .collect()
+        self.trust.clone()
+    }
+}
+
+impl Header {
+    fn load_into(
+        &self,
+        compilation: &mut Compilation,
+        identity: Digest,
+        assumptions: &BTreeSet<Trust>,
+    ) -> Result<(), String> {
+        let id = compilation
+            .sources
+            .add(&self.source.name, self.source.text.clone())
+            .map_err(str::to_owned)?;
+        compilation.verified_modules.insert(
+            id,
+            VerifiedImport {
+                certified_offsets: self.certified_offsets.clone(),
+                identity,
+                assumptions: assumptions.clone(),
+            },
+        );
+        compilation.parse(id);
+        Ok(())
     }
 }
 
@@ -213,6 +325,7 @@ pub fn export(compilation: &mut Compilation) -> Result<Module, String> {
         .ast
         .modules
         .iter()
+        .filter(|module| !compilation.stdlib_files.contains(&module.file))
         .map(|module| module.file)
         .collect();
     if !compilation.verified_modules.is_empty() {
@@ -241,11 +354,15 @@ pub fn export(compilation: &mut Compilation) -> Result<Module, String> {
         });
     }
     sources.sort_by(|a, b| a.name.cmp(&b.name));
-    build(sources)
+    build_inner(sources, compilation.stdlib_loaded)
 }
 
-fn parse_sources(sources: &[Source]) -> Result<Compilation, String> {
-    let mut compilation = Compilation::default();
+fn parse_sources(sources: &[Source], standard_library: bool) -> Result<Compilation, String> {
+    let mut compilation = if standard_library {
+        Compilation::with_std()
+    } else {
+        Compilation::default()
+    };
     for source in sources {
         let file = compilation
             .sources
@@ -256,6 +373,9 @@ fn parse_sources(sources: &[Source]) -> Result<Compilation, String> {
     if !compilation.diagnostics.is_empty() {
         return Err(errors(&compilation));
     }
+    compilation
+        .require_explicit_module_declarations()
+        .ok_or_else(|| errors(&compilation))?;
     Ok(compilation)
 }
 
@@ -292,51 +412,95 @@ fn validate_sources(sources: &[Source]) -> Result<(), String> {
 #[derive(Clone, Copy)]
 struct RemovedBody {
     span: crate::source::Span,
-    name: u32,
+    name: Option<u32>,
+}
+
+impl RemovedBody {
+    fn replacement(self) -> &'static str {
+        if self.name.is_some() { ";" } else { "" }
+    }
 }
 
 fn headers(
     compilation: &Compilation,
     hir: &hir::Program,
     frames: &BTreeSet<hir::DefId>,
-) -> Result<Vec<Header>, String> {
-    let removals = header_removals(compilation, hir, frames)?;
-    compilation
+) -> Result<(Vec<Header>, Digest), String> {
+    let removals = header_removals(compilation, hir, frames, true)?;
+    render_headers(compilation, hir, &removals, |file| {
+        !compilation.stdlib_files.contains(&file)
+    })
+}
+
+fn render_headers(
+    compilation: &Compilation,
+    hir: &hir::Program,
+    removals: &BTreeMap<FileId, Vec<RemovedBody>>,
+    include: impl Fn(FileId) -> bool,
+) -> Result<(Vec<Header>, Digest), String> {
+    let mut headers = Vec::new();
+    let mut fingerprint = Vec::new();
+    for source in compilation
         .sources
         .files()
         .iter()
-        .map(|source| {
-            render_header(
-                source,
-                removals.get(&source.id).map(Vec::as_slice).unwrap_or(&[]),
-            )
-        })
-        .collect()
+        .filter(|source| include(source.id))
+    {
+        let removals = removals.get(&source.id).map(Vec::as_slice).unwrap_or(&[]);
+        let header = render_header(source, removals)?;
+        let effects = hir
+            .modular
+            .interface_effects
+            .as_ref()
+            .expect("capsule effect rows");
+        let canonical = effects.render(source, removals)?;
+        let text = normalized(canonical.as_deref().unwrap_or(&header.source.text))?;
+        fingerprint_source(&mut fingerprint, &header.source.name, &text);
+        headers.push(header);
+    }
+    Ok((headers, sha256(&fingerprint)))
 }
 
 fn header_removals(
     compilation: &Compilation,
     hir: &hir::Program,
     frames: &BTreeSet<hir::DefId>,
+    strict: bool,
 ) -> Result<BTreeMap<FileId, Vec<RemovedBody>>, String> {
-    let methods: BTreeSet<_> = compilation
-        .ast
-        .items
-        .iter()
-        .filter_map(|item| match &item.kind {
-            ItemKind::Trait { methods, .. } => Some(methods.as_slice()),
-            _ => None,
-        })
-        .flatten()
-        .map(|id| id.0)
-        .collect();
-    let public: std::collections::HashMap<_, _> = hir
+    certified_removals(
+        compilation,
+        hir,
+        frames,
+        strict,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+    )
+}
+
+fn certified_removals(
+    compilation: &Compilation,
+    hir: &hir::Program,
+    frames: &BTreeSet<hir::DefId>,
+    strict: bool,
+    private_files: &BTreeSet<FileId>,
+    concrete: &BTreeSet<hir::DefId>,
+) -> Result<BTreeMap<FileId, Vec<RemovedBody>>, String> {
+    let excluded = excluded_header_methods(compilation);
+    let drop_methods = if strict {
+        BTreeSet::new()
+    } else {
+        drop_impl_methods(hir)
+    };
+    let exportable: std::collections::HashMap<_, _> = hir
         .definitions
         .iter()
         .enumerate()
-        .filter(|(_, definition)| {
+        .filter(|(index, definition)| {
+            let id = hir::DefId(*index as u32);
             definition.kind == hir::DefinitionKind::Function
-                && definition.visibility == Visibility::Public
+                && (definition.visibility == Visibility::Public
+                    || private_files.contains(&definition.span.file))
+                && !drop_methods.contains(&id)
                 && definition
                     .generic_parameter_kinds
                     .iter()
@@ -357,7 +521,8 @@ fn header_removals(
         .collect();
     let mut removals: BTreeMap<FileId, Vec<RemovedBody>> = BTreeMap::new();
     for (index, item) in compilation.ast.items.iter().enumerate() {
-        let Some((definition, removed)) = header_candidate(index, item, &public, &methods) else {
+        let Some((definition, removed)) = header_candidate(index, item, &exportable, &excluded)
+        else {
             continue;
         };
         // Keep a body whose worker-frame properties depend on the eventual
@@ -365,19 +530,166 @@ fn header_removals(
         if !frames.contains(&definition) {
             continue;
         }
+        // In package `.cavi` mode, only strip a body if callers can also
+        // summarize the call cleanly from its declared signature alone.
+        if !strict
+            && !concrete.contains(&definition)
+            && !analysis.borrows.declared_complete.contains(&definition)
+        {
+            continue;
+        }
         let span = crate::source::Span {
-            start: removed.name,
-            end: removed.name,
+            start: removed.name.expect("public declaration"),
+            end: removed.name.expect("public declaration"),
             ..removed.span
         };
-        if let Some(problem) =
-            export_contract_failure(hir, definition, complete.contains(&definition), span)
-        {
-            return Err(problem.render(&compilation.sources));
+        if let Some(problem) = export_contract_failure(
+            hir,
+            definition,
+            complete.contains(&definition) || concrete.contains(&definition),
+            span,
+        ) {
+            if strict {
+                return Err(problem.render(&compilation.sources));
+            }
+            continue;
         }
         removals.entry(removed.span.file).or_default().push(removed);
     }
     Ok(removals)
+}
+
+fn excluded_header_methods(compilation: &Compilation) -> BTreeSet<u32> {
+    let mut excluded: BTreeSet<u32> = compilation
+        .ast
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Trait { methods, .. } => Some(methods.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .map(|id| id.0)
+        .collect();
+    for id in derived_item_ids(compilation) {
+        excluded.insert(id.0);
+        if let ItemKind::Impl { methods, .. } = &compilation.ast.item(id).kind {
+            excluded.extend(methods.iter().map(|method| method.0));
+        }
+    }
+    excluded
+}
+
+fn derived_item_ids(
+    compilation: &Compilation,
+) -> std::collections::HashSet<crate::syntax::ast::ItemId> {
+    compilation
+        .derives
+        .generated
+        .iter()
+        .copied()
+        .chain(compilation.derives.core_generated.iter().map(|&(id, _)| id))
+        .collect()
+}
+
+pub(crate) fn drop_impl_methods(hir: &hir::Program) -> BTreeSet<hir::DefId> {
+    let drop_traits: BTreeSet<hir::DefId> = hir
+        .traits
+        .iter()
+        .filter(|trait_| trait_.language_item == Some(hir::traits::LanguageItem::Drop))
+        .map(|trait_| trait_.definition)
+        .collect();
+    // Keep Drop::drop bodies in `.cavi` headers so callers retain exact
+    // destructor field-write summaries without `OpaqueDrop` gaps.
+    hir.implementations
+        .iter()
+        .filter(|implementation| {
+            implementation
+                .trait_ref
+                .as_ref()
+                .is_some_and(|reference| drop_traits.contains(&reference.definition))
+        })
+        .flat_map(|implementation| &implementation.methods)
+        .map(|method| method.implementation)
+        .collect()
+}
+
+pub(crate) fn checked_frames(
+    compilation: &Compilation,
+    hir: &mut hir::Program,
+    mir: &crate::mir::Program,
+) -> Result<BTreeSet<hir::DefId>, String> {
+    let analysis = compilation.mir_analysis.as_ref().expect("checked MIR");
+    if hir.tasks.scopes.is_empty() {
+        let frames = crate::tasks::independent_frames(
+            mir,
+            hir,
+            &compilation.symbols,
+            &analysis.effects.functions,
+            &analysis.contracts,
+        )?;
+        if !frames.assumptions.is_empty() {
+            return Err("package has trusted task frames".into());
+        }
+        return Ok(frames.established);
+    }
+
+    // With scoped tasks, MIR analysis already checked every function's frame.
+    // The caller has rejected diagnostics and must keep deferred bodies visible.
+    if !analysis.tasks.assumptions.is_empty() {
+        return Err("package has trusted task frames".into());
+    }
+    let deferred: BTreeSet<_> = analysis.tasks.deferred.iter().map(|&(id, _)| id).collect();
+    Ok(mir
+        .functions
+        .iter()
+        .map(|body| body.definition)
+        .filter(|definition| !deferred.contains(definition))
+        .collect())
+}
+
+pub(crate) fn bundled_exports(
+    compilation: &Compilation,
+    hir: &mut hir::Program,
+    mir: &crate::mir::Program,
+    files: &BTreeSet<FileId>,
+    concrete: Option<&BTreeSet<hir::DefId>>,
+) -> Result<BTreeSet<hir::DefId>, String> {
+    let frames = checked_frames(compilation, hir, mir)?;
+    let removable = if let Some(concrete) = concrete {
+        certified_removals(compilation, hir, &frames, false, files, concrete)?
+    } else {
+        header_removals(compilation, hir, &frames, false)?
+    };
+    // A consumer may need a concrete local body for a vtable slot.
+    let trait_methods: BTreeSet<_> = hir
+        .implementations
+        .iter()
+        .filter(|implementation| implementation.trait_ref.is_some())
+        .flat_map(|implementation| &implementation.methods)
+        .map(|method| method.implementation)
+        .collect();
+    let offsets = removable
+        .iter()
+        .filter(|(file, _)| files.contains(file))
+        .flat_map(|(&file, bodies)| {
+            bodies
+                .iter()
+                .filter_map(move |body| body.name.map(|start| (file, start)))
+        })
+        .collect::<BTreeSet<_>>();
+    Ok(hir
+        .definitions
+        .iter()
+        .enumerate()
+        .filter_map(|(index, definition)| {
+            let id = hir::DefId(index as u32);
+            (definition.kind == hir::DefinitionKind::Function
+                && offsets.contains(&(definition.span.file, definition.span.start))
+                && !trait_methods.contains(&id))
+            .then_some(id)
+        })
+        .collect())
 }
 
 fn export_contract_failure(
@@ -436,7 +748,7 @@ fn header_candidate(
         definition,
         RemovedBody {
             span: body.span,
-            name: name.span.start,
+            name: Some(name.span.start),
         },
     ))
 }
@@ -450,12 +762,17 @@ fn render_header(
     let mut removed = 0;
     let mut certified_offsets = BTreeSet::new();
     for body in &removals {
-        certified_offsets.insert(body.name - removed);
-        removed += body.span.end - body.span.start - 1;
+        if let Some(name) = body.name {
+            certified_offsets.insert(name - removed);
+        }
+        removed += body.span.end - body.span.start - body.replacement().len() as u32;
     }
     let mut text = source.text().to_owned();
     for body in removals.iter().rev() {
-        text.replace_range(body.span.start as usize..body.span.end as usize, ";");
+        text.replace_range(
+            body.span.start as usize..body.span.end as usize,
+            body.replacement(),
+        );
     }
     let name = source
         .path
@@ -468,23 +785,11 @@ fn render_header(
     })
 }
 
-fn fingerprint<'a>(
-    sources: impl IntoIterator<Item = &'a Source>,
-    tokens: bool,
-) -> Result<Digest, String> {
-    let mut bytes = Vec::new();
-    for source in sources {
-        bytes.extend_from_slice(&(source.name.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(source.name.as_bytes());
-        let text = if tokens {
-            normalized(&source.text)?
-        } else {
-            source.text.clone()
-        };
-        bytes.extend_from_slice(&(text.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(text.as_bytes());
-    }
-    Ok(sha256(&bytes))
+fn fingerprint_source(bytes: &mut Vec<u8>, name: &str, text: &str) {
+    bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.extend_from_slice(&(text.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(text.as_bytes());
 }
 
 fn normalized(text: &str) -> Result<String, String> {

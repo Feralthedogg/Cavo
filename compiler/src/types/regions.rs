@@ -1,6 +1,6 @@
 use super::{GenericArg, Region, Ty, TyId, TypeContext};
 use crate::hir::DefId;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 impl TypeContext {
     pub(super) fn shift_bound_regions(&mut self, ty: TyId, amount: u16) -> Option<TyId> {
@@ -20,10 +20,12 @@ impl TypeContext {
         })?;
         (!overflow).then_some(mapped)
     }
-    pub(super) fn regions_in(&self, root: TyId) -> Option<HashSet<Region>> {
+    // Callers allocate fresh inference variables in this order. Keep the
+    // resulting type identities stable between equivalent checks.
+    pub(crate) fn regions_in(&self, root: TyId) -> Option<BTreeSet<Region>> {
         let mut pending = vec![GenericArg::Type(root)];
         let mut seen = HashSet::new();
-        let mut regions = HashSet::new();
+        let mut regions = BTreeSet::new();
         while let Some(argument) = pending.pop() {
             if !seen.insert(argument) {
                 continue;
@@ -40,6 +42,10 @@ impl TypeContext {
     }
     fn region_children(&self, argument: GenericArg, children: &mut Vec<GenericArg>) -> Option<()> {
         match argument {
+            GenericArg::Effect(id) => self
+                .effect_rows()
+                .get(id.0 as usize)?
+                .visit_arguments(|arg| children.push(arg)),
             GenericArg::Lifetime(_) => {}
             GenericArg::Const(id) => self
                 .constant_terms()
@@ -61,7 +67,15 @@ impl TypeContext {
                     children.push(GenericArg::Type(*inner));
                     children.push(GenericArg::Const(*length));
                 }
-                Ty::Function { parameters, result } => {
+                Ty::Function {
+                    parameters,
+                    result,
+                    effects,
+                } => {
+                    children.extend(effects.row.map(GenericArg::Effect));
+                    for &(a, b) in &effects.requires_outlives {
+                        children.extend([GenericArg::Lifetime(a), GenericArg::Lifetime(b)]);
+                    }
                     children.extend(parameters.iter().copied().map(GenericArg::Type));
                     children.push(GenericArg::Type(*result));
                 }
@@ -200,38 +214,6 @@ impl TypeContext {
                 inferred.insert(region, self.fresh_region());
             }
         }
-        let mut pending = vec![inner];
-        let mut seen = HashSet::new();
-        while let Some(ty) = pending.pop() {
-            if !seen.insert(ty) {
-                continue;
-            }
-            if seen.len() > 4096 {
-                return None;
-            }
-            match self.get(ty).clone() {
-                Ty::Reference { region, inner, .. } => {
-                    if matches!(region, Region::Infer(_)) && !inferred.contains_key(&region) {
-                        let fresh = self.fresh_region();
-                        inferred.insert(region, fresh);
-                    }
-                    pending.push(inner);
-                }
-                Ty::Pointer { inner, .. }
-                | Ty::Array { inner, .. }
-                | Ty::SymbolicArray { inner, .. }
-                | Ty::Slice(inner)
-                | Ty::ForAll { inner, .. } => pending.push(inner),
-                Ty::Named { arguments, .. } | Ty::Dynamic { arguments, .. } => {
-                    pending.extend(arguments.iter().filter_map(|arg| arg.ty()))
-                }
-                Ty::Function { parameters, result } => {
-                    pending.extend(parameters);
-                    pending.push(result);
-                }
-                _ => {}
-            }
-        }
         self.map_regions(inner, &mut |region, nesting| match region {
             Region::Infer(_) => inferred[&region],
             Region::Bound { depth, index } if opened && depth == nesting => {
@@ -246,7 +228,10 @@ impl TypeContext {
     }
 
     pub(crate) fn elide_callable_result(&mut self, ty: TyId) -> Option<TyId> {
-        let Ty::Function { parameters, result } = self.get(ty).clone() else {
+        let Ty::Function {
+            parameters, result, ..
+        } = self.get(ty).clone()
+        else {
             return Some(ty);
         };
         let Ty::Reference {
@@ -297,10 +282,85 @@ impl TypeContext {
     }
 
     pub(crate) fn generalize_callable(&mut self, ty: TyId, owner: DefId) -> Option<TyId> {
-        let Ty::Function { parameters, result } = self.get(ty).clone() else {
+        if let Some(&signature) = self.declaration_callables.get(&(owner, ty)) {
+            return Some(signature);
+        }
+        self.generalize_callable_except(ty, owner, &HashSet::new())
+    }
+
+    pub(crate) fn register_declaration_callable(
+        &mut self,
+        owner: DefId,
+        declaration: TyId,
+        signature: TyId,
+    ) {
+        // This is semantic metadata, keyed by the exact instantiated declaration.
+        // It preserves the template binder boundary before actual types are inserted.
+        self.declaration_callables
+            .insert((owner, declaration), signature);
+    }
+
+    pub(crate) fn generalize_callable_except(
+        &mut self,
+        ty: TyId,
+        owner: DefId,
+        provided: &HashSet<Region>,
+    ) -> Option<TyId> {
+        let Ty::Function {
+            parameters, result, ..
+        } = self.get(ty).clone()
+        else {
             return Some(ty);
         };
         let mut regions = HashMap::new();
+        let inputs = self.callable_input_regions(parameters, owner)?;
+        let elided_result = if let Ty::Reference {
+            region: Region::Infer(id),
+            ..
+        } = *self.get(result)
+        {
+            Some(Region::Infer(id))
+        } else {
+            None
+        };
+        let sole = (inputs.len() == 1).then(|| *inputs.iter().next().unwrap());
+        let inner = self.map_regions(ty, &mut |mut region, depth| {
+            if Some(region) == elided_result {
+                if let Some(input) = sole {
+                    region = input;
+                } else if inputs.is_empty() {
+                    return Region::Static;
+                }
+            }
+            if !provided.contains(&region)
+                && (matches!(region, Region::Infer(_))
+                    || matches!(region, Region::Named { owner: found, .. } if found == owner))
+            {
+                let next = regions.len() as u16;
+                let index = *regions.entry(region).or_insert(next);
+                Region::Bound { depth, index }
+            } else {
+                region
+            }
+        })?;
+        if regions.len() > 64 {
+            return None;
+        }
+        Some(if regions.is_empty() {
+            inner
+        } else {
+            self.intern(Ty::ForAll {
+                parameters: regions.len() as u16,
+                inner,
+            })
+        })
+    }
+
+    fn callable_input_regions(
+        &self,
+        parameters: Vec<TyId>,
+        owner: DefId,
+    ) -> Option<HashSet<Region>> {
         let mut inputs = HashSet::new();
         let mut pending = parameters;
         let mut seen = HashSet::new();
@@ -333,45 +393,7 @@ impl TypeContext {
                 _ => {}
             }
         }
-        let elided_result = if let Ty::Reference {
-            region: Region::Infer(id),
-            ..
-        } = *self.get(result)
-        {
-            Some(Region::Infer(id))
-        } else {
-            None
-        };
-        let sole = (inputs.len() == 1).then(|| *inputs.iter().next().unwrap());
-        let inner = self.map_regions(ty, &mut |mut region, depth| {
-            if Some(region) == elided_result {
-                if let Some(input) = sole {
-                    region = input;
-                } else if inputs.is_empty() {
-                    return Region::Static;
-                }
-            }
-            if matches!(region, Region::Infer(_))
-                || matches!(region, Region::Named { owner: found, .. } if found == owner)
-            {
-                let next = regions.len() as u16;
-                let index = *regions.entry(region).or_insert(next);
-                Region::Bound { depth, index }
-            } else {
-                region
-            }
-        })?;
-        if regions.len() > 64 {
-            return None;
-        }
-        Some(if regions.is_empty() {
-            inner
-        } else {
-            self.intern(Ty::ForAll {
-                parameters: regions.len() as u16,
-                inner,
-            })
-        })
+        Some(inputs)
     }
 
     /// A deliberately bounded subtyping check. Shared references are covariant,
@@ -398,6 +420,7 @@ impl TypeContext {
                     (GenericArg::Type(a), GenericArg::Type(b)) => self.visit(a, b, 0, depth),
                     (GenericArg::Const(a), GenericArg::Const(b)) => a == b,
                     (GenericArg::Lifetime(a), GenericArg::Lifetime(b)) => self.region(a, b, 0),
+                    (GenericArg::Effect(a), GenericArg::Effect(b)) => a == b,
                     _ => false,
                 }
             }
@@ -473,13 +496,16 @@ impl TypeContext {
                         Ty::Function {
                             parameters: ap,
                             result: ar,
+                            effects: ae,
                         },
                         Ty::Function {
                             parameters: bp,
                             result: br,
+                            effects: be,
                         },
                     ) => {
-                        ap.len() == bp.len()
+                        ae.compatible(be, variance, self.types)
+                            && ap.len() == bp.len()
                             && ap
                                 .iter()
                                 .zip(bp)

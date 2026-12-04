@@ -64,6 +64,7 @@ fn validate_function(
         hir,
         expressions: &function.expressions,
         locals: function.locals.iter().copied().map(Some).collect(),
+        result: Some(function.result),
         span,
     };
     verifier.expressions()?;
@@ -76,7 +77,10 @@ fn validate_function(
 
 fn validate_signature(hir: &hir::Program, ty: TyId, function: &Function) -> Result<(), Error> {
     valid_type(hir, ty, function.span)?;
-    let Ty::Function { parameters, result } = hir.types.get(ty) else {
+    let Ty::Function {
+        parameters, result, ..
+    } = hir.types.get(ty)
+    else {
         return Err(invalid(
             "constant declaration is not a function",
             function.span,
@@ -116,6 +120,7 @@ fn validate_global(
         hir,
         expressions: &global.expressions,
         locals: Vec::new(),
+        result: None,
         span: global.span,
     };
     verifier.expressions()?;
@@ -146,6 +151,7 @@ pub(super) fn expression_body(
             .map(|value| value.as_ref().map(|value| value.ty))
             .collect(),
         span,
+        result: None,
     };
     verifier.expressions()?;
     verifier.ty(root)?;
@@ -160,6 +166,7 @@ struct Body<'a> {
     expressions: &'a [Expr],
     locals: Vec<Option<TyId>>,
     span: Span,
+    result: Option<TyId>,
 }
 impl Body<'_> {
     fn ty(&self, id: ExprId) -> Result<TyId, Error> {
@@ -174,11 +181,54 @@ impl Body<'_> {
             "constant arena resource limit exceeded",
             self.span,
         )?;
+        let mut body = Body {
+            hir: self.hir,
+            expressions: self.expressions,
+            locals: self.locals.clone(),
+            span: self.span,
+            result: self.result,
+        };
+        body.block_locals()?;
+        body.expression_sequence()
+    }
+
+    fn block_locals(&mut self) -> Result<(), Error> {
+        let mut remaining = LIMIT;
+        for expression in self.expressions {
+            if let ExprKind::Block { locals, .. } = &expression.kind {
+                remaining = remaining.checked_sub(locals.len()).ok_or_else(|| {
+                    invalid("constant block local limit exceeded", expression.span)
+                })?;
+                for &(local, ty) in locals {
+                    ensure(
+                        (local as usize) < LIMIT,
+                        "constant block local limit exceeded",
+                        expression.span,
+                    )?;
+                    valid_type(self.hir, ty, expression.span)?;
+                    self.locals
+                        .resize(self.locals.len().max(local as usize + 1), None);
+                    if let Some(old) = self.locals[local as usize] {
+                        compatible(self.hir, old, ty, expression.span)?;
+                    }
+                    self.locals[local as usize] = Some(ty);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn expression_sequence(&self) -> Result<(), Error> {
+        ensure(
+            self.expressions.len() <= LIMIT && self.locals.len() <= LIMIT,
+            "constant arena resource limit exceeded",
+            self.span,
+        )?;
         let mut depths = Vec::<usize>::with_capacity(self.expressions.len());
         for (index, expression) in self.expressions.iter().enumerate() {
             valid_type(self.hir, expression.ty, expression.span)?;
             let mut depth = 1;
-            for child in children(&expression.kind) {
+            for child in children(&expression.kind, expression.span)? {
                 // Typed constant expressions are emitted child-first. Requiring
                 // this prevents cycles and bounds recursive evaluation depth.
                 ensure(
@@ -201,6 +251,9 @@ impl Body<'_> {
     fn expression(&self, expression: &Expr) -> Result<(), Error> {
         let span = expression.span;
         match &expression.kind {
+            ExprKind::IntegerCast(_) | ExprKind::If { .. } | ExprKind::Block { .. } => {
+                self.value_expression(expression)
+            }
             ExprKind::IntegerBound { .. } => ensure(
                 self.hir.types.integer(expression.ty),
                 "integer bound has noninteger type",
@@ -411,6 +464,43 @@ impl Body<'_> {
         }
         Ok(ty)
     }
+    fn value_expression(&self, expression: &Expr) -> Result<(), Error> {
+        let span = expression.span;
+        match &expression.kind {
+            ExprKind::IntegerCast(value) => ensure(
+                self.hir.types.integer(self.ty(*value)?) && self.hir.types.integer(expression.ty),
+                "integer conversion requires integer types",
+                span,
+            ),
+            ExprKind::If { condition, yes, no } => {
+                compatible(self.hir, self.ty(*condition)?, TyId::BOOL, span)?;
+                compatible(self.hir, self.ty(*yes)?, expression.ty, span)?;
+                compatible(self.hir, self.ty(*no)?, expression.ty, span)
+            }
+            ExprKind::Block {
+                body,
+                value,
+                result,
+                ..
+            } => {
+                valid_type(self.hir, *result, span)?;
+                if let Some(expected) = self.result {
+                    compatible(self.hir, *result, expected, span)?;
+                }
+                self.statements(body, *result)?;
+                if !statements_diverge(self.expressions, body) {
+                    if let Some(value) = value {
+                        compatible(self.hir, self.ty(*value)?, expression.ty, span)?;
+                    } else {
+                        compatible(self.hir, expression.ty, TyId::VOID, span)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(invalid("unexpected value expression", span)),
+        }
+    }
+
     fn array(&self, values: &[ExprId], ty: TyId, span: Span) -> Result<(), Error> {
         let Ty::Array { inner, length } = *self.hir.types.get(ty) else {
             return Err(invalid("constant data expression is not an array", span));
@@ -584,15 +674,69 @@ pub(super) fn valid_value(hir: &hir::Program, root: &Value, span: Span) -> Resul
     }
     Ok(())
 }
-fn children(kind: &ExprKind) -> Vec<ExprId> {
-    match kind {
-        ExprKind::Unary { operand, .. } | ExprKind::Old(operand) => vec![*operand],
+fn children(kind: &ExprKind, span: Span) -> Result<Vec<ExprId>, Error> {
+    Ok(match kind {
+        ExprKind::If { condition, yes, no } => vec![*condition, *yes, *no],
+        ExprKind::Block { body, value, .. } => return block_children(body, *value, span),
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Old(operand)
+        | ExprKind::IntegerCast(operand) => vec![*operand],
         ExprKind::Binary { left, right, .. } => vec![*left, *right],
         ExprKind::Call { arguments, .. } | ExprKind::Array(arguments) => arguments.clone(),
         ExprKind::Repeat { value, count } => vec![*value, *count],
         ExprKind::Index { base, index } => vec![*base, *index],
         _ => Vec::new(),
+    })
+}
+
+fn block_children(
+    body: &[Statement],
+    value: Option<ExprId>,
+    span: Span,
+) -> Result<Vec<ExprId>, Error> {
+    let mut result: Vec<_> = value.into_iter().collect();
+    let mut pending: Vec<_> = body.iter().collect();
+    let mut visited = 0;
+    while let Some(statement) = pending.pop() {
+        visited += 1;
+        ensure(
+            visited <= LIMIT && pending.len() <= LIMIT,
+            "constant block resource limit exceeded",
+            span,
+        )?;
+        match &statement.kind {
+            StatementKind::Declare { value, .. } | StatementKind::Return(value) => {
+                result.extend(value)
+            }
+            StatementKind::Assign { value, .. } | StatementKind::Evaluate(value) => {
+                result.push(*value)
+            }
+            StatementKind::Block(body) => pending.extend(body),
+            StatementKind::If { condition, yes, no } => {
+                result.push(*condition);
+                pending.extend(yes);
+                pending.extend(no);
+            }
+            StatementKind::While { condition, body } => {
+                result.push(*condition);
+                pending.extend(body);
+            }
+            StatementKind::For {
+                initialize,
+                condition,
+                update,
+                body,
+            } => {
+                result.extend(condition);
+                pending.extend(initialize);
+                pending.extend(update);
+                pending.extend(body);
+            }
+            StatementKind::Assert { condition, .. } => result.push(*condition),
+            StatementKind::Break | StatementKind::Continue => {}
+        }
     }
+    Ok(result)
 }
 fn owner(hir: &hir::Program, definition: hir::DefId, span: Span) -> Result<(), Error> {
     ensure(

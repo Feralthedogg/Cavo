@@ -212,20 +212,7 @@ fn shift(op: B, bits: u128, count: u128, width: u32, signed: bool) -> Result<u12
             bits >> count
         });
     }
-    if signed {
-        let value = signed_value(bits, width);
-        let result = value.wrapping_shl(count);
-        if result >> count != value {
-            return Err(Error::Trap("shift overflow"));
-        }
-        signed_bits(result, width)
-    } else {
-        let result = bits.wrapping_shl(count);
-        if result >> count != bits || result > mask(width) {
-            return Err(Error::Trap("shift overflow"));
-        }
-        Ok(result)
-    }
+    Ok(bits.wrapping_shl(count) & mask(width))
 }
 fn comparison(op: B, order: std::cmp::Ordering) -> Option<bool> {
     use std::cmp::Ordering::*;

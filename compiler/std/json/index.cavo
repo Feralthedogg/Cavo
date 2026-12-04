@@ -1,0 +1,163 @@
+module std::json;
+
+const usize NO_MEMBER = usize::MAX;
+const usize LINEAR_MEMBERS = 8;
+
+struct MemberNode { usize node; usize left; usize right; usize height; }
+impl Copy for MemberNode {}
+
+struct Frame { usize node; usize count; bool object; usize member_root; }
+impl Copy for Frame {}
+
+impl Frame {
+    @effects() @bounded
+    Self new(usize node, bool object) {
+        return Self { node, count: 0, object, member_root: NO_MEMBER };
+    }
+}
+
+impl Document {
+    @effects(*)
+    &'a str member_key<'a>(&'a self, usize node) {
+        return match (self.nodes.as_slice()[node].key) {
+            Option::Some(span) => self.text_at(span), _ => "",
+        };
+    }
+
+    @effects(*)
+    Option<usize> find_member(&self, usize first, usize end, usize root, &str key) {
+        if (root != NO_MEMBER) { return self.find_indexed_member(root, key); }
+        while (first < end) {
+            if (std::str::cmp(key, self.member_key(first)) == 0) { return some(first); }
+            first = self.nodes.as_slice()[first].next;
+        }
+        return none;
+    }
+
+    @effects(*)
+    Option<usize> find_indexed_member(&self, usize root, &str key) {
+        while (root != NO_MEMBER) {
+            auto entry = self.members.as_slice()[root];
+            i32 order = std::str::cmp(key, self.member_key(entry.node));
+            if (order == 0) { return some(entry.node); }
+            root = if (order < 0) { entry.left } else { entry.right };
+        }
+        return none;
+    }
+
+    @effects(*)
+    Result<void, AllocError> reserve_members(&mut self, Frame frame) {
+        if (!frame.object || frame.count < LINEAR_MEMBERS) { return Result::Ok(()); }
+        usize needed = if (frame.member_root == NO_MEMBER) { frame.count + 1 } else { 1 };
+        return self.members.reserve(needed);
+    }
+
+    // On promotion, earlier siblings already have their final subtree ends.
+    // The flat node order stays independent of the tree's lookup order.
+    @effects(*)
+    Result<Frame, AllocError> record_child(&mut self, Frame frame, usize child) {
+        if (frame.object && frame.count >= LINEAR_MEMBERS) {
+            if (frame.member_root == NO_MEMBER) {
+                usize cursor = frame.node + 1;
+                while (cursor < child) {
+                    frame.member_root = self.append_member(frame.member_root, cursor)?;
+                    cursor = self.nodes.as_slice()[cursor].next;
+                }
+            }
+            frame.member_root = self.append_member(frame.member_root, child)?;
+        }
+        frame.count += 1;
+        return Result::Ok(frame);
+    }
+
+    @effects(*)
+    void seal_container(&mut self, Frame frame) {
+        usize end = self.nodes.len();
+        auto nodes = self.nodes.as_mut_slice();
+        nodes[frame.node].next = end;
+        nodes[frame.node].data = if (frame.object) {
+            Data::Object(ObjectMembers { count: frame.count, root: frame.member_root })
+        } else { Data::Array(frame.count) };
+    }
+
+    @effects(*)
+    Result<usize, AllocError> append_member(&mut self, usize root, usize node) {
+        usize leaf = self.members.len();
+        self.members.push(MemberNode { node, left: NO_MEMBER, right: NO_MEMBER, height: 1 })?;
+        return Result::Ok(self.insert_member(root, leaf, node));
+    }
+
+    @effects(*)
+    usize insert_member(&mut self, usize root, usize leaf, usize node) {
+        if (root == NO_MEMBER) { return leaf; }
+        auto entry = self.members.as_slice()[root];
+        if (std::str::cmp(self.member_key(node), self.member_key(entry.node)) < 0) {
+            usize child = self.insert_member(entry.left, leaf, node);
+            self.members.as_mut_slice()[root].left = child;
+        } else {
+            usize child = self.insert_member(entry.right, leaf, node);
+            self.members.as_mut_slice()[root].right = child;
+        }
+        return self.rebalance_member(root);
+    }
+
+    @effects() @bounded
+    usize member_height(&self, usize root) {
+        return if (root == NO_MEMBER) { 0 } else { self.members.as_slice()[root].height };
+    }
+
+    @effects(write_memory) @bounded
+    void update_member_height(&mut self, usize root) {
+        auto entry = self.members.as_slice()[root];
+        usize left = self.member_height(entry.left);
+        usize right = self.member_height(entry.right);
+        self.members.as_mut_slice()[root].height = 1 + if (left > right) { left } else { right };
+    }
+
+    @effects(write_memory) @bounded
+    usize rotate_member_left(&mut self, usize root) {
+        usize right = self.members.as_slice()[root].right;
+        usize middle = self.members.as_slice()[right].left;
+        self.members.as_mut_slice()[root].right = middle;
+        self.members.as_mut_slice()[right].left = root;
+        self.update_member_height(root);
+        self.update_member_height(right);
+        return right;
+    }
+
+    @effects(write_memory) @bounded
+    usize rotate_member_right(&mut self, usize root) {
+        usize left = self.members.as_slice()[root].left;
+        usize middle = self.members.as_slice()[left].right;
+        self.members.as_mut_slice()[root].left = middle;
+        self.members.as_mut_slice()[left].right = root;
+        self.update_member_height(root);
+        self.update_member_height(left);
+        return left;
+    }
+
+    @effects(write_memory) @bounded
+    usize rebalance_member(&mut self, usize root) {
+        auto entry = self.members.as_slice()[root];
+        usize left = self.member_height(entry.left);
+        usize right = self.member_height(entry.right);
+        if (left > right + 1) {
+            auto child = self.members.as_slice()[entry.left];
+            if (self.member_height(child.right) > self.member_height(child.left)) {
+                usize rotated = self.rotate_member_left(entry.left);
+                self.members.as_mut_slice()[root].left = rotated;
+            }
+            return self.rotate_member_right(root);
+        }
+        if (right > left + 1) {
+            auto child = self.members.as_slice()[entry.right];
+            if (self.member_height(child.left) > self.member_height(child.right)) {
+                usize rotated = self.rotate_member_right(entry.right);
+                self.members.as_mut_slice()[root].right = rotated;
+            }
+            return self.rotate_member_left(root);
+        }
+        self.update_member_height(root);
+        return root;
+    }
+}

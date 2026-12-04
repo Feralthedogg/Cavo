@@ -1,0 +1,72 @@
+module std::net;
+
+@intrinsic(system_unix_bind) @effects(write_memory, ffi, block)
+i32 unix_bind_raw(&str path, &mut i64 output);
+@intrinsic(system_unix_connect) @effects(io::OsStream)
+i32 unix_connect_raw(&str path, u64 deadline, &mut i64 output);
+
+// The caller owns the filesystem socket name and may remove it after close.
+pub struct UnixListener { TcpListener listener; }
+pub struct UnixStream { TcpStream stream; }
+
+impl UnixListener {
+    @effects(write_memory, ffi, block, poll, cancel)
+    pub Result<Self, io::Error> bind(&str path) {
+        i64 handle = -1;
+        finish_unit(unix_bind_raw(path, &mut handle))?;
+        return Result::Ok(Self { listener: TcpListener { handle } });
+    }
+
+    @effects(io::OsStream)
+    pub Result<UnixStream, io::Error> accept(&self) {
+        return Result::Ok(UnixStream { stream: self.listener.accept()? });
+    }
+
+    @effects(io::OsStream)
+    pub Result<UnixStream, io::Error> accept_until(&self, time::Deadline deadline) {
+        return Result::Ok(UnixStream { stream: self.listener.accept_until(deadline)? });
+    }
+
+    @effects(write_memory, ffi, free_memory, poll, cancel)
+    pub Result<void, io::Error> close(move self) { return (move self.listener).close(); }
+}
+
+impl UnixStream {
+    @effects(io::OsStream)
+    pub Result<Self, io::Error> connect(&str path) { return Self::open(path, u64::MAX); }
+
+    @effects(io::OsStream)
+    pub Result<Self, io::Error> connect_until(&str path, time::Deadline deadline) {
+        if (deadline.elapsed()) { return Result::Err(expired_connection()); }
+        return Self::open(path, deadline.as_nanos());
+    }
+
+    @effects(io::OsStream)
+    Result<Self, io::Error> open(&str path, u64 deadline) {
+        i64 handle = -1;
+        finish_unit(unix_connect_raw(path, deadline, &mut handle))?;
+        return Result::Ok(Self { stream: TcpStream { handle } });
+    }
+
+    @effects(write_memory, ffi) @bounded
+    pub Result<void, io::Error> shutdown(&self, Shutdown direction) {
+        return self.stream.shutdown(direction);
+    }
+
+    @effects(write_memory, ffi, free_memory, poll, cancel)
+    pub Result<void, io::Error> close(move self) { return (move self.stream).close(); }
+}
+
+impl io::Reader<effect(io::OsStream)> for UnixStream {
+    @effects(io::OsStream)
+    Result<usize, io::Error> read_chunk(&mut self, &mut [u8] output, usize start, Option<time::Deadline> deadline) {
+        return self.stream.read_chunk(output, start, deadline);
+    }
+}
+
+impl io::Writer<effect(io::OsStream)> for UnixStream {
+    @effects(io::OsStream)
+    Result<usize, io::Error> write_chunk(&mut self, &[u8] bytes, Option<time::Deadline> deadline) {
+        return self.stream.write_chunk(bytes, deadline);
+    }
+}

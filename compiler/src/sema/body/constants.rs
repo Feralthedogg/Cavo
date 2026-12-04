@@ -71,6 +71,17 @@ impl Body<'_, '_> {
             return self.add_expr(H::Constant(value), ty, span);
         }
         match value.kind {
+            ValueKind::Unit => self.add_expr(
+                H::BlockValue {
+                    body: hir::Block {
+                        statements: Vec::new(),
+                        span,
+                    },
+                    value: None,
+                },
+                TyId::VOID,
+                span,
+            ),
             ValueKind::Array(values) => {
                 let values = values
                     .into_iter()

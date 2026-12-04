@@ -16,15 +16,28 @@ impl Emitter<'_, '_> {
             Ty::Integer { signed: true, .. }
         );
         let float = matches!(self.module.program.hir.types.get(ty), Ty::Float { .. });
+        let wide = matches!(
+            self.module.program.hir.types.get(ty),
+            Ty::Integer { bits: 128, .. }
+        );
         if matches!(op, B::ShiftLeft | B::ShiftRight) {
             right = self.resize(right_ty, ty, right)?;
         }
         if let Some(predicate) = comparison(op, signed, float) {
+            if wide {
+                return Ok((TyId::BOOL, self.wide_comparison(op, signed, &left, &right)?));
+            }
             let value = self.ir.temp(format!(
                 "{} {predicate} {llvm} {left}, {right}",
                 if float { "fcmp" } else { "icmp" }
             ));
             return Ok((TyId::BOOL, self.ir.temp(format!("zext i1 {value} to i8"))));
+        }
+        if wide && super::wide::arithmetic(op) {
+            // A plain MIR value operation keeps its wrapping result. Source
+            // checked terminators below consume the status and preserve traps.
+            let (_, value) = self.wide_arithmetic(op, signed, &left, &right)?;
+            return Ok((ty, value));
         }
         let operation = operation(op, signed, float)
             .ok_or_else(|| self.error("unsupported native scalar operation"))?;
@@ -61,6 +74,9 @@ impl Emitter<'_, '_> {
         normal: &str,
         trap: &str,
     ) -> Result<(), Error> {
+        if let mir::Rvalue::IntegerCast { operand, target } = value {
+            return self.checked_cast(operand, *target, destination, normal, trap);
+        }
         let (ty, left, right, op) = match value {
             mir::Rvalue::Binary { op, left, right } => {
                 let (ty, left) = self.scalar(left)?;
@@ -78,7 +94,10 @@ impl Emitter<'_, '_> {
         };
         let (bits, signed) = self.integer(ty)?;
         let llvm = format!("i{bits}");
-        let (bad, result) = if matches!(op, B::Add | B::Subtract | B::Multiply) {
+        let (bad, result) = if bits == 128 && super::wide::arithmetic(op) {
+            let (bad, value) = self.wide_arithmetic(op, signed, &left, &right.1)?;
+            (bad, Some(value))
+        } else if matches!(op, B::Add | B::Subtract | B::Multiply) {
             self.overflow(op, &llvm, signed, &left, &right.1)?
         } else {
             (self.arithmetic_failure(op, ty, &left, &right)?, None)
@@ -118,20 +137,19 @@ impl Emitter<'_, '_> {
             _ => unreachable!("checked overflow operator"),
         };
         let name = format!(
-            "__cavo_overflow_{}{operation}_{llvm}",
+            "llvm.{}{operation}.with.overflow.{llvm}",
             if signed { "s" } else { "u" }
         );
-        self.module
-            .declare(&name, overflow_definition(&name, op, llvm, signed))?;
-        let bits = llvm[1..]
-            .parse::<u64>()
-            .map_err(|_| self.error("invalid overflow helper width"))?;
-        let slot = self.ir.alloca(bits / 8, (bits / 8).min(16));
-        let status = self.ir.temp(format!(
-            "call i32 @{name}({llvm} {left}, {llvm} {right}, ptr {slot})"
+        let pair_type = format!("{{ {llvm}, i1 }}");
+        self.module.declare(
+            &name,
+            format!("declare {pair_type} @{name}({llvm}, {llvm})"),
+        )?;
+        let pair = self.ir.temp(format!(
+            "call {pair_type} @{name}({llvm} {left}, {llvm} {right})"
         ));
-        let result = self.ir.temp(format!("load {llvm}, ptr {slot}, align 1"));
-        let bad = self.ir.temp(format!("icmp ne i32 {status}, 0"));
+        let result = self.ir.temp(format!("extractvalue {pair_type} {pair}, 0"));
+        let bad = self.ir.temp(format!("extractvalue {pair_type} {pair}, 1"));
         Ok((bad, Some(result)))
     }
 
@@ -213,61 +231,6 @@ fn comparison(op: B, signed: bool, float: bool) -> Option<&'static str> {
         (GreaterEqual, false, false) => "uge",
         _ => return None,
     })
-}
-
-/// LLAM's qualified IR profile does not admit LLVM overflow intrinsics. These
-/// small helpers keep defined wrapping arithmetic and explicit overflow tests;
-/// optnone prevents InstCombine from recreating an unsupported intrinsic.
-fn overflow_definition(name: &str, op: B, ty: &str, signed: bool) -> String {
-    let operation = match op {
-        B::Add => "add",
-        B::Subtract => "sub",
-        B::Multiply => "mul",
-        _ => unreachable!("overflow definition"),
-    };
-    let mut out = format!(
-        "define internal i32 @{name}({ty} %left, {ty} %right, ptr %out) #1 {{\nentry:\n  %result = {operation} {ty} %left, %right\n  store {ty} %result, ptr %out, align 1\n"
-    );
-    if op == B::Multiply {
-        out.push_str(&multiply_test(ty, signed));
-    } else if signed {
-        let a = if op == B::Add { "%result" } else { "%right" };
-        let _ = writeln!(
-            out,
-            "  %a = xor {ty} %left, {a}\n  %b = xor {ty} {}, %result\n  %both = and {ty} %a, %b\n  %bad = icmp slt {ty} %both, 0",
-            if op == B::Add { "%right" } else { "%left" }
-        );
-        out.push_str("  %status = zext i1 %bad to i32\n  ret i32 %status\n");
-    } else {
-        let _ = writeln!(
-            out,
-            "  %bad = icmp ult {ty} {}, {}\n  %status = zext i1 %bad to i32\n  ret i32 %status",
-            if op == B::Add { "%result" } else { "%left" },
-            if op == B::Add { "%left" } else { "%right" }
-        );
-    }
-    out.push_str("}\n");
-    out
-}
-
-fn multiply_test(ty: &str, signed: bool) -> String {
-    let mut out = format!(
-        "  %zero = icmp eq {ty} %right, 0\n  br i1 %zero, label %safe, label %nonzero\nsafe:\n  ret i32 0\nnonzero:\n"
-    );
-    if signed {
-        let bits = ty[1..].parse::<u32>().expect("integer helper type");
-        let minimum = 1u128 << (bits - 1);
-        let _ = writeln!(
-            out,
-            "  %min = icmp eq {ty} %left, -{minimum}\n  %minusone = icmp eq {ty} %right, -1\n  %special = and i1 %min, %minusone\n  br i1 %special, label %overflow, label %divide\noverflow:\n  ret i32 1\ndivide:"
-        );
-    }
-    let _ = writeln!(
-        out,
-        "  %quotient = {} {ty} %result, %right\n  %bad = icmp ne {ty} %quotient, %left\n  %status = zext i1 %bad to i32\n  ret i32 %status",
-        if signed { "sdiv" } else { "udiv" }
-    );
-    out
 }
 
 fn operation(op: B, signed: bool, float: bool) -> Option<&'static str> {

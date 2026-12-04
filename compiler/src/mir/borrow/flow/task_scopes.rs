@@ -19,19 +19,34 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
         else {
             unreachable!("spawn transfer");
         };
-        let mut retained = self.consume(callee, &mut state);
-        let mut captures = retained.clone();
-        for (index, argument) in arguments.iter().enumerate() {
-            let value = self.consume(argument, &mut state);
-            captures.insert(&[Key::Field(index as u32 + 1)], value.clone());
-            retained.merge(value);
-        }
-        // The scope registry outlives observation handles, including every
-        // admission failure/cancellation path. Never release it at last handle use.
         let site = TaskSlot {
             registry: *registry,
             spawn: self.point.block,
         };
+        state.forget_admission(site);
+        let mut retained = self.consume(callee, &mut state);
+        let mut captures = retained.clone();
+        let mut values = Vec::new();
+        for (index, argument) in arguments.iter().enumerate() {
+            let value = self.consume(argument, &mut state);
+            captures.insert(&[Key::Field(index as u32 + 1)], value.clone());
+            values.push(value.clone());
+            retained.merge(value);
+        }
+        let result = self.spawned_result(terminator, &values, &mut state);
+        let scope_loan = self.context.sites.spawn_regions[self.point.block.0 as usize]
+            .expect("spawn region site");
+        self.install_loan(
+            scope_loan,
+            LoanState {
+                targets: Locations::from([Location::root(Root::Local(registry.0))]),
+                parents: Loans::new(),
+                unknown: false,
+            },
+            &mut state,
+        );
+        // The scope registry outlives observation handles, including every
+        // admission failure/cancellation path. Never release it at last handle use.
         let many = if state.task_slots.contains_key(&site) {
             TaskCount::MayBeMany
         } else {
@@ -40,7 +55,9 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
         state.task_slots.insert(site, many);
         state.values[registry.0 as usize].insert(&[Key::Field(site.spawn.0)], retained.clone());
         let failed = state.clone();
-        let admission = self.admission_value(retained, captures, site);
+        let mut handle = Value::loan(scope_loan);
+        handle.insert(&[Key::TaskResult], result);
+        let admission = self.admission_value(handle, captures, site);
         let destination = self.resolve(destination, &state);
         self.store(&destination, admission, &mut state);
         vec![
@@ -48,38 +65,6 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
             (*panic, failed.clone()),
             (*cancel, failed),
         ]
-    }
-
-    fn admission_value(&self, mut retained: Value, mut captures: Value, site: TaskSlot) -> Value {
-        retained.tasks.insert(site);
-        retained
-            .task_fields
-            .insert(site, BTreeSet::from([Vec::new()]));
-        retained
-            .task_paths
-            .insert(site, BTreeSet::from([Vec::new()]));
-        captures
-            .task_fields
-            .insert(site, BTreeSet::from([Vec::new()]));
-        let result = self
-            .context
-            .hir
-            .enums
-            .iter()
-            .find(|item| Some(item.definition) == self.context.hir.tasks.result)
-            .expect("Result provider");
-        let mut admission = Value::default();
-        admission.insert(&[Key::Variant(result.variants[0]), Key::Field(0)], retained);
-        admission.insert(
-            &[
-                Key::Variant(result.variants[1]),
-                Key::Field(0),
-                Key::Field(0),
-            ],
-            captures,
-        );
-
-        admission
     }
 
     pub(super) fn drain(&mut self, registry: LocalId, state: &mut State) {
@@ -92,8 +77,14 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
                 permissions: Loans::from([loan]),
                 unknown: state.loans[loan.0 as usize].unknown,
             };
-            self.check(&target, Access::Read, state);
+            let access = if self.context.loans[loan.0 as usize].mutable {
+                Access::Write
+            } else {
+                Access::Read
+            };
+            self.check(&target, access, state);
         }
+        self.invalidate_captures(&value, state);
         state.values[registry.0 as usize] = Value::default();
         state.task_slots.retain(|site, _| site.registry != registry);
     }
@@ -107,7 +98,15 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
         mut state: State,
     ) -> Vec<(BlockId, State)> {
         let cancelled = state.clone();
-        let mut value = arguments.first().cloned().unwrap_or_default();
+        let value = arguments.first().cloned().unwrap_or_default();
+        let mut payload = value.project(&[Key::TaskResult]);
+        // The joined value retains its loans, but is no longer owned by the
+        // observation handle. Observing another alias must not erase its loans.
+        for site in root_tasks(&value) {
+            payload.task_fields.remove(&site);
+            payload.task_paths.remove(&site);
+            payload.tasks.remove(&site);
+        }
         if value
             .tasks
             .iter()
@@ -115,21 +114,9 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
         {
             self.finding(FindingKind::TaskEscape, None);
         }
-        if role == crate::contracts::Intrinsic::TaskJoin && value.tasks.len() == 1 {
-            let &site = value.tasks.first().expect("one task observation");
-            if state.task_slots.get(&site) == Some(&TaskCount::AtMostOne) {
-                state.values[site.registry.0 as usize].clear(&[Key::Field(site.spawn.0)]);
-                for value in state.values.iter_mut().chain(&mut state.memory) {
-                    value.observe(site);
-                }
-                state.task_slots.remove(&site);
-            }
+        if role == crate::contracts::Intrinsic::TaskJoin {
+            self.observe_task(&value, &mut state);
         }
-        value.tasks.clear();
-        value.task_paths.clear();
-        value.task_fields.clear();
-        value.parameters.clear();
-        value.opaque = false;
         let mut returned = Value::default();
         if role == crate::contracts::Intrinsic::TaskJoin
             && self
@@ -137,17 +124,12 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
                 .properties
                 .carries_origins(self.place_type(destination))
         {
-            // The child may return any permitted capture origin. A precise
-            // payload shape must not turn that unknown into no references.
-            value.unknown = true;
-            let result = self
-                .context
-                .hir
-                .enums
-                .iter()
-                .find(|item| Some(item.definition) == self.context.hir.tasks.result)
-                .expect("Result provider");
-            returned.insert(&[Key::Variant(result.variants[0]), Key::Field(0)], value);
+            if let Some((accepted, _)) = self.result_variants() {
+                returned.insert(&[Key::Variant(accepted), Key::Field(0)], payload);
+            } else {
+                self.gap(GapKind::UnknownOrigin);
+                returned = Value::unknown();
+            }
         }
         let target = self.resolve(destination, &state);
         self.store(&target, returned, &mut state);
@@ -158,9 +140,32 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
         }
     }
 
+    pub(super) fn observe_task(&mut self, value: &Value, state: &mut State) {
+        if !value.unknown
+            && let Some(origins) = value.parameters.get(&Vec::new())
+            && origins.len() == 1
+        {
+            state.observed_tasks.extend(origins.iter().cloned());
+        }
+        let sites = root_tasks(value);
+        if sites.len() == 1 && !value.unknown {
+            let &site = sites.first().expect("one task observation");
+            if state.task_slots.get(&site) == Some(&TaskCount::AtMostOne) {
+                let captures =
+                    state.values[site.registry.0 as usize].project(&[Key::Field(site.spawn.0)]);
+                self.invalidate_captures(&captures, state);
+                state.values[site.registry.0 as usize].clear(&[Key::Field(site.spawn.0)]);
+                for value in state.values.iter_mut().chain(&mut state.memory) {
+                    value.observe(site);
+                }
+                state.task_slots.remove(&site);
+            }
+        }
+    }
+
     fn check_task_scope_escape(&mut self, registry: LocalId, state: &State) {
         let scope = self.context.body.local(registry).scope;
-        for (index, value) in state.values.iter().enumerate() {
+        for (index, value) in state.values.entries() {
             if !value.tasks.iter().any(|site| site.registry == registry) {
                 continue;
             }
@@ -185,4 +190,12 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
             self.finding(FindingKind::TaskEscape, None);
         }
     }
+}
+
+fn root_tasks(value: &Value) -> BTreeSet<TaskSlot> {
+    value
+        .task_paths
+        .iter()
+        .filter_map(|(site, paths)| paths.contains(&Vec::new()).then_some(*site))
+        .collect()
 }

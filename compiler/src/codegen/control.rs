@@ -14,6 +14,7 @@ impl Emitter<'_, '_> {
             .map(|target| format!("b{}", target.0))
             .collect::<Vec<_>>();
         match &self.core.blocks[source].terminator {
+            mir::Terminator::Poll { reason, .. } => self.poll(*reason, &labels)?,
             mir::Terminator::Goto(_) => self.ir.line(format!("br label %{}", labels[0])),
             mir::Terminator::Switch { condition, .. } => {
                 let (_, value) = self.scalar(condition)?;
@@ -27,19 +28,21 @@ impl Emitter<'_, '_> {
                 value, destination, ..
             } => self.checked(value, destination, &labels[0], &labels[1])?,
             mir::Terminator::Bounds { base, index, .. } => self.bounds(base, *index, &labels)?,
-            mir::Terminator::Call { .. } | mir::Terminator::DynCall { .. } => {
-                self.call(&self.core.blocks[source].terminator, &labels)?
-            }
+            mir::Terminator::Call { .. } | mir::Terminator::DynCall { .. } => self.call(
+                &self.core.blocks[source].terminator,
+                &labels,
+                self.core.blocks[source].span,
+            )?,
             mir::Terminator::IteratorNext {
                 iterator,
                 destination,
                 ..
             } => self.iterator_next(*iterator, destination, &labels)?,
             mir::Terminator::Return => {
-                self.copy(
+                self.copy_value(
                     "%out",
                     &format!("%l{}", self.core.return_local.0),
-                    self.module.layout(self.core.result)?.size,
+                    self.core.result,
                 )?;
                 self.ir.line("ret i32 0".into());
             }
@@ -49,8 +52,11 @@ impl Emitter<'_, '_> {
             )),
             mir::Terminator::Abort => self.abort()?,
             mir::Terminator::Unreachable => self.ir.line("unreachable".into()),
-            mir::Terminator::Spawn { .. } | mir::Terminator::TaskDrain { .. } => {
-                return Err(self.scope_error());
+            mir::Terminator::Spawn { .. } => {
+                self.spawn(&self.core.blocks[source].terminator, &labels)?
+            }
+            mir::Terminator::TaskDrain { .. } => {
+                self.task_drain(&self.core.blocks[source].terminator, &labels)?
             }
             mir::Terminator::Drop { .. } => {
                 return Err(self.error("unelaborated drop reached native code generation"));
@@ -121,7 +127,12 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    fn call(&mut self, terminator: &mir::Terminator, labels: &[String]) -> Result<(), Error> {
+    fn call(
+        &mut self,
+        terminator: &mir::Terminator,
+        labels: &[String],
+        span: Span,
+    ) -> Result<(), Error> {
         let mir::Terminator::Call {
             callee,
             arguments,
@@ -134,28 +145,77 @@ impl Emitter<'_, '_> {
         };
         if let mir::Operand::Function { definition, .. } = callee {
             if let Some(&role) = self.module.program.hir.contracts.intrinsics.get(definition) {
-                return self.intrinsic(role, arguments, destination, labels);
+                return self.intrinsic(role, arguments, destination, labels, span);
+            }
+            if let Some(name) = self
+                .module
+                .bindings
+                .and_then(|bindings| bindings.imports.get(definition))
+            {
+                let name = name.clone();
+                let callee =
+                    self.module
+                        .package_callee(&mut self.ir, &name, parameter_types.len())?;
+                let slots = self.argument_slots(arguments, parameter_types)?;
+                let destination = self.address(destination)?;
+                return if self.module.runtime == Runtime::Llam {
+                    self.invoke_with_attributes(
+                        &callee,
+                        &destination.pointer,
+                        &slots,
+                        labels,
+                        " nomerge",
+                    )
+                } else {
+                    self.invoke(&callee, &destination.pointer, &slots, labels)
+                };
             }
             if self.module.program.hir.definitions[*definition]
                 .foreign_abi
                 .is_some()
+                && !self.module.local_functions.contains(definition)
             {
-                return self.foreign_call(*definition, arguments, destination, labels);
+                let name = self.module.c_abi.import_symbol(*definition);
+                if self.module.managed_blocking_import(*definition).is_some() {
+                    let slots = self.argument_slots(arguments, parameter_types)?;
+                    let destination = self.address(destination)?;
+                    return self.invoke(&format!("@{name}"), &destination.pointer, &slots, labels);
+                }
+                let parameters = ", ptr".repeat(parameter_types.len());
+                self.module
+                    .declare(&name, format!("declare i32 @{name}(ptr, ptr{parameters})"))?;
+                if self.module.program.external.iter().any(|summary| {
+                    summary.function == *definition
+                        && summary.status == crate::external::SummaryStatus::Assumed
+                        && summary.effects.bounded == Some(true)
+                        && summary.effects.no_block == Some(true)
+                        && summary.effects.no_suspend == Some(true)
+                }) {
+                    self.module
+                        .annotations
+                        .insert((name.clone(), "llam-foreign-fast".into()));
+                }
+                let slots = self.argument_slots(arguments, parameter_types)?;
+                let destination = self.address(destination)?;
+                return self.invoke(&format!("@{name}"), &destination.pointer, &slots, labels);
             }
-            if !self
-                .module
-                .program
-                .mir
-                .functions
-                .iter()
-                .any(|body| body.definition == *definition)
-            {
+            if !self.module.local_functions.contains(definition) {
                 return Err(self.error("this declaration has no linked native implementation; rebuild the package source graph instead of an interface-only capsule"));
             }
         }
-        let (_, callee) = self.scalar(callee)?;
+        if let mir::Operand::Function { definition, .. } = callee {
+            let slots = self.argument_slots(arguments, parameter_types)?;
+            let destination = self.address(destination)?;
+            let callee = self.module.function(*definition);
+            return self.invoke(&callee, &destination.pointer, &slots, labels);
+        }
+        let (ty, callee) = self.scalar(callee)?;
         let slots = self.argument_slots(arguments, parameter_types)?;
         let destination = self.address(destination)?;
+        if self.module.runtime == Runtime::Llam {
+            let targets = self.function_targets(ty)?;
+            return self.guarded_invoke(&callee, &destination.pointer, &slots, &targets, labels);
+        }
         self.invoke(&callee, &destination.pointer, &slots, labels)
     }
 
@@ -184,12 +244,23 @@ impl Emitter<'_, '_> {
         arguments: &[String],
         labels: &[String],
     ) -> Result<(), Error> {
+        self.invoke_with_attributes(callee, destination, arguments, labels, "")
+    }
+
+    fn invoke_with_attributes(
+        &mut self,
+        callee: &str,
+        destination: &str,
+        arguments: &[String],
+        labels: &[String],
+        attributes: &str,
+    ) -> Result<(), Error> {
         let arguments = arguments
             .iter()
             .map(|argument| format!(", ptr {argument}"))
             .collect::<String>();
         let status = self.ir.temp(format!(
-            "call i32 {callee}(ptr %context, ptr {destination}{arguments})"
+            "call i32 {callee}(ptr %context, ptr {destination}{arguments}){attributes}"
         ));
         self.status(&status, labels)
     }
@@ -202,51 +273,6 @@ impl Emitter<'_, '_> {
         self.ir.line(format!("switch i32 {status}, label %{bad} [i32 0, label %{} i32 1, label %{} i32 2, label %{}]",labels[0],labels[1],labels[2]));
         self.ir.start(&bad);
         self.abort()
-    }
-
-    fn foreign_call(
-        &mut self,
-        definition: hir::DefId,
-        arguments: &[mir::Operand],
-        destination: &mir::Place,
-        labels: &[String],
-    ) -> Result<(), Error> {
-        let declaration = &self.module.program.hir.definitions[definition];
-        if declaration.foreign_abi.as_deref() != Some("C") {
-            return Err(self.error("native FFI currently requires an explicit C ABI"));
-        }
-        let Ty::Function { result, .. } = self.module.program.hir.types.get(declaration.ty) else {
-            return Err(self.error("foreign declaration is not callable"));
-        };
-        let result = *result;
-        let name = self.module.function(definition);
-        let mut values = Vec::new();
-        let mut signature = Vec::new();
-        for argument in arguments {
-            let (ty, value) = self.scalar(argument)?;
-            let llvm = self.module.scalar_type(ty)?;
-            values.push(format!("{llvm} {value}"));
-            signature.push(llvm);
-        }
-        let output = if result == TyId::VOID {
-            "void".into()
-        } else {
-            self.module.scalar_type(result)?
-        };
-        self.module.declare(
-            &name,
-            format!("declare {output} {name}({})", signature.join(", ")),
-        )?;
-        let call = format!("call {output} {name}({})", values.join(", "));
-        if result == TyId::VOID {
-            self.ir.line(call);
-        } else {
-            let value = self.ir.temp(call);
-            let destination = self.address(destination)?;
-            self.store_scalar(&destination.pointer, result, &value)?;
-        }
-        self.ir.line(format!("br label %{}", labels[0]));
-        Ok(())
     }
 
     fn dynamic_call(
@@ -269,18 +295,20 @@ impl Emitter<'_, '_> {
             mir::Operand::Copy(place) | mir::Operand::Move(place) => self.address(place)?,
             _ => return Err(self.error("dynamic receiver has no native storage")),
         };
-        let slot = self
-            .module
-            .program
-            .hir
-            .traits
+        let program = &self.module.program.hir;
+        let Ty::Reference { inner, .. } = program.types.get(receiver.ty) else {
+            return Err(self.error("dynamic receiver is not a reference"));
+        };
+        let Ty::Dynamic {
+            trait_definition, ..
+        } = program.types.get(*inner)
+        else {
+            return Err(self.error("dynamic receiver has no trait interface"));
+        };
+        let slot = hir::traits::dynamic_methods(program, *trait_definition)
+            .map_err(|error| self.error(error.to_string()))?
             .iter()
-            .find_map(|trait_| {
-                trait_
-                    .methods
-                    .iter()
-                    .position(|method| method.definition == *trait_method)
-            })
+            .position(|declaration| declaration == trait_method)
             .ok_or_else(|| self.error("dynamic method has no vtable position"))?;
         let data = self
             .ir
@@ -295,7 +323,12 @@ impl Emitter<'_, '_> {
         let mut slots = vec![concrete];
         slots.extend(self.argument_slots(arguments, parameter_types)?);
         let destination = self.address(destination)?;
-        self.invoke(&callee, &destination.pointer, &slots, labels)
+        if self.module.runtime == Runtime::Llam {
+            let targets = self.dynamic_targets(*trait_method)?;
+            self.guarded_invoke(&callee, &destination.pointer, &slots, &targets, labels)
+        } else {
+            self.invoke(&callee, &destination.pointer, &slots, labels)
+        }
     }
 
     pub fn abort(&mut self) -> Result<(), Error> {

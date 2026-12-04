@@ -7,6 +7,7 @@
 
 mod analysis;
 mod dump;
+pub(crate) mod editor;
 mod lower;
 mod verify;
 
@@ -35,12 +36,12 @@ pub struct BlockId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ScopeId(pub u32);
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Program {
     pub functions: Vec<Body>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Body {
     pub definition: hir::DefId,
     pub result: TyId,
@@ -51,7 +52,7 @@ pub struct Body {
     pub return_local: LocalId,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Local {
     pub ty: TyId,
     pub kind: LocalKind,
@@ -74,7 +75,7 @@ pub enum LocalKind {
     Address,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Scope {
     pub parent: Option<ScopeId>,
     pub span: Span,
@@ -106,7 +107,7 @@ pub enum Projection {
     Index(LocalId),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operand {
     ConstTerm {
         value: crate::types::ConstId,
@@ -125,8 +126,12 @@ pub enum Operand {
     Unit,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rvalue {
+    IntegerCast {
+        operand: Operand,
+        target: TyId,
+    },
     IsVariant {
         place: Place,
         variant: hir::DefId,
@@ -165,6 +170,7 @@ pub enum Rvalue {
         fields: Vec<Operand>,
     },
     ArrayToSlice(Operand),
+    PointerToConst(Operand),
     /// Retains reference permissions/origin while pairing its data with the
     /// concrete trait implementation witness selected by the type checker.
     DynCoerce {
@@ -174,13 +180,16 @@ pub enum Rvalue {
     Length(Place),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Statement {
     pub kind: StatementKind,
     pub span: Span,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StatementKind {
+    /// Semantic last use of a defer's reference capture, even when its selected
+    /// body does not run. This preserves the language's cleanup loan boundary.
+    EndDeferCapture(LocalId),
     RegistryStart(LocalId),
     Contract(crate::contracts::Statement),
     EnterScope(ScopeId),
@@ -206,16 +215,23 @@ pub enum ExitKind {
     Cancel,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Block {
     pub statements: Vec<Statement>,
     pub terminator: Terminator,
     pub span: Span,
     pub cleanup: Option<ExitKind>,
+    pub(crate) scalar_contract_guard: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Terminator {
+    /// Cooperative cancellation delivery, separate from asynchronous preemption.
+    Poll {
+        reason: PollReason,
+        normal: BlockId,
+        cancel: BlockId,
+    },
     Spawn {
         scope: ScopeId,
         registry: LocalId,
@@ -296,6 +312,14 @@ pub enum Terminator {
     Resume(ExitKind),
     Abort,
     Unreachable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollReason {
+    Entry,
+    Loop,
+    BeforeSpawn,
+    AfterSpawn,
 }
 
 impl Body {

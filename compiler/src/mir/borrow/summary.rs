@@ -1,23 +1,38 @@
 //! Entry-relative memory transformers inferred from the execution CFG. Each
 //! outcome has its own post-state: a cancelled call never initializes its out.
 
+mod callable;
 mod declarations;
+pub(super) use callable::Callable;
 pub(crate) mod drops;
 mod external;
 pub(crate) use declarations::footprint;
-mod signature;
+pub(in crate::mir::borrow) mod signature;
 
 use super::*;
 use crate::external::{AssumptionId, SummaryReport};
 pub(super) use signature::children;
-pub(crate) use signature::{Frame, Requirement, Storage};
-use std::collections::BTreeMap;
+pub(crate) use signature::{Frame, Input, Requirement, RequirementKind, Storage};
+use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Step {
+    /// Logical owned allocation payload, independent of its pointer-only layout.
+    Owned,
+    /// Analysis-only projection of a task's future result, not a handle field.
+    TaskResult,
     Field(u32),
     Variant(hir::DefId),
+    Index(u64),
     Element,
+    /// A sibling view created by a checked slice split. Its indices are relative.
+    Split {
+        body: hir::DefId,
+        block: BlockId,
+        right: bool,
+    },
+    /// An arbitrary shared window with indices relative to its own start.
+    Window,
     Deref,
 }
 
@@ -36,6 +51,8 @@ pub enum Origin {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Value {
+    /// Must-empty initialized prefixes, independent of may-reference origins.
+    pub empty_sequences: BTreeSet<Vec<Step>>,
     pub parameters: BTreeMap<Vec<Step>, BTreeSet<ParameterOrigin>>,
     pub fields: BTreeMap<Vec<Step>, BTreeSet<Origin>>,
     pub functions: BTreeSet<hir::DefId>,
@@ -66,6 +83,8 @@ pub struct Write {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
+    /// Tasks synchronously observed on every path reaching this exit.
+    pub observed_tasks: BTreeSet<ParameterOrigin>,
     pub returned: Value,
     pub writes: Vec<Write>,
     pub loans: Vec<FreshLoan>,
@@ -106,9 +125,41 @@ impl FunctionSummary {
 
 pub(super) struct Summaries {
     pub declared: Vec<Option<FunctionSummary>>,
-    pub functions: Vec<Option<FunctionSummary>>,
+    pub functions: Vec<Option<Arc<FunctionSummary>>>,
     pub frames: Vec<Option<Frame>>,
     pub static_origin: bool,
+    private_bodies: BTreeSet<hir::DefId>,
+    reads: Option<RefCell<BTreeSet<hir::DefId>>>,
+}
+
+impl Summaries {
+    pub fn for_call(&self, definition: hir::DefId, hir: &hir::Program) -> Option<&FunctionSummary> {
+        let index = definition.0 as usize;
+        if !self.private_bodies.contains(&definition)
+            && hir.modular.functions.contains_key(&definition)
+            && crate::modular::usable(hir, definition)
+        {
+            self.declared[index].as_ref()
+        } else {
+            self.inferred(definition)
+        }
+    }
+
+    pub(super) fn inferred(&self, definition: hir::DefId) -> Option<&FunctionSummary> {
+        if let Some(reads) = &self.reads {
+            reads.borrow_mut().insert(definition);
+        }
+        self.functions[definition.0 as usize].as_deref()
+    }
+
+    pub(super) fn take_reads(&self) -> super::memo::Reads {
+        self.reads.as_ref().map_or_else(Vec::new, |reads| {
+            std::mem::take(&mut *reads.borrow_mut())
+                .into_iter()
+                .map(|id| (id, self.functions[id.0 as usize].clone()))
+                .collect()
+        })
+    }
 }
 
 pub(super) fn infer(
@@ -116,8 +167,12 @@ pub(super) fn infer(
     hir: &hir::Program,
     properties: &Properties,
     external: &[SummaryReport],
+    mut memo: Option<&mut super::memo::Memo<'_>>,
 ) -> Summaries {
-    let mut summaries = initial(mir, hir, properties, external);
+    let mut summaries = initial(mir, hir, properties, external, memo.is_some());
+    if let Some(memo) = memo.as_deref_mut() {
+        memo.set_static_origin(summaries.static_origin);
+    }
     let indices: BTreeMap<_, _> = mir
         .functions
         .iter()
@@ -127,7 +182,18 @@ pub(super) fn infer(
     let calls = dependencies(mir, hir, properties, &indices);
     for component in crate::graph::components(&calls) {
         let recursive = component.len() > 1 || calls[component[0]].contains(&component[0]);
-        infer_component(mir, hir, properties, &mut summaries, &component, recursive);
+        if let Some(memo) = memo.as_deref_mut() {
+            let members = component
+                .iter()
+                .map(|&i| mir.functions[i].definition)
+                .collect::<Vec<_>>();
+            if !memo.reuse_component(&component, &members, &mut summaries) {
+                infer_component(mir, hir, properties, &mut summaries, &component, recursive);
+                memo.save_component(members, &summaries);
+            }
+        } else {
+            infer_component(mir, hir, properties, &mut summaries, &component, recursive);
+        }
     }
     summaries
 }
@@ -137,6 +203,7 @@ fn initial(
     hir: &hir::Program,
     properties: &Properties,
     external: &[SummaryReport],
+    record_reads: bool,
 ) -> Summaries {
     let mut frames = vec![None; hir.definitions.len()];
     for (index, definition) in hir.definitions.iter().enumerate() {
@@ -155,11 +222,12 @@ fn initial(
             && let Some(frame) = &frames[definition.0 as usize]
         {
             declared[definition.0 as usize] =
-                declarations::declared(definition, contract, frame, hir);
+                declarations::declared(definition, contract, frame, hir, properties);
         }
     }
     for body in &mir.functions {
-        functions[body.definition.0 as usize] = Some(FunctionSummary::bottom(body.definition));
+        functions[body.definition.0 as usize] =
+            Some(Arc::new(FunctionSummary::bottom(body.definition)));
     }
     for record in external {
         let index = record.function.0 as usize;
@@ -167,22 +235,24 @@ fn initial(
             && functions[index].is_none()
             && let Some(frame) = &frames[index]
         {
-            functions[index] = external::adapt(record, frame, hir);
+            functions[index] = external::adapt(record, frame, hir).map(Arc::new);
         }
     }
-    let static_origin = mir
+    let static_origin = mir.functions.iter().any(|body| {
+        body.blocks.iter().any(|block| {
+            matches!(
+                block.terminator,
+                Terminator::Call {
+                    callee: Operand::Copy(_) | Operand::Move(_),
+                    ..
+                } | Terminator::DynCall { .. }
+            )
+        })
+    }) || mir
         .functions
         .iter()
         .any(|body| body.blocks.iter().any(static_block))
-        || declared.iter().flatten().any(|s| {
-            s.normal.as_ref().is_some_and(|out| {
-                out.returned
-                    .fields
-                    .values()
-                    .flatten()
-                    .any(|origin| *origin == Origin::Static)
-            })
-        })
+        || declared.iter().flatten().any(has_static_origin)
         || external
             .iter()
             .any(|record| record.returns.iter().any(|origin| origin == "static"));
@@ -191,14 +261,43 @@ fn initial(
         functions,
         frames,
         static_origin,
+        reads: record_reads.then(RefCell::default),
+        // Only locally checked private bodies can refine the call memory
+        // transformer. Published and imported boundaries keep their declaration.
+        private_bodies: mir
+            .functions
+            .iter()
+            .map(|body| body.definition)
+            .filter(|&definition| {
+                hir.definitions[definition].visibility == crate::syntax::ast::Visibility::Private
+                    && hir.definitions[definition].foreign_abi.is_none()
+                    && !hir.modular.imported.contains_key(&definition)
+            })
+            .collect(),
     }
+}
+
+fn has_static_origin(summary: &FunctionSummary) -> bool {
+    [&summary.normal, &summary.panic, &summary.cancel]
+        .into_iter()
+        .flatten()
+        .any(|outcome| {
+            std::iter::once(&outcome.returned)
+                .chain(outcome.writes.iter().map(|write| &write.value))
+                .any(|value| {
+                    value
+                        .fields
+                        .values()
+                        .any(|origins| origins.contains(&Origin::Static))
+                })
+        })
 }
 
 fn static_operand(operand: &Operand) -> bool {
     matches!(
         operand,
         Operand::Constant {
-            value: hir::Constant::String(_),
+            value: hir::Constant::String(_) | hir::Constant::LinkedText(_),
             ..
         }
     )
@@ -208,7 +307,9 @@ fn static_value(value: &Rvalue) -> bool {
         Rvalue::Use(value)
         | Rvalue::Unary { operand: value, .. }
         | Rvalue::Repeat { value, .. }
-        | Rvalue::ArrayToSlice(value) => static_operand(value),
+        | Rvalue::ArrayToSlice(value)
+        | Rvalue::PointerToConst(value)
+        | Rvalue::IntegerCast { operand: value, .. } => static_operand(value),
         Rvalue::Binary { left, right, .. } => static_operand(left) || static_operand(right),
         Rvalue::Array(values) | Rvalue::Variant { fields: values, .. } => {
             values.iter().any(static_operand)
@@ -275,6 +376,8 @@ fn value_targets(value: &Rvalue, targets: &mut BTreeSet<hir::DefId>) {
         | Rvalue::Repeat { value, .. }
         | Rvalue::RepeatConst { value, .. }
         | Rvalue::ArrayToSlice(value)
+        | Rvalue::PointerToConst(value)
+        | Rvalue::IntegerCast { operand: value, .. }
         | Rvalue::DynCoerce { value, .. } => operand_target(value, targets),
         Rvalue::Binary { left, right, .. } => {
             operand_target(left, targets);
@@ -327,14 +430,12 @@ fn infer_component(
         for &index in component {
             if remaining == 0 {
                 for &member in component {
-                    summaries.functions[mir.functions[member].definition.0 as usize]
+                    let slot = summaries.functions[mir.functions[member].definition.0 as usize]
                         .as_mut()
-                        .unwrap()
-                        .complete = false;
-                    summaries.functions[mir.functions[member].definition.0 as usize]
-                        .as_mut()
-                        .unwrap()
-                        .limited = true;
+                        .unwrap();
+                    let value = Arc::make_mut(slot);
+                    value.complete = false;
+                    value.limited = true;
                 }
                 return;
             }
@@ -342,8 +443,8 @@ fn infer_component(
             let body = &mir.functions[index];
             let next = infer_body(body, hir, properties, summaries);
             let slot = &mut summaries.functions[body.definition.0 as usize];
-            changed |= slot.as_ref() != Some(&next);
-            *slot = Some(next);
+            changed |= slot.as_deref() != Some(&next);
+            *slot = Some(Arc::new(next));
         }
         if !changed || !recursive {
             return;

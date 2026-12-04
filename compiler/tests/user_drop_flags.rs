@@ -173,7 +173,8 @@ impl<'a> Trace<'a> {
     }
     fn successor(&mut self, terminator: &mir::Terminator) -> usize {
         match terminator {
-            mir::Terminator::Goto(_)
+            mir::Terminator::Poll { .. }
+            | mir::Terminator::Goto(_)
             | mir::Terminator::Checked { .. }
             | mir::Terminator::Bounds { .. } => 0,
             mir::Terminator::Switch { condition, .. } => usize::from(!self.boolean(condition)),
@@ -242,7 +243,7 @@ fn user_destructor_activation_requires_all_fields_and_field_overwrite_does_not_c
         ),
     ] {
         let source = format!(
-            "@lang(drop) trait Drop {{ void drop(&mut Self self); }} struct Pair {{ i32 left; i32 right; }} impl Drop for Pair {{ void drop(&mut Self self) {{}} }} void f() {{ {body} }}"
+            "@lang(drop) trait Drop {{ void drop(&mut self); }} struct Pair {{ i32 left; i32 right; }} impl Drop for Pair {{ void drop(&mut self) {{}} }} void f() {{ {body} }}"
         );
         let (compilation, hir, mir, drop) = checked(&source);
         let mut trace = Trace::new(&compilation, &hir, &mir, &drop);
@@ -285,7 +286,7 @@ fn moving_selected_enum_payload_fields_drops_only_the_unreturned_binding() {
 #[test]
 fn overwriting_a_copy_array_element_preserves_the_user_owners_initialization() {
     let (compilation, hir, mir, drop) = checked(
-        "@lang(drop) trait Drop { void drop(&mut Self self); } struct Frame { i32[2] values; i32 tail; } impl Drop for Frame { void drop(&mut Self self) {} } void f() { Frame value = Frame { values: [1, 2], tail: 3 }; value.values[0] = 4; }",
+        "@lang(drop) trait Drop { void drop(&mut self); } struct Frame { i32[2] values; i32 tail; } impl Drop for Frame { void drop(&mut self) {} } void f() { Frame value = Frame { values: [1, 2], tail: 3 }; value.values[0] = 4; }",
     );
     let mut trace = Trace::new(&compilation, &hir, &mir, &drop);
     trace.run();
@@ -310,7 +311,7 @@ fn owned_iterator_drop_uses_its_remaining_tail_after_break_or_exhaustion() {
 #[test]
 fn changing_owner_recomputation_or_variant_guards_invalidates_the_artifact() {
     let (compilation, mut hir, mir, drop) = checked(
-        "@lang(drop) trait Drop { void drop(&mut Self self); } struct Pair { i32 left; i32 right; } impl Drop for Pair { void drop(&mut Self self) {} } void f() { Pair value; value.left = 1; value.right = 2; }",
+        "@lang(drop) trait Drop { void drop(&mut self); } struct Pair { i32 left; i32 right; } impl Drop for Pair { void drop(&mut self) {} } void f() { Pair value; value.left = 1; value.right = 2; }",
     );
     let mut changed = drop.clone();
     let body = changed

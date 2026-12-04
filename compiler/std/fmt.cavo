@@ -1,0 +1,383 @@
+module std::fmt;
+
+@derive(Debug)
+pub enum Error { Capacity, Io(io::Error), InvalidSpec, DepthLimit, VisitLimit }
+impl Copy for Error {}
+
+// Deferred formatting owns captured scalar values and borrows string data.
+pub enum Piece<'a> { Text(&'a str), Signed(i128), Unsigned(u128), Boolean(bool), Float32(f32), Float64(f64), Character(char) }
+impl<'a> Copy for Piece<'a> {}
+
+@effects() @bounded
+pub Piece<'a> piece_text<'a>(&'a str text) { return Piece::Text(text); }
+@effects() @bounded
+pub Piece<'a> piece_string<'a>(&'a String text) { return Piece::Text(text.as_str()); }
+@effects() @bounded
+pub Piece<'static> piece_signed(i128 value) { return Piece::Signed(value); }
+@effects() @bounded
+pub Piece<'static> piece_unsigned(u128 value) { return Piece::Unsigned(value); }
+@effects() @bounded
+pub Piece<'static> piece_bool(bool value) { return Piece::Boolean(value); }
+@effects() @bounded
+pub Piece<'static> piece_float32(f32 value) { return Piece::Float32(value); }
+@effects() @bounded
+pub Piece<'static> piece_float64(f64 value) { return Piece::Float64(value); }
+
+@effects() @bounded
+pub Piece<'static> piece_char(char value) { return Piece::Character(value); }
+
+pub struct Spec { pub u64 options; pub u32 fill; pub usize width; pub usize precision; }
+impl Copy for Spec {}
+@effects() @bounded
+pub Spec spec(u64 options, u32 fill, usize width, usize precision) {
+    return Spec { options: options, fill: fill, width: width, precision: precision };
+}
+@effects() @bounded
+pub Spec default_spec() { return spec(0, 32, 0, 0); }
+
+struct Prepared { pub usize length; pub usize prefix; pub usize before; pub usize zeroes; pub usize after; pub usize fill_length; pub usize total; }
+@effects() @bounded
+Prepared prepared() { return Prepared { length: 0, prefix: 0, before: 0, zeroes: 0, after: 0, fill_length: 0, total: 0 }; }
+@intrinsic(format_prepare) @effects(write_memory)
+i32 prepare<'a>(&Piece<'a> value, &Spec style, &mut [u8] scratch, &mut Prepared output);
+
+pub struct Arguments<'a, const usize N> { Piece<'a>[N] parts; Spec[N] styles; }
+impl<'a, const usize N> Copy for Arguments<'a, N> {}
+@effects() @bounded
+pub Arguments<'a, N> arguments<'a, const usize N>(Piece<'a>[N] parts) {
+    return Arguments { parts: move parts, styles: [default_spec(); N] };
+}
+@effects() @bounded
+pub Arguments<'a, N> styled_arguments<'a, const usize N>(Piece<'a>[N] parts, Spec[N] styles) {
+    return Arguments { parts: move parts, styles: move styles };
+}
+impl<'a, const usize N> Arguments<'a, N> {
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    pub Result<String, std::string::FormatError> to_string(&self) {
+        return std::fmt::format(*self);
+    }
+
+    @effects(write_memory, poll, cancel)
+    pub Buffer<C> format<const usize C>(&self) {
+        auto output = buffer::<C>();
+        for (usize index = 0; index < N; index += 1) {
+            output.append_piece(self.parts[index], self.styles[index]);
+        }
+        return move output;
+    }
+}
+
+impl<'a, const usize N> io::Output for Arguments<'a, N> {
+    @effects(park, cancel, write_memory, poll)
+    Result<usize, io::Error> emit(&self, i32 stream, bool newline) {
+        return io::write_styled(&self.parts, &self.styles, stream, newline);
+    }
+}
+
+@intrinsic(format_integer) @effects(write_memory)
+usize digits_i128(&mut [u8] output, i128 value);
+@intrinsic(format_integer) @effects(write_memory)
+usize digits_u128(&mut [u8] output, u128 value);
+
+// Private fields maintain used <= N. A failed append leaves the existing prefix
+// intact and prevents output until clear; capacity is measured in UTF-8 bytes.
+enum Failure { None, Capacity, InvalidSpec }
+impl Copy for Failure {}
+pub struct Buffer<const usize N> {
+    u8[N] data;
+    usize used;
+    Failure failure;
+}
+
+@effects() @bounded
+pub Buffer<N> buffer<const usize N>() {
+    return Buffer { data: [0; N], used: 0, failure: Failure::None };
+}
+
+@effects() @bounded
+Result<usize, Error> finish(Result<usize, io::Error> result) {
+    return match (move result) {
+        Result::Ok(written) => Result::Ok(written),
+        Result::Err(error) => Result::Err(Error::Io(error))
+    };
+}
+
+impl<const usize N> Buffer<N> {
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    pub Result<String, std::string::FormatError> to_string(&self) {
+        match (self.error()) { Option::Some(error) => { return Result::Err(std::string::FormatError::Formatting(error)); }, Option::None => {} };
+        Vec<u8> bytes = Vec::new();
+        match (std::vec::extend_bytes(&mut bytes, &self.data, 0, self.used)) {
+            Result::Ok(_) => {},
+            Result::Err(error) => { return Result::Err(std::string::FormatError::Allocation(error)); }
+        };
+        return owned_text(move bytes);
+    }
+
+    @effects() @bounded pub usize len(&self) { return self.used; }
+    @effects() @bounded pub usize capacity(&self) { return N; }
+    @effects() @bounded pub bool failed(&self) { return match (self.failure) { Failure::None => false, _ => true }; }
+
+    @effects() @bounded
+    Option<Error> error(&self) {
+        return match (self.failure) { Failure::None => none, Failure::Capacity => some(Error::Capacity), Failure::InvalidSpec => some(Error::InvalidSpec) };
+    }
+
+    @effects(write_memory)
+    pub void clear(&mut self) {
+        self.used = 0;
+        self.failure = Failure::None;
+    }
+
+    @effects(write_memory)
+    bool reserve(&mut self, usize count) {
+        if (self.failed()) { return false; }
+        if (count > N - self.used) {
+            self.failure = Failure::Capacity;
+            return false;
+        }
+        return true;
+    }
+
+    @effects(write_memory, poll, cancel)
+    pub bool push(&mut self, &str text) {
+        auto bytes = std::str::as_bytes(text);
+        usize count = slice::len(bytes);
+        if (!self.reserve(count)) { return false; }
+        for (usize i = 0; i < count; i += 1) {
+            self.data[self.used + i] = bytes[i];
+        }
+        // Publish the new length only after the whole UTF-8 fragment is copied.
+        self.used += count;
+        return true;
+    }
+
+    @effects(write_memory, poll, cancel)
+    bool append_bytes(&mut self, &[u8] bytes, usize count) {
+        if (!self.reserve(count)) { return false; }
+        for (usize index = 0; index < count; index += 1) {
+            self.data[self.used + index] = bytes[index];
+        }
+        self.used += count;
+        return true;
+    }
+
+    @effects(write_memory, poll, cancel)
+    bool append_range(&mut self, &[u8] bytes, usize start, usize count) {
+        if (!self.reserve(count)) { return false; }
+        for (usize index = 0; index < count; index += 1) { self.data[self.used + index] = bytes[start + index]; }
+        self.used += count;
+        return true;
+    }
+
+    @effects(write_memory, poll, cancel)
+    bool append_repeat(&mut self, &[u8] bytes, usize unit, usize count) {
+        while (count != 0) {
+            usize chunk = if (count < 64 / unit) { count } else { 64 / unit };
+            if (!self.append_bytes(bytes, chunk * unit)) { return false; }
+            count -= chunk;
+        }
+        return true;
+    }
+
+    @effects(write_memory, poll, cancel)
+    bool append_piece<'a>(&mut self, Piece<'a> value, Spec style) {
+        if (self.failed()) { return false; }
+        u8[1536] scratch = [0; 1536];
+        auto plan = prepared();
+        i32 status = prepare(&value, &style, &mut scratch, &mut plan);
+        if (status != 0) { self.failure = Failure::InvalidSpec; return false; }
+        if (!self.reserve(plan.total)) { return false; }
+        self.append_repeat(&scratch, plan.fill_length, plan.before);
+        match (value) {
+            Piece::Text(text) => { self.append_range(std::str::as_bytes(text), 0, plan.length); },
+            _ => { self.append_scalar(&scratch, &plan); }
+        };
+        self.append_repeat(&scratch, plan.fill_length, plan.after);
+        return true;
+    }
+
+    @effects(write_memory, poll, cancel)
+    void append_scalar(&mut self, &[u8] scratch, &Prepared plan) {
+        u8[64] zeroes = [48; 64];
+        self.append_range(scratch, 64, plan.prefix);
+        self.append_repeat(&zeroes, 1, plan.zeroes);
+        self.append_range(scratch, 64 + plan.prefix, plan.length - plan.prefix);
+    }
+
+    @effects(write_memory, poll, cancel)
+    pub bool push_f32(&mut self, f32 value) { return self.append_piece(piece_float32(value), default_spec()); }
+    @effects(write_memory, poll, cancel)
+    pub bool push_f64(&mut self, f64 value) { return self.append_piece(piece_float64(value), default_spec()); }
+
+    @effects(write_memory, poll, cancel)
+    pub bool push_i128(&mut self, i128 value) {
+        u8[40] digits = [0; 40];
+        usize count = digits_i128(&mut digits, value);
+        if (count == 0) { self.failure = Failure::Capacity; return false; }
+        return self.append_bytes(&digits, count);
+    }
+
+    @effects(write_memory, poll, cancel)
+    pub bool push_u128(&mut self, u128 value) {
+        u8[40] digits = [0; 40];
+        usize count = digits_u128(&mut digits, value);
+        if (count == 0) { self.failure = Failure::Capacity; return false; }
+        return self.append_bytes(&digits, count);
+    }
+
+    @effects(write_memory, poll, cancel)
+    bool append_digits(&mut self, &[u8] digits, usize count, bool negative) {
+        usize required = count;
+        if (negative) { required += 1; }
+        if (!self.reserve(required)) { return false; }
+        usize end = self.used;
+        if (negative) { self.data[end] = 45; end += 1; }
+        while (count != 0) {
+            count -= 1;
+            self.data[end] = digits[count];
+            end += 1;
+        }
+        self.used = end;
+        return true;
+    }
+
+    @effects(write_memory, poll, cancel)
+    pub bool push_i32(&mut self, i32 value) {
+        u8[20] digits = [0; 20];
+        usize count = 0;
+        bool negative = value < 0;
+        // Keep the quotient nonpositive so the minimum signed value is valid.
+        if (value > 0) { value = -value; }
+        while (true) {
+            digits[count] = match (-(value % 10)) {
+                0 => 48, 1 => 49, 2 => 50, 3 => 51, 4 => 52,
+                5 => 53, 6 => 54, 7 => 55, 8 => 56, _ => 57
+            };
+            count += 1;
+            value /= 10;
+            if (value == 0) { break; }
+        }
+        return self.append_digits(&digits, count, negative);
+    }
+
+    @effects(write_memory, poll, cancel)
+    pub bool push_i64(&mut self, i64 value) {
+        u8[20] digits = [0; 20];
+        usize count = 0;
+        bool negative = value < 0;
+        if (value > 0) { value = -value; }
+        while (true) {
+            digits[count] = match (-(value % 10)) {
+                0 => 48, 1 => 49, 2 => 50, 3 => 51, 4 => 52,
+                5 => 53, 6 => 54, 7 => 55, 8 => 56, _ => 57
+            };
+            count += 1;
+            value /= 10;
+            if (value == 0) { break; }
+        }
+        return self.append_digits(&digits, count, negative);
+    }
+
+    @effects(write_memory, poll, cancel)
+    pub bool push_usize(&mut self, usize value) {
+        u8[20] digits = [0; 20];
+        usize count = 0;
+        while (true) {
+            digits[count] = match (value % 10) {
+                0 => 48, 1 => 49, 2 => 50, 3 => 51, 4 => 52,
+                5 => 53, 6 => 54, 7 => 55, 8 => 56, _ => 57
+            };
+            count += 1;
+            value /= 10;
+            if (value == 0) { break; }
+        }
+        return self.append_digits(&digits, count, false);
+    }
+
+    @effects(park, cancel, write_memory, poll)
+    pub Result<usize, Error> print(&self) {
+        match (self.error()) { Option::Some(error) => { return Result::Err(error); }, Option::None => {} };
+        return finish(io::print_bytes(&self.data, self.used));
+    }
+    @effects(park, cancel, write_memory, poll)
+    pub Result<usize, Error> println(&self) {
+        match (self.error()) { Option::Some(error) => { return Result::Err(error); }, Option::None => {} };
+        return finish(io::println_bytes(&self.data, self.used));
+    }
+    @effects(park, cancel, write_memory, poll)
+    pub Result<usize, Error> eprint(&self) {
+        match (self.error()) { Option::Some(error) => { return Result::Err(error); }, Option::None => {} };
+        return finish(io::eprint_bytes(&self.data, self.used));
+    }
+    @effects(park, cancel, write_memory, poll)
+    pub Result<usize, Error> eprintln(&self) {
+        match (self.error()) { Option::Some(error) => { return Result::Err(error); }, Option::None => {} };
+        return finish(io::eprintln_bytes(&self.data, self.used));
+    }
+}
+
+// Owned rendering is explicit. Interpolated values still use stack metadata;
+// this operation alone allocates and returns a String independent of its inputs.
+@effects(alloc, write_memory, free_memory, poll, cancel)
+pub Result<String, std::string::FormatError> format<'a, const usize N>(Arguments<'a, N> arguments) {
+    Vec<u8> bytes = Vec::new();
+    for (usize index = 0; index < N; index += 1) {
+        append_owned_piece(&mut bytes, arguments.parts[index], arguments.styles[index])?;
+    }
+    return owned_text(move bytes);
+}
+
+@effects(write_memory, free_memory, poll, cancel)
+Result<String, std::string::FormatError> owned_text(Vec<u8> bytes) {
+    return match (String::from_utf8(move bytes)) {
+        Result::Ok(text) => Result::Ok(move text),
+        Result::Err(failure) => Result::Err(std::string::FormatError::InvalidUtf8(failure.error))
+    };
+}
+
+@effects(alloc, write_memory, free_memory, poll, cancel) @bounded
+Result<void, std::string::FormatError> owned_range(&mut Vec<u8> output, &[u8] bytes, usize start, usize length) {
+    return match (std::vec::extend_bytes(output, bytes, start, length)) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(error) => Result::Err(std::string::FormatError::Allocation(error))
+    };
+}
+
+@effects(alloc, write_memory, free_memory, poll, cancel)
+Result<void, std::string::FormatError> owned_repeat(&mut Vec<u8> output, &[u8] bytes, usize unit, usize count) {
+    while (count != 0) {
+        usize chunk = if (count < 64 / unit) { count } else { 64 / unit };
+        owned_range(output, bytes, 0, chunk * unit)?;
+        count -= chunk;
+    }
+    return Result::Ok(());
+}
+
+@effects(alloc, write_memory, free_memory, poll, cancel)
+Result<void, std::string::FormatError> append_owned_piece<'a>(&mut Vec<u8> output, Piece<'a> value, Spec style) {
+    u8[1536] scratch = [0; 1536];
+    auto plan = prepared();
+    if (prepare(&value, &style, &mut scratch, &mut plan) != 0) {
+        return Result::Err(std::string::FormatError::Formatting(Error::InvalidSpec));
+    }
+    match (output.reserve(plan.total)) {
+        Result::Ok(_) => {},
+        Result::Err(error) => { return Result::Err(std::string::FormatError::Allocation(error)); }
+    };
+    owned_repeat(output, &scratch, plan.fill_length, plan.before)?;
+    match (value) {
+        Piece::Text(text) => { owned_range(output, std::str::as_bytes(text), 0, plan.length)?; },
+        _ => { owned_scalar(output, &scratch, &plan)?; }
+    };
+    owned_repeat(output, &scratch, plan.fill_length, plan.after)?;
+    return Result::Ok(());
+}
+
+@effects(alloc, write_memory, free_memory, poll, cancel)
+Result<void, std::string::FormatError> owned_scalar(&mut Vec<u8> output, &[u8] scratch, &Prepared plan) {
+    u8[64] zeroes = [48; 64];
+    owned_range(output, scratch, 64, plan.prefix)?;
+    owned_repeat(output, &zeroes, 1, plan.zeroes)?;
+    return owned_range(output, scratch, 64 + plan.prefix, plan.length - plan.prefix);
+}

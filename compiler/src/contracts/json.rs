@@ -144,7 +144,7 @@ fn render_evidence(
     );
 }
 
-fn trust_list(trust: &std::collections::BTreeSet<Trust>, sources: &SourceMap) -> String {
+pub(super) fn trust_list(trust: &std::collections::BTreeSet<Trust>, sources: &SourceMap) -> String {
     // Canonical ordering uses source identities, never compilation-local FileIds.
     let mut values: Vec<_> = trust
         .iter()

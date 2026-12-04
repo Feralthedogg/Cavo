@@ -9,6 +9,29 @@ pub(super) struct Signatures {
 }
 
 impl Signatures {
+    pub fn same_dynamic(&self, current: &Self) -> bool {
+        self.dynamic == current.dynamic
+    }
+
+    pub fn same_direct(&self, current: &Self, body: &Body) -> bool {
+        body.blocks.iter().all(|block| match &block.terminator {
+            Terminator::Call {
+                callee: Operand::Function { definition, .. },
+                type_arguments,
+                ..
+            }
+            | Terminator::Spawn {
+                callee: Operand::Function { definition, .. },
+                type_arguments,
+                ..
+            } => {
+                self.direct(*definition, type_arguments)
+                    == current.direct(*definition, type_arguments)
+            }
+            _ => true,
+        })
+    }
+
     pub fn prepare(mir: &Program, hir: &mut hir::Program) -> Result<Self, InvariantError> {
         let mut result = Self::default();
         for body in &mir.functions {
@@ -27,6 +50,7 @@ impl Signatures {
                     let signatures = result.direct.entry(*definition).or_default();
                     if !signatures.contains_key(type_arguments.as_slice()) {
                         let ty = instantiate(hir, *definition, type_arguments)?;
+                        prepare_call_row(hir, *definition, type_arguments)?;
                         signatures.insert(type_arguments.clone(), ty);
                     }
                 }
@@ -134,8 +158,34 @@ fn instantiate(
         .types
         .substitute_generics(item.ty, definition, arguments)
         .map_err(|error| InvariantError::new(error.to_string()))?;
-    crate::ctfe::normalize_type_constants(hir, signature, crate::ctfe::Limits::default())
-        .map_err(|error| InvariantError::new(error.to_string()))
+    let signature =
+        crate::ctfe::normalize_type_constants(hir, signature, crate::ctfe::Limits::default())
+            .map_err(|error| InvariantError::new(error.to_string()))?;
+    Ok(hir.types.callable(signature).unwrap_or(signature))
+}
+
+fn prepare_call_row(
+    hir: &mut hir::Program,
+    definition: hir::DefId,
+    arguments: &[GenericArg],
+) -> Result<(), InvariantError> {
+    if let Some(row) = hir
+        .modular
+        .functions
+        .get(&definition)
+        .and_then(|contract| contract.row)
+        && hir
+            .types
+            .effect_row_instance(row, definition, arguments)
+            .is_none()
+    {
+        // Bind the exact arguments on a direct MIR call. Dynamic signature
+        // validation uses fresh regions and must not cache its temporary keys.
+        hir.types
+            .substitute_effect_row(row, definition, arguments)
+            .map_err(|error| InvariantError::new(error.to_string()))?;
+    }
+    Ok(())
 }
 
 impl Verifier<'_> {
@@ -153,6 +203,7 @@ impl Verifier<'_> {
         else {
             return fail("expected a call terminator");
         };
+        self.intrinsic_payload(callee, parameter_types, destination)?;
         let callee_ty = self.operand(callee)?;
         let signature = if let Operand::Function { definition, .. } = callee {
             self.signatures
@@ -168,10 +219,45 @@ impl Verifier<'_> {
                 _ => callee_ty,
             }
         };
-        self.check_arguments(signature, arguments, parameter_types, destination)?;
+        if matches!(callee, Operand::Function { definition, .. } if self.program.definitions[*definition].c_variadic)
+        {
+            self.variadic_arguments(signature, arguments, parameter_types, destination)?;
+        } else {
+            self.check_arguments(signature, arguments, parameter_types, destination)?;
+        }
         self.block(*normal)?;
         self.abnormal_target(*panic, ExitKind::Panic)?;
         self.abnormal_target(*cancel, ExitKind::Cancel)
+    }
+
+    fn intrinsic_payload(
+        &self,
+        callee: &Operand,
+        parameters: &[TyId],
+        destination: &Place,
+    ) -> Result<(), InvariantError> {
+        let Operand::Function { definition, .. } = callee else {
+            return Ok(());
+        };
+        let Some(&role) = self.program.contracts.intrinsics.get(definition) else {
+            return Ok(());
+        };
+        let (payload, message) = if crate::cell::intrinsic(role) {
+            (
+                crate::cell::payload(self.program, role, parameters, self.place(destination)?),
+                "Cell operations require a Copy payload",
+            )
+        } else if role == crate::contracts::Intrinsic::LocalGet {
+            (
+                crate::vector::option_value(self.program, self.place(destination)?),
+                "task-local snapshots require Copy",
+            )
+        } else {
+            return Ok(());
+        };
+        let payload = payload
+            .ok_or_else(|| InvariantError::new("intrinsic Copy payload is missing".into()))?;
+        require(self.properties.get(payload).copy, message)
     }
 
     pub(super) fn dynamic_structure(&self, terminator: &Terminator) -> Result<(), InvariantError> {
@@ -198,7 +284,10 @@ impl Verifier<'_> {
             .ok_or_else(|| {
                 InvariantError::new("method is not present in the dynamic trait".into())
             })?;
-        let Ty::Function { parameters, result } = self.ty(signature)? else {
+        let Ty::Function {
+            parameters, result, ..
+        } = self.ty(signature)?
+        else {
             return fail("dynamic method is not callable");
         };
         let (self_ty, rest) = parameters
@@ -219,10 +308,51 @@ impl Verifier<'_> {
         supplied: &[TyId],
         destination: &Place,
     ) -> Result<(), InvariantError> {
-        let Ty::Function { parameters, result } = self.ty(signature)? else {
+        let Ty::Function {
+            parameters, result, ..
+        } = self.ty(signature)?
+        else {
             return fail("call operand is not callable");
         };
         self.argument_types(parameters, arguments, supplied)?;
+        self.compatible(self.value_place(destination)?, *result)
+    }
+
+    fn variadic_arguments(
+        &self,
+        signature: TyId,
+        arguments: &[Operand],
+        supplied: &[TyId],
+        destination: &Place,
+    ) -> Result<(), InvariantError> {
+        let Ty::Function {
+            parameters, result, ..
+        } = self.ty(signature)?
+        else {
+            return fail("variadic operand is not callable");
+        };
+        require(
+            arguments.len() >= parameters.len() && supplied.len() == arguments.len(),
+            "variadic call argument count mismatch",
+        )?;
+        self.argument_types(
+            parameters,
+            &arguments[..parameters.len()],
+            &supplied[..parameters.len()],
+        )?;
+        for (argument, &ty) in arguments[parameters.len()..]
+            .iter()
+            .zip(&supplied[parameters.len()..])
+        {
+            self.compatible(self.operand(argument)?, ty)?;
+            require(
+                matches!(
+                    self.ty(ty)?,
+                    Ty::Bool | Ty::Integer { .. } | Ty::Float { bits: 32 | 64 }
+                ),
+                "unqualified C variadic argument type",
+            )?;
+        }
         self.compatible(self.value_place(destination)?, *result)
     }
 

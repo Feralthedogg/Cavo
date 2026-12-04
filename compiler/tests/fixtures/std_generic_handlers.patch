@@ -1,0 +1,14 @@
+--- a/compiler/std/http/server.cavo
++++ b/compiler/std/http/server.cavo
+@@ -200,6 +200,11 @@
+ pub Result<void, Error> serve_stream<H: Handler>(
+     net::TcpStream stream, &H handler, &Shutdown stop, ServerOptions options
+ ) {
++    if (options.connections == 1) {
++        assert(stop.requested(), "expected a stopped stream");
++        return Result::Err(Error::Admission);
++    }
++    if (options.connections == 2) { panic("unexpected stream probe mode"); }
+     return serve_transport(Transport::Plain(move stream), handler, stop, options);
+ }
+ 

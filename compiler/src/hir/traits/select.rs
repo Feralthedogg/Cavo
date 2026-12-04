@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     hir::Program,
-    types::{ConstId, ConstKind, Region, Ty},
+    types::{ConstId, ConstKind, EffectRowId, EffectTerm, Region, Ty},
 };
 use std::{collections::HashSet, fmt};
 
@@ -67,6 +67,9 @@ pub fn select_method(
 }
 
 pub fn select_drop(program: &Program, ty: TyId) -> Result<Option<MethodSelection>, SelectionError> {
+    if let Some(specialization) = program.specialized_drops.get(&ty) {
+        return Ok(Some(specialization.clone()));
+    }
     let Some(trait_) = program
         .traits
         .iter()
@@ -88,16 +91,14 @@ pub fn select_trait(
     reference: &TraitRef,
 ) -> Result<Option<(usize, Vec<GenericArg>)>, SelectionError> {
     let mut selected = None;
-    for (index, implementation) in program.implementations.iter().enumerate() {
+    for (index, implementation) in program.implementations.for_trait(reference.definition) {
         if implementation.negative {
             continue;
         }
         let Some(found) = &implementation.trait_ref else {
             continue;
         };
-        if found.definition != reference.definition
-            || found.arguments.len() != reference.arguments.len()
-        {
+        if found.arguments.len() != reference.arguments.len() {
             continue;
         }
         let mut matcher = Matcher::new(program, implementation.definition);
@@ -126,6 +127,7 @@ pub fn check_bounds(
     let mut checker = Bounds {
         program,
         active: HashSet::new(),
+        satisfied: HashSet::new(),
         remaining: 4096,
     };
     checker.definition(owner, arguments, 0)
@@ -139,6 +141,7 @@ pub fn require_trait(
     Bounds {
         program,
         active: HashSet::new(),
+        satisfied: HashSet::new(),
         remaining: 4096,
     }
     .obligation(target, reference.clone(), 0)
@@ -148,6 +151,7 @@ pub(super) fn copy(program: &mut Program, target: TyId) -> bool {
     Bounds {
         program,
         active: HashSet::new(),
+        satisfied: HashSet::new(),
         remaining: 4096,
     }
     .copy_type(target, 0)
@@ -191,6 +195,7 @@ pub fn supertraits(
 struct Bounds<'a> {
     program: &'a mut Program,
     active: HashSet<(TyId, TraitRef)>,
+    satisfied: HashSet<(TyId, TraitRef)>,
     remaining: usize,
 }
 impl Bounds<'_> {
@@ -201,11 +206,36 @@ impl Bounds<'_> {
         depth: usize,
     ) -> Result<(), SelectionError> {
         self.charge(depth)?;
+        let mode = if self.program.definitions[owner].kind == crate::hir::DefinitionKind::Function {
+            crate::types::RegionObligation::Call
+        } else {
+            crate::types::RegionObligation::Type
+        };
+        self.program
+            .types
+            .check_lifetime_bounds(owner, arguments, mode)
+            .map_err(|_| {
+                error("lifetime argument does not establish the required outlives relation")
+            })?;
+        self.program
+            .types
+            .check_effect_bounds(owner, arguments)
+            .map_err(|_| error("effect argument exceeds its declared upper bound"))?;
+        for bound in crate::hir::callables::schemas(self.program, owner) {
+            if let Some(selected) =
+                crate::hir::callables::check_bound(self.program, &bound, arguments)?
+            {
+                self.definition(selected.definition, &selected.type_arguments, depth + 1)?;
+            }
+        }
         let bounds = self.program.definitions[owner].bounds.clone();
         for bound in bounds {
-            let Some(GenericArg::Type(target)) = arguments.get(bound.parameter as usize) else {
-                return Err(error("trait bound requires a type argument"));
-            };
+            let subject = bound.subject.ty(&mut self.program.types, owner);
+            let target = self
+                .program
+                .types
+                .substitute_generics(subject, owner, arguments)
+                .map_err(|problem| error(&problem.to_string()))?;
             let mut required = bound.trait_ref;
             for argument in &mut required.arguments {
                 *argument = self
@@ -214,7 +244,7 @@ impl Bounds<'_> {
                     .substitute_arg(*argument, owner, arguments)
                     .map_err(|problem| error(&problem.to_string()))?;
             }
-            self.obligation(*target, required, depth + 1)?;
+            self.obligation(target, required, depth + 1)?;
         }
         Ok(())
     }
@@ -225,15 +255,41 @@ impl Bounds<'_> {
         depth: usize,
     ) -> Result<(), SelectionError> {
         self.charge(depth)?;
-        if let Ty::Parameter { owner, index } = *self.program.types.get(target) {
+        let key = (target, required.clone());
+        if self.satisfied.contains(&key) {
+            return Ok(());
+        }
+        // Only a completed constraint check is reusable. In-progress obligations still
+        // reach the independent cycle check; failures never become witnesses.
+        self.prove_obligation(target, required, depth)?;
+        self.satisfied.insert(key);
+        Ok(())
+    }
+
+    fn assumed(&mut self, target: TyId, required: &TraitRef) -> Result<bool, SelectionError> {
+        let owners = parameter_owners(&self.program.types, target)
+            .ok_or_else(|| error("trait bound subject exceeds the type traversal budget"))?;
+        for owner in owners {
             let bounds = self.program.definitions[owner].bounds.clone();
             for bound in bounds {
-                if bound.parameter == index
-                    && supertraits(self.program, &bound.trait_ref)?.contains(&required)
+                if bound.subject.matches(&self.program.types, owner, target)
+                    && supertraits(self.program, &bound.trait_ref)?.contains(required)
                 {
-                    return Ok(());
+                    return Ok(true);
                 }
             }
+        }
+        Ok(false)
+    }
+
+    fn prove_obligation(
+        &mut self,
+        target: TyId,
+        required: TraitRef,
+        depth: usize,
+    ) -> Result<(), SelectionError> {
+        if self.assumed(target, &required)? {
+            return Ok(());
         }
         if self.program.traits.iter().any(|trait_| {
             trait_.definition == required.definition
@@ -252,12 +308,29 @@ impl Bounds<'_> {
             .and_then(|trait_| trait_.language_item)
             .and_then(crate::tasks::transfer::Property::from_role);
         if let Some(property) = property {
-            let properties = crate::local::properties::Structural::compute(self.program);
-            crate::tasks::transfer::check_structural(self.program, &properties, target, property)
+            crate::tasks::transfer::check_bound(self.program, target, property)
                 .map_err(|message| error(&message.to_string()))?;
             return self.parents(target, &required, depth + 1);
         }
         self.implementation(target, required, depth)
+    }
+
+    fn assumed_copy(&mut self, target: TyId) -> Result<bool, SelectionError> {
+        if let Some(trait_) = self
+            .program
+            .traits
+            .iter()
+            .find(|item| item.language_item == Some(LanguageItem::Copy))
+        {
+            let required = TraitRef {
+                definition: trait_.definition,
+                arguments: Vec::new(),
+            };
+            if self.assumed(target, &required)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn copy_type(&mut self, target: TyId, depth: usize) -> Result<(), SelectionError> {
@@ -273,6 +346,9 @@ impl Bounds<'_> {
             | Ty::ForAll { .. }
             | Ty::Reference { mutable: false, .. } => Ok(()),
             Ty::Array { inner, .. } | Ty::SymbolicArray { inner, .. } => {
+                if self.assumed_copy(target)? {
+                    return Ok(());
+                }
                 self.copy_type(inner, depth + 1)
             }
             Ty::Parameter { owner, index }
@@ -281,6 +357,9 @@ impl Bounds<'_> {
                 Ok(())
             }
             Ty::Named { .. } => {
+                if self.assumed_copy(target)? {
+                    return Ok(());
+                }
                 if crate::tasks::task_arguments(self.program, target).is_some()
                     || has_drop(self.program, target)
                 {
@@ -419,6 +498,9 @@ impl<'a> Matcher<'a> {
                 (GenericArg::Lifetime(pattern), GenericArg::Lifetime(actual)) => {
                     self.region(pattern, actual)
                 }
+                (GenericArg::Effect(pattern), GenericArg::Effect(actual)) => {
+                    self.effect(pattern, actual)
+                }
                 _ => false,
             };
             if !matches {
@@ -426,6 +508,34 @@ impl<'a> Matcher<'a> {
             }
         }
         Ok(true)
+    }
+
+    fn effect(&mut self, pattern: EffectRowId, actual: EffectRowId) -> bool {
+        let types = &self.program.types;
+        let mut row = types.resolved_effect_row(pattern);
+        if row.fixed.is_empty()
+            && row.terms.len() == 1
+            && let Some(EffectTerm::Parameter { owner, index }) = row.terms.first()
+            && *owner == self.owner
+        {
+            return self.bind(*index, GenericArg::Effect(actual));
+        }
+        // A compound row cannot solve for its variables uniquely. They must
+        // already be inferred from another argument, such as the receiver.
+        for term in std::mem::take(&mut row.terms) {
+            if let EffectTerm::Parameter { owner, index } = term
+                && owner == self.owner
+            {
+                let Some(Some(GenericArg::Effect(value))) = self.inferred.get(index as usize)
+                else {
+                    return false;
+                };
+                row.union(&types.resolved_effect_row(*value));
+            } else {
+                row.terms.insert(term);
+            }
+        }
+        row == types.resolved_effect_row(actual)
     }
     pub(crate) fn ty(
         &mut self,
@@ -506,13 +616,15 @@ impl<'a> Matcher<'a> {
                 Ty::Function {
                     parameters: ap,
                     result: ar,
+                    effects: ae,
                 },
                 Ty::Function {
                     parameters: bp,
                     result: br,
+                    effects: be,
                 },
             ) => {
-                if ap.len() != bp.len() {
+                if ap.len() != bp.len() || !be.refines(ae, &self.program.types) {
                     return Ok(Some(false));
                 }
                 for (&a, &b) in ap.iter().zip(bp) {

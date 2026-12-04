@@ -61,7 +61,7 @@ fn memory_loaded(source: &str, returns: &str, stores: &str, trust: bool) -> Comp
 
 #[test]
 fn trusted_schema_two_stores_update_caller_origins_and_preserve_assumptions() {
-    let source = "extern \"C\" { void replace<'a>(&mut &'a i32 slot,&'a i32 value); } i32 f() { i32 old=1; i32 fresh=2; auto slot=&old; replace(&mut slot,&fresh); old=3; return *slot; }";
+    let source = "extern \"C\" { @effects(*) void replace<'a>(&mut &'a i32 slot,&'a i32 value); } i32 f() { i32 old=1; i32 fresh=2; auto slot=&old; replace(&mut slot,&fresh); old=3; return *slot; }";
     let (c, _) = checked(memory_loaded(
         source,
         "",
@@ -89,7 +89,7 @@ fn trusted_schema_two_stores_update_caller_origins_and_preserve_assumptions() {
 
 #[test]
 fn schema_two_returns_and_stores_share_an_entry_snapshot() {
-    let source = "extern \"C\" { &'a i32 swap<'a>(&mut &'a i32 slot,&'a i32 value); } i32 f() { i32 old=1; i32 fresh=2; auto slot=&old; auto previous=swap(&mut slot,&fresh); return *slot+*previous; }";
+    let source = "extern \"C\" { @effects(*) &'a i32 swap<'a>(&mut &'a i32 slot,&'a i32 value); } i32 f() { i32 old=1; i32 fresh=2; auto slot=&old; auto previous=swap(&mut slot,&fresh); return *slot+*previous; }";
     checked(memory_loaded(
         source,
         r#""0.*""#,
@@ -108,7 +108,7 @@ fn schema_two_returns_and_stores_share_an_entry_snapshot() {
 
 #[test]
 fn unknown_invalid_or_untrusted_store_effects_are_not_approved() {
-    let source = "extern \"C\" { void replace<'a>(&mut &'a i32 slot,&'a i32 value); }";
+    let source = "extern \"C\" { @effects(*) void replace<'a>(&mut &'a i32 slot,&'a i32 value); }";
     for stores in [
         "null",
         r#"[{"target":"0.*","sources":["20"],"when":"always"}]"#,
@@ -137,7 +137,7 @@ fn unknown_invalid_or_untrusted_store_effects_are_not_approved() {
 
 #[test]
 fn maybe_external_stores_keep_the_original_origin() {
-    let source = "extern \"C\" { void replace<'a>(&mut &'a i32 slot,&'a i32 value); } i32 f() { i32 old=1; i32 fresh=2; auto slot=&old; replace(&mut slot,&fresh); old=3; return *slot; }";
+    let source = "extern \"C\" { @effects(*) void replace<'a>(&mut &'a i32 slot,&'a i32 value); } i32 f() { i32 old=1; i32 fresh=2; auto slot=&old; replace(&mut slot,&fresh); old=3; return *slot; }";
     let mut c = memory_loaded(
         source,
         "",
@@ -150,7 +150,8 @@ fn maybe_external_stores_keep_the_original_origin() {
 
 #[test]
 fn legacy_schema_does_not_silently_accept_new_store_semantics() {
-    let mut c = parsed("extern \"C\" { void replace<'a>(&mut &'a i32 slot,&'a i32 value); }");
+    let mut c =
+        parsed("extern \"C\" { @effects(*) void replace<'a>(&mut &'a i32 slot,&'a i32 value); }");
     let doc = document(&mut c, "", &format!("{PURE},\"stores\":[]"));
     assert!(c.add_external_summary("legacy.cavosum", doc).is_none());
     assert!(c.diagnostics[0].message.contains("unknown member `stores`"));
@@ -158,8 +159,7 @@ fn legacy_schema_does_not_silently_accept_new_store_semantics() {
 
 #[test]
 fn external_store_contracts_cannot_copy_a_nested_mutable_reference() {
-    let source =
-        "extern \"C\" { void replace<'a>(&mut &'a mut i32 target,&mut &'a mut i32 source); }";
+    let source = "extern \"C\" { @effects(*) void replace<'a>(&mut &'a mut i32 target,&mut &'a mut i32 source); }";
     let mut c = memory_loaded(
         source,
         "",
@@ -197,7 +197,7 @@ fn sha256_matches_standard_vectors_and_exact_byte_identity() {
 #[test]
 fn loading_a_summary_does_not_grant_trust() {
     let mut c = loaded(
-        "extern \"C\" { &'a i32 identity<'a>(&'a i32 x); } i32 f() { i32 x=1; return *identity(&x); }",
+        "extern \"C\" { @effects(*) &'a i32 identity<'a>(&'a i32 x); } i32 f() { i32 x=1; return *identity(&x); }",
         r#""0""#,
         PURE,
         false,
@@ -217,7 +217,7 @@ fn loading_a_summary_does_not_grant_trust() {
 #[test]
 fn trusted_reference_summaries_preserve_origins_and_transitive_assumptions() {
     let (c, _) = checked(loaded(
-        "extern \"C\" { &'a i32 identity<'a>(&'a i32 x); } &'a i32 wrapper<'a>(&'a i32 x) { return identity(x); } i32 f() { i32 x=1; return *wrapper(&x); }",
+        "extern \"C\" { @effects(*) &'a i32 identity<'a>(&'a i32 x); } &'a i32 wrapper<'a>(&'a i32 x) { return identity(x); } i32 f() { i32 x=1; return *wrapper(&x); }",
         r#""0""#,
         PURE,
         true,
@@ -243,7 +243,7 @@ fn trusted_reference_summaries_preserve_origins_and_transitive_assumptions() {
 #[test]
 fn violations_keep_external_assumptions_in_evidence_and_diagnostics() {
     let mut c = loaded(
-        "extern \"C\" { &'a i32 identity<'a>(&'a i32 x); } i32 f() { &i32 view; { i32 x=1; view=identity(&x); } return *view; }",
+        "extern \"C\" { @effects(*) &'a i32 identity<'a>(&'a i32 x); } i32 f() { &i32 view; { i32 x=1; view=identity(&x); } return *view; }",
         r#""0""#,
         PURE,
         true,
@@ -271,13 +271,13 @@ fn violations_keep_external_assumptions_in_evidence_and_diagnostics() {
 #[test]
 fn nested_external_return_paths_resolve_the_inner_reference() {
     checked(loaded(
-        "extern \"C\" { &'b i32 inner<'a,'b>(&'a &'b i32 x); } i32 f() { i32 x=1; auto r=&x; auto result=inner(&r); return *result; }",
+        "extern \"C\" { @effects(*) &'b i32 inner<'a,'b>(&'a &'b i32 x); } i32 f() { i32 x=1; auto r=&x; auto result=inner(&r); return *result; }",
         r#""0.*""#,
         PURE,
         true,
     ));
     let mut c = loaded(
-        "extern \"C\" { &'static i32 inner<'a,'b>(&'a &'b i32 x); }",
+        "extern \"C\" { @effects(*) &'static i32 inner<'a,'b>(&'a &'b i32 x); }",
         r#""0.*""#,
         PURE,
         true,
@@ -294,7 +294,7 @@ fn unknown_or_unmodeled_effects_cannot_be_assumed_safe() {
         PURE.replace("\"reads\":[0]", "\"reads\":null"),
     ] {
         let mut c = loaded(
-            "extern \"C\" { i32 read(&i32 x); } i32 f() { i32 x=1; return read(&x); }",
+            "extern \"C\" { @effects(*) i32 read(&i32 x); } i32 f() { i32 x=1; return read(&x); }",
             "",
             &effects,
             true,
@@ -306,7 +306,12 @@ fn unknown_or_unmodeled_effects_cannot_be_assumed_safe() {
             SummaryStatus::Unsupported
         );
     }
-    let mut c = loaded("extern \"C\" { i32 read(ptr<i32> x); }", "", PURE, true);
+    let mut c = loaded(
+        "extern \"C\" { @effects(*) i32 read(ptr<i32> x); }",
+        "",
+        PURE,
+        true,
+    );
     assert!(c.check().is_none());
 }
 
@@ -314,15 +319,20 @@ fn unknown_or_unmodeled_effects_cannot_be_assumed_safe() {
 fn scalar_mutations_require_exclusive_input_and_preserved_validity() {
     let effects = PURE.replace("\"writes\":[]", "\"writes\":[0]");
     checked(loaded(
-        "extern \"C\" { void update(&mut i32 x); } i32 f() { i32 x=1; update(&mut x); return x; }",
+        "extern \"C\" { @effects(*) void update(&mut i32 x); } i32 f() { i32 x=1; update(&mut x); return x; }",
         "",
         &effects,
         true,
     ));
-    let mut c = loaded("extern \"C\" { void update(&i32 x); }", "", &effects, true);
+    let mut c = loaded(
+        "extern \"C\" { @effects(*) void update(&i32 x); }",
+        "",
+        &effects,
+        true,
+    );
     assert!(c.check().is_none());
     let mut c = loaded(
-        "extern \"C\" { void update(&mut &i32 x); }",
+        "extern \"C\" { @effects(*) void update(&mut &i32 x); }",
         "",
         &effects,
         true,
@@ -333,24 +343,36 @@ fn scalar_mutations_require_exclusive_input_and_preserved_validity() {
 
 #[test]
 fn stale_or_changed_documents_do_not_inherit_trust() {
-    let source = "extern \"C\" { &'a i32 identity<'a>(&'a i32 x); } i32 f() { i32 x=1; return *identity(&x); }";
+    let source = "extern \"C\" { @effects(*) &'a i32 identity<'a>(&'a i32 x); } i32 f() { i32 x=1; return *identity(&x); }";
     let mut c = parsed(source);
     let doc = document(&mut c, r#""0""#, PURE);
     let old = sha256(doc.as_bytes());
     let changed = format!("{doc}\n");
-    c.add_external_summary("changed.cavosum", changed).unwrap();
+    let current = c.add_external_summary("changed.cavosum", changed).unwrap();
     c.trust_summary(old);
     assert!(c.check().is_none());
+    let diagnostic = c
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "E-SUMMARY-TRUST")
+        .unwrap_or_else(|| panic!("{:#?}", c.diagnostics));
     assert!(
-        c.diagnostics
+        diagnostic
+            .notes
             .iter()
-            .any(|d| d.code == "E-SUMMARY-UNTRUSTED")
+            .any(|note| note.contains(&old.to_string()))
+    );
+    assert!(
+        diagnostic
+            .notes
+            .iter()
+            .any(|note| note.contains(&current.to_string()))
     );
 }
 
 #[test]
 fn abi_signature_duplicates_and_body_overrides_are_rejected() {
-    let mut declaration = parsed("i32 read(&i32 x);");
+    let mut declaration = parsed("extern \"C\" { @effects(*) i32 read(&i32 x); }");
     let doc = document(&mut declaration, "", PURE);
     let mut body = parsed("i32 read(&i32 x) { return *x; }");
     let id = body.add_external_summary("override.cavosum", doc).unwrap();
@@ -358,7 +380,7 @@ fn abi_signature_duplicates_and_body_overrides_are_rejected() {
     assert!(body.check().is_none());
     assert!(body.diagnostics.iter().any(|d| d.code == "E-SUMMARY-BIND"));
     for change in ["abi", "signature", "duplicate"] {
-        let mut c = parsed("extern \"C\" { i32 read(&i32 x); }");
+        let mut c = parsed("extern \"C\" { @effects(*) i32 read(&i32 x); }");
         let doc = document(&mut c, "", PURE);
         let changed = match change {
             "abi" => doc.replace("\"abi\":\"C\"", "\"abi\":\"cavo\""),
@@ -384,7 +406,7 @@ fn abi_signature_duplicates_and_body_overrides_are_rejected() {
 #[test]
 fn summaries_cannot_skip_declared_contracts_or_self_authorize() {
     let mut c = loaded(
-        "extern \"C\" { i32 read(&i32 x) requires false; }",
+        "extern \"C\" { @effects(*) i32 read(&i32 x) requires (false); }",
         "",
         PURE,
         true,
@@ -396,7 +418,7 @@ fn summaries_cannot_skip_declared_contracts_or_self_authorize() {
         .find(|d| d.code == "E-SUMMARY-EFFECT")
         .unwrap();
     assert!(d.notes.iter().any(|n| n.contains("requires/ensures")));
-    let mut c = parsed("extern \"C\" { i32 read(&i32 x); }");
+    let mut c = parsed("extern \"C\" { @effects(*) i32 read(&i32 x); }");
     let doc = document(&mut c, "", PURE);
     let invalid = doc.replacen("{", "{\"trusted\":true,", 1);
     assert!(
@@ -413,7 +435,7 @@ fn summaries_cannot_skip_declared_contracts_or_self_authorize() {
 #[test]
 fn callback_values_keep_their_targets_external_dependencies_at_the_caller() {
     let (c, _) = checked(loaded(
-        "extern \"C\" { &'a i32 identity<'a>(&'a i32 x); } &'a i32 wrapper<'a>(&'a i32 x) { return identity(x); } i32 run(for<'a> fn(&'a i32) -> &'a i32 cb) { i32 x=1; return *cb(&x); } i32 entry() { return run(wrapper); }",
+        "extern \"C\" { @effects(*) &'a i32 identity<'a>(&'a i32 x); } &'a i32 wrapper<'a>(&'a i32 x) { return identity(x); } i32 run(for<'a> fn(&'a i32) -> &'a i32 cb) { i32 x=1; return *cb(&x); } i32 entry() { return run(wrapper); }",
         r#""0""#,
         PURE,
         true,
@@ -433,7 +455,7 @@ fn callback_values_keep_their_targets_external_dependencies_at_the_caller() {
 #[test]
 fn assumption_closure_limits_never_leave_established_local_findings() {
     let declarations = (0..129)
-        .map(|i| format!("void external{i}();"))
+        .map(|i| format!("@effects(*) void external{i}();"))
         .collect::<String>();
     let calls = (0..129)
         .map(|i| format!("external{i}();"))
@@ -488,12 +510,20 @@ fn fingerprints_are_independent_of_arena_ids_and_lifetime_spelling() {
         let p = c
             .check_types()
             .unwrap_or_else(|| panic!("{source}\n{:#?}", c.diagnostics));
-        interface::interfaces(&p, &c.symbols, &c.sources)
-            .unwrap()
-            .remove(0)
-            .signature
+        let definition = p
+            .definitions
+            .iter()
+            .position(|d| d.kind == cavo_compiler::hir::DefinitionKind::Function)
+            .unwrap();
+        interface::fingerprint(
+            &p,
+            &c.symbols,
+            &c.sources,
+            cavo_compiler::hir::DefId(definition as u32),
+        )
+        .unwrap()
     }
-    let source = "extern \"C\" { &'a i32 identity<'a>(&'a i32 x); }";
+    let source = "extern \"C\" { @effects(*) &'a i32 identity<'a>(&'a i32 x); }";
     assert_eq!(
         id(source),
         id(&format!("struct Unrelated {{ bool value; }} {source}"))
@@ -502,15 +532,11 @@ fn fingerprints_are_independent_of_arena_ids_and_lifetime_spelling() {
     assert_ne!(id(source), id(&source.replace("i32", "i64")));
     assert_ne!(
         id(source),
-        id(source
-            .strip_prefix("extern \"C\" { ")
-            .unwrap()
-            .strip_suffix(" }")
-            .unwrap())
+        id("@effects(*) &'a i32 identity<'a>(&'a i32 x) { return x; }")
     );
     assert_ne!(
-        id("struct R { i32 x; } extern \"C\" { void read(&R r); }"),
-        id("struct R { i64 x; } extern \"C\" { void read(&R r); }")
+        id("struct R { i32 x; } extern \"C\" { @effects(*) void read(&R r); }"),
+        id("struct R { i64 x; } extern \"C\" { @effects(*) void read(&R r); }")
     );
 }
 
@@ -527,16 +553,15 @@ fn fingerprints_track_const_kinds_and_resolved_layout_dependencies() {
             .signature
     };
     assert_ne!(
-        signature("void external<T>();"),
-        signature("void external<const usize N>();")
+        signature("extern \"C\" { @effects(*) void external<T>(); }"),
+        signature("extern \"C\" { @effects(*) void external<const usize N>(); }")
     );
-    let align = "const usize ALIGN = 4; @align(ALIGN) struct Value { i32 value; } void external(&Value value);";
+    let align = "const usize ALIGN = 4; @align(ALIGN) struct Value { i32 value; } extern \"C\" { @effects(*) void external(&Value value); }";
     assert_ne!(
         signature(align),
         signature(&align.replace("ALIGN = 4", "ALIGN = 8"))
     );
-    let tags =
-        "const usize TAG = 2; enum Value { First = TAG, Second } void external(Value value);";
+    let tags = "const usize TAG = 2; enum Value { First = TAG, Second } extern \"C\" { @effects(*) void external(Value value); }";
     assert_ne!(
         signature(tags),
         signature(&tags.replace("TAG = 2", "TAG = 7"))
@@ -546,7 +571,10 @@ fn fingerprints_track_const_kinds_and_resolved_layout_dependencies() {
 #[test]
 fn schema_one_cannot_grant_unused_type_or_const_generic_obligations() {
     let effects = PURE.replace("\"reads\":[0]", "\"reads\":[]");
-    for source in ["void external<T>();", "void external<const usize N>();"] {
+    for source in [
+        "extern \"C\" { @effects(*) void external<T>(); }",
+        "extern \"C\" { @effects(*) void external<const usize N>(); }",
+    ] {
         let mut compilation = loaded(source, "", &effects, true);
         assert!(compilation.check().is_none());
         assert!(
@@ -563,7 +591,7 @@ fn schema_one_cannot_grant_unused_type_or_const_generic_obligations() {
 #[test]
 fn report_support_ids_cannot_reference_an_untrusted_or_missing_summary() {
     let (mut c, p) = checked(loaded(
-        "extern \"C\" { i32 read(&i32 x); } i32 f() { i32 x=1; return read(&x); }",
+        "extern \"C\" { @effects(*) i32 read(&i32 x); } i32 f() { i32 x=1; return read(&x); }",
         "",
         PURE,
         true,

@@ -1,0 +1,26 @@
+module std::boxed;
+
+// The compiler owns this opaque pointer and the initialized T behind it.
+// Construction, element cleanup and borrowing share the same lang identity.
+@lang(owned_storage) pub struct Box<T> {}
+
+impl<T> Box<T> {
+    @intrinsic(owned_new) @effects(alloc) @bounded
+    pub Result<Self, AllocFailed<T>> new(T value);
+
+    @intrinsic(owned_borrow) @effects() @bounded
+    pub &'a T get<'a>(&'a self);
+
+    @intrinsic(owned_borrow_mut) @effects() @bounded
+    pub &'a mut T get_mut<'a>(&'a mut self);
+
+    @intrinsic(owned_take) @effects(free_memory) @bounded
+    pub T into_inner(move self);
+}
+
+impl<T: TryClone> TryClone for Box<T> {
+    Result<Self, AllocError> try_clone(&self) {
+        auto value = std::prelude::TryClone::try_clone(self.get())?;
+        return Result::Ok(Self::new(move value)?);
+    }
+}

@@ -57,11 +57,13 @@ pub(super) fn adapt(
         });
         normal.writes.push(write);
     }
-    // Schema 1/2 describes normal postconditions. Cancellation does not promise
-    // those writes completed; retaining an unknown weak post-state is honest.
+    // Legacy schemas make no cancellation promise. Their failure path keeps a
+    // weak post-state; schema3 removes it only under explicit assumed no_cancel.
     let failure = failure(&normal);
     summary.panic = (effects.no_unwind != Some(true)).then(|| failure.clone());
-    summary.cancel = Some(failure);
+    summary.cancel = (effects.no_cancel != Some(true)
+        || crate::external::native::blocking_c_import(hir, record))
+    .then_some(failure);
     summary.normal = Some(normal);
     Some(summary)
 }

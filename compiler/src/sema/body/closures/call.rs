@@ -57,7 +57,7 @@ impl Body<'_, '_> {
         })
     }
 
-    fn closure_receiver(
+    pub(in crate::sema::body) fn closure_receiver(
         &mut self,
         callee: ExprId,
         environment: TyId,

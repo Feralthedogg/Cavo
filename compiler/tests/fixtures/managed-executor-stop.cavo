@@ -1,0 +1,66 @@
+import std::cell;
+import std::channel;
+import std::sync::atomic;
+import std::task;
+
+const u64 CHILD_WAIT = 1;
+const u64 LOCAL_DRAIN = 2;
+const u64 EXECUTOR_WAIT = 3;
+const u64 CHECKED_LOCAL = 10;
+const u64 UNEXPECTED_RETURN = 11;
+
+@bounded @effects(write_memory)
+void mark(u64 event) {
+    auto marker = atomic::Atomic::<u64>::new(0);
+    marker.fetch_add(event, atomic::Ordering::SeqCst);
+}
+
+struct Local { cell::Cell<i32> data; }
+impl !Send for Local {}
+
+struct Counter { i32 drops; }
+impl Drop for Counter {
+    void drop(&mut self) {
+        mark(if (self.drops == 1) { CHECKED_LOCAL } else { UNEXPECTED_RETURN });
+    }
+}
+
+struct Loan<'a> { &'a mut i32 drops; }
+impl<'a> Drop for Loan<'a> {
+    void drop(&mut self) { *self.drops += 1; }
+}
+
+@thread_bound void local_recv(&mut Local local, &channel::Receiver<i32> receiver, Loan note) {
+    local.data.set(42);
+    mark(CHILD_WAIT);
+    receiver.recv();
+    mark(UNEXPECTED_RETURN);
+}
+
+@thread_bound void local_job(i32 ignored) {
+    auto local = Local { data: cell::Cell::new(0) };
+    auto check = Counter { drops: 0 };
+    auto pair = match (channel::bounded::<i32>(1)) {
+        Result::Ok(value) => move value, _ => { panic("local queue"); return; }
+    };
+    scope {
+        match (spawn local_recv(&mut local, &pair.receiver, Loan { drops: &mut check.drops })) {
+            Result::Ok(_) => {}, _ => { panic("local receive admission"); }
+        };
+        mark(LOCAL_DRAIN);
+    }
+    assert(local.data.get() == 42, "local storage changed after receive");
+}
+
+i32 main() {
+    auto executor = match (task::ThreadExecutor::new()) {
+        Result::Ok(value) => move value, _ => { return 90; }
+    };
+    match (executor.spawn_fn(local_job, 0, u64::MAX)) {
+        Result::Ok(_) => {}, _ => { return 91; }
+    };
+    mark(EXECUTOR_WAIT);
+    executor.wait();
+    mark(UNEXPECTED_RETURN);
+    return 92;
+}

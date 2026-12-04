@@ -29,7 +29,7 @@ const LIMIT: usize = 200_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FlagId(pub u32);
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GlueId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BlockId(pub u32);
@@ -38,6 +38,7 @@ pub struct BlockId(pub u32);
 pub struct Program {
     pub functions: Vec<Body>,
     pub glue: Vec<Glue>,
+    value_glue: HashMap<TyId, GlueId>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Body {
@@ -128,6 +129,8 @@ pub struct Glue {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GlueKind {
     TaskHandle,
+    Supervisor,
+    Observation,
     Trivial,
     Record(Vec<FieldGlue>),
     Array {
@@ -137,6 +140,32 @@ pub enum GlueKind {
     SymbolicArray {
         element: GlueId,
         count: crate::types::ConstId,
+    },
+    /// Destroy initialized payload before the native mutex and allocation.
+    Channel {
+        receiver: bool,
+        element: GlueId,
+    },
+    Mutex {
+        element: GlueId,
+    },
+    MutexGuard,
+    Condvar,
+    /// Only the final strong reference destroys the payload.
+    Shared {
+        element: GlueId,
+    },
+    /// A weak reference releases control storage but never destroys T.
+    Weak,
+    /// A sealed initialized payload, dropped before its allocation is released.
+    Owned {
+        element: GlueId,
+    },
+    /// Erased owner that resolves the concrete cleanup through its vtable.
+    ErasedOwned,
+    /// Runtime ptr/initialized length/capacity, with no T in spare storage.
+    Vector {
+        element: GlueId,
     },
     /// The internal iterator owns the array and its current consumption cursor.
     ArrayTail {
@@ -180,27 +209,61 @@ pub struct VariantGlue {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Error(pub String);
+pub struct Error {
+    message: String,
+    pub(crate) span: Option<crate::source::Span>,
+}
+impl Error {
+    fn new(message: String) -> Self {
+        Self {
+            message,
+            span: None,
+        }
+    }
+
+    fn at(mut self, span: crate::source::Span) -> Self {
+        self.span.get_or_insert(span);
+        self
+    }
+}
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.message)
     }
 }
 impl std::error::Error for Error {}
 
 pub fn elaborate(core: &super::Program, hir: &mut hir::Program) -> Result<Program, Error> {
     core.validate(hir)
-        .map_err(|error| Error(error.to_string()))?;
+        .map_err(|error| Error::new(error.to_string()))?;
+    build(core, hir)
+}
+
+pub(crate) fn elaborate_validated(
+    core: &super::Program,
+    hir: &mut hir::Program,
+) -> Result<Program, Error> {
     build(core, hir)
 }
 
 impl Program {
+    pub(super) fn same_glue(&self, other: &Self) -> bool {
+        self.glue == other.glue && self.value_glue == other.value_glue
+    }
+
+    pub fn glue(&self, id: GlueId) -> &Glue {
+        &self.glue[id.0 as usize]
+    }
+
+    pub fn value_glue(&self, ty: TyId) -> Option<GlueId> {
+        self.value_glue.get(&ty).copied()
+    }
     /// Canonical correspondence is intentionally strict until optimizing passes
     /// have their own flag-preservation certificates. A changed core is rechecked.
     pub fn validate(&self, core: &super::Program, hir: &mut hir::Program) -> Result<(), Error> {
         let expected = elaborate(core, hir)?;
         if *self != expected {
-            return Err(Error(
+            return Err(Error::new(
                 "drop elaboration differs from its verified core MIR".into(),
             ));
         }
@@ -227,7 +290,7 @@ impl Program {
                     }
             )
         }) {
-            return Err(Error(
+            return Err(Error::new(
                 "drop glue still has generic or manual ownership obligations".into(),
             ));
         }
@@ -281,10 +344,43 @@ fn build(core: &super::Program, hir: &mut hir::Program) -> Result<Program, Error
     };
     let mut functions = Vec::with_capacity(core.functions.len());
     for body in &core.functions {
+        for block in &body.blocks {
+            for statement in &block.statements {
+                if let super::StatementKind::Assign {
+                    value: super::Rvalue::DynCoerce { vtable, .. },
+                    ..
+                } = statement.kind
+                    && let Some(table) = glue.hir.vtables.get(vtable as usize)
+                    && table.owned
+                {
+                    glue.resolve(table.concrete, 0)?;
+                }
+            }
+            if let super::Terminator::Spawn { child_result, .. } = block.terminator {
+                glue.resolve(child_result, 0)?;
+            }
+            if let super::Terminator::Call {
+                callee: Operand::Function { definition, .. },
+                type_arguments,
+                ..
+            } = &block.terminator
+                && glue
+                    .hir
+                    .contracts
+                    .intrinsics
+                    .get(definition)
+                    .is_some_and(|&role| crate::vector::drops_elements(role))
+                && let Some(element) =
+                    crate::vector::call_element(glue.hir, *definition, type_arguments)
+            {
+                glue.resolve(element, 0)?;
+            }
+        }
         functions.push(Builder::new(body, &mut glue)?.build()?);
     }
     Ok(Program {
         functions,
         glue: glue.entries,
+        value_glue: glue.indices,
     })
 }

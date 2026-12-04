@@ -7,7 +7,7 @@
     {
       "name": "frontend::external_memory::external_replace",
       "abi": "C",
-      "signature": "sha256:8c15ebe12c09cc4414c394370a1e314177963fd514278f0cc953f495eeb76498",
+      "signature": "sha256:9c4c52d1eadc7606140b2f9b8f3b19c263148a24a878f31df9d308018e499f14",
       "effects": {
         "no_retain": true,
         "no_free": true,

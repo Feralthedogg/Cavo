@@ -65,6 +65,11 @@ impl Machine<'_> {
     fn statement(&mut self, statement: &mir::StatementKind, frame: &mut Frame<'_>) -> Result<()> {
         use mir::StatementKind as S;
         match statement {
+            S::EndDeferCapture(local) => {
+                let address = self.place(&mir::Place::local(*local), frame)?;
+                self.read(&address)?;
+                Ok(())
+            }
             S::StorageLive(local) => self.storage_live(*local, frame),
             S::StorageDead(local) => self.storage_dead(*local, frame),
             S::EnterScope(scope) => {
@@ -227,7 +232,7 @@ impl Machine<'_> {
             return Ok(Step::Finish(outcome));
         }
         let branch = match &block.terminator {
-            mir::Terminator::Goto(_) => 0,
+            mir::Terminator::Goto(_) | mir::Terminator::Poll { .. } => 0,
             mir::Terminator::Switch { condition, .. } => {
                 if self.operand(condition, frame)?.boolean_value()? {
                     0

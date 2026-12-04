@@ -14,6 +14,7 @@ use std::{
 #[derive(Debug)]
 pub struct Package {
     pub manifest: Manifest,
+    pub directory: PathBuf,
     pub id: String,
     pub namespace: String,
     pub digest: String,
@@ -100,6 +101,7 @@ impl Resolver {
         let index = self.packages.len();
         self.packages.push(Package {
             manifest,
+            directory: directory.to_owned(),
             id: identity,
             namespace,
             digest,
@@ -202,6 +204,24 @@ fn collect_sources(root: &Path, requested: &[String]) -> Result<Vec<Source>, Str
     if paths.is_empty() || paths.len() > 1024 {
         return Err("package must contain 1..1024 Cavo sources".into());
     }
+    read_sources(root, paths)
+}
+
+pub(super) fn collect_tests(root: &Path) -> Result<Vec<Source>, String> {
+    let path = root.join("tests");
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+        Ok(_) => {}
+    }
+    let paths = discover(&path)?;
+    if paths.len() > 1024 {
+        return Err("package contains more than 1024 Cavo tests".into());
+    }
+    read_sources(root, paths)
+}
+
+fn read_sources(root: &Path, paths: Vec<PathBuf>) -> Result<Vec<Source>, String> {
     let mut sources = BTreeMap::new();
     let mut bytes = 0usize;
     for path in paths {

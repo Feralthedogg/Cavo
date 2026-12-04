@@ -1,0 +1,16 @@
+module std::task_local;
+
+@lang(task_local_key) pub struct LocalKey<T:Send+TaskTransfer+SuspendSafe> {}
+impl<T:Send+TaskTransfer+SuspendSafe> Copy for LocalKey<T> {}
+impl<T:Send+TaskTransfer+SuspendSafe> LocalKey<T> {
+    @intrinsic(local_key_new) @effects(write_memory,poll,cancel)
+    pub Self new();
+    @intrinsic(local_set) @effects(alloc,write_memory,free_memory,ffi) @bounded
+    pub Result<void,AllocFailed<T>> set(&self,T value);
+    @intrinsic(local_take) @effects(write_memory,free_memory) @bounded
+    pub Option<T> take(&self);
+}
+impl<T:Send+TaskTransfer+SuspendSafe+Copy> LocalKey<T> {
+    @intrinsic(local_get) @effects(ffi) @bounded
+    pub Option<T> get(&self);
+}

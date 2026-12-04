@@ -1,0 +1,161 @@
+module std::num;
+
+@derive(Debug, PartialEq, Eq)
+pub enum ParseError { Empty, InvalidRadix, InvalidDigit(usize), Overflow(usize) }
+impl Copy for ParseError {}
+
+@effects() @bounded
+u32 digit_value(u8 value) {
+    if (value >= 48 && value <= 57) { return (value - 48) as u32; }
+    if (value >= 65 && value <= 90) { return (value - 65) as u32 + 10; }
+    if (value >= 97 && value <= 122) { return (value - 97) as u32 + 10; }
+    return 36;
+}
+
+@effects(poll, cancel, write_memory)
+Result<u128, ParseError> magnitude(&[u8] bytes, usize start, u32 radix, u128 limit) {
+    if (radix < 2 || radix > 36) { return Result::Err(ParseError::InvalidRadix); }
+    usize length = slice::len(bytes);
+    if (start == length) { return Result::Err(ParseError::Empty); }
+    u128 base = radix as u128;
+    u128 value = 0;
+    for (usize index = start; index < length; index += 1) {
+        u32 digit = digit_value(bytes[index]);
+        if (digit >= radix) { return Result::Err(ParseError::InvalidDigit(index)); }
+        u128 wide = digit as u128;
+        if (value > (limit - wide) / base) { return Result::Err(ParseError::Overflow(index)); }
+        value = value * base + wide;
+    }
+    return Result::Ok(value);
+}
+
+@effects() @bounded
+usize positive_sign(&[u8] bytes) {
+    return if (slice::len(bytes) != 0 && bytes[0] == 43) { 1 } else { 0 };
+}
+
+@must_use @effects(poll, cancel, write_memory)
+pub Result<u128, ParseError> parse_u128(&str text, u32 radix) {
+    auto bytes = std::str::as_bytes(text);
+    return magnitude(bytes, positive_sign(bytes), radix, u128::MAX);
+}
+
+@must_use @effects(poll, cancel, write_memory)
+pub Result<u64, ParseError> parse_u64(&str text, u32 radix) {
+    auto bytes = std::str::as_bytes(text);
+    u128 value = magnitude(bytes, positive_sign(bytes), radix, u64::MAX as u128)?;
+    return Result::Ok(value as u64);
+}
+
+@must_use @effects(poll, cancel, write_memory)
+pub Result<usize, ParseError> parse_usize(&str text, u32 radix) {
+    auto bytes = std::str::as_bytes(text);
+    u128 value = magnitude(bytes, positive_sign(bytes), radix, usize::MAX as u128)?;
+    return Result::Ok(value as usize);
+}
+
+@effects(poll, cancel, write_memory)
+Result<i128, ParseError> signed(&str text, u32 radix, i128 maximum) {
+    auto bytes = std::str::as_bytes(text);
+    bool negative = slice::len(bytes) != 0 && bytes[0] == 45;
+    usize start = if (negative) { 1 } else { positive_sign(bytes) };
+    u128 limit = (maximum as u128) + if (negative) { 1u128 } else { 0u128 };
+    u128 value = magnitude(bytes, start, radix, limit)?;
+    if (!negative) { return Result::Ok(value as i128); }
+    // The minimum's magnitude is one greater than the largest signed value.
+    if (value == limit) { return Result::Ok(-maximum - 1); }
+    return Result::Ok(-(value as i128));
+}
+
+@must_use @effects(poll, cancel, write_memory)
+pub Result<i128, ParseError> parse_i128(&str text, u32 radix) {
+    return signed(text, radix, i128::MAX);
+}
+
+@must_use @effects(poll, cancel, write_memory)
+pub Result<i64, ParseError> parse_i64(&str text, u32 radix) {
+    i128 value = signed(text, radix, i64::MAX as i128)?;
+    return Result::Ok(value as i64);
+}
+
+pub trait Integer: Copy {}
+impl Integer for u8 {}
+impl Integer for u16 {}
+impl Integer for u32 {}
+impl Integer for u64 {}
+impl Integer for u128 {}
+impl Integer for usize {}
+impl Integer for i8 {}
+impl Integer for i16 {}
+impl Integer for i32 {}
+impl Integer for i64 {}
+impl Integer for i128 {}
+impl Integer for isize {}
+
+@intrinsic(int_wrapping_add) @effects() @bounded
+pub T wrapping_add<T: Integer>(T left, T right);
+
+@intrinsic(int_wrapping_sub) @effects() @bounded
+pub T wrapping_sub<T: Integer>(T left, T right);
+
+@intrinsic(int_wrapping_mul) @effects() @bounded
+pub T wrapping_mul<T: Integer>(T left, T right);
+
+@intrinsic(int_checked_add) @effects() @bounded
+pub Option<T> checked_add<T: Integer>(T left, T right);
+
+@intrinsic(int_checked_sub) @effects() @bounded
+pub Option<T> checked_sub<T: Integer>(T left, T right);
+
+@intrinsic(int_checked_mul) @effects() @bounded
+pub Option<T> checked_mul<T: Integer>(T left, T right);
+
+@intrinsic(int_saturating_add) @effects() @bounded
+pub T saturating_add<T: Integer>(T left, T right);
+
+@intrinsic(int_saturating_sub) @effects() @bounded
+pub T saturating_sub<T: Integer>(T left, T right);
+
+@intrinsic(int_saturating_mul) @effects() @bounded
+pub T saturating_mul<T: Integer>(T left, T right);
+
+pub enum FloatParseError { Empty, Invalid(usize), Overflow, TooLong, Allocation }
+impl Copy for FloatParseError {}
+
+@effects() @bounded
+FloatParseError parse_float_error(i32 status, usize offset) {
+    return match (status) {
+        2 => FloatParseError::Overflow,
+        3 => FloatParseError::TooLong,
+        4 => FloatParseError::Allocation,
+        _ => FloatParseError::Invalid(offset),
+    };
+}
+
+@intrinsic(num_parse_float) @effects(write_memory, ffi) @bounded
+i32 parse_f64_raw(&str text, &mut f64 value, &mut usize offset);
+
+// Parse a complete C-locale token up to 4096 UTF-8 bytes.
+@must_use @effects(write_memory, ffi) @bounded
+pub Result<f64, FloatParseError> parse_f64(&str text) {
+    if (std::str::is_empty(text)) { return Result::Err(FloatParseError::Empty); }
+    f64 value = 0.0;
+    usize offset = 0;
+    i32 status = parse_f64_raw(text, &mut value, &mut offset);
+    if (status != 0) { return Result::Err(parse_float_error(status, offset)); }
+    return Result::Ok(value);
+}
+
+@intrinsic(num_parse_float) @effects(write_memory, ffi) @bounded
+i32 parse_f32_raw(&str text, &mut f32 value, &mut usize offset);
+
+// Parse a complete C-locale token up to 4096 UTF-8 bytes.
+@must_use @effects(write_memory, ffi) @bounded
+pub Result<f32, FloatParseError> parse_f32(&str text) {
+    if (std::str::is_empty(text)) { return Result::Err(FloatParseError::Empty); }
+    f32 value = 0.0;
+    usize offset = 0;
+    i32 status = parse_f32_raw(text, &mut value, &mut offset);
+    if (status != 0) { return Result::Err(parse_float_error(status, offset)); }
+    return Result::Ok(value);
+}

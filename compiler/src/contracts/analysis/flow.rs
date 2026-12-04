@@ -3,19 +3,41 @@ use super::*;
 impl Engine<'_> {
     pub(super) fn operand(&self, operand: &Operand, state: &State) -> Value {
         match operand {
-            Operand::Copy(place) | Operand::Move(place) => state.read(place),
-            Operand::Constant { value, .. } => scalar(value),
+            Operand::Copy(place) | Operand::Move(place) => {
+                let mut value = state.read(place);
+                if place.projection.is_empty() && self.context.address_taken.contains(&place.local)
+                {
+                    value.number = None;
+                    value.comparison = None;
+                    value.integer = None;
+                    value.boolean = None;
+                    value.branch_bounds = None;
+                } else if !place.projection.is_empty() {
+                    value.number = None;
+                    value.comparison = None;
+                    value.branch_bounds = None;
+                }
+                value
+            }
+            Operand::Constant { value, ty } => {
+                let mut value = scalar(value);
+                if self.unsigned(*ty) {
+                    value.number = value.integer.map(Affine::constant);
+                }
+                value
+            }
             Operand::ConstTerm { value, .. } => Value {
                 integer: self.context.hir.types.const_usize(*value),
+                number: self
+                    .context
+                    .hir
+                    .types
+                    .const_usize(*value)
+                    .map(Affine::constant),
                 ..Value::default()
             },
             Operand::Function { definition, .. } => Value {
-                trust: self
-                    .context
-                    .dependencies
-                    .get(definition)
-                    .cloned()
-                    .unwrap_or_default(),
+                trust: self.context.trust(*definition),
                 function: Some(*definition),
                 ..Value::default()
             },
@@ -26,6 +48,7 @@ impl Engine<'_> {
     pub(super) fn statement(&self, statement: &StatementKind, span: Span, state: &mut State) {
         match statement {
             StatementKind::RegistryStart(local) => *state.local_mut(*local) = Value::default(),
+            StatementKind::EndDeferCapture(_) => {}
             StatementKind::StorageLive(local) => self.storage_live(*local, span, state),
             StatementKind::StorageDead(local) => {
                 state.expire(AllocationId::Local(local.0), self.basis(span))
@@ -60,7 +83,9 @@ impl Engine<'_> {
                 initialized: Truth::No,
                 initialized_ranges: BTreeSet::new(),
                 uninitialized_ranges: BTreeSet::new(),
+                symbolic_cell: None,
                 extent: size.map(|size| size.bytes),
+                dynamic_extent: None,
                 alignment: size.map_or(0, |size| size.alignment),
                 owned: Truth::No,
                 basis: self.basis(span),
@@ -86,7 +111,15 @@ impl Engine<'_> {
             allocation.initialized = Truth::Yes;
             allocation.initialized_type = Some(self.place_type(place));
         }
-        let value = self.evaluate_value(source, span, state);
+        let mut value = self.evaluate_value(source, span, state);
+        let local = self.context.body.local(destination.local);
+        if matches!(source, Rvalue::Use(_))
+            && destination.projection.is_empty()
+            && local.kind == LocalKind::Temporary
+            && local.ty == TyId::BOOL
+        {
+            value.capture_branch_bounds(&state.bounds);
+        }
         self.consume_moves(source, state);
         self.store(destination, value, span, state);
         if matches!(source, Rvalue::Borrow { .. }) {
@@ -107,6 +140,7 @@ impl Engine<'_> {
                     allocation.initialized = Truth::No;
                     allocation.initialized_type = None;
                     allocation.initialized_ranges.clear();
+                    allocation.symbolic_cell = None;
                     allocation.active_union = None;
                 }
             }
@@ -114,9 +148,11 @@ impl Engine<'_> {
         match value {
             Rvalue::Use(value)
             | Rvalue::Unary { operand: value, .. }
+            | Rvalue::IntegerCast { operand: value, .. }
             | Rvalue::Repeat { value, .. }
             | Rvalue::RepeatConst { value, .. }
             | Rvalue::ArrayToSlice(value)
+            | Rvalue::PointerToConst(value)
             | Rvalue::DynCoerce { value, .. } => consume(value),
             Rvalue::Binary { left, right, .. } => {
                 consume(left);
@@ -138,21 +174,41 @@ impl Engine<'_> {
 
     fn argument(&self, local: LocalId, span: Span, state: &mut State) {
         let ty = self.context.body.local(local).ty;
+        if let Some(allocation) = state.allocations.get_mut(&AllocationId::Local(local.0)) {
+            allocation.initialized = Truth::Yes;
+            allocation.initialized_type = Some(ty);
+        }
         state.local_mut(local).opaque_references = self.context.properties.get(ty).references;
+        if self.unsigned(ty) {
+            state.local_mut(local).number = Some(Affine::symbol(Symbol::Argument(local)));
+        }
         let (inner, mutable, valid) = match self.context.hir.types.get(ty) {
             Ty::Reference { inner, mutable, .. } => (*inner, *mutable, true),
             Ty::Pointer { inner, .. } => (*inner, false, false),
-            _ => {
-                if let Some(a) = state.allocations.get_mut(&AllocationId::Local(local.0)) {
-                    a.initialized = Truth::Yes;
-                    a.initialized_type = Some(ty);
-                }
-                return;
-            }
+            _ => return,
         };
+        self.pointer_argument(local, inner, mutable, valid, span, state);
+    }
+
+    fn pointer_argument(
+        &self,
+        local: LocalId,
+        inner: TyId,
+        mutable: bool,
+        valid: bool,
+        span: Span,
+        state: &mut State,
+    ) {
         let basis = self.basis(span);
         let id = AllocationId::Input(local.0);
         let size = self.size(inner);
+        let (slice_length, element_layout) = match self.context.hir.types.get(inner) {
+            Ty::Slice(element) if valid => (
+                Some(Affine::symbol(Symbol::SliceLength(local))),
+                self.size(*element),
+            ),
+            _ => (None, None),
+        };
         state.allocations.insert(
             id,
             Allocation {
@@ -161,9 +217,17 @@ impl Engine<'_> {
                 live: if valid { Truth::Yes } else { Truth::Unknown },
                 initialized_ranges: BTreeSet::new(),
                 uninitialized_ranges: BTreeSet::new(),
+                symbolic_cell: None,
                 initialized: if valid { Truth::Yes } else { Truth::Unknown },
                 extent: size.filter(|_| valid).map(|size| size.bytes),
-                alignment: size.filter(|_| valid).map_or(0, |size| size.alignment),
+                dynamic_extent: slice_length
+                    .as_ref()
+                    .zip(element_layout)
+                    .and_then(|(length, layout)| length.scale(layout.bytes.into())),
+                alignment: size
+                    .or(element_layout)
+                    .filter(|_| valid)
+                    .map_or(0, |size| size.alignment),
                 owned: if valid { Truth::No } else { Truth::Unknown },
                 basis: basis.clone(),
                 invalidation: None,
@@ -176,6 +240,9 @@ impl Engine<'_> {
             ancestors: BTreeSet::new(),
             allocation: id,
             offset: Some(0),
+            dynamic_offset: None,
+            slice_length,
+            checked_element: None,
             raw: !valid,
             readable: if valid { Truth::Yes } else { Truth::Unknown },
             writable: if valid {
@@ -187,21 +254,41 @@ impl Engine<'_> {
             expired: false,
             basis,
         });
-        if let Some(a) = state.allocations.get_mut(&AllocationId::Local(local.0)) {
-            a.initialized = Truth::Yes;
-            a.initialized_type = Some(ty);
-        }
     }
 
     pub(super) fn evaluate_value(&self, value: &Rvalue, span: Span, state: &State) -> Value {
         match value {
-            Rvalue::Use(value) | Rvalue::ArrayToSlice(value) | Rvalue::DynCoerce { value, .. } => {
-                self.operand(value, state)
+            Rvalue::IntegerCast { operand, target } => {
+                let mut value = self.operand(operand, state);
+                let fits = match self.context.hir.types.get(*target) {
+                    crate::types::Ty::Integer { signed, bits } => {
+                        let bits = if *bits == 0 { 64 } else { *bits };
+                        let max = (u128::MAX >> (128 - bits)) >> u16::from(*signed);
+                        value.integer.is_some_and(|n| u128::from(n) <= max)
+                    }
+                    _ => false,
+                };
+                if !fits {
+                    value.integer = None;
+                }
+                value.number = None;
+                value.comparison = None;
+                value.branch_bounds = None;
+                value
             }
+            Rvalue::Use(value)
+            | Rvalue::PointerToConst(value)
+            | Rvalue::DynCoerce { value, .. } => self.operand(value, state),
+            Rvalue::ArrayToSlice(value) => self.array_to_slice(value, state),
             Rvalue::Borrow { mutable, place } => self.borrow_value(place, *mutable, span, state),
             Rvalue::AddressOf(_) => Value::default(),
             Rvalue::Binary { op, left, right } => {
-                binary(*op, self.operand(left, state), self.operand(right, state))
+                let left = self.operand(left, state);
+                let right = self.operand(right, state);
+                let comparison = self.compare(*op, &left, &right);
+                let mut value = binary(*op, left, right);
+                value.comparison = comparison;
+                value
             }
             Rvalue::Unary { op, operand } => unary(*op, self.operand(operand, state)),
             Rvalue::Array(values) | Rvalue::Variant { fields: values, .. } => Value::aggregate(
@@ -229,24 +316,24 @@ impl Engine<'_> {
                 std::collections::BTreeMap::from([(vec![0], self.operand(value, state))]),
                 None,
             ),
-            Rvalue::Length(place) => Value {
-                integer: match self.context.hir.types.get(self.place_type(place)) {
-                    Ty::Array { length, .. } => Some(*length),
-                    _ => None,
-                },
-                ..Value::default()
-            },
+            Rvalue::Length(place) => {
+                self.length_value(self.place_type(place), self.address(place, state).as_ref())
+            }
             _ => Value::default(),
         }
     }
 
     fn borrow_value(&self, place: &Place, mutable: bool, span: Span, state: &State) -> Value {
-        let mut pointer = self.address(place, state).unwrap_or(Pointer {
+        let checked = self.checked_element(place, state);
+        let mut pointer = self.address(place, state).unwrap_or_else(|| Pointer {
             raw: false,
             owned: Truth::No,
             ancestors: BTreeSet::new(),
-            allocation: AllocationId::Local(place.local.0),
+            allocation: checked.map_or(AllocationId::Local(place.local.0), |(id, _)| id),
             offset: self.place_offset(place),
+            dynamic_offset: None,
+            slice_length: None,
+            checked_element: None,
             readable: Truth::Yes,
             writable: Truth::Yes,
             unaligned: false,
@@ -255,6 +342,11 @@ impl Engine<'_> {
         });
         if pointer.basis.event != self.basis(span).event {
             pointer.ancestors.insert(pointer.basis.event);
+        }
+        if let Some((id, ty)) = checked
+            && pointer.allocation == id
+        {
+            pointer.checked_element = Some(CheckedElement::Borrow(ty));
         }
         pointer.raw = false;
         pointer.owned = Truth::No;
@@ -272,6 +364,35 @@ impl Engine<'_> {
             trust: pointer.basis.trust.clone(),
             pointer: Some(pointer),
             ..Value::default()
+        }
+    }
+
+    fn checked_element(&self, place: &Place, state: &State) -> Option<(AllocationId, TyId)> {
+        let base = self.context.body.local(place.local);
+        let allocation = match place.projection.as_slice() {
+            [Projection::Index(_)] => AllocationId::Local(place.local.0),
+            [Projection::Deref, Projection::Index(_)] if base.kind == LocalKind::Address => {
+                match state.places[place.local.0 as usize].as_ref()? {
+                    CapturedPlace::Local { local, steps } if steps.is_empty() => {
+                        AllocationId::Local(local.0)
+                    }
+                    CapturedPlace::Indirect { pointer, steps }
+                        if steps.is_empty() && !pointer.raw && !pointer.expired =>
+                    {
+                        pointer.allocation
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        // MIR access validation checks the index on every path that reaches
+        // this borrow, including reuse of captured array and slice places.
+        match self.context.hir.types.get(base.ty) {
+            Ty::Array { inner, .. } | Ty::SymbolicArray { inner, .. } | Ty::Slice(inner) => {
+                Some((allocation, *inner))
+            }
+            _ => None,
         }
     }
 
@@ -294,18 +415,28 @@ impl Engine<'_> {
                 allocation.initialized = Truth::Yes;
                 allocation.initialized_type = Some(self.place_type(place));
                 allocation.uninitialized_ranges.clear();
+                allocation.symbolic_cell = None;
                 allocation.active_union = slot.active_union;
                 allocation.basis.trust.extend(slot.trust.iter().cloned());
             }
         } else if !place.projection.contains(&Projection::Deref) {
             self.store_projected(place, value, state);
         } else if let Some(pointer) = self.address(place, state) {
+            if pointer.raw && pointer.offset.is_none() {
+                self.unknown_range_write(pointer.allocation, state);
+                return;
+            }
             if let Some(allocation) = state.allocations.get_mut(&pointer.allocation)
                 && let (Some(0), Some(size)) = (pointer.offset, self.size(self.place_type(place)))
                 && allocation.extent == Some(size.bytes)
             {
                 allocation.initialized = Truth::Yes;
                 allocation.initialized_type = Some(self.place_type(place));
+            }
+            if pointer.raw
+                && let Some(allocation) = state.allocations.get_mut(&pointer.allocation)
+            {
+                allocation.symbolic_cell = None;
             }
             if let AllocationId::Local(local) = pointer.allocation {
                 state.values[local as usize] = value;
@@ -418,6 +549,9 @@ impl Engine<'_> {
                 }
             }
             CapturedPlace::Indirect { pointer, steps } => {
+                if pointer.expired {
+                    return;
+                }
                 let Some(offset) = pointer.offset else {
                     self.invalidate_unknown(state);
                     return;
@@ -430,6 +564,11 @@ impl Engine<'_> {
                         .or_default(),
                 };
                 update_fields(target, steps, value);
+                if pointer.raw
+                    && let Some(allocation) = state.allocations.get_mut(&pointer.allocation)
+                {
+                    allocation.symbolic_cell = None;
+                }
                 state.memory_write();
             }
         }
@@ -444,7 +583,7 @@ impl Engine<'_> {
                 CapturedPlace::Indirect { pointer, steps } => {
                     let mut pointer = pointer.clone();
                     if !steps.is_empty() || place.projection.len() > 1 {
-                        pointer.offset = None;
+                        pointer.set_offset(None);
                     }
                     Some(pointer)
                 }
@@ -460,7 +599,7 @@ impl Engine<'_> {
         };
         let mut pointer = state.read(&base).pointer?;
         if index + 1 != place.projection.len() {
-            pointer.offset = None;
+            pointer.set_offset(None);
         }
         Some(pointer)
     }
@@ -484,12 +623,16 @@ impl Engine<'_> {
             .atom
             .arguments
             .get(1)
-            .and_then(|value| self.operand(value, state).integer);
+            .map(|value| self.operand(value, state))
+            .unwrap_or_default();
         let ty = match self.context.hir.types.get(self.operand_type(argument)) {
             Ty::Pointer { inner, .. } | Ty::Reference { inner, .. } => *inner,
             _ => TyId::VOID,
         };
         let mut basis = self.basis(span);
+        basis
+            .trust
+            .extend(value.trust.iter().chain(&count.trust).cloned());
         if let Action::Assume { reason } = &contract.action {
             basis.trust.insert(Trust::Source {
                 file: span.file.0,
@@ -506,7 +649,7 @@ impl Engine<'_> {
             scope,
             predicate: contract.atom.predicate,
             value,
-            count,
+            count: count.amount(),
             ty,
             basis,
             operands: contract
@@ -588,11 +731,22 @@ fn unary(op: crate::syntax::ast::UnaryOp, value: Value) -> Value {
     use crate::syntax::ast::UnaryOp as U;
     match op {
         U::Positive => value,
-        U::Not => Value {
-            boolean: value.boolean.map(|v| !v),
-            trust: value.trust,
-            ..Value::default()
-        },
+        U::Not => {
+            let mut comparison = value.comparison;
+            if let Some(comparison) = &mut comparison {
+                super::numeric::negate_comparison(comparison);
+            }
+            Value {
+                boolean: value.boolean.map(|v| !v),
+                comparison,
+                branch_bounds: value.branch_bounds.map(|mut bounds| {
+                    bounds.swap(0, 1);
+                    bounds
+                }),
+                trust: value.trust,
+                ..Value::default()
+            }
+        }
         _ => Value {
             trust: value.trust,
             ..Value::default()

@@ -5,12 +5,42 @@ use crate::{
     source::{FileId, Span},
     types::{GenericArg, Ty, TyId},
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+const RECURSIVE_ASSOCIATED: &str = "associated type definition is recursive";
 
 pub fn normalize_type_constants(
     program: &mut hir::Program,
     ty: TyId,
     limits: Limits,
+) -> Result<TyId, Error> {
+    normalize_with_active(program, ty, limits, HashSet::new())
+}
+
+pub fn check_associated_cycle(
+    program: &mut hir::Program,
+    member: hir::DefId,
+    arguments: Vec<GenericArg>,
+    value: TyId,
+    limits: Limits,
+) -> Result<(), Error> {
+    let active = HashSet::from([(member, arguments)]);
+    match normalize_with_active(program, value, limits, active) {
+        Ok(_) => Ok(()),
+        Err(error)
+            if error.code == "E-ASSOCIATED-TYPE" && error.message == RECURSIVE_ASSOCIATED =>
+        {
+            Err(error)
+        }
+        Err(_) => Ok(()),
+    }
+}
+
+fn normalize_with_active(
+    program: &mut hir::Program,
+    ty: TyId,
+    limits: Limits,
+    active_associated: HashSet<(hir::DefId, Vec<GenericArg>)>,
 ) -> Result<TyId, Error> {
     let span = program
         .definitions
@@ -30,6 +60,7 @@ pub fn normalize_type_constants(
         remaining: 4096,
         memo: HashMap::new(),
         constants: HashMap::new(),
+        active_associated,
     }
     .ty(ty, 0)
 }
@@ -41,6 +72,7 @@ struct Normalize<'a> {
     remaining: usize,
     memo: HashMap<TyId, TyId>,
     constants: HashMap<crate::types::ConstId, crate::types::ConstId>,
+    active_associated: HashSet<(hir::DefId, Vec<GenericArg>)>,
 }
 impl Normalize<'_> {
     fn ty(&mut self, ty: TyId, depth: usize) -> Result<TyId, Error> {
@@ -108,10 +140,7 @@ impl Normalize<'_> {
             Ty::Named {
                 definition,
                 arguments,
-            } => Ty::Named {
-                definition,
-                arguments: self.arguments(arguments, depth)?,
-            },
+            } => self.named(definition, arguments, depth)?,
             Ty::Dynamic {
                 trait_definition,
                 arguments,
@@ -119,7 +148,12 @@ impl Normalize<'_> {
                 trait_definition,
                 arguments: self.arguments(arguments, depth)?,
             },
-            Ty::Function { parameters, result } => Ty::Function {
+            Ty::Function {
+                parameters,
+                result,
+                effects,
+            } => Ty::Function {
+                effects,
                 parameters: parameters
                     .into_iter()
                     .map(|ty| self.ty(ty, depth))
@@ -129,6 +163,43 @@ impl Normalize<'_> {
             other => other,
         })
     }
+
+    fn named(
+        &mut self,
+        definition: hir::DefId,
+        arguments: Vec<GenericArg>,
+        depth: usize,
+    ) -> Result<Ty, Error> {
+        let arguments = self.arguments(arguments, depth)?;
+        if !self.program.associated.members.contains_key(&definition) {
+            return Ok(Ty::Named {
+                definition,
+                arguments,
+            });
+        }
+        let key = (definition, arguments.clone());
+        if !self.active_associated.insert(key.clone()) {
+            return Err(Error::new(
+                "E-ASSOCIATED-TYPE",
+                RECURSIVE_ASSOCIATED,
+                self.span,
+            ));
+        }
+        let result = hir::traits::associated_value(self.program, definition, &arguments)
+            .map_err(|error| Error::new("E-ASSOCIATED-TYPE", error.to_string(), self.span));
+        let output = match result {
+            Ok(Some(value)) => self
+                .ty(value, depth)
+                .map(|normalized| self.program.types.get(normalized).clone()),
+            Ok(None) => Ok(Ty::Named {
+                definition,
+                arguments,
+            }),
+            Err(error) => Err(error),
+        };
+        self.active_associated.remove(&key);
+        output
+    }
     fn arguments(
         &mut self,
         arguments: Vec<GenericArg>,
@@ -137,11 +208,30 @@ impl Normalize<'_> {
         arguments
             .into_iter()
             .map(|argument| match argument {
+                GenericArg::Effect(id) => self.effect_argument(id, depth).map(GenericArg::Effect),
                 GenericArg::Type(ty) => self.ty(ty, depth).map(GenericArg::Type),
                 GenericArg::Const(value) => self.constant(value).map(GenericArg::Const),
                 GenericArg::Lifetime(_) => Ok(argument),
             })
             .collect()
+    }
+    fn effect_argument(
+        &mut self,
+        id: crate::types::EffectRowId,
+        depth: usize,
+    ) -> Result<crate::types::EffectRowId, Error> {
+        let mut row = self.program.types.effect_row(id).clone();
+        let mut terms = std::collections::BTreeSet::new();
+        for term in row.terms {
+            terms.insert(match term {
+                crate::types::EffectTerm::Drop(ty) => {
+                    crate::types::EffectTerm::Drop(self.ty(ty, depth)?)
+                }
+                other => other,
+            });
+        }
+        row.terms = terms;
+        Ok(self.program.types.intern_effect_row(row))
     }
     fn constant(&mut self, id: crate::types::ConstId) -> Result<crate::types::ConstId, Error> {
         if let Some(&value) = self.constants.get(&id) {

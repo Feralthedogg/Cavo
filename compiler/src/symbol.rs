@@ -5,7 +5,7 @@ use std::sync::Arc;
 pub struct Symbol(pub u32);
 
 /// A compilation owns its symbols. AST/HIR names are small IDs, never copied strings.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Interner {
     values: Vec<Arc<str>>,
     indices: HashMap<Arc<str>, Symbol>,

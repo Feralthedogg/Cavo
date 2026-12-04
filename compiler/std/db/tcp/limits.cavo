@@ -1,0 +1,74 @@
+module std::db;
+
+impl TcpServerOptions {
+    @effects() @bounded
+    pub Self defaults() {
+        return Self {
+            request_timeout: time::Duration::from_nanos(30000000000u64),
+            max_reassembly_bytes: 256 * TCP_MAX_FRAME_BYTES,
+        };
+    }
+}
+
+@effects(ffi) @bounded
+Result<time::Deadline, TcpError> tcp_deadline(time::Duration timeout) {
+    return match (time::Deadline::after(timeout)) {
+        Option::Some(deadline) => Result::Ok(deadline),
+        Option::None => Result::Err(TcpError::Database(DbError::Invalid)),
+    };
+}
+
+@effects(ffi) @bounded
+Result<void, TcpError> check_tcp_deadline(Option<time::Deadline> deadline) {
+    return match (deadline) {
+        Option::Some(end) if (end.elapsed()) => Result::Err(TcpError::Database(DbError::Timeout)),
+        _ => Result::Ok(()),
+    };
+}
+
+@effects() @bounded
+TcpError tcp_io_error(io::Error error) {
+    if (net::is_timeout(error) || error.code == io::DEADLINE_EXPIRED) {
+        return TcpError::Database(DbError::Timeout);
+    }
+    return TcpError::Io(error);
+}
+
+struct TcpReassemblyBudget {
+    usize capacity;
+    atomic::Atomic<usize> used;
+}
+
+// One guard per request, declared before the body it accounts for. After
+// admission, the receiver allocates exactly that capacity and appends in place.
+struct TcpReassembly<'a> {
+    &'a TcpReassemblyBudget budget;
+    usize reserved;
+}
+
+impl<'a> TcpReassembly<'a> {
+    @effects(StoreAlloc)
+    Result<Vec<u8>, TcpError> allocate(&mut self, usize size) {
+        auto used = &self.budget.used;
+        usize current = used.load(atomic::Ordering::Relaxed);
+        while (size <= self.budget.capacity - current) {
+            match (used.compare_exchange(current, current + size, atomic::Ordering::Relaxed, atomic::Ordering::Relaxed)) {
+                Result::Ok(_) => {
+                    self.reserved = size;
+                    return Result::Ok(Vec::<u8>::with_capacity(size)?);
+                },
+                Result::Err(observed) => { current = observed; },
+            };
+        }
+        return Result::Err(TcpError::Database(DbError::Busy));
+    }
+}
+
+impl<'a> Drop for TcpReassembly<'a> {
+    @effects(write_memory) @bounded
+    void drop(&mut self) {
+        if (self.reserved != 0) {
+            self.budget.used.fetch_sub(self.reserved, atomic::Ordering::Relaxed);
+        }
+    }
+}

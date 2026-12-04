@@ -8,10 +8,16 @@ mod cleanup;
 mod control;
 #[path = "reference/execute.rs"]
 mod execute;
+#[path = "reference/format.rs"]
+mod format;
 #[path = "reference/intrinsics.rs"]
 mod intrinsics;
 #[path = "reference/memory.rs"]
 mod memory;
+#[path = "reference/scalar.rs"]
+mod scalar;
+#[path = "reference/simd.rs"]
+mod simd;
 #[path = "reference/value.rs"]
 mod value;
 

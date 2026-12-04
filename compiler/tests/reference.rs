@@ -1,5 +1,9 @@
+#[path = "reference/generated.rs"]
+mod generated;
 #[path = "support/reference.rs"]
 mod reference;
+#[path = "reference/semantic.rs"]
+mod semantic;
 
 use cavo_compiler::{Compilation, mono, native};
 use reference::{Error, Limits, Machine, Outcome, Stimulus, Value};
@@ -22,11 +26,254 @@ fn program(source: &str) -> (Compilation, mono::Program) {
     (compilation, program)
 }
 
+fn standard_program(source: &str) -> (Compilation, mono::Program) {
+    let mut compilation = Compilation::with_std();
+    let file = compilation
+        .sources
+        .add("reference.cavo", source.into())
+        .unwrap();
+    compilation.parse(file);
+    let program = compilation
+        .check_executable()
+        .unwrap_or_else(|| panic!("{source}\n{:#?}", compilation.diagnostics));
+    (compilation, program)
+}
+
 fn integer(value: Outcome) -> i32 {
     let Outcome::Returned(value) = value else {
         panic!("not a normal return: {value:?}");
     };
     value.unsigned().unwrap() as u32 as i32
+}
+
+#[test]
+fn standard_scalar_intrinsics_match_reference_values() {
+    let source = r#"
+        import std::bit;
+        import std::bytes;
+        import std::math;
+        import std::num;
+
+        struct Aligned { u8 head; u64 tail; }
+        i32 main() {
+            if (mem::size_of::<Aligned>() != 16 || mem::align_of::<Aligned>() != 8) { return 1; }
+            if (bit::leading_zeros(0u8) != 8 || bit::trailing_zeros(32u128) != 5) { return 2; }
+            if (bit::rotate_right(0x13u8, 12) != 0x31 || bit::count_ones(-1i8) != 8) { return 3; }
+            if (bytes::from_be_bytes_i16(bytes::to_be_bytes_i16(i16::MIN)) != i16::MIN) { return 4; }
+            if (num::wrapping_mul(100u8, 5u8) != 244 || num::saturating_add(127i8, 1i8) != 127) { return 5; }
+            if (num::checked_sub(0u64, 1u64).is_some()) { return 6; }
+            if (math::fma_f32(2.0, 4.0, 1.0) != 9.0 || !math::is_nan_f32(math::sqrt_f32(-1.0))) { return 7; }
+            return 42;
+        }
+    "#;
+    let (compilation, program) = standard_program(source);
+    let mut machine = Machine::new(&program, &compilation.symbols);
+    assert_eq!(integer(machine.run("main", Vec::new()).unwrap()), 42);
+}
+
+#[test]
+fn simd_arithmetic_and_masked_memory_agree_with_scalar_reference() {
+    let source = include_str!("fixtures/managed-simd.cavo");
+    let (compilation, program) = standard_program(source);
+    let mut machine = Machine::new(&program, &compilation.symbols);
+    assert_eq!(integer(machine.run("main", Vec::new()).unwrap()), 42);
+}
+
+#[test]
+fn checked_slice_windows_and_char_scalars_execute_in_the_reference_model() {
+    let source = r#"
+        i32 main() {
+            i32[3] values = [0, 2, 3];
+            if (slice::split_at_mut(&mut values, 4).is_some()) { return 90; }
+            match (slice::split_at_mut(&mut values, 1)) {
+                Option::Some(parts) => { parts.left[0] = 20; parts.right[1] = 22; },
+                Option::None => { return 91; },
+            };
+            match (slice::range(&values, 1, 3)) {
+                Option::Some(tail) => {
+                    if (slice::len(tail) != 2 || tail[0] != 2 || tail[1] != 22) { return 92; }
+                },
+                Option::None => { return 93; },
+            };
+            if (std::str::from_codepoint(55296).is_some()) { return 94; }
+            match (std::str::from_codepoint(129418)) {
+                Option::Some(scalar) => { if (scalar != '🦊') { return 95; } },
+                Option::None => { return 96; },
+            };
+            return values[0] + values[2];
+        }
+    "#;
+    let (compilation, program) = standard_program(source);
+    let mut machine = Machine::new(&program, &compilation.symbols);
+    assert_eq!(integer(machine.run("main", Vec::new()).unwrap()), 42);
+}
+
+#[test]
+fn disjoint_reference_elements_are_ordered_and_require_distinct_valid_indices() {
+    let (compilation, program) = standard_program(
+        r#"
+        i32 main() {
+            i32[3] words = [3, 5, 8];
+            if (slice::get_disjoint_mut(&mut words, 1, 1).is_some()
+                || slice::get_disjoint_mut(&mut words, 0, 3).is_some()
+                || slice::get_disjoint_mut(&mut words, usize::MAX, 0).is_some()) { return 90; }
+            match (slice::get_disjoint_mut(&mut words, 2, 0)) {
+                Option::Some(pair) => {
+                    *pair.lower += 16;
+                    *pair.upper += 15;
+                },
+                Option::None => { return 91; },
+            };
+            return if (words[0] == 19 && words[2] == 23) { 42 } else { 92 };
+        }
+        "#,
+    );
+    let mut machine = Machine::new(&program, &compilation.symbols);
+    assert_eq!(integer(machine.run("main", Vec::new()).unwrap()), 42);
+}
+
+#[test]
+fn a_raw_slice_guard_returns_the_element_or_takes_the_mir_abort_edge() {
+    for index in [1, 2] {
+        let (compilation, program) = standard_program(&format!(
+            "i32 main() {{
+                i32[2] words = [7, 42];
+                usize index = {index};
+                contract {{ return ptr::read(ptr::slice_at(&words, index)); }}
+            }}"
+        ));
+        let outcome = Machine::new(&program, &compilation.symbols)
+            .run("main", Vec::new())
+            .unwrap();
+        if index == 1 {
+            assert_eq!(integer(outcome), 42);
+        } else {
+            assert_eq!(outcome, Outcome::Aborted);
+        }
+    }
+}
+
+#[test]
+fn checked_string_windows_execute_in_the_reference_model() {
+    let source = r#"
+        i32 main() {
+            &str text = "é🦊z";
+            if (std::str::range(text, 1, 2).is_some()
+                || std::str::range(text, 2, 5).is_some()
+                || std::str::range(text, 6, 2).is_some()
+                || std::str::range(text, 0, usize::MAX).is_some()) { return 90; }
+            match (std::str::range(text, 7, 7)) {
+                Option::Some(empty) => { if (!std::str::is_empty(empty)) { return 91; } },
+                Option::None => { return 92; },
+            };
+            match (std::str::range(text, 2, 6)) {
+                Option::Some(fox) => {
+                    auto bytes = std::str::as_bytes(fox);
+                    if (slice::len(bytes) != 4 || bytes[0] != 0xf0 || bytes[3] != 0x8a) { return 93; }
+                },
+                Option::None => { return 94; },
+            };
+            return 42;
+        }
+    "#;
+    let mut compilation = Compilation::with_std();
+    let file = compilation
+        .sources
+        .add("str-reference.cavo", source.into())
+        .unwrap();
+    compilation.parse(file);
+    let program = compilation
+        .check_executable()
+        .unwrap_or_else(|| panic!("{:#?}", compilation.diagnostics));
+    let mut machine = Machine::new(&program, &compilation.symbols);
+    assert_eq!(integer(machine.run("main", Vec::new()).unwrap()), 42);
+}
+
+#[test]
+fn standard_exchange_preserves_owned_values_and_panic_runs_each_destructor() {
+    let mut compilation = Compilation::with_std();
+    let file = compilation.sources.add("std-reference.cavo", "struct Token { i32 value; } impl Drop for Token { void drop(&mut self) {} } i32 main() { Token a = Token { value: 20 }; Token b = Token { value: 42 }; mem::swap(&mut a, &mut b); Token old = mem::replace(&mut b, Token { value: 7 }); assert(a.value == 42, \"swap\"); assert(old.value == 20, \"replace\"); panic(\"after exchange\"); return 0; }".into()).unwrap();
+    compilation.parse(file);
+    let program = compilation
+        .check_executable()
+        .unwrap_or_else(|| panic!("{:#?}", compilation.diagnostics));
+    let mut machine = Machine::new(&program, &compilation.symbols);
+    assert_eq!(machine.run("main", Vec::new()).unwrap(), Outcome::Panicked);
+    assert_eq!(
+        machine
+            .events
+            .iter()
+            .filter(|event| matches!(event, reference::Event::Destructor(_)))
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn failed_derived_try_clone_drops_completed_fields_and_preserves_the_original() {
+    let source = r#"
+        struct Token { i32 value; }
+        impl Drop for Token { void drop(&mut self) {} }
+        impl TryClone for Token {
+            Result<Self, AllocError> try_clone(&self) { return Result::Ok(Token { value: self.value }); }
+        }
+        struct Broken {}
+        impl TryClone for Broken {
+            Result<Self, AllocError> try_clone(&self) { return Result::Err(AllocError {}); }
+        }
+        @derive(TryClone) struct Pair { Token first; Broken second; }
+        i32 main() {
+            Pair original = Pair { first: Token { value: 42 }, second: Broken {} };
+            auto cloned = original.try_clone();
+            return match (move cloned) { Result::Err(_) => original.first.value, _ => 81 };
+        }
+    "#;
+    let mut compilation = Compilation::with_std();
+    let file = compilation
+        .sources
+        .add("clone-cleanup.cavo", source.into())
+        .unwrap();
+    compilation.parse(file);
+    let program = compilation
+        .check_executable()
+        .unwrap_or_else(|| panic!("{:#?}", compilation.diagnostics));
+    let mut machine = Machine::new(&program, &compilation.symbols);
+    assert_eq!(integer(machine.run("main", Vec::new()).unwrap()), 42);
+    let drops = machine
+        .events
+        .iter()
+        .filter(|event| matches!(event, reference::Event::Destructor(_)))
+        .count();
+    assert_eq!(drops, 2, "{:#?}", machine.events);
+}
+
+#[test]
+fn reference_hashes_scalar_fields_using_the_same_public_protocol() {
+    let source = "@derive(PartialEq, Eq, Hash) struct P { u64 number; char letter; } i32 main() { P p = P { number: 42, letter: '가' }; auto state = DefaultHasher::new(); p.hash(&mut state); if (state.finish() != 0x9de65c9e545a9f1fu64 || char_codepoint('🦊') != 129418u32) { return 81; } return 42; }";
+    let mut compilation = Compilation::with_std();
+    let file = compilation
+        .sources
+        .add("hash-reference.cavo", source.into())
+        .unwrap();
+    compilation.parse(file);
+    let program = compilation
+        .check_executable()
+        .unwrap_or_else(|| panic!("{:#?}", compilation.diagnostics));
+    let mut machine = Machine::new(&program, &compilation.symbols);
+    assert_eq!(integer(machine.run("main", Vec::new()).unwrap()), 42);
+}
+
+#[test]
+fn shifts_truncate_values_but_still_abort_on_invalid_counts() {
+    let (compilation, executable) = program(
+        "i32 main() { u64 value = 18446744073709551615; if ((value << 1) != 18446744073709551614u64) { return 81; } i8 small = 64; if ((small << 1) != -128i8) { return 82; } return 42; }",
+    );
+    let mut machine = Machine::new(&executable, &compilation.symbols);
+    assert_eq!(integer(machine.run("main", Vec::new()).unwrap()), 42);
+    let (compilation, executable) =
+        program("i32 main() { u64 value = 1; u64 count = 64; value = value << count; return 81; }");
+    let mut machine = Machine::new(&executable, &compilation.symbols);
+    assert_eq!(machine.run("main", Vec::new()).unwrap(), Outcome::Aborted);
 }
 
 #[test]
@@ -71,7 +318,7 @@ fn reference_executes_slices_indirect_calls_closures_dyn_and_wide_numbers() {
             8,
         ),
         (
-            "trait Read { i32 value(&Self self); } struct Number { i32 n; } impl Read for Number { i32 value(&Self self) { return self.n; } } i32 read(&dyn Read value) { return value.value(); } i32 main() { Number n = Number { n: 17 }; return read(&n); }",
+            "trait Read { i32 value(&self); } struct Number { i32 n; } impl Read for Number { i32 value(&self) { return self.n; } } i32 read(&dyn Read value) { return value.value(); } i32 main() { Number n = Number { n: 17 }; return read(&n); }",
             17,
         ),
         (
@@ -102,7 +349,7 @@ fn reference_executes_slices_indirect_calls_closures_dyn_and_wide_numbers() {
 
 #[test]
 fn reference_keeps_zero_sized_array_elements_as_distinct_owned_objects() {
-    let source = "@lang(drop) trait Drop { void drop(&mut Self self); } struct Empty {} impl Drop for Empty { void drop(&mut Self self) {} } i32 main() { Empty[2] values = [Empty {}, Empty {}]; for (auto value in move values) { break; } return 0; }";
+    let source = "@lang(drop) trait Drop { void drop(&mut self); } struct Empty {} impl Drop for Empty { void drop(&mut self) {} } i32 main() { Empty[2] values = [Empty {}, Empty {}]; for (auto value in move values) { break; } return 0; }";
     let (compilation, program) = program(source);
     let mut machine = Machine::new(&program, &compilation.symbols);
     assert_eq!(integer(machine.run("main", vec![]).unwrap()), 0);
@@ -312,13 +559,13 @@ fn reference_models_a_deterministic_scoped_child_and_join() {
 @lang(spawn_error) struct Admission<F> { F capture; }
 @lang(task_error) enum Fault { Cancelled, Panicked }
 impl<'scope, T> Work<'scope, T> {
-    @intrinsic(task_join) Outcome<T, Fault> join(Self self);
-    @intrinsic(task_cancel) void cancel(&Self self);
-    @intrinsic(task_ignore) void ignore_result(Self self);
+    @intrinsic(task_join) Outcome<T, Fault> join(move self);
+    @intrinsic(task_cancel) void cancel(&self);
+    @intrinsic(task_ignore) void ignore_result(move self);
 }
 
 i32 child(i32 value) { return value + value; }
-i32 main() { scope { auto admission = spawn child(21); return match (move admission) { Outcome::Ok(task) => match task.join() { Outcome::Ok(n) => n, Outcome::Err(_) => 0 }, Outcome::Err(_) => 0 }; } }
+i32 main() { scope { auto admission = spawn child(21); return match (move admission) { Outcome::Ok(task) => match (task.join()) { Outcome::Ok(n) => n, Outcome::Err(_) => 0 }, Outcome::Err(_) => 0 }; } }
 "#;
     let (compilation, program) = program(core);
     let mut machine = Machine::new(&program, &compilation.symbols);
@@ -439,9 +686,9 @@ fn a_budget_limit_is_not_a_successful_or_undefined_execution() {
 }
 
 const DROPS: &str = r#"
-@lang(drop) trait Drop { void drop(&mut Self self); }
+@lang(drop) trait Drop { void drop(&mut self); }
 struct Mark<'a> { &'a mut i32 count; }
-impl<'a> Drop for Mark<'a> { void drop(&mut Self self) { *self.count += 1; } }
+impl<'a> Drop for Mark<'a> { void drop(&mut self) { *self.count += 1; } }
 i32 failure() { return 0; }
 i32 inspect(&mut i32 count) { Mark mark = Mark { count: &mut *count }; return failure(); }
 i32 main() { i32 count = 0; { Mark mark = Mark { count: &mut count }; } return count; }
@@ -620,13 +867,13 @@ fn reference_drops_unobserved_task_results_at_the_registry_barrier() {
 @lang(spawn_error) struct Admission<F> { F capture; }
 @lang(task_error) enum Fault { Cancelled, Panicked }
 impl<'scope, T> Work<'scope, T> {
-    @intrinsic(task_join) Outcome<T, Fault> join(Self self);
-    @intrinsic(task_cancel) void cancel(&Self self);
-    @intrinsic(task_ignore) void ignore_result(Self self);
+    @intrinsic(task_join) Outcome<T, Fault> join(move self);
+    @intrinsic(task_cancel) void cancel(&self);
+    @intrinsic(task_ignore) void ignore_result(move self);
 }
-@lang(drop) trait Drop { void drop(&mut Self self); }
+@lang(drop) trait Drop { void drop(&mut self); }
 struct Mark<'a> { &'a mut i32 count; }
-impl<'a> Drop for Mark<'a> { void drop(&mut Self self) { *self.count += 1; } }
+impl<'a> Drop for Mark<'a> { void drop(&mut self) { *self.count += 1; } }
 Mark<'a> child<'a>(&'a mut i32 count) { return Mark { count: move count }; }
 i32 main() { i32 count = 0; scope { auto admission = spawn child(&mut count); } return count; }
 "#;
@@ -641,4 +888,212 @@ i32 main() { i32 count = 0; scope { auto admission = spawn child(&mut count); } 
             .count(),
         1
     );
+}
+
+#[test]
+fn reference_machine_executes_byte_views_and_buffer_capacity_transitions() {
+    let source = r#"
+        i32 main() {
+            auto bytes = std::str::as_bytes("héllo\0");
+            if (slice::len(bytes) != 7 || bytes[1] != 195) { return 81; }
+            auto line = fmt::buffer::<64>();
+            if (!line.push_i64(-9223372036854775808)) { return 82; }
+            if (!line.push_i32(-2147483648) || !line.push("hé")) { return 83; }
+            if (!line.push_usize(18446744073709551615) || line.len() != 54) { return 84; }
+            if (line.push("more than ten bytes") || !line.failed() || line.len() != 54) { return 85; }
+            line.clear();
+            if (line.failed() || line.len() != 0 || !line.push("ok")) { return 86; }
+            return 42;
+        }
+    "#;
+    let mut compilation = Compilation::with_std();
+    let file = compilation
+        .sources
+        .add("reference-format.cavo", source.into())
+        .unwrap();
+    compilation.parse(file);
+    let program = compilation
+        .check_executable()
+        .unwrap_or_else(|| panic!("{:#?}", compilation.diagnostics));
+    let mut machine = reference::Machine::new(&program, &compilation.symbols);
+    let reference::Outcome::Returned(value) = machine.run("main", vec![]).unwrap() else {
+        panic!("buffer did not complete")
+    };
+    assert_eq!(value.unsigned().unwrap(), 42);
+}
+
+#[test]
+fn checked_casts_agree_between_const_and_reference_engines_at_integer_boundaries() {
+    use cavo_compiler::{ctfe, hir, types::Ty};
+    let names = [
+        "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "i128", "u128", "isize", "usize",
+    ];
+    let (compilation, mut program) = program(&cast_family_source(&names));
+    let source_types: Vec<_> = names
+        .iter()
+        .map(|name| program.hir.types.builtin(name).unwrap())
+        .collect();
+    let mut machine = Machine::new(&program, &compilation.symbols);
+    for (from, ty) in names.into_iter().zip(source_types) {
+        let Ty::Integer { bits, signed } = program.hir.types.get(ty) else {
+            unreachable!()
+        };
+        let bits = if *bits == 0 { 64 } else { *bits };
+        let mask = u128::MAX >> (128 - bits);
+        let mut values = vec![(0, false), (1, false), (mask >> u16::from(*signed), false)];
+        if *signed {
+            values.extend([(1, true), (1u128 << (bits - 1), true)]);
+        }
+        for to in names {
+            let name = format!("cast_{from}_{to}");
+            let definition = program
+                .hir
+                .definitions
+                .iter()
+                .enumerate()
+                .find(|(_, d)| {
+                    d.kind == hir::DefinitionKind::Function
+                        && compilation.symbols.get(d.name) == name
+                })
+                .map(|(index, _)| hir::DefId(index as u32))
+                .unwrap();
+            for &(magnitude, negative) in &values {
+                let input = ctfe::Value {
+                    ty,
+                    kind: ctfe::ValueKind::Integer {
+                        magnitude,
+                        negative,
+                    },
+                };
+                let constant = ctfe::evaluate_function(
+                    &program.hir,
+                    definition,
+                    Vec::new(),
+                    vec![input],
+                    ctfe::Limits::default(),
+                );
+                let raw = if negative {
+                    magnitude.wrapping_neg() & mask
+                } else {
+                    magnitude
+                };
+                let actual = machine.run(&name, vec![Value::bits(ty, raw)]).unwrap();
+                compare_cast(&program, &name, constant, actual);
+            }
+        }
+    }
+}
+
+#[test]
+fn deferred_formats_render_boundaries_and_poison_short_buffers_in_reference_mir() {
+    let source = r#"
+        i32 tick(&mut i32 count, i32 value) { *count = *count * 10 + value; return value; }
+        i32 main() {
+            i32 count = 0;
+            auto args = f"{tick(&mut count, 1)}{tick(&mut count, 2)}{true}{"가"}";
+            auto buffer = args.format::<9>();
+            if (count != 12 || buffer.failed() || buffer.len() != 9) { return 81; }
+            auto min = f"{i128::MIN}".format::<40>();
+            auto max = f"{u128::MAX}".format::<39>();
+            if (min.failed() || max.failed() || min.len() != 40 || max.len() != 39) { return 82; }
+            auto short = f"a{12}".format::<2>();
+            if (!short.failed() || short.len() != 1) { return 83; }
+            short.clear();
+            if (!short.push("ok") || short.failed() || short.len() != 2) { return 84; }
+            return 42;
+        }
+    "#;
+    let mut compilation = Compilation::with_std();
+    let file = compilation
+        .sources
+        .add("reference-fstring.cavo", source.into())
+        .unwrap();
+    compilation.parse(file);
+    let program = compilation
+        .check_executable()
+        .unwrap_or_else(|| panic!("{:#?}", compilation.diagnostics));
+    let mut machine = Machine::new(&program, &compilation.symbols);
+    assert_eq!(integer(machine.run("main", vec![]).unwrap()), 42);
+}
+
+#[test]
+fn styled_float_buffers_match_the_independent_reference_formatter() {
+    let source = r#"
+        fmt::Buffer<128> render() {
+            f32 single = 1.25;
+            f64 value = 3.5;
+            return f"{single:08.2f}|{"가나":>6.1}|{value:.0f}".format::<128>();
+        }
+        i32 main() { auto keep = render(); return 0; }
+    "#;
+    let mut compilation = Compilation::with_std();
+    let file = compilation
+        .sources
+        .add("reference-style.cavo", source.into())
+        .unwrap();
+    compilation.parse(file);
+    let program = compilation
+        .check_executable()
+        .unwrap_or_else(|| panic!("{:#?}", compilation.diagnostics));
+    let mut machine = Machine::new(&program, &compilation.symbols);
+    let Outcome::Returned(value) = machine.run("render", vec![]).unwrap() else {
+        panic!("render failed");
+    };
+    let fields = value.fields().unwrap();
+    let length = fields[1].unsigned().unwrap() as usize;
+    let bytes: Vec<_> = fields[0].fields().unwrap()[..length]
+        .iter()
+        .map(|byte| byte.unsigned().unwrap() as u8)
+        .collect();
+    assert_eq!(bytes, "00001.25|     가|4".as_bytes());
+}
+
+fn cast_family_source(names: &[&str]) -> String {
+    let mut source = String::from("i32 main() { return 0; }");
+    for from in names {
+        for to in names {
+            source.push_str(&format!(
+                "const {to} cast_{from}_{to}({from} n) {{ return n as {to}; }}\n"
+            ));
+        }
+    }
+    source
+}
+
+fn compare_cast(
+    program: &mono::Program,
+    name: &str,
+    expected: Result<cavo_compiler::ctfe::Value, cavo_compiler::ctfe::Error>,
+    actual: Outcome,
+) {
+    use cavo_compiler::{ctfe::ValueKind, types::Ty};
+    match expected {
+        Ok(value) => {
+            let ValueKind::Integer {
+                magnitude,
+                negative,
+            } = value.kind
+            else {
+                panic!("not an integer")
+            };
+            let Ty::Integer { bits, .. } = program.hir.types.get(value.ty) else {
+                unreachable!()
+            };
+            let bits = if *bits == 0 { 64 } else { *bits };
+            let expected = if negative {
+                magnitude.wrapping_neg() & (u128::MAX >> (128 - bits))
+            } else {
+                magnitude
+            };
+            let Outcome::Returned(actual) = actual else {
+                panic!("{name}: {actual:?}")
+            };
+            assert_eq!(actual.ty, value.ty, "{name}");
+            assert_eq!(actual.unsigned().unwrap(), expected, "{name}");
+        }
+        Err(error) => {
+            assert_eq!(error.code, "E-CAST-RANGE", "{name}: {error}");
+            assert_eq!(actual, Outcome::Aborted, "{name}");
+        }
+    }
 }

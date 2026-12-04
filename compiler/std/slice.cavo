@@ -1,0 +1,76 @@
+module std::slice;
+
+@intrinsic(len) @effects() pub usize len<T>(&[T] values);
+
+@effects() @bounded
+pub Option<&'a T> get<'a, T>(&'a [T] values, usize index) {
+    if (index < len(values)) {
+        return some(&values[index]);
+    }
+    return none;
+}
+
+@effects(write_memory) @bounded
+pub Option<&'a mut T> get_mut<'a, T>(&'a mut [T] values, usize index) {
+    if (index < len(&*values)) {
+        return some(&mut values[index]);
+    }
+    return none;
+}
+
+@intrinsic(slice_swap) @effects(write_memory) @bounded
+pub void swap<T>(&mut [T] values, usize left, usize right);
+
+pub struct SplitMut<'a, T> {
+    pub &'a mut [T] left;
+    pub &'a mut [T] right;
+}
+
+@intrinsic(slice_split_mut) @effects() @bounded
+pub Option<SplitMut<'a, T>> split_at_mut<'a, T>(&'a mut [T] values, usize middle);
+
+pub struct DisjointMut<'a, T> {
+    pub &'a mut T lower;
+    pub &'a mut T upper;
+}
+
+// The two references are returned in index order.
+@intrinsic(slice_disjoint_mut) @effects() @bounded
+pub Option<DisjointMut<'a, T>> get_disjoint_mut<'a, T>(&'a mut [T] values, usize first, usize second);
+
+@intrinsic(slice_range) @effects() @bounded
+pub Option<&'a [T]> range<'a, T>(&'a [T] values, usize start, usize end);
+
+@effects(write_memory, poll, cancel)
+pub bool eq_bytes(&[u8] left, &[u8] right) {
+    usize length = len(left);
+    if (length != len(right)) { return false; }
+    for (usize index = 0; index < length; index += 1) {
+        if (left[index] != right[index]) { return false; }
+    }
+    return true;
+}
+
+@effects(write_memory, poll, cancel)
+pub bool starts_with_bytes(&[u8] value, &[u8] prefix) {
+    usize prefix_len = len(prefix);
+    if (len(value) < prefix_len) { return false; }
+    for (usize index = 0; index < prefix_len; index += 1) {
+        if (value[index] != prefix[index]) { return false; }
+    }
+    return true;
+}
+
+@effects(write_memory, poll, cancel)
+pub i32 cmp_bytes(&[u8] left, &[u8] right) {
+    usize left_len = len(left);
+    usize right_len = len(right);
+    usize limit = if (left_len < right_len) { left_len } else { right_len };
+    for (usize index = 0; index < limit; index += 1) {
+        if (left[index] < right[index]) { return -1; }
+        if (left[index] > right[index]) { return 1; }
+    }
+    if (left_len < right_len) { return -1; }
+    if (left_len > right_len) { return 1; }
+    return 0;
+}

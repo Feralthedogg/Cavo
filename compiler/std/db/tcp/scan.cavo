@@ -1,0 +1,186 @@
+module std::db;
+
+// Tag 7 body: limit:u32 LE, flags:u8, then length-prefixed byte strings.
+// Bit 0 selects range (low, high) when set and prefix (prefix) when clear.
+// Bit 1 appends an exclusive after-key. An empty key can be a cursor.
+// Tag 133 body: more:u8, count:u32 LE, then (version:u64 LE, key, value)
+// for each row. Each byte string starts with its length as a u32 LE.
+const usize TCP_SCAN_HEADER = 5;
+const usize TCP_SCAN_ROW_OVERHEAD = 16;
+const u8 TCP_SCAN_RANGE = 1;
+const u8 TCP_SCAN_AFTER = 2;
+
+
+impl TcpScanPage {
+    // Use this key as the exclusive cursor for the next page of the same query.
+    @effects() @bounded
+    pub Option<&'a [u8]> next_cursor<'a>(&'a self) {
+        usize count = self.rows.len();
+        if (!self.more || count == 0) { return Option::None; }
+        return Option::Some(self.rows.as_slice()[count - 1].key.as_slice());
+    }
+}
+
+struct TcpScanRequest<'a> { ScanQuery<'a> query; usize limit; }
+
+impl<'a> TcpScanRequest<'a> {
+    @effects() @bounded
+    usize fetch_count(&self) {
+        return if (self.limit == 0) { 0 } else { self.limit + 1 };
+    }
+}
+
+@effects() @bounded
+usize tcp_scan_limit(usize limit) {
+    return if (limit < TCP_MAX_SCAN_ROWS) { limit } else { TCP_MAX_SCAN_ROWS };
+}
+
+@effects() @bounded
+Result<usize, TcpError> tcp_scan_field_end(usize start, &[u8] bytes) {
+    usize len = slice::len(bytes);
+    if (len > TCP_MAX_SCAN_ROW_BYTES) { return Result::Err(TcpError::FrameTooLarge); }
+    return Result::Ok(start + 4 + len);
+}
+
+@effects(StoreAlloc)
+Result<void, TcpError> append_tcp_scan_field(&mut Vec<u8> frame, &[u8] bytes) {
+    usize len = slice::len(bytes);
+    append_le(frame, len as u64, 4)?;
+    std::vec::extend_bytes(frame, bytes, 0, len)?;
+    return Result::Ok(());
+}
+
+@effects(StoreAlloc)
+Result<Vec<u8>, TcpError> encode_tcp_scan_body(ScanQuery query, usize limit) {
+    auto low = match (query.bounds) {
+        ScanBounds::Prefix(prefix) => prefix,
+        ScanBounds::Range(start, _) => start,
+    };
+    Option<&[u8]> high = match (query.bounds) {
+        ScanBounds::Prefix(_) => Option::None,
+        ScanBounds::Range(_, end) => Option::Some(end),
+    };
+    usize size = tcp_scan_field_end(TCP_SCAN_HEADER, low)?;
+    u8 flags = 0;
+    match (high) {
+        Option::Some(end) => { size = tcp_scan_field_end(size, end)?; flags |= TCP_SCAN_RANGE; },
+        Option::None => {},
+    };
+    match (query.after) {
+        Option::Some(after) => { size = tcp_scan_field_end(size, after)?; flags |= TCP_SCAN_AFTER; },
+        Option::None => {},
+    };
+
+    auto body = Vec::<u8>::with_capacity(size)?;
+    append_le(&mut body, tcp_scan_limit(limit) as u64, 4)?;
+    append_le(&mut body, flags as u64, 1)?;
+    append_tcp_scan_field(&mut body, low)?;
+    match (high) {
+        Option::Some(end) => { append_tcp_scan_field(&mut body, end)?; },
+        Option::None => {},
+    };
+    match (query.after) {
+        Option::Some(after) => { append_tcp_scan_field(&mut body, after)?; },
+        Option::None => {},
+    };
+    return Result::Ok(move body);
+}
+
+@effects(ReadCore)
+Result<&'a [u8], TcpError> take_tcp_scan_field<'a>(&'a [u8] body, &mut usize used) {
+    usize len = take_tcp_word(body, used, 4)? as usize;
+    if (len > TCP_MAX_SCAN_ROW_BYTES) { return Result::Err(TcpError::Protocol); }
+    return match (take_bytes(body, used, len)) {
+        Result::Ok(field) => Result::Ok(field),
+        Result::Err(_) => Result::Err(TcpError::Protocol),
+    };
+}
+
+@effects(ReadCore)
+Result<TcpScanRequest<'a>, TcpError> decode_tcp_scan<'a>(&'a [u8] body) {
+    usize used = 0;
+    usize limit = take_tcp_word(body, &mut used, 4)? as usize;
+    u8 flags = take_tcp_word(body, &mut used, 1)? as u8;
+    if (flags > (TCP_SCAN_RANGE | TCP_SCAN_AFTER)) { return Result::Err(TcpError::Protocol); }
+    auto low = take_tcp_scan_field(body, &mut used)?;
+    auto bounds = if ((flags & TCP_SCAN_RANGE) != 0) {
+        ScanBounds::Range(low, take_tcp_scan_field(body, &mut used)?)
+    } else { ScanBounds::Prefix(low) };
+    auto after = if ((flags & TCP_SCAN_AFTER) != 0) {
+        Option::Some(take_tcp_scan_field(body, &mut used)?)
+    } else { Option::None };
+    if (used != slice::len(body)) { return Result::Err(TcpError::Protocol); }
+    return Result::Ok(TcpScanRequest { query: ScanQuery { bounds, after }, limit: tcp_scan_limit(limit) });
+}
+
+struct TcpPageLayout { usize count; usize bytes; }
+
+@effects(ReadCore)
+TcpPageLayout tcp_page_layout(&[ByteRow] rows) {
+    usize count = 0;
+    usize bytes = TCP_SCAN_HEADER;
+    while (count < slice::len(rows)) {
+        usize room = TCP_MAX_FRAME_BYTES - bytes;
+        usize key = rows[count].key.len();
+        usize value = rows[count].value.len();
+        if (room < TCP_SCAN_ROW_OVERHEAD || key > room - TCP_SCAN_ROW_OVERHEAD
+            || value > room - TCP_SCAN_ROW_OVERHEAD - key) { break; }
+        bytes += TCP_SCAN_ROW_OVERHEAD + key + value;
+        count += 1;
+    }
+    return TcpPageLayout { count, bytes };
+}
+
+@effects(StoreAlloc)
+Result<Vec<u8>, TcpError> encode_tcp_page(&TcpScanPage page, TcpPageLayout layout) {
+    auto rows = page.rows.as_slice();
+    bool more = page.more || layout.count < page.rows.len();
+    auto frame = tcp_frame_buffer(TCP_PAGE, layout.bytes)?;
+    append_le(&mut frame, if (more) { 1u64 } else { 0u64 }, 1)?;
+    append_le(&mut frame, layout.count as u64, 4)?;
+    for (usize i = 0; i < layout.count; i += 1) {
+        append_le(&mut frame, rows[i].version, 8)?;
+        append_tcp_scan_field(&mut frame, rows[i].key.as_slice())?;
+        append_tcp_scan_field(&mut frame, rows[i].value.as_slice())?;
+    }
+    return Result::Ok(move frame);
+}
+
+@effects(StoreIo)
+Result<void, TcpError> send_tcp_page(&mut net::TcpStream stream, &TcpScanPage page, Option<time::Deadline> deadline) {
+    auto layout = tcp_page_layout(page.rows.as_slice());
+    if (layout.count == 0 && !page.rows.is_empty()) {
+        return send_tcp_large_page(stream, &page.rows.as_slice()[0], page.more || page.rows.len() > 1, deadline);
+    }
+    auto frame = encode_tcp_page(page, move layout)?;
+    return write_tcp_bytes(stream, frame.as_slice(), deadline);
+}
+
+@effects(StoreAlloc)
+Result<ByteRow, TcpError> decode_tcp_scan_row(&[u8] body, &mut usize used) {
+    u64 version = take_tcp_word(body, used, 8)?;
+    auto key = take_tcp_scan_field(body, used)?;
+    auto value = take_tcp_scan_field(body, used)?;
+    return Result::Ok(copy_byte_row(key, value, version)?);
+}
+
+@effects(StoreAlloc)
+Result<TcpScanPage, TcpError> decode_tcp_page(&[u8] body) {
+    usize used = 0;
+    u64 more = take_tcp_word(body, &mut used, 1)?;
+    usize count = take_tcp_word(body, &mut used, 4)? as usize;
+    if (more > 1 || (more == 1 && count == 0) || count > TCP_MAX_SCAN_ROWS
+        || count > (slice::len(body) - used) / TCP_SCAN_ROW_OVERHEAD) {
+        return Result::Err(TcpError::Protocol);
+    }
+    auto rows = Vec::<ByteRow>::with_capacity(count)?;
+    for (usize i = 0; i < count; i += 1) {
+        auto row = decode_tcp_scan_row(body, &mut used)?;
+        if (i > 0 && order(rows.as_slice()[i - 1].key.as_slice(), row.key.as_slice()) >= 0) {
+            return Result::Err(TcpError::Protocol);
+        }
+        if (rows.push(move row).is_err()) { return Result::Err(TcpError::Database(DbError::Capacity)); }
+    }
+    if (used != slice::len(body)) { return Result::Err(TcpError::Protocol); }
+    return Result::Ok(TcpScanPage { rows: move rows, more: more == 1 });
+}

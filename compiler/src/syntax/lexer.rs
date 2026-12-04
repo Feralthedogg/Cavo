@@ -1,3 +1,4 @@
+mod format;
 use super::token::{Keyword, Token, TokenKind};
 use crate::{
     diagnostic::Diagnostic,
@@ -15,6 +16,7 @@ pub fn lex(
         symbols,
         diagnostics,
         offset: 0,
+        formats: 0,
     }
     .run()
 }
@@ -24,59 +26,16 @@ struct Lexer<'a> {
     symbols: &'a mut Interner,
     diagnostics: &'a mut Vec<Diagnostic>,
     offset: usize,
+    formats: usize,
 }
 
 impl Lexer<'_> {
     fn run(mut self) -> Vec<Token> {
         let mut tokens = Vec::new();
         while self.offset < self.source.text().len() {
-            self.trivia();
-            if self.offset == self.source.text().len() {
-                break;
+            if let Some(token) = self.next_token(&mut tokens) {
+                tokens.push(token);
             }
-            let start = self.offset;
-            let byte = self.bytes()[self.offset];
-            let kind = if byte.is_ascii_alphabetic() || byte == b'_' {
-                self.offset += 1;
-                while self.peek().is_some_and(is_ident_continue) {
-                    self.offset += 1;
-                }
-                let word = &self.source.text()[start..self.offset];
-                if word == "_" {
-                    TokenKind::Underscore
-                } else {
-                    Keyword::from_text(word).map_or_else(
-                        || TokenKind::Ident(self.symbols.intern(word)),
-                        TokenKind::Keyword,
-                    )
-                }
-            } else if byte.is_ascii_digit() {
-                self.number(start)
-            } else if byte == b'"' {
-                self.quoted(start, b'"');
-                TokenKind::String
-            } else if byte == b'\'' {
-                self.apostrophe(start)
-            } else if let Some((length, kind)) = self.punctuation() {
-                self.offset += length;
-                kind
-            } else {
-                let ch = self.source.text()[self.offset..]
-                    .chars()
-                    .next()
-                    .expect("nonempty source tail");
-                self.offset += ch.len_utf8();
-                self.error(
-                    "E-LEX-001",
-                    format!("unexpected character {ch:?}; identifiers use ASCII"),
-                    start,
-                );
-                continue;
-            };
-            tokens.push(Token {
-                kind,
-                span: self.span(start),
-            });
         }
         let end = self.offset as u32;
         tokens.push(Token {
@@ -84,6 +43,65 @@ impl Lexer<'_> {
             span: Span::new(self.source.id, end, end),
         });
         tokens
+    }
+
+    fn next_token(&mut self, tokens: &mut Vec<Token>) -> Option<Token> {
+        self.trivia();
+        if self.offset == self.source.text().len() {
+            return None;
+        }
+        if self.bytes()[self.offset..].starts_with(b"f\"") {
+            self.format_string(tokens);
+            return None;
+        }
+        let start = self.offset;
+        let byte = self.bytes()[self.offset];
+        let kind = if byte.is_ascii_alphabetic() || byte == b'_' {
+            self.offset += 1;
+            while self.peek().is_some_and(is_ident_continue) {
+                self.offset += 1;
+            }
+            let word = &self.source.text()[start..self.offset];
+            if word == "_" {
+                TokenKind::Underscore
+            } else {
+                // Retain a symbol for the unambiguous `.spawn` method name;
+                // the lexical token remains a keyword in every other position.
+                if word == "spawn" {
+                    self.symbols.intern(word);
+                }
+                Keyword::from_text(word).map_or_else(
+                    || TokenKind::Ident(self.symbols.intern(word)),
+                    TokenKind::Keyword,
+                )
+            }
+        } else if byte.is_ascii_digit() {
+            self.number(start)
+        } else if byte == b'"' {
+            self.quoted(start, b'"');
+            TokenKind::String
+        } else if byte == b'\'' {
+            self.apostrophe(start)
+        } else if let Some((length, kind)) = self.punctuation() {
+            self.offset += length;
+            kind
+        } else {
+            let ch = self.source.text()[self.offset..]
+                .chars()
+                .next()
+                .expect("nonempty source tail");
+            self.offset += ch.len_utf8();
+            self.error(
+                "E-LEX-001",
+                format!("unexpected character {ch:?}; identifiers use ASCII"),
+                start,
+            );
+            return None;
+        };
+        Some(Token {
+            kind,
+            span: self.span(start),
+        })
     }
 
     fn bytes(&self) -> &[u8] {
@@ -139,72 +157,19 @@ impl Lexer<'_> {
     }
 
     fn number(&mut self, start: usize) -> TokenKind {
-        let mut radix = 10;
-        if self.bytes()[start..].starts_with(b"0x") || self.bytes()[start..].starts_with(b"0X") {
-            radix = 16;
-            self.offset += 2;
-        } else if self.bytes()[start..].starts_with(b"0b")
-            || self.bytes()[start..].starts_with(b"0B")
-        {
-            radix = 2;
-            self.offset += 2;
-        } else if self.bytes()[start..].starts_with(b"0o")
-            || self.bytes()[start..].starts_with(b"0O")
-        {
-            radix = 8;
-            self.offset += 2;
-        }
-        let digits = self.offset;
-        while self
-            .peek()
-            .is_some_and(|b| b == b'_' || (b as char).is_digit(radix))
-        {
-            self.offset += 1;
-        }
-        if self.offset == digits || self.bytes()[digits..self.offset].iter().all(|&b| b == b'_') {
-            self.error("E-LEX-004", "numeric literal requires digits", start);
-        }
+        let radix = self.numeric_radix(start);
+        self.digit_run(radix, "numeric literal");
         let mut float = false;
         if radix == 10 {
-            if self.peek() == Some(b'.')
-                && self
-                    .bytes()
-                    .get(self.offset + 1)
-                    .is_some_and(u8::is_ascii_digit)
-            {
-                float = true;
-                self.offset += 1;
-                while self.peek().is_some_and(|b| b.is_ascii_digit() || b == b'_') {
-                    self.offset += 1;
-                }
-            }
-            if matches!(self.peek(), Some(b'e' | b'E')) {
-                float = true;
-                self.offset += 1;
-                if matches!(self.peek(), Some(b'+' | b'-')) {
-                    self.offset += 1;
-                }
-                let exponent = self.offset;
-                while self.peek().is_some_and(|b| b.is_ascii_digit() || b == b'_') {
-                    self.offset += 1;
-                }
-                if exponent == self.offset
-                    || self.bytes()[exponent..self.offset]
-                        .iter()
-                        .all(|&b| b == b'_')
-                {
-                    self.error("E-LEX-004", "exponent requires digits", start);
-                }
-            }
+            float |= self.decimal_fraction();
+            float |= self.decimal_exponent();
         }
         let suffix = self.offset;
         while self.peek().is_some_and(is_ident_continue) {
             self.offset += 1;
         }
         let suffix = &self.source.text()[suffix..self.offset];
-        if suffix == "f32" || suffix == "f64" {
-            float = true;
-        }
+        float |= suffix == "f32" || suffix == "f64";
         if radix != 10 && suffix.starts_with(|c: char| c.is_ascii_digit()) {
             self.error("E-LEX-004", "digit is invalid for this radix", start);
         }
@@ -213,6 +178,79 @@ impl Lexer<'_> {
         } else {
             TokenKind::Integer
         }
+    }
+
+    fn numeric_radix(&mut self, start: usize) -> u32 {
+        let radix = match self.bytes().get(start..start + 2) {
+            Some(b"0x" | b"0X") => 16,
+            Some(b"0b" | b"0B") => 2,
+            Some(b"0o" | b"0O") => 8,
+            _ => 10,
+        };
+        if radix != 10 {
+            self.offset += 2;
+        }
+        radix
+    }
+
+    fn digit_run(&mut self, radix: u32, description: &str) {
+        let start = self.offset;
+        let mut has_digit = false;
+        let mut previous_digit = false;
+        let mut bad_separator = None;
+        while let Some(byte) = self.peek() {
+            if (byte as char).is_digit(radix) {
+                has_digit = true;
+                previous_digit = true;
+            } else if byte == b'_' {
+                let next_digit = self
+                    .bytes()
+                    .get(self.offset + 1)
+                    .is_some_and(|byte| (*byte as char).is_digit(radix));
+                if !previous_digit || !next_digit {
+                    bad_separator.get_or_insert(self.offset);
+                }
+                previous_digit = false;
+            } else {
+                break;
+            }
+            self.offset += 1;
+        }
+        if !has_digit {
+            self.error("E-LEX-004", format!("{description} requires digits"), start);
+        } else if let Some(at) = bad_separator {
+            self.error(
+                "E-LEX-004",
+                "numeric separators must occur singly between digits",
+                at,
+            );
+        }
+    }
+
+    fn decimal_fraction(&mut self) -> bool {
+        if self.peek() != Some(b'.')
+            || !self
+                .bytes()
+                .get(self.offset + 1)
+                .is_some_and(u8::is_ascii_digit)
+        {
+            return false;
+        }
+        self.offset += 1;
+        self.digit_run(10, "fraction");
+        true
+    }
+
+    fn decimal_exponent(&mut self) -> bool {
+        if !matches!(self.peek(), Some(b'e' | b'E')) {
+            return false;
+        }
+        self.offset += 1;
+        if matches!(self.peek(), Some(b'+' | b'-')) {
+            self.offset += 1;
+        }
+        self.digit_run(10, "exponent");
+        true
     }
 
     fn apostrophe(&mut self, start: usize) -> TokenKind {
@@ -256,66 +294,7 @@ impl Lexer<'_> {
             }
             scalars += 1;
             if byte == b'\\' {
-                self.offset += 1;
-                match self.peek() {
-                    Some(b'n' | b'r' | b't' | b'0' | b'\\' | b'\'' | b'"') => self.offset += 1,
-                    Some(b'x') => {
-                        self.offset += 1;
-                        let mut value = 0;
-                        for _ in 0..2 {
-                            if let Some(digit) = self.peek().and_then(|b| (b as char).to_digit(16))
-                            {
-                                value = value * 16 + digit;
-                                self.offset += 1;
-                            } else {
-                                self.error(
-                                    "E-LEX-003",
-                                    "expected two hexadecimal escape digits",
-                                    start,
-                                );
-                                break;
-                            }
-                        }
-                        if value > 0x7f {
-                            self.error(
-                                "E-LEX-003",
-                                "hex escapes must be ASCII; use a Unicode escape",
-                                start,
-                            );
-                        }
-                    }
-                    Some(b'u') => {
-                        self.offset += 1;
-                        if self.peek() != Some(b'{') {
-                            self.error("E-LEX-003", "expected '{' after Unicode escape", start);
-                            continue;
-                        }
-                        self.offset += 1;
-                        let digits = self.offset;
-                        let mut value = Some(0_u32);
-                        while let Some(digit) = self.peek().and_then(|b| (b as char).to_digit(16)) {
-                            value = value.and_then(|n| n.checked_mul(16)?.checked_add(digit));
-                            self.offset += 1;
-                        }
-                        if self.peek() == Some(b'}') {
-                            self.offset += 1;
-                        } else {
-                            self.error("E-LEX-003", "unterminated Unicode escape", start);
-                        }
-                        if digits == self.offset - 1 || value.and_then(char::from_u32).is_none() {
-                            self.error("E-LEX-003", "invalid Unicode scalar escape", start);
-                        }
-                    }
-                    Some(_) => {
-                        self.offset += self.source.text()[self.offset..]
-                            .chars()
-                            .next()
-                            .expect("escape tail")
-                            .len_utf8();
-                        self.error("E-LEX-003", "unknown escape sequence", start);
-                    }
-                    None => break,
-                }
+                self.escape(start);
             } else {
                 let ch = self.source.text()[self.offset..]
                     .chars()
@@ -325,6 +304,68 @@ impl Lexer<'_> {
             }
         }
         self.error("E-LEX-003", "unterminated literal", start);
+    }
+
+    fn escape(&mut self, start: usize) {
+        self.offset += 1;
+        match self.peek() {
+            Some(b'n' | b'r' | b't' | b'0' | b'\\' | b'\'' | b'"') => self.offset += 1,
+            Some(b'x') => self.hex_escape(start),
+            Some(b'u') => self.unicode_escape(start),
+            Some(_) => {
+                self.offset += self.source.text()[self.offset..]
+                    .chars()
+                    .next()
+                    .expect("escape tail")
+                    .len_utf8();
+                self.error("E-LEX-003", "unknown escape sequence", start);
+            }
+            None => {}
+        }
+    }
+
+    fn hex_escape(&mut self, start: usize) {
+        self.offset += 1;
+        let mut value = 0;
+        for _ in 0..2 {
+            if let Some(digit) = self.peek().and_then(|b| (b as char).to_digit(16)) {
+                value = value * 16 + digit;
+                self.offset += 1;
+            } else {
+                self.error("E-LEX-003", "expected two hexadecimal escape digits", start);
+                break;
+            }
+        }
+        if value > 0x7f {
+            self.error(
+                "E-LEX-003",
+                "hex escapes must be ASCII; use a Unicode escape",
+                start,
+            );
+        }
+    }
+
+    fn unicode_escape(&mut self, start: usize) {
+        self.offset += 1;
+        if self.peek() != Some(b'{') {
+            self.error("E-LEX-003", "expected '{' after Unicode escape", start);
+            return;
+        }
+        self.offset += 1;
+        let digits = self.offset;
+        let mut value = Some(0_u32);
+        while let Some(digit) = self.peek().and_then(|b| (b as char).to_digit(16)) {
+            value = value.and_then(|n| n.checked_mul(16)?.checked_add(digit));
+            self.offset += 1;
+        }
+        if self.peek() == Some(b'}') {
+            self.offset += 1;
+        } else {
+            self.error("E-LEX-003", "unterminated Unicode escape", start);
+        }
+        if digits == self.offset - 1 || value.and_then(char::from_u32).is_none() {
+            self.error("E-LEX-003", "invalid Unicode scalar escape", start);
+        }
     }
 
     fn punctuation(&self) -> Option<(usize, TokenKind)> {
@@ -344,6 +385,7 @@ impl Lexer<'_> {
             ("!=", BangEqual),
             ("&&", AmpAmp),
             ("||", PipePipe),
+            ("|>", PipeGreater),
             ("<<", ShiftLeft),
             (">>", ShiftRight),
             ("+=", PlusEqual),

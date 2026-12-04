@@ -25,36 +25,28 @@ struct Declaration {
     instance: TyId,
 }
 
-struct Syntax<'a> {
-    parameters: &'a [ast::Parameter],
-    result: Option<ast::TypeId>,
-    body: &'a ast::Block,
+pub(super) struct Syntax<'a> {
+    pub(super) captures: &'a [ast::Capture],
+    pub(super) parameters: &'a [ast::Parameter],
+    pub(super) result: ast::TypeId,
+    pub(super) attributes: &'a [ast::Attribute],
+    pub(super) body: &'a ast::Block,
 }
 
 impl Body<'_, '_> {
-    pub(super) fn closure(
-        &mut self,
-        captures: &[ast::Capture],
-        parameters: &[ast::Parameter],
-        result: Option<ast::TypeId>,
-        body: &ast::Block,
-        span: Span,
-    ) -> ExprId {
-        let values = self.capture_values(captures);
-        if values.len() != captures.len() {
+    pub(super) fn closure(&mut self, syntax: Syntax<'_>, span: Span) -> ExprId {
+        let values = self.capture_values(syntax.captures);
+        if values.len() != syntax.captures.len() {
             return self.add_expr(H::Error, TyId::ERROR, span);
         }
         let declaration = self.closure_declaration(&values, span);
+        self.context
+            .bind_closure_contract(declaration.function, syntax.attributes, span);
         let outer = self
             .scopes
             .iter()
             .flat_map(|scope| scope.keys().copied())
             .collect();
-        let syntax = Syntax {
-            parameters,
-            result,
-            body,
-        };
         let (function, kind) = self.closure_body(&declaration, &values, &syntax, outer);
         self.context.program.functions.push(function);
         let adapters = self.closure_adapters(&declaration, kind, span);
@@ -64,6 +56,15 @@ impl Body<'_, '_> {
             kind,
             adapters,
         });
+        self.closure_environment_value(declaration, values, span)
+    }
+
+    fn closure_environment_value(
+        &mut self,
+        declaration: Declaration,
+        values: Vec<Capture>,
+        span: Span,
+    ) -> ExprId {
         self.add_expr(
             H::Record {
                 definition: declaration.environment,
@@ -162,6 +163,7 @@ impl Body<'_, '_> {
         let template = self.environment_type(environment, environment);
         self.context.program.definitions[environment].ty = template;
         let signature = self.context.program.types.intern(Ty::Function {
+            effects: Default::default(),
             parameters: Vec::new(),
             result: TyId::VOID,
         });
@@ -206,7 +208,7 @@ impl Body<'_, '_> {
         })
     }
 
-    pub(super) fn inherit_closure_generics(&mut self, owner: DefId, span: Span) {
+    pub(super) fn inherit_closure_generics(&mut self, owner: DefId, _span: Span) {
         let parent = self.context.definition(self.definition);
         let parameters = self
             .context
@@ -226,23 +228,9 @@ impl Body<'_, '_> {
         let arguments = self.context.program.types.generic_arguments(owner);
         let bounds = bounds
             .into_iter()
-            .map(|mut bound| {
-                for argument in &mut bound.trait_ref.arguments {
-                    *argument = self
-                        .context
-                        .program
-                        .types
-                        .substitute_arg(*argument, self.definition, &arguments)
-                        .unwrap_or_else(|error| {
-                            self.context.error(
-                                "E-CLOSURE-GENERIC",
-                                format!("closure bound substitution failed: {error}"),
-                                span,
-                            );
-                            *argument
-                        });
-                }
-                bound
+            .filter_map(|bound| {
+                self.context
+                    .inherited_bound(bound, self.definition, owner, &arguments)
             })
             .collect();
         let names: Vec<_> = parameters
@@ -257,6 +245,8 @@ impl Body<'_, '_> {
         self.context
             .generics
             .insert(owner, parameters.iter().map(|&(name, _)| name).collect());
+        self.context
+            .inherit_where_contract(self.definition, owner, &arguments);
     }
 
     pub(super) fn closure_substitute(

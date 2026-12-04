@@ -6,7 +6,7 @@ mod normalize;
 mod terms;
 mod verify;
 
-pub use normalize::normalize_type_constants;
+pub use normalize::{check_associated_cycle, normalize_type_constants};
 pub use terms::{check_assertions, evaluate_term};
 
 use crate::{
@@ -87,7 +87,7 @@ impl Value {
             hir::Constant::Char(value) => ValueKind::Char(value),
             hir::Constant::String(value) => ValueKind::String(value),
             hir::Constant::Float(value) => ValueKind::FloatBits(value.to_bits()),
-            hir::Constant::Null => return None,
+            hir::Constant::Null | hir::Constant::LinkedText(_) => return None,
         };
         Some(Self { ty, kind })
     }
@@ -103,6 +103,18 @@ pub struct Expr {
 }
 #[derive(Clone, Debug)]
 pub enum ExprKind {
+    IntegerCast(ExprId),
+    If {
+        condition: ExprId,
+        yes: ExprId,
+        no: ExprId,
+    },
+    Block {
+        body: Vec<Statement>,
+        value: Option<ExprId>,
+        locals: Vec<(u32, TyId)>,
+        result: TyId,
+    },
     Value(Value),
     IntegerBound {
         maximum: bool,
@@ -144,6 +156,36 @@ pub enum ExprKind {
 pub struct Statement {
     pub span: Span,
     pub kind: StatementKind,
+}
+
+pub(crate) fn expression_diverges(expressions: &[Expr], value: ExprId) -> bool {
+    match &expressions[value].kind {
+        ExprKind::Block { body, value, .. } => {
+            statements_diverge(expressions, body)
+                || value.is_some_and(|value| expression_diverges(expressions, value))
+        }
+        ExprKind::If { yes, no, .. } => {
+            expression_diverges(expressions, *yes) && expression_diverges(expressions, *no)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn statements_diverge(expressions: &[Expr], statements: &[Statement]) -> bool {
+    statements.iter().any(|statement| match &statement.kind {
+        StatementKind::Return(_) | StatementKind::Break | StatementKind::Continue => true,
+        StatementKind::Block(body) => statements_diverge(expressions, body),
+        StatementKind::If { yes, no, .. } => {
+            statements_diverge(expressions, yes) && statements_diverge(expressions, no)
+        }
+        StatementKind::Evaluate(value) | StatementKind::Assign { value, .. } => {
+            expression_diverges(expressions, *value)
+        }
+        StatementKind::Declare { value, .. } => {
+            value.is_some_and(|value| expression_diverges(expressions, value))
+        }
+        _ => false,
+    })
 }
 #[derive(Clone, Debug)]
 pub enum StatementKind {

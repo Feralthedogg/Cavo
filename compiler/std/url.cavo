@@ -1,0 +1,257 @@
+module std::url;
+import std::net;
+import std::str;
+
+pub enum Error { InvalidScheme, InvalidAuthority, InvalidComponent, InvalidEscape(usize), RelativeBase, Allocation }
+impl Copy for Error {}
+
+impl From<AllocError> for Error {
+    @effects() @bounded
+    Self from(AllocError failure) { return Error::Allocation; }
+}
+
+struct Span { usize start; usize end; }
+impl Copy for Span {}
+
+struct AuthorityParts {
+    Span raw; Option<Span> userinfo; Span host; Option<Span> port; bool literal;
+}
+impl Copy for AuthorityParts {}
+
+pub struct Authority<'a> { &'a str text; AuthorityParts parts; }
+impl<'a> Copy for Authority<'a> {}
+
+impl<'a> Authority<'a> {
+    @effects() @bounded
+    pub &'a str as_str(&self) { return span_text(self.text, self.parts.raw); }
+    @effects() @bounded
+    pub &'a str host(&self) { return span_text(self.text, self.parts.host); }
+    @effects() @bounded
+    pub Option<&'a str> userinfo(&self) { return optional_text(self.text, self.parts.userinfo); }
+    @effects() @bounded
+    pub Option<&'a str> port(&self) { return optional_text(self.text, self.parts.port); }
+    @effects() @bounded
+    pub bool ip_literal(&self) { return self.parts.literal; }
+}
+
+struct UrlParts { Option<Span> scheme; Option<AuthorityParts> authority; Span path; }
+impl Copy for UrlParts {}
+
+pub struct Url<'a> {
+    &'a str text;
+    UrlParts parts;
+    Option<Span> query;
+    Option<Span> fragment;
+}
+impl<'a> Copy for Url<'a> {}
+
+impl<'a> Url<'a> {
+    @effects() @bounded
+    pub Option<&'a str> scheme(&self) { return optional_text(self.text, self.parts.scheme); }
+    @effects() @bounded
+    pub Option<Authority<'a>> authority(&self) {
+        return match (self.parts.authority) {
+            Option::Some(parts) => some(Authority { text: self.text, parts }), _ => none,
+        };
+    }
+    @effects() @bounded
+    pub &'a str path(&self) { return span_text(self.text, self.parts.path); }
+    @effects() @bounded
+    pub Option<&'a str> query(&self) { return optional_text(self.text, self.query); }
+    @effects() @bounded
+    pub Option<&'a str> fragment(&self) { return optional_text(self.text, self.fragment); }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    pub Result<String, Error> serialize(&self) { return Result::Ok(String::from_str(self.text)?); }
+}
+
+@effects() @bounded
+&'a str span_text<'a>(&'a str text, Span range) { return part(text, range.start, range.end); }
+
+@effects() @bounded
+Option<&'a str> optional_text<'a>(&'a str text, Option<Span> range) {
+    return match (range) { Option::Some(span) => some(span_text(text, span)), _ => none };
+}
+
+@effects() @bounded
+&'a str part<'a>(&'a str text, usize start, usize end) {
+    return match (std::str::range(text, start, end)) {
+        Option::Some(piece) => piece, _ => "",
+    };
+}
+
+@effects() @bounded
+bool alpha(u8 value) {
+    u8 lower = value | 32;
+    return lower >= 97 && lower <= 122;
+}
+
+@effects() @bounded
+bool digit(u8 value) { return value >= 48 && value <= 57; }
+
+@effects() @bounded
+bool unreserved(u8 value) {
+    return alpha(value) || digit(value) || value == 45 || value == 46 || value == 95 || value == 126;
+}
+
+@effects() @bounded
+bool sub_delimiter(u8 value) {
+    return value == 33 || value == 36 || value == 38 || (value >= 39 && value <= 44)
+        || value == 59 || value == 61;
+}
+
+enum Component { User, Host, Path, Tail }
+impl Copy for Component {}
+
+@effects() @bounded
+bool component_byte(Component kind, u8 value) {
+    if (unreserved(value) || sub_delimiter(value)) { return true; }
+    return match (kind) {
+        Component::User => value == 58,
+        Component::Host => false,
+        Component::Path => value == 58 || value == 64 || value == 47,
+        Component::Tail => value == 58 || value == 64 || value == 47 || value == 63,
+    };
+}
+
+@effects(write_memory, poll, cancel)
+Result<void, Error> validate(&str text, Component kind) {
+    auto data = std::str::as_bytes(text);
+    usize end = slice::len(data);
+    usize index = 0;
+    while (index < end) {
+        if (data[index] == 37) {
+            if (end - index < 3 || hex(data[index + 1]).is_none() || hex(data[index + 2]).is_none()) {
+                return Result::Err(Error::InvalidEscape(index));
+            }
+            index += 3;
+        } else {
+            if (!component_byte(kind, data[index])) { return Result::Err(Error::InvalidComponent); }
+            index += 1;
+        }
+    }
+    return Result::Ok(());
+}
+
+@effects(write_memory, poll, cancel)
+bool valid_scheme(&str text) {
+    auto data = std::str::as_bytes(text);
+    usize count = slice::len(data);
+    if (count == 0 || !alpha(data[0])) { return false; }
+    for (usize i = 1; i < count; i += 1) {
+        u8 value = data[i];
+        if (!alpha(value) && !digit(value) && value != 43 && value != 45 && value != 46) { return false; }
+    }
+    return true;
+}
+
+@effects(write_memory, poll, cancel)
+bool ipvfuture(&str value) {
+    auto data = std::str::as_bytes(value);
+    usize length = slice::len(data);
+    if (length < 4 || (data[0] | 32) != 118) { return false; }
+    usize at = 1;
+    while (at < length && hex(data[at]).is_some()) { at += 1; }
+    if (at == 1 || at + 1 >= length || data[at] != 46) { return false; }
+    for (usize i = at + 1; i < length; i += 1) {
+        if (!unreserved(data[i]) && !sub_delimiter(data[i]) && data[i] != 58) { return false; }
+    }
+    return true;
+}
+
+@effects(write_memory, poll, cancel)
+usize delimiter(&[u8] bytes, usize start, usize end, u8 value) {
+    while (start < end && bytes[start] != value) { start += 1; }
+    return start;
+}
+
+@effects(write_memory, poll, cancel)
+Result<Span, Error> literal_span(&str text, usize first, usize end) {
+    auto data = std::str::as_bytes(text);
+    usize close = delimiter(data, first + 1, end, 93);
+    if (close == end) { return Result::Err(Error::InvalidAuthority); }
+    auto host = part(text, first + 1, close);
+    bool ip6 = match (net::parse_ip(host)) { Option::Some(net::IpAddr::V6(_)) => true, _ => false };
+    if (!ip6 && !ipvfuture(host)) { return Result::Err(Error::InvalidAuthority); }
+    return Result::Ok(Span { start: first + 1, end: close });
+}
+
+@effects(write_memory, poll, cancel)
+Result<AuthorityParts, Error> authority_parts(&str text, usize start, usize end) {
+    auto data = std::str::as_bytes(text);
+    usize at = delimiter(data, start, end, 64);
+    Option<Span> userinfo = none;
+    usize first = start;
+    if (at != end) {
+        validate(part(text, start, at), Component::User)?;
+        userinfo = some(Span { start, end: at });
+        first = at + 1;
+    }
+    bool literal = first < end && data[first] == 91;
+    auto host = if (literal) { literal_span(text, first, end)? }
+        else { Span { start: first, end: delimiter(data, first, end, 58) } };
+    if (!literal) { validate(span_text(text, host), Component::Host)?; }
+    usize suffix = host.end + (if (literal) { 1 } else { 0 });
+    Option<Span> port = none;
+    if (suffix < end) {
+        if (data[suffix] != 58) { return Result::Err(Error::InvalidAuthority); }
+        for (usize pos = suffix + 1; pos < end; pos += 1) {
+            if (!digit(data[pos])) { return Result::Err(Error::InvalidAuthority); }
+        }
+        port = some(Span { start: suffix + 1, end });
+    }
+    return Result::Ok(AuthorityParts { raw: Span { start, end }, userinfo, host, port, literal });
+}
+
+@effects(write_memory, poll, cancel)
+Result<UrlParts, Error> hierarchy(&str text, usize end) {
+    auto data = std::str::as_bytes(text);
+    usize slash = delimiter(data, 0, end, 47);
+    usize colon = delimiter(data, 0, slash, 58);
+    Option<Span> scheme = none;
+    usize start = 0;
+    if (colon < slash) {
+        if (!valid_scheme(part(text, 0, colon))) { return Result::Err(Error::InvalidScheme); }
+        scheme = some(Span { start: 0, end: colon });
+        start = colon + 1;
+    }
+    Option<AuthorityParts> authority = none;
+    if (end - start >= 2 && data[start] == 47 && data[start + 1] == 47) {
+        usize stop = delimiter(data, start + 2, end, 47);
+        authority = some(authority_parts(text, start + 2, stop)?);
+        start = stop;
+    }
+    auto path = Span { start, end };
+    validate(span_text(text, path), Component::Path)?;
+    return Result::Ok(UrlParts { scheme, authority, path });
+}
+
+@effects(write_memory, poll, cancel)
+Result<Option<Span>, Error> tail_span(&str text, usize delimiter, usize end) {
+    if (delimiter == end) { return Result::Ok(none); }
+    auto span = Span { start: delimiter + 1, end };
+    validate(span_text(text, span), Component::Tail)?;
+    return Result::Ok(some(span));
+}
+
+@effects(write_memory, poll, cancel)
+pub Result<Url<'a>, Error> parse<'a>(&'a str text) {
+    auto data = std::str::as_bytes(text);
+    usize size = slice::len(data);
+    usize fragment_at = delimiter(data, 0, size, 35);
+    usize query_at = delimiter(data, 0, fragment_at, 63);
+    auto parts = hierarchy(text, query_at)?;
+    auto query = tail_span(text, query_at, fragment_at)?;
+    auto fragment = tail_span(text, fragment_at, size)?;
+    return Result::Ok(Url { text, parts, query, fragment });
+}
+
+@effects(alloc, write_memory, free_memory, poll, cancel)
+Result<void, Error> append_optional(&mut String output, &str separator, Option<&str> value) {
+    match (value) {
+        Option::Some(text) => { output.push_str(separator)?; output.push_str(text)?; },
+        _ => {},
+    };
+    return Result::Ok(());
+}
+

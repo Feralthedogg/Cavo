@@ -44,6 +44,95 @@ fn fails(text: &str, code: &str) {
 }
 
 #[test]
+fn grouped_callable_types_work_in_local_parameter_alias_and_return_positions() {
+    passes(
+        r#"
+        i32 add(i32 a, i32 b) { return a + b; }
+        type Ops = (fn(i32, i32) -> i32)[3];
+        i32 apply((fn(i32, i32) -> i32)[3] ops) { return ops[0](20, 22); }
+        (fn(i32, i32) -> i32)[3] make() { return [add, add, add]; }
+        i32 main() {
+            ((fn(i32, i32) -> i32))[3] ops = make();
+            Ops copied = ops;
+            for ((usize) i = 0; i < 1; i += 1) { copied = ops; }
+            auto value = (copied[0])(20, 22);
+            ((auto)) inferred = (value);
+            return apply(copied) + inferred - 42;
+        }
+    "#,
+    );
+}
+
+#[test]
+fn grouping_distinguishes_callable_arrays_from_array_results() {
+    let compilation =
+        parse("type ResultArray = fn() -> i32[3]; type FunctionArray = (fn() -> i32)[3];");
+    assert!(
+        compilation.diagnostics.is_empty(),
+        "{:#?}",
+        compilation.diagnostics
+    );
+    let aliases: Vec<_> = compilation
+        .ast
+        .items
+        .iter()
+        .filter_map(|item| match item.kind {
+            ItemKind::TypeAlias { target, .. } => Some(target),
+            _ => None,
+        })
+        .collect();
+    let ast = &compilation.ast;
+    let ast::TypeKind::Function { result, .. } = ast.ty(aliases[0]).kind else {
+        panic!("function result");
+    };
+    assert!(matches!(ast.ty(result).kind, ast::TypeKind::Array { .. }));
+    let ast::TypeKind::Array { inner, .. } = ast.ty(aliases[1]).kind else {
+        panic!("function array");
+    };
+    assert!(matches!(ast.ty(inner).kind, ast::TypeKind::Function { .. }));
+}
+
+#[test]
+fn grouped_types_keep_generic_suffixes_references_and_expression_groups() {
+    passes(
+        r#"
+        struct Table<const usize N> { (fn(i32) -> i32)[N] callbacks; }
+        struct Wrap<T> { T value; }
+        void receive(Wrap<(fn(i32) -> i32)[2]> callbacks) {}
+        i32 main() {
+            i32 x = 7;
+            (&i32)[2] references = [&x, &x];
+            auto result = (references)[0];
+            return (*result) + (x) - 14;
+        }
+    "#,
+    );
+    fails("void f() { (const i32) value = 1; }", "E-TYPE-QUALIFIER");
+}
+
+#[test]
+fn grouped_types_reject_empty_tuple_and_unclosed_forms() {
+    for ty in ["()", "(i32, i32)", "(i32,)", "(fn(i32) -> i32", "((i32)"] {
+        let source = format!("type Bad = {ty}; i32 good() {{ return 0; }}");
+        let compilation = parse(&source);
+        assert!(!compilation.diagnostics.is_empty(), "accepted {ty}");
+        assert!(compilation.diagnostics.len() <= 100);
+    }
+    let compilation = parse(&format!(
+        "type Deep = {}i32{};",
+        "(".repeat(300),
+        ")".repeat(300)
+    ));
+    assert!(
+        compilation
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E-PARSE-DEPTH")
+    );
+    assert!(compilation.diagnostics.len() <= 100);
+}
+
+#[test]
 fn utf8_spans_nested_comments_and_lifetimes() {
     let text = "/* 바깥 /* 안 */ 끝 */ &'a str label = \"한\\n글\"; char c = '\\u{1f600}';";
     let compilation = parse(text);
@@ -172,19 +261,19 @@ fn parses_the_contract_concurrency_and_ffi_surface() {
         @repr(C) pub struct Pair<T> { pub T left; T right; }
         union Bits { u32 bits; f32 value; }
         enum Result<T, E> { Ok(T), Err(E) }
-        trait Hash { u64 hash(&Self self); }
-        impl Hash for Bits { u64 hash(&Self self) { return 0; } }
+        trait Hash { u64 hash(&self); }
+        impl Hash for Bits { u64 hash(&self) { return 0; } }
         contract impl Send for Bits because "owned, thread independent";
-        contract NonEmpty<T>(&[T] data) { requires data.len() > 0; }
+        contract NonEmpty<T>(&[T] data) { requires (data.len() > 0); }
         extern "C" { @effects(ffi) usize count(ptr<const byte> p, usize n); }
-        @nopreempt u32 load(ptr<const u32> p) requires Readable<u32>(p, 1) {
-            contract { assume Readable<u32>(p, 1) because "owner lease"; return ptr::read(p); }
+        @nopreempt u32 load(ptr<const u32> p) requires (Readable::<u32>(p, 1)) {
+            contract { assume (Readable::<u32>(p, 1)) because "owner lease"; return ptr::read(p); }
         }
         &'a T first<'a, T>(&'a [T] data) { return &data[0]; }
         void work() {
             scope requests { auto child = spawn load(null)?; defer { cleanup(); } }
             auto closure = [move value, &settings](i32 n) -> i32 { return n; };
-            auto state = match (value) { Some(x) if x > 0 => x, _ => 0 };
+            auto state = match (value) { Some(x) if (x > 0) => x, _ => 0 };
         }
     "#;
     let compilation = parse(text);
@@ -207,7 +296,7 @@ fn parses_the_contract_concurrency_and_ffi_surface() {
 fn spawn_question_mark_applies_to_spawn_not_child_call() {
     let compilation = parse("void f() { auto child = spawn make()?; }");
     assert!(compilation.diagnostics.is_empty());
-    assert!(compilation.ast.expressions.iter().any(|e| matches!(e.kind, ExprKind::Try(inner) if matches!(compilation.ast.expr(inner).kind, ExprKind::Unary { op: ast::UnaryOp::Spawn, .. }))));
+    assert!(compilation.ast.expressions.iter().any(|e| matches!(e.kind, ExprKind::Try { value: inner, .. } if matches!(compilation.ast.expr(inner).kind, ExprKind::Unary { op: ast::UnaryOp::Spawn, .. }))));
 }
 
 #[test]
@@ -317,7 +406,7 @@ fn records_and_enum_constructors_resolve_to_definition_ids() {
 fn module_imports_and_privacy_are_checked_across_files() {
     fn multiple(public: bool) -> Compilation {
         let mut c = Compilation::default();
-        let prefix = if public { "pub " } else { "" };
+        let prefix = if public { "@effects() pub " } else { "" };
         let a = c
             .sources
             .add(
@@ -436,7 +525,7 @@ fn array_record_and_by_value_cycles_have_diagnostics() {
 #[test]
 fn contracts_are_retained_as_typed_unproven_clauses() {
     let hir = passes(
-        "u32 inc(u32 value) requires value < 100 ensures result == old(value) + 1 { return value + 1; }",
+        "u32 inc(u32 value) requires (value < 100) ensures (result == old(value) + 1) { return value + 1; }",
     );
     assert_eq!(hir.functions[0].clauses.len(), 2);
     assert!(
@@ -453,7 +542,7 @@ fn implemented_match_and_traits_check_while_future_stage_features_fail_closed() 
     passes("void f() { scope {} }");
     passes("void f() { contract {} }");
     passes("i32 f(i32 value) { return match (value) { _ => 0 }; }");
-    passes("trait T { void f(&Self self); }");
+    passes("trait T { void f(&self); }");
 }
 
 #[test]
@@ -517,7 +606,10 @@ fn references_function_pointers_and_return_context_type_inference() {
         "void f() { f64 value = 1.0; value &= 2.0; }",
         "E-TYPE-OPERATOR",
     );
-    fails("extern \"C\" { void wrong(void value); }", "E-TYPE-SIZED");
+    fails(
+        "extern \"C\" { @effects(*) void wrong(void value); }",
+        "E-C-ABI-VOID",
+    );
     fails(
         "bool f(bool a, i32 b, i32 c) { return a == b < c; }",
         "E-PARSE-CHAIN",
@@ -584,7 +676,7 @@ fn hir_validation_checks_cycles_crossing_expression_and_statement_arenas() {
 
 #[test]
 fn namespace_declarations_require_double_colons_and_recover_after_dots() {
-    passes("module example::math; pub i32 value() { return 1; }");
+    passes("module example::math; @effects(*) pub i32 value() { return 1; }");
     fails(
         "module example.math; i32 value() { return 1; }",
         "E-PARSE-PATH",
@@ -672,7 +764,10 @@ fn alias_references_freshen_inferred_regions_and_preserve_static_regions() {
     let Ty::ForAll { inner, .. } = program.types.get(callback) else {
         panic!("anonymous callable references must be late bound");
     };
-    let Ty::Function { parameters, result } = program.types.get(*inner) else {
+    let Ty::Function {
+        parameters, result, ..
+    } = program.types.get(*inner)
+    else {
         panic!()
     };
     assert_eq!(
@@ -728,7 +823,7 @@ fn aliases_keep_record_field_privacy_and_non_generic_enum_constructors() {
 #[test]
 fn aliases_reject_cycles_bad_arity_unknown_targets_and_invalid_contexts() {
     for source in [
-        "type Self = Self;",
+        "type Cycle = Cycle;",
         "type Left = ptr<Right>; type Right = Left;",
         "type Recursive<T> = Recursive<T[1]>;",
     ] {
@@ -745,7 +840,7 @@ fn aliases_reject_cycles_bad_arity_unknown_targets_and_invalid_contexts() {
         "type Value = i32; i32 f() { return Value; }",
         "E-TYPE-VALUE",
     );
-    fails("type Empty = void; void f(Empty value) {}", "E-TYPE-SIZED");
+    passes("type Empty = void; void f(Empty value) {}");
     fails(
         "struct Record { i32 value; } type Alias<T> = Record; void f() { auto value = Alias { value: 1 }; }",
         "E-TYPE-INFER",
@@ -805,7 +900,7 @@ fn separator_diagnostics_distinguish_namespaces_from_shadowing_values() {
     for (path, text) in [
         (
             "math.cavo",
-            "module sample::math; pub i32 answer() { return 42; }",
+            "module sample::math; @effects(*) pub i32 answer() { return 42; }",
         ),
         (
             "app.cavo",
@@ -844,7 +939,7 @@ fn joined_work_errors_can_be_named_without_flattening_result_layers() {
             .ast
             .expressions
             .iter()
-            .filter(|expression| matches!(expression.kind, ExprKind::Try(_)))
+            .filter(|expression| matches!(expression.kind, ExprKind::Try { .. }))
             .count(),
         3
     );
@@ -855,7 +950,7 @@ fn joined_work_errors_can_be_named_without_flattening_result_layers() {
             .ast
             .expressions
             .iter()
-            .filter(|expression| matches!(expression.kind, ExprKind::Try(_)))
+            .filter(|expression| matches!(expression.kind, ExprKind::Try { .. }))
             .count(),
         2
     );

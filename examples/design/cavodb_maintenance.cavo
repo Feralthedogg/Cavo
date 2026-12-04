@@ -1,0 +1,119 @@
+// cavodb: a runnable tour of background compaction and local audits.
+import std::db;
+import std::task;
+import std::time;
+
+void check(&mut i32 failures, bool ok, &str what) {
+    if (ok) {
+        io::println(f"  [ok]   {what}");
+    } else {
+        *failures += 1;
+        io::println(f"  [FAIL] {what}");
+    }
+}
+
+void heading(&str title) {
+    io::println("");
+    io::println(f"== {title} ==");
+}
+
+bool value_is(Result<Option<String>, db::DbError> found, &str expected) {
+    return match (move found) {
+        Result::Ok(Option::Some(text)) => text.as_str().eq(expected),
+        _ => false
+    };
+}
+
+void sleep_ms(u64 millis) {
+    match (time::Duration::from_millis(millis)) {
+        Option::Some(span) => {
+            match (time::Deadline::after(span)) { Option::Some(at) => { time::sleep_until(at); }, Option::None => {} };
+        },
+        Option::None => {}
+    };
+}
+
+// Background compaction and auditing
+
+Result<void, db::DbError> maintenance(&mut i32 failures) {
+    auto store = db::Database::new()?;
+    for (i32 n = 0; n < 10; n += 1) { store.put("churn", "v")?; }
+    auto period = time::Duration::from_nanos(1000000);
+    auto compactor = db::Compactor::start(&store, period)?;
+    sleep_ms(30);
+    auto stopped = compactor.stop();
+    auto stats = store.stats()?;
+    check(failures, match (stopped) { Result::Ok(_) => true, _ => false } && stats.compactions > 0 && stats.versions == 1,
+          "a supervised compactor prunes in the background and stops on request");
+
+    audit_repeatedly(&store, failures)?;
+    auto held = store.begin()?;
+    auto census = db::audit(&store);
+    held.abort();
+    auto busy = census?;
+    check(failures, busy.readers == 1, "a one-shot audit's LocalSpawner census sees the open reader");
+    return shared_compaction(period, failures);
+}
+
+Result<void, db::DbError> audit_repeatedly(&db::Database store, &mut i32 failures) {
+    auto auditor = db::Auditor::start(store)?;
+    Result<void, db::DbError> checked = try {
+        auto report = auditor.audit()?;
+        auto again = auditor.audit()?;
+        check(failures, report.violations == 0 && report.keys == 1 && report.live == 1 && report.shards == 4 && again == report,
+              "an Auditor's local tasks share !Send tallies and find no violations");
+        check(failures, report.version == store.version() && report.readers == 0,
+              "an audit pins its own snapshot and leaves itself out of the reader count");
+    };
+    auto stopped = auditor.stop();
+    checked?;
+    check(failures, stopped? == 2, "one Auditor serves repeated audits on one executor");
+    return Result::Ok(());
+}
+
+// Both workers hold Weak handles and finish their loops when the store drops.
+Result<void, db::DbError> shared_compaction(time::Duration period, &mut i32 failures) {
+    auto shared = task::Supervisor::new()?;
+    auto scratch = db::Database::new()?;
+    for (i32 n = 0; n < 10; n += 1) { scratch.put("churn", "v")?; }
+    auto first = db::Compactor::start_on(&shared, &scratch, period)?;
+    auto second = match (db::Compactor::start_on(&shared, &scratch, period)) {
+        Result::Ok(compactor) => move compactor,
+        Result::Err(error) => { auto stopped = first.stop(); return Result::Err(error); }
+    };
+    sleep_ms(20);
+    auto sampled = scratch.stats();
+    { auto released = move scratch; }
+    sleep_ms(20);
+    auto first_stop = first.stop();
+    u64 second_rounds = second.stop()?;
+    u64 first_rounds = first_stop?;
+    auto shared_stats = sampled?;
+    check(failures, shared_stats.compactions > 0 && shared_stats.versions == 1,
+          "compactors sharing one Supervisor prune in the background");
+    check(failures, first_rounds > 0 && second_rounds > 0,
+          "a compactor's loop ends on its own once the last Database handle drops");
+    return Result::Ok(());
+}
+
+i32 section(&str title, Result<void, db::DbError> outcome, i32 failures) {
+    return match (move outcome) {
+        Result::Ok(_) => failures,
+        Result::Err(error) => {
+            auto text = error.describe::<96>();
+            io::println(f"  [FAIL] {title} stopped early:");
+            text.println();
+            failures + 1
+        }
+    };
+}
+
+i32 main() {
+    io::println("cavodb: supervised maintenance and audits");
+    i32 failures = 0;
+    heading("maintenance");
+    failures = section("maintenance", maintenance(&mut failures), failures);
+    io::println("");
+    if (failures == 0) { io::println("all checks passed"); } else { io::println(f"{failures} check(s) failed"); }
+    return failures;
+}

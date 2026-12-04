@@ -1,0 +1,59 @@
+module std_generic_handlers;
+import std::http;
+import std::net;
+
+pub struct App { i32 code; }
+
+impl http::Handler for App {
+    @effects(*)
+    Result<http::Handled, http::Error> handle(&self, &http::Request request, http::ResponseWriter writer) {
+        return Result::Ok(writer.abort());
+    }
+}
+
+@effects(*)
+i32 handle_stream(&App app, net::TcpStream stream) {
+    auto stop = http::Shutdown::new();
+    stop.request();
+    auto options = http::ServerOptions::defaults();
+    options.connections = 1;
+    return match (http::serve_stream(move stream, app, &stop, options)) {
+        Result::Ok(_) => 31,
+        Result::Err(http::Error::Admission) => 37,
+        _ => 3,
+    };
+}
+
+@effects(*)
+pub i32 handle_independent(&App app) { return app.code; }
+
+trait Dispatch {
+    @effects(*) i32 route_stream(&self, net::TcpStream stream);
+    @effects(*) i32 route_independent(&self);
+}
+
+impl Dispatch for App {
+    @effects(*) i32 route_stream(&self, net::TcpStream stream) { return handle_stream(self, move stream); }
+    @effects(*) i32 route_independent(&self) { return handle_independent(self); }
+}
+
+@effects(*)
+i32 main() {
+    auto listener = match (net::TcpListener::bind_loopback(0)) {
+        Result::Ok(l) => move l, _ => { return 4; },
+    };
+    auto address = match (listener.local_addr()) {
+        Result::Ok(a) => a, _ => { return 5; },
+    };
+    auto peer = match (net::TcpStream::connect(address)) {
+        Result::Ok(s) => move s, _ => { return 6; },
+    };
+    auto stream = match (listener.accept()) {
+        Result::Ok(s) => move s, _ => { return 7; },
+    };
+    auto app = App { code: 11 };
+    if (app.route_independent() != 11) { return 8; }
+    i32 result = app.route_stream(move stream);
+    mem::drop(move peer);
+    return result;
+}

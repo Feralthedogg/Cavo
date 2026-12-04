@@ -1,0 +1,79 @@
+module std::json;
+
+pub struct Lines {
+    u8[4096] buffer;
+    usize start;
+    usize end;
+    Vec<u8> line;
+    Limits limits;
+    bool eof;
+}
+
+impl Lines {
+    @effects(*)
+    pub Self new(Limits limits) {
+        return Self { buffer: [0; 4096], start: 0, end: 0, line: Vec::new(), limits, eof: false };
+    }
+
+    // Pass the same input on each call. A refill can read ahead into later lines.
+    @effects(*)
+    pub Result<Option<Document>, Error> next<effect E, R>(
+        &mut self, &mut R input, Option<time::Deadline> deadline,
+    ) where R: io::Reader<effect(E)> {
+        while (!self.eof) {
+            if (self.start == self.end) {
+                auto transfer = input.read_chunk(&mut self.buffer, 0, deadline);
+                self.refilled(transfer)?;
+            }
+            if (self.end == 0) {
+                self.eof = true;
+                if (!self.line.is_empty()) { return self.finish_line(); }
+                return Result::Ok(none);
+            }
+            usize delimiter = line_end(&self.buffer, self.start, self.end);
+            usize size = delimiter - self.start;
+            if (size > self.limits.input_bytes - self.line.len()) {
+                return Result::Err(Error::Limit(Limit::Input, self.limits.input_bytes));
+            }
+            std::vec::extend_bytes(&mut self.line, &self.buffer, self.start, size)?;
+            self.start = delimiter;
+            if (delimiter < self.end) {
+                self.start += 1;
+                return self.finish_line();
+            }
+        }
+        return Result::Ok(none);
+    }
+
+    @effects(*)
+    Result<void, Error> refilled(&mut self, Result<usize, io::Error> transfer) {
+        usize count = match (transfer) {
+            Result::Ok(count) => count,
+            Result::Err(error) => error.written,
+        };
+        if (count > slice::len(&self.buffer)) {
+            return Result::Err(Error::Io(io::Error { code: io::INVALID_TRANSFER, written: 0 }));
+        }
+        self.start = 0;
+        self.end = count;
+        return match (transfer) {
+            Result::Ok(_) => Result::Ok(()),
+            Result::Err(error) => Result::Err(Error::Io(io::Error { code: error.code, written: 0 })),
+        };
+    }
+
+    @effects(*)
+    Result<Option<Document>, Error> finish_line(&mut self) {
+        auto parsed = parse_with_limits(self.line.as_slice(), self.limits);
+        self.line.clear();
+        return Result::Ok(some((move parsed)?));
+    }
+}
+
+@effects(*)
+usize line_end(&[u8] bytes, usize start, usize end) {
+    for (usize index = start; index < end; index += 1) {
+        if (bytes[index] == 10) { return index; }
+    }
+    return end;
+}

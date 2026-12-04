@@ -180,6 +180,7 @@ impl Evaluator<'_> {
         Ok(match argument {
             GenericArg::Type(ty) => Binding::Type(self.bound_type(ty, outer)),
             GenericArg::Lifetime(region) => Binding::Lifetime(region),
+            GenericArg::Effect(row) => Binding::Effect(row),
             GenericArg::Const(term) => {
                 let value = self.term(term, outer, 0)?;
                 if !matches!(

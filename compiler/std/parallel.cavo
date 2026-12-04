@@ -1,0 +1,92 @@
+module std::parallel;
+import std::task;
+
+pub enum ParallelError { Midpoint, Admission, Job(task::TaskError) }
+
+// A failed admission or join leaves through scope cleanup. The borrowed
+// ranges stay live until all admitted children finish or are cancelled.
+@must_use @effects(W, alloc, async_preempt, park, poll, cancel)
+pub Result<void, ParallelError> parallel_for<T: Send + TaskTransfer, effect W>(
+    &mut [T] values, usize midpoint, fn(&mut [T]) -> void @effects(W) job
+) {
+    auto parts = match (slice::split_at_mut(values, midpoint)) {
+        Option::Some(parts) => move parts,
+        Option::None => { return Result::Err(ParallelError::Midpoint); },
+    };
+    scope {
+        auto left = match (spawn run_slice(move parts.left, job)) {
+            Result::Ok(handle) => move handle,
+            Result::Err(_) => { return Result::Err(ParallelError::Admission); },
+        };
+        auto right = match (spawn run_slice(move parts.right, job)) {
+            Result::Ok(handle) => move handle,
+            Result::Err(_) => { return Result::Err(ParallelError::Admission); },
+        };
+        match (left.join()) {
+            Result::Ok(_) => {},
+            Result::Err(error) => { return Result::Err(ParallelError::Job(move error)); },
+        };
+        match (right.join()) {
+            Result::Ok(_) => {},
+            Result::Err(error) => { return Result::Err(ParallelError::Job(move error)); },
+        };
+    }
+    return Result::Ok(());
+}
+
+@effects(W, poll, cancel)
+void run_slice<T, effect W>(&mut [T] values, fn(&mut [T]) -> void @effects(W) job) {
+    job(move values);
+}
+
+// Apply job once to each nonempty chunk, with lengths differing by at most one.
+// Zero requests serial execution, and empty input needs no callback.
+@must_use @effects(W, alloc, async_preempt, park, poll, cancel)
+pub Result<void, ParallelError> parallel_for_chunks<T: Send + TaskTransfer, effect W>(
+    &mut [T] values, usize chunks, fn(&mut [T]) -> void @effects(W) job
+) {
+    usize length = slice::len(&*values);
+    if (length == 0) { return Result::Ok(()); }
+    usize count = if (chunks < length) { chunks } else { length };
+    return run_chunks(move values, count, job);
+}
+
+@effects(W, alloc, async_preempt, park, poll, cancel)
+Result<void, ParallelError> run_chunks<T: Send + TaskTransfer, effect W>(
+    &mut [T] values, usize count, fn(&mut [T]) -> void @effects(W) job
+) {
+    if (count <= 1) {
+        job(move values);
+        return Result::Ok(());
+    }
+    usize length = slice::len(&*values);
+    usize left_count = count / 2;
+    usize extra = length % count;
+    usize left_extra = if (extra < left_count) { extra } else { left_count };
+    usize midpoint = (length / count) * left_count + left_extra;
+    auto parts = match (slice::split_at_mut(values, midpoint)) {
+        Option::Some(parts) => move parts,
+        Option::None => { return Result::Err(ParallelError::Midpoint); },
+    };
+    scope {
+        auto left = match (spawn run_chunks::<T, effect(W)>(move parts.left, left_count, job)) {
+            Result::Ok(handle) => move handle,
+            Result::Err(_) => { return Result::Err(ParallelError::Admission); },
+        };
+        auto right = match (spawn run_chunks::<T, effect(W)>(move parts.right, count - left_count, job)) {
+            Result::Ok(handle) => move handle,
+            Result::Err(_) => { return Result::Err(ParallelError::Admission); },
+        };
+        join_chunk(move left)?;
+        return join_chunk(move right);
+    }
+}
+
+@effects(park, poll, cancel)
+Result<void, ParallelError> join_chunk<'scope>(task::Task<'scope, Result<void, ParallelError>> handle) {
+    return match (task::join_result(move handle)) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(task::TaskResultError::Work(error)) => Result::Err(move error),
+        Result::Err(task::TaskResultError::Task(error)) => Result::Err(ParallelError::Job(move error)),
+    };
+}

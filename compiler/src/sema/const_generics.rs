@@ -29,6 +29,7 @@ impl Context<'_> {
             let (name, kind) = match parameter {
                 GenericParam::Type { name, .. } => (*name, GenericParamKind::Type),
                 GenericParam::Lifetime(name) => (*name, GenericParamKind::Lifetime),
+                GenericParam::Effect(name) => (*name, GenericParamKind::Effect),
                 GenericParam::Const { name, ty } => {
                     self.const_parameter_types
                         .insert((owner, index as u32), *ty);
@@ -162,6 +163,9 @@ impl Context<'_> {
             (GenericParamKind::Lifetime, ast::GenericArg::Lifetime(name)) => self
                 .resolve_lifetime(*name, scope.owner)
                 .map(GenericArg::Lifetime),
+            (GenericParamKind::Effect, ast::GenericArg::Effect(row)) => self
+                .resolve_effect_argument(row, scope, bindings)
+                .map(GenericArg::Effect),
             _ => Err(ctfe::Error::new(
                 "E-GENERIC-KIND",
                 format!("expected a {kind:?} generic argument"),
@@ -180,6 +184,7 @@ impl Context<'_> {
                 .span
                 .join(path.last().expect("generic path").span),
             ast::GenericArg::Lifetime(name) => name.span,
+            ast::GenericArg::Effect(row) => row.span,
         }
     }
 
@@ -266,6 +271,13 @@ impl Context<'_> {
         bindings: &ConstBindings,
         span: Span,
     ) -> TyId {
+        if path.len() == 2
+            && arguments.is_empty()
+            && self.symbols.get(path[0].symbol) == "Self"
+            && let Some(ty) = self.resolve_self_associated(scope.owner, path[1], scope.parameters)
+        {
+            return ty;
+        }
         if path.len() == 1 {
             if self.symbols.get(path[0].symbol) == "ptr" {
                 return self.pointer_type(arguments, scope, bindings, span);
@@ -318,7 +330,9 @@ impl Context<'_> {
         span: Span,
     ) -> TyId {
         self.check_generic_bounds(definition, &arguments, span);
-        let ty = if self.definition(definition).kind == D::TypeAlias {
+        let ty = if self.definition(definition).kind == D::TypeAlias
+            && !self.program.associated.members.contains_key(&definition)
+        {
             let target = self.resolve_alias(definition, span);
             self.program
                 .types

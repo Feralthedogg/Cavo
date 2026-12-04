@@ -1,0 +1,398 @@
+module std::db;
+
+// ------------------------------------------------------------------ database
+
+impl Database {
+    @effects(StoreAlloc)
+    pub Result<Self, DbError> new() { return Self::with_layout(DEFAULT_SHARDS, DEFAULT_BUCKETS, DEFAULT_READERS); }
+
+    @effects(StoreAlloc)
+    pub Result<Self, DbError> with_layout(usize shards, usize buckets, usize readers) {
+        if (shards == 0 || shards > MAX_SHARDS || buckets == 0 || buckets > MAX_BUCKETS
+            || readers == 0 || readers > MAX_READERS) {
+            return Result::Err(DbError::Invalid);
+        }
+        Vec<Shard> parts = Vec::<Shard>::with_capacity(shards)?;
+        for (usize i = 0; i < shards; i += 1) {
+            auto table = Table::new(buckets, i)?;
+            parts.push(Shard { table: sync::RwLock::new(move table)? })?;
+        }
+        Vec<atomic::Atomic<u64>> slots = Vec::<atomic::Atomic<u64>>::with_capacity(readers)?;
+        for (usize i = 0; i < readers; i += 1) { slots.push(atomic::Atomic::new(0u64))?; }
+        auto engine = Engine {
+            shards: move parts,
+            clock: atomic::Atomic::new(0u64),
+            sequence: atomic::Atomic::new(0u64),
+            readers: move slots,
+            publication: sync::Mutex::new(0u64)?,
+            published: sync::Condvar::new()?,
+            waiters: atomic::Atomic::new(0u64),
+            ambient: task_local::LocalKey::<Context>::new(),
+            counters: Counters {
+                commits: atomic::Atomic::new(0u64),
+                aborts: atomic::Atomic::new(0u64),
+                conflicts: atomic::Atomic::new(0u64),
+                compactions: atomic::Atomic::new(0u64),
+                pruned: atomic::Atomic::new(0u64)
+            }
+        };
+        return Result::Ok(Self { engine: sync::Arc::new(move engine)? });
+    }
+
+    // Newest published commit stamp.
+    @effects(write_memory) @bounded
+    pub u64 version(&self) { return self.engine.get().version(); }
+
+    @effects() @bounded
+    pub usize shard_count(&self) { return self.engine.get().shards.len(); }
+
+    // The ambient transaction of the current task, set only inside transact.
+    @effects(ffi) @bounded
+    pub Option<Context> current(&self) { return self.engine.get().ambient.get(); }
+
+    // Prepare owned fields before claiming a slot. No checkpoint separates
+    // the claim from construction of the Transaction that releases it.
+    @effects(StoreMut)
+    pub Result<Transaction, DbError> begin(&self) { return self.begin_with(Isolation::Snapshot); }
+
+    @effects(StoreMut)
+    pub Result<Transaction, DbError> begin_with(&self, Isolation isolation) {
+        auto engine = self.engine.clone();
+        auto shared = engine.get();
+        u64 serial = shared.next_transaction_id();
+        auto writes = StagedWrites::with_seed(serial, shared.version());
+        auto claim = shared.claim()?;
+        return Result::Ok(Transaction { engine: move engine, serial, view: claim.snapshot, slot: claim.slot, isolation, writes: move writes });
+    }
+
+    // Latest committed value; needs no reader slot.
+    @effects(StorePark)
+    pub Result<Option<String>, DbError> get(&self, &str key) {
+        return text_value(self.get_bytes(std::str::as_bytes(key))?);
+    }
+
+    @effects(StoreIo)
+    pub Result<u64, DbError> put(&self, &str key, &str value) {
+        return self.put_bytes(std::str::as_bytes(key), std::str::as_bytes(value));
+    }
+
+    @effects(StoreIo)
+    pub Result<u64, DbError> delete(&self, &str key) {
+        return self.delete_bytes(std::str::as_bytes(key));
+    }
+
+    @effects(StoreIo)
+    Result<u64, DbError> write_one(&self, &[u8] key, Option<&[u8]> value) {
+        auto shared = self.engine.get();
+        for (usize attempt = 0; attempt < RETRY_LIMIT; attempt += 1) {
+            match (shared.try_write_point(key, value)) {
+                Result::Ok(version) => { return Result::Ok(version); },
+                Result::Err(DbError::Conflict { .. }) => { shared.backoff(attempt); },
+                Result::Err(error) => { return Result::Err(error); }
+            };
+        }
+        return Result::Err(DbError::Conflict { version: self.version() });
+    }
+
+    // Runs `body` in a transaction and commits it. A conflicting commit is
+    // retried with a fresh snapshot by calling `body` again, up to
+    // RETRY_LIMIT times: only the Transaction's own writes are discarded
+    // between attempts. Anything else the body does (I/O, sends, captured
+    // state) happens once per attempt, so it must be idempotent or wait until
+    // transact returns. The body's effect row E is kept.
+    @effects(E, alloc, write_memory, free_memory, ffi, poll, park, cancel, drop(F), drop(T))
+    pub Result<T, DbError> transact<T, F, effect E>(&self, F body)
+        where F: FnMut(&mut Transaction) -> Result<T, DbError> @effects(E)
+    {
+        auto committed = self.transact_commit::<T, F, effect(E)>(Isolation::Snapshot, move body)?;
+        return Result::Ok(move committed.value);
+    }
+
+    // Returns the commit stamp (or the snapshot stamp for an empty commit).
+    @effects(E, alloc, write_memory, free_memory, ffi, poll, park, cancel, drop(F))
+    pub Result<u64, DbError> transact_version<F, effect E>(&self, F body)
+        where F: FnMut(&mut Transaction) -> Result<void, DbError> @effects(E)
+    {
+        auto committed = self.transact_commit::<void, F, effect(E)>(Isolation::Snapshot, move body)?;
+        return Result::Ok(committed.version);
+    }
+
+    @effects(E, alloc, write_memory, free_memory, ffi, poll, park, cancel, drop(F), drop(T))
+    Result<Committed<T>, DbError> transact_commit<T, F, effect E>(&self, Isolation isolation, F body)
+        where F: FnMut(&mut Transaction) -> Result<T, DbError> @effects(E)
+    {
+        auto shared = self.engine.get();
+        if (shared.ambient.get().is_some()) { return Result::Err(DbError::Nested); }
+        for (usize attempt = 0; attempt < RETRY_LIMIT; attempt += 1) {
+            auto tx = self.begin_with(isolation)?;
+            if (shared.ambient.set(tx.context()).is_err()) {
+                tx.discard();
+                return Result::Err(DbError::Capacity);
+            }
+            defer { shared.ambient.take(); }
+            auto value = match (body(&mut tx)) {
+                Result::Ok(value) => move value,
+                Result::Err(error) => {
+                    tx.abort();
+                    return Result::Err(error);
+                }
+            };
+            match (tx.commit()) {
+                Result::Ok(version) => { return Result::Ok(Committed { version, value: move value }); },
+                Result::Err(DbError::Conflict { .. } | DbError::Serialization { .. }) => { shared.backoff(attempt); },
+                Result::Err(error) => { return Result::Err(error); }
+            };
+        }
+        return Result::Err(DbError::Conflict { version: self.version() });
+    }
+
+    // Blocks until a commit at or after `version` is published.
+    @effects(write_memory, poll, park, cancel)
+    pub u64 wait_for(&self, u64 version) { return self.engine.get().wait_for(version); }
+
+    // Pins a snapshot for one scan. A zero limit needs no snapshot, so it
+    // returns before claiming a reader slot and cannot report Busy.
+    @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel, panic, async_preempt)
+    Result<Vec<Row>, DbError> pinned_scan(&self, &[u8] prefix, &dyn Filter filter, usize limit,
+                                          Option<time::Deadline> deadline) {
+        if (limit == 0) { return Result::Ok(Vec::<Row>::new()); }
+        auto engine = self.engine.get();
+        auto pin = engine.pin()?;
+        return engine.scan_at(prefix, filter, pin.claim.snapshot, limit, deadline);
+    }
+
+    @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel, panic, async_preempt)
+    pub Result<Vec<Row>, DbError> scan(&self, &str prefix, usize limit) {
+        Everything all = Everything {};
+        return self.pinned_scan(std::str::as_bytes(prefix), &all, limit, Option::None);
+    }
+
+    @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel, panic, async_preempt)
+    pub Result<Vec<Row>, DbError> select(&self, &str prefix, &dyn Filter filter, usize limit) {
+        return self.pinned_scan(std::str::as_bytes(prefix), filter, limit, Option::None);
+    }
+
+    @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel, panic, async_preempt)
+    pub Result<Vec<Row>, DbError> scan_until(&self, &str prefix, usize limit, time::Deadline deadline) {
+        Everything all = Everything {};
+        return self.pinned_scan(std::str::as_bytes(prefix), &all, limit, Option::Some(deadline));
+    }
+
+    // Prune versions that no open snapshot can reach.
+    @effects(StorePark)
+    pub Compaction compact(&self) { return self.engine.get().compact(); }
+
+    // `version` and `keys` describe one snapshot pinned by a reader slot, so
+    // concurrent commits and compaction cannot skew them against each other.
+    // `versions`, the counters and `readers` are sampled during the call and
+    // are approximate while other tasks commit or compact.
+    @effects(write_memory, free_memory, poll, park, cancel)
+    pub Result<Stats, DbError> stats(&self) {
+        auto engine = self.engine.get();
+        auto pin = engine.pin()?;
+        return Result::Ok(engine.stats_at(pin.claim.snapshot, 1));
+    }
+}
+
+impl Clone for Database {
+    Self clone(&self) { return Self { engine: self.engine.clone() }; }
+}
+
+impl Engine {
+    @effects(write_memory) @bounded
+    u64 next_transaction_id(&self) {
+        return self.sequence.fetch_add(1, atomic::Ordering::SeqCst) + 1;
+    }
+
+    @effects(StorePark)
+    Result<u64, DbError> try_write_point(&self, &[u8] key, Option<&[u8]> value) {
+        // Preserve ID allocation and pinning on every attempt. A single
+        // owned entry already has canonical key order.
+        self.next_transaction_id();
+        auto pin = self.pin()?;
+        auto entry = owned_write(key, value)?;
+        defer(success) { self.counters.commits.fetch_add(1, atomic::Ordering::Relaxed); }
+        defer(error) { self.counters.aborts.fetch_add(1, atomic::Ordering::Relaxed); }
+        defer(cancel) { self.counters.aborts.fetch_add(1, atomic::Ordering::Relaxed); }
+        Write[1] writes = [move entry];
+        return self.publish_writes(&mut writes, pin.claim.snapshot, Option::None);
+    }
+
+    @effects(StorePark)
+    Result<u64, DbError> publish_writes(&self, &mut [Write] ordered, u64 view, Option<u64> serializable) {
+        auto ticket = sync::Arc::new(atomic::Atomic::new(PENDING))?;
+        auto state = ticket.get();
+        // Any exit that did not publish the ticket marks it aborted.
+        defer { auto settled = state.compare_exchange(PENDING, ABORTED, atomic::Ordering::SeqCst, atomic::Ordering::SeqCst); }
+        self.stage_writes(ordered, view, &ticket, false)?;
+        return match (serializable) {
+            Option::Some(snapshot) => self.publish_serializable(state, snapshot),
+            Option::None => Result::Ok(self.publish_ticket(state))
+        };
+    }
+}
+
+// ------------------------------------------------------------- transactions
+
+struct Committed<T> { u64 version; T value; }
+
+// Releasing the snapshot is one atomic store: commit, abort, error, panic and
+// cancellation all end a transaction the same way, without parking.
+impl Drop for Transaction {
+    @effects(write_memory) @bounded
+    void drop(&mut self) { self.engine.get().release(self.slot); }
+}
+
+impl Transaction {
+    @effects() @bounded pub u64 id(&self) { return self.serial; }
+    @effects() @bounded pub u64 snapshot(&self) { return self.view; }
+    @effects() @bounded pub usize pending(&self) { return self.writes.len(); }
+    @effects() @bounded pub Context context(&self) { return Context { transaction: self.serial, snapshot: self.view }; }
+
+    @effects(StorePark)
+    pub Result<Option<String>, DbError> get(&self, &str key) {
+        return text_value(self.get_bytes(std::str::as_bytes(key))?);
+    }
+
+    @effects(StoreAlloc)
+    pub Result<void, DbError> put(&mut self, &str key, &str value) {
+        return self.put_bytes(std::str::as_bytes(key), std::str::as_bytes(value));
+    }
+
+    @effects(StoreAlloc)
+    pub Result<void, DbError> delete(&mut self, &str key) {
+        return self.delete_bytes(std::str::as_bytes(key));
+    }
+
+    // Snapshot rows overlaid with this transaction's staged writes.
+    @effects(ScanFull)
+    pub Result<Vec<Row>, DbError> scan(&self, &str prefix, usize limit) {
+        Everything all = Everything {};
+        return self.select_at(ScanQuery { bounds: ScanBounds::Prefix(std::str::as_bytes(prefix)), after: Option::None }, &all, limit, Option::None);
+    }
+
+    @effects(ScanFull)
+    pub Result<Vec<Row>, DbError> select(&self, &str prefix, &dyn Filter filter, usize limit) {
+        return self.select_at(ScanQuery { bounds: ScanBounds::Prefix(std::str::as_bytes(prefix)), after: Option::None }, filter, limit, Option::None);
+    }
+
+    @effects(ScanFull)
+    pub Result<Vec<Row>, DbError> scan_until(&self, &str prefix, usize limit, time::Deadline deadline) {
+        Everything all = Everything {};
+        return self.select_at(ScanQuery { bounds: ScanBounds::Prefix(std::str::as_bytes(prefix)), after: Option::None }, &all, limit, Option::Some(deadline));
+    }
+
+    @effects(free_memory, poll, cancel) @bounded
+    pub ScanIter<'a> scan_iter<'a>(&'a self, &'a str prefix) {
+        auto position = ScanPosition { staged: 0, shard: 0, resume: Option::None, batch: Vec::new() };
+        return ScanIter { tx: self, prefix: std::str::as_bytes(prefix), position: Option::Some(move position) };
+    }
+
+    @effects(ScanFull)
+    Result<Vec<Row>, DbError> select_at(&self, ScanQuery query, &dyn Filter filter, usize limit,
+                                       Option<time::Deadline> deadline) {
+        if (limit == 0) { return Result::Ok(Vec::<Row>::new()); }
+        auto engine = self.engine.get();
+        ScanView view = ScanView { snapshot: self.view, deadline };
+        if (self.writes.is_empty()) { return engine.scan_query(query, filter, view, limit); }
+        auto overlay = OverlayFilter { writes: &self.writes, filter };
+        auto best = engine.scan_query(query, &overlay, view, limit)?;
+        heapify_rows(best.as_mut_slice());
+        self.offer_staged(&mut best, query, filter, limit, deadline)?;
+        sort_rows(&mut best);
+        if (expired(deadline)) { return Result::Err(DbError::Timeout); }
+        return Result::Ok(move best);
+    }
+
+    @effects(alloc, write_memory, free_memory, ffi, poll, cancel)
+    Result<void, DbError> offer_staged(&self, &mut Vec<Row> best, ScanQuery query, &dyn Filter filter,
+                                       usize limit, Option<time::Deadline> deadline) {
+        usize cursor = 0;
+        while (true) {
+            auto write = match (self.writes.next_entry(&mut cursor)) {
+                Option::Some(entry) => move entry,
+                Option::None => { break; }
+            };
+            if (expired(deadline)) { return Result::Err(DbError::Timeout); }
+            auto key = write.key.as_slice();
+            if (!matches_query(query, key) || !admits(&*best, key, limit)) { continue; }
+            match (*write.value) {
+                Option::Some(ref text) => {
+                    match (text_row(copy_byte_row(key, text.as_slice(), 0)?)) {
+                        Option::Some(row) => { if (filter.accept(&row)) { offer(best, move row, limit)?; } },
+                        Option::None => {}
+                    };
+                },
+                Option::None => {}
+            };
+        }
+        return Result::Ok(());
+    }
+
+    // Setup failures release the slot before any writes are staged.
+    @finishes @effects(StoreMut)
+    void discard(move self) {}
+
+    @finishes @effects(StoreMut)
+    pub void abort(move self) {
+        self.engine.get().counters.aborts.fetch_add(1, atomic::Ordering::Relaxed);
+    }
+
+    // Sort writes into canonical key order, stage each as PENDING, then publish
+    // one stamp. Canonical order eliminates (A,B)/(B,A) mutual livelock, and
+    // the ticket defer turns any unpublished exit into ABORTED cleanly.
+    @finishes @effects(StorePark)
+    pub Result<u64, DbError> commit(move self) {
+        auto shared = self.engine.get();
+        defer(success) { shared.counters.commits.fetch_add(1, atomic::Ordering::Relaxed); }
+        defer(error) { shared.counters.aborts.fetch_add(1, atomic::Ordering::Relaxed); }
+        defer(cancel) { shared.counters.aborts.fetch_add(1, atomic::Ordering::Relaxed); }
+        if (self.writes.is_empty()) { return Result::Ok(self.view); }
+        auto ordered = order_writes(&mut self.writes)?;
+        return shared.publish_writes(ordered.as_mut_slice(), self.view, self.serialization_snapshot());
+    }
+
+}
+
+@effects(StoreAlloc)
+Result<Vec<Write>, DbError> order_writes(&mut StagedWrites writes) {
+    auto empty = StagedWrites::with_seed(0, 0);
+    auto staged = mem::replace(writes, move empty);
+    auto ordered = staged.into_entries()?;
+    sort_writes(&mut ordered);
+    return Result::Ok(move ordered);
+}
+
+@effects(ReadCore)
+void sift_writes(&mut [Write] writes, usize root, usize end) {
+    usize parent = root;
+    while (true) {
+        usize child = 2 * parent + 1;
+        if (child >= end) { return; }
+        if (child + 1 < end && order(writes[child].key.as_slice(), writes[child + 1].key.as_slice()) < 0) {
+            child += 1;
+        }
+        if (order(writes[parent].key.as_slice(), writes[child].key.as_slice()) >= 0) { return; }
+        slice::swap(writes, parent, child);
+        parent = child;
+    }
+}
+
+// Canonical total key order before staging prevents (A,B)/(B,A) livelock.
+@effects(ReadCore)
+void sort_writes(&mut Vec<Write> writes) {
+    auto items = writes.as_mut_slice();
+    usize length = slice::len(&*items);
+    if (length < 2) { return; }
+    usize start = length / 2;
+    while (start > 0) {
+        start -= 1;
+        sift_writes(items, start, length);
+    }
+    usize end = length;
+    while (end > 1) {
+        end -= 1;
+        slice::swap(items, 0, end);
+        sift_writes(items, 0, end);
+    }
+}

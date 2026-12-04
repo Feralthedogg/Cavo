@@ -126,25 +126,25 @@ fn target_checked_arithmetic_rejects_overflow_zero_division_and_shifts() {
 
 #[test]
 fn scalar_contracts_observe_actual_arguments_old_and_result() {
-    let source = "const usize increment(usize value) requires value < usize::MAX ensures result == old(value) + 1 { value += 1; return value; } const usize GOOD = increment(41);";
+    let source = "const usize increment(usize value) requires (value < usize::MAX) ensures (result == old(value) + 1) { value += 1; return value; } const usize GOOD = increment(41);";
     let (compilation, program) = checked(source);
     assert_eq!(
         value(&compilation, &program, "GOOD").usize_value(),
         Some(42)
     );
     rejects(
-        "const usize f(usize n) requires n != 0 { return n; } const usize BAD = f(0);",
+        "const usize f(usize n) requires (n != 0) { return n; } const usize BAD = f(0);",
         "E-CONST-CONTRACT",
     );
     rejects(
-        "const usize f(usize n) ensures result > old(n) { return n; } const usize BAD = f(2);",
+        "const usize f(usize n) ensures (result > old(n)) { return n; } const usize BAD = f(2);",
         "E-CONST-CONTRACT",
     );
 }
 
 #[test]
 fn align_up_checks_preconditions_before_target_arithmetic() {
-    let function = "const usize align_up(usize value, usize alignment) requires alignment != 0 && (alignment & (alignment - 1)) == 0 && value <= usize::MAX - (alignment - 1) { return (value + (alignment - 1)) & ~(alignment - 1); }";
+    let function = "const usize align_up(usize value, usize alignment) requires (alignment != 0 && (alignment & (alignment - 1)) == 0 && value <= usize::MAX - (alignment - 1)) { return (value + (alignment - 1)) & ~(alignment - 1); }";
     let (compilation, program) = checked(&format!(
         "{function} const usize A = align_up(usize::MAX - 63, 64); const usize B = align_up(usize::MAX, 1);"
     ));
@@ -168,10 +168,10 @@ fn align_up_checks_preconditions_before_target_arithmetic() {
 fn optional_runtime_calls_keep_runtime_trap_and_contract_behavior() {
     checked("const usize trap() { return 1usize / 0usize; } usize f() { return trap(); }");
     checked(
-        "const usize need(usize n) requires n != 0 { return n; } usize f() { return need(0); }",
+        "const usize need(usize n) requires (n != 0) { return n; } usize f() { return need(0); }",
     );
     rejects(
-        "const usize need(usize n) requires n != 0 { return n; } const usize BAD = need(0);",
+        "const usize need(usize n) requires (n != 0) { return n; } const usize BAD = need(0);",
         "E-CONST-CONTRACT",
     );
 }

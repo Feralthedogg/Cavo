@@ -84,7 +84,27 @@ impl<'a, F: FnMut(Region, u16) -> Region> Mapper<'a, F> {
                 trait_definition,
                 arguments: self.arguments(arguments, depth)?,
             },
-            Ty::Function { parameters, result } => Ty::Function {
+            Ty::Function {
+                parameters,
+                result,
+                mut effects,
+            } => Ty::Function {
+                effects: {
+                    effects.requires_outlives = effects
+                        .requires_outlives
+                        .into_iter()
+                        .map(|(a, b)| ((self.map)(a, depth), (self.map)(b, depth)))
+                        .collect();
+                    if let Some(id) = effects.row {
+                        let GenericArg::Effect(id) =
+                            self.argument(GenericArg::Effect(id), depth)?
+                        else {
+                            return None;
+                        };
+                        effects.row = Some(id);
+                    }
+                    effects
+                },
                 parameters: parameters
                     .into_iter()
                     .map(|ty| self.ty(ty, depth))
@@ -106,6 +126,18 @@ impl<'a, F: FnMut(Region, u16) -> Region> Mapper<'a, F> {
     }
     fn argument(&mut self, argument: GenericArg, depth: u16) -> Option<GenericArg> {
         Some(match argument {
+            GenericArg::Effect(id) => {
+                let mut row = self.types.effect_row(id).clone();
+                let mut terms = std::collections::BTreeSet::new();
+                for term in row.terms {
+                    terms.insert(match term {
+                        EffectTerm::Drop(ty) => EffectTerm::Drop(self.ty(ty, depth)?),
+                        other => other,
+                    });
+                }
+                row.terms = terms;
+                GenericArg::Effect(self.types.intern_effect_row(row))
+            }
             GenericArg::Type(ty) => GenericArg::Type(self.ty(ty, depth)?),
             GenericArg::Const(id) => GenericArg::Const(self.constant(id, depth)?),
             GenericArg::Lifetime(region) => GenericArg::Lifetime((self.map)(region, depth)),

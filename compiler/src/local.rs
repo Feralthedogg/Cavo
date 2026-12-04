@@ -32,7 +32,9 @@ pub(crate) fn external_reports(
     let mut contracts = vec![None; program.definitions.len()];
     for record in &bindings.reports {
         let definition = &program.definitions[record.function];
-        let crate::types::Ty::Function { parameters, result } = program.types.get(definition.ty)
+        let crate::types::Ty::Function {
+            parameters, result, ..
+        } = program.types.get(definition.ty)
         else {
             continue;
         };
@@ -222,8 +224,9 @@ impl Report {
             if definition.ty.0 as usize >= program.types.values().len() {
                 return Err(fail("region contract has an invalid signature type"));
             }
-            let crate::types::Ty::Function { parameters, result } =
-                program.types.get(definition.ty)
+            let crate::types::Ty::Function {
+                parameters, result, ..
+            } = program.types.get(definition.ty)
             else {
                 return Err(fail("region contract does not name a function"));
             };

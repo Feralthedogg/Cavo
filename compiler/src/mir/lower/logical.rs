@@ -158,11 +158,16 @@ impl Builder<'_> {
 
     fn guard(&mut self, condition: Operand, span: Span) -> Result<(), LowerError> {
         let passed = self.new_block(span, None)?;
-        self.terminate(Terminator::Switch {
-            condition,
-            yes: passed,
-            no: self.abort,
-        });
+        let current = self.current.expect("unterminated contract guard");
+        self.body.blocks[current.0 as usize].scalar_contract_guard = true;
+        self.terminate_at(
+            Terminator::Switch {
+                condition,
+                yes: passed,
+                no: self.abort,
+            },
+            span,
+        );
         self.current = Some(passed);
         Ok(())
     }
@@ -315,7 +320,7 @@ impl Builder<'_> {
                 "a contract helper requires an established pure direct target",
             );
         };
-        if !crate::contracts::purity::eligible(self.program, definition) {
+        if !self.pure_for_contract(definition) {
             return self.fail(
                 expression.span,
                 "contract helper is not established as pure, nosuspend and noalloc",

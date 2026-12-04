@@ -1,0 +1,5 @@
+[package]
+name = "bf_compiler"
+version = "0.1.0"
+edition = "0.1"
+sources = ["src/ir.cavo", "src/compile.cavo", "src/codegen_c.cavo", "src/vm.cavo", "src/reference.cavo", "src/selftest.cavo", "main.cavo"]

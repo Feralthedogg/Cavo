@@ -3,6 +3,13 @@ use std::{
     process::Command,
 };
 
+// These fixtures define their own language items and test isolated frontend stages.
+fn isolated_compiler() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cavoite"));
+    command.arg("--no-std");
+    command
+}
+
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -15,9 +22,8 @@ fn sample(name: &str) -> PathBuf {
 
 #[test]
 fn all_four_frontend_stages_integrate_without_a_native_toolchain() {
-    let binary = env!("CARGO_BIN_EXE_cavoite");
     let run = |emit| {
-        Command::new(binary)
+        Command::new(env!("CARGO_BIN_EXE_cavoite"))
             .arg(emit)
             .arg(sample("features.cavo"))
             .env("PATH", "")
@@ -62,8 +68,7 @@ fn all_four_frontend_stages_integrate_without_a_native_toolchain() {
 
 #[test]
 fn monomorphized_emission_requires_semantic_checking() {
-    let binary = env!("CARGO_BIN_EXE_cavoite");
-    let wrong_mode = Command::new(binary)
+    let wrong_mode = isolated_compiler()
         .args(["parse", "--emit=mono"])
         .arg(sample("features.cavo"))
         .output()
@@ -78,9 +83,8 @@ fn monomorphized_emission_requires_semantic_checking() {
 
 #[test]
 fn mir_dump_is_deterministic_and_needs_no_backend() {
-    let binary = env!("CARGO_BIN_EXE_cavoite");
     let run = || {
-        Command::new(binary)
+        isolated_compiler()
             .arg("--emit=mir")
             .arg(sample("mir.cavo"))
             .env("PATH", "")
@@ -116,7 +120,7 @@ fn mir_dump_is_deterministic_and_needs_no_backend() {
         assert!(dump.contains(expected), "missing {expected:?}:\n{dump}");
     }
     assert!(!dump.contains("type-checked"));
-    let wrong_mode = Command::new(binary)
+    let wrong_mode = isolated_compiler()
         .args(["parse", "--emit=mir"])
         .arg(sample("mir.cavo"))
         .output()
@@ -131,10 +135,9 @@ fn mir_dump_is_deterministic_and_needs_no_backend() {
 
 #[test]
 fn external_summary_identity_interface_and_assumptions_work_without_external_programs() {
-    let binary = env!("CARGO_BIN_EXE_cavoite");
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/external.cavo");
     let summary = source.with_extension("cavosum");
-    let identity = Command::new(binary)
+    let identity = isolated_compiler()
         .arg("summary-id")
         .arg(&summary)
         .env("PATH", "")
@@ -151,7 +154,7 @@ fn external_summary_identity_interface_and_assumptions_work_without_external_pro
         cavo_compiler::external::Summaries::digest(&std::fs::read_to_string(&summary).unwrap())
             .to_string()
     );
-    let interface = Command::new(binary)
+    let interface = isolated_compiler()
         .arg("--emit=interface")
         .arg(&source)
         .env("PATH", "")
@@ -164,9 +167,13 @@ fn external_summary_identity_interface_and_assumptions_work_without_external_pro
     );
     let interface = String::from_utf8(interface.stdout).unwrap();
     assert!(interface.contains("frontend::external::external_identity"));
-    assert!(interface.contains("\"schema\": 1"));
+    assert!(interface.contains("\"schema\": 2"));
+    assert!(interface.contains(&format!(
+        "\"syntax_revision\": \"{}\"",
+        cavo_compiler::syntax::REVISION
+    )));
     assert!(!interface.contains("type-checked"));
-    let checked = Command::new(binary)
+    let checked = isolated_compiler()
         .arg("--summary")
         .arg(&summary)
         .arg("--trust-summary")
@@ -190,10 +197,9 @@ fn external_summary_identity_interface_and_assumptions_work_without_external_pro
 
 #[test]
 fn cli_requires_explicit_summary_trust_and_reports_english_source_links() {
-    let binary = env!("CARGO_BIN_EXE_cavoite");
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/external.cavo");
     let summary = source.with_extension("cavosum");
-    let output = Command::new(binary)
+    let output = isolated_compiler()
         .arg("--summary")
         .arg(&summary)
         .arg("--emit=local")
@@ -213,7 +219,7 @@ fn cli_requires_explicit_summary_trust_and_reports_english_source_links() {
         vec!["parse", "--emit=interface", "file.cavo"],
     ] {
         assert_eq!(
-            Command::new(binary)
+            isolated_compiler()
                 .args(arguments)
                 .output()
                 .unwrap()
@@ -222,7 +228,7 @@ fn cli_requires_explicit_summary_trust_and_reports_english_source_links() {
             Some(2)
         );
     }
-    let example = Command::new(binary)
+    let example = isolated_compiler()
         .arg(sample("higher.cavo"))
         .env("PATH", "")
         .output()
@@ -250,13 +256,12 @@ fn check_runs_offline_without_llvm_or_runtime_and_accepts_multiple_modules() {
     );
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("type-checked 2 file(s)"));
-    assert!(text.contains("verification is pending"));
+    assert!(text.contains("native code and runtime verification is pending"));
 }
 
 #[test]
 fn memory_transformers_and_schema_two_stores_are_visible_in_the_cli() {
-    let binary = env!("CARGO_BIN_EXE_cavoite");
-    let example = Command::new(binary)
+    let example = isolated_compiler()
         .arg("--emit=local")
         .arg(sample("memory.cavo"))
         .env("PATH", "")
@@ -275,7 +280,7 @@ fn memory_transformers_and_schema_two_stores_are_visible_in_the_cli() {
     let summary = source.with_extension("cavosum");
     let digest =
         cavo_compiler::external::Summaries::digest(&std::fs::read_to_string(&summary).unwrap());
-    let checked = Command::new(binary)
+    let checked = isolated_compiler()
         .arg("--emit=local")
         .arg("--summary")
         .arg(&summary)
@@ -318,7 +323,7 @@ fn cavoite_emits_resolved_hir_and_unproven_stage() {
 
 #[test]
 fn parser_accepts_runtime_syntax_and_semantics_require_real_library_providers() {
-    let output = Command::new(env!("CARGO_BIN_EXE_cavoite"))
+    let output = isolated_compiler()
         .arg("parse")
         .arg(sample("syntax.cavo"))
         .output()
@@ -333,7 +338,7 @@ fn parser_accepts_runtime_syntax_and_semantics_require_real_library_providers() 
             .unwrap()
             .contains("Contract")
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_cavoite"))
+    let output = isolated_compiler()
         .arg("check")
         .arg(sample("syntax.cavo"))
         .output()
@@ -349,11 +354,7 @@ fn parser_accepts_runtime_syntax_and_semantics_require_real_library_providers() 
 #[test]
 fn semantic_failures_have_exit_code_one_and_source_location() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/wrong-type.cavo");
-    let output = Command::new(env!("CARGO_BIN_EXE_cavoite"))
-        .arg("check")
-        .arg(path)
-        .output()
-        .unwrap();
+    let output = isolated_compiler().arg("check").arg(path).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     let error = String::from_utf8(output.stderr).unwrap();
@@ -369,7 +370,7 @@ fn semantic_failures_have_exit_code_one_and_source_location() {
 fn cli_handles_spaces_io_failures_and_unsupported_backend_options() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/with spaces.cavo");
     assert!(
-        Command::new(env!("CARGO_BIN_EXE_cavoite"))
+        isolated_compiler()
             .arg(path)
             .output()
             .unwrap()
@@ -377,7 +378,7 @@ fn cli_handles_spaces_io_failures_and_unsupported_backend_options() {
             .success()
     );
     assert_eq!(
-        Command::new(env!("CARGO_BIN_EXE_cavoite"))
+        isolated_compiler()
             .arg("--emit=llvm-ir")
             .output()
             .unwrap()
@@ -386,7 +387,7 @@ fn cli_handles_spaces_io_failures_and_unsupported_backend_options() {
         Some(2)
     );
     assert_eq!(
-        Command::new(env!("CARGO_BIN_EXE_cavoite"))
+        isolated_compiler()
             .arg("missing-input.cavo")
             .output()
             .unwrap()
@@ -399,11 +400,7 @@ fn cli_handles_spaces_io_failures_and_unsupported_backend_options() {
 #[test]
 fn token_dump_keeps_raw_source_and_original_spans() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/with spaces.cavo");
-    let output = Command::new(env!("CARGO_BIN_EXE_cavoite"))
-        .arg("lex")
-        .arg(path)
-        .output()
-        .unwrap();
+    let output = isolated_compiler().arg("lex").arg(path).output().unwrap();
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains(":0..3 Ident("));
@@ -412,14 +409,15 @@ fn token_dump_keeps_raw_source_and_original_spans() {
 
 #[test]
 fn executable_identity_help_version_and_errors_use_cavoite() {
-    let binary = env!("CARGO_BIN_EXE_cavoite");
-    let help = Command::new(binary).arg("--help").output().unwrap();
+    let help = isolated_compiler().arg("--help").output().unwrap();
     assert!(help.status.success());
     let help = String::from_utf8(help.stdout).unwrap();
     assert!(help.contains("Usage: cavoite "));
+    assert!(help.contains("--link-object FILE"));
+    assert!(help.contains("trusted artifact hash"));
     assert!(!help.contains("Usage: cavo ") && !help.contains("cavoc "));
 
-    let version = Command::new(binary).arg("--version").output().unwrap();
+    let version = isolated_compiler().arg("--version").output().unwrap();
     assert!(version.status.success());
     assert!(
         String::from_utf8(version.stdout)
@@ -427,7 +425,7 @@ fn executable_identity_help_version_and_errors_use_cavoite() {
             .starts_with("cavoite ")
     );
 
-    let failure = Command::new(binary).arg("--unknown").output().unwrap();
+    let failure = isolated_compiler().arg("--unknown").output().unwrap();
     assert_eq!(failure.status.code(), Some(2));
     assert!(
         String::from_utf8(failure.stderr)
@@ -438,7 +436,7 @@ fn executable_identity_help_version_and_errors_use_cavoite() {
 
 #[test]
 fn local_dump_exposes_cfg_and_incomplete_coverage_without_a_backend() {
-    let output = Command::new(env!("CARGO_BIN_EXE_cavoite"))
+    let output = isolated_compiler()
         .arg("--emit=local")
         .arg(sample("local.cavo"))
         .env("PATH", "")
@@ -455,7 +453,7 @@ fn local_dump_exposes_cfg_and_incomplete_coverage_without_a_backend() {
     assert!(text.contains("LocalCheck"));
     assert!(text.contains("BorrowExclusive"));
     assert_eq!(
-        Command::new(env!("CARGO_BIN_EXE_cavoite"))
+        isolated_compiler()
             .arg("parse")
             .arg("--emit=local")
             .arg(sample("local.cavo"))
@@ -470,7 +468,7 @@ fn local_dump_exposes_cfg_and_incomplete_coverage_without_a_backend() {
 #[test]
 fn failed_local_checks_still_emit_the_rejected_source_backed_report() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/moved-reference.cavo");
-    let output = Command::new(env!("CARGO_BIN_EXE_cavoite"))
+    let output = isolated_compiler()
         .arg("--emit=local")
         .arg(path)
         .output()
@@ -503,7 +501,7 @@ fn source_diagnostics_use_stderr_and_exit_one_without_internal_mir_ids() {
             "reference used after this storage ends",
         ),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_cavoite"))
+        let output = isolated_compiler()
             .arg(fixtures.join(file))
             .env("PATH", "")
             .output()
@@ -525,8 +523,7 @@ fn source_diagnostics_use_stderr_and_exit_one_without_internal_mir_ids() {
 
 #[test]
 fn field_loans_expose_place_paths_and_english_conflict_labels() {
-    let binary = env!("CARGO_BIN_EXE_cavoite");
-    let success = Command::new(binary)
+    let success = isolated_compiler()
         .arg("--emit=local")
         .arg(sample("fields.cavo"))
         .env("PATH", "")
@@ -542,7 +539,7 @@ fn field_loans_expose_place_paths_and_english_conflict_labels() {
     assert!(dump.contains("FieldProjection"));
     assert!(dump.contains("verdict: Undetermined"));
 
-    let failure = Command::new(binary)
+    let failure = isolated_compiler()
         .arg("--emit=local")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/field-borrow.cavo"))
         .env("PATH", "")
@@ -566,8 +563,7 @@ fn field_loans_expose_place_paths_and_english_conflict_labels() {
 
 #[test]
 fn partial_moves_and_nll_run_without_a_backend_and_reject_future_borrow_uses() {
-    let binary = env!("CARGO_BIN_EXE_cavoite");
-    let good = Command::new(binary)
+    let good = isolated_compiler()
         .arg("--emit=local")
         .arg(sample("ownership.cavo"))
         .env("PATH", "")
@@ -583,7 +579,7 @@ fn partial_moves_and_nll_run_without_a_backend_and_reject_future_borrow_uses() {
     assert!(dump.contains("block_entry:"));
     assert!(dump.contains("verdict: Undetermined"));
 
-    let bad = Command::new(binary)
+    let bad = isolated_compiler()
         .arg("check")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nll-borrow.cavo"))
         .env("PATH", "")
@@ -599,8 +595,7 @@ fn partial_moves_and_nll_run_without_a_backend_and_reject_future_borrow_uses() {
 
 #[test]
 fn function_regions_and_reborrows_have_source_backed_reports_and_english_errors() {
-    let binary = env!("CARGO_BIN_EXE_cavoite");
-    let good = Command::new(binary)
+    let good = isolated_compiler()
         .arg("--emit=local")
         .arg(sample("regions.cavo"))
         .env("PATH", "")
@@ -616,7 +611,7 @@ fn function_regions_and_reborrows_have_source_backed_reports_and_english_errors(
     assert!(dump.contains("body_checked: true"));
     assert!(dump.contains("Reborrow"));
     assert!(dump.contains("verdict: Undetermined"));
-    let bad = Command::new(binary)
+    let bad = isolated_compiler()
         .arg("--emit=local")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/region-return.cavo"))
         .env("PATH", "")

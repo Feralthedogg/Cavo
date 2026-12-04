@@ -4,7 +4,7 @@ use crate::types::Ty;
 
 /// Environments remain ordinary owned records. The kind selects the hidden
 /// function's receiver contract, not an unchecked callable coercion.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Closure {
     pub environment: DefId,
     pub function: DefId,
@@ -34,6 +34,8 @@ impl Program {
         internal.extend(self.tasks.captures.iter().copied());
         internal.extend(self.contracts.intrinsics.keys().copied());
         internal.extend(self.modular.imported.keys().copied());
+        internal.extend(self.modular.callables.keys().copied());
+        internal.extend(self.modular.function_values.keys().copied());
         for closure in &self.closures {
             internal.insert(closure.environment);
             internal.insert(closure.function);

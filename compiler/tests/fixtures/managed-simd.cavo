@@ -1,0 +1,55 @@
+import std::simd;
+
+i32 arrays() {
+    i32[4] target = [4, 5, 6, 7];
+    auto values = simd::Vector::<i32, 4>::from_array([10, 20, 30, 40]);
+    auto hidden = simd::Mask::<4>::from_array([true, false, true, false]);
+    auto indices = simd::Vector::<usize, 4>::from_array([3, 999, 1, 999]);
+    auto duplicate = simd::Vector::<usize, 4>::from_array([1, 999, 1, 999]);
+    match (simd::scatter(&mut target, duplicate, hidden, values)) {
+        Result::Err(simd::AccessError::Overlap) => {},
+        _ => { return 1; }
+    };
+    if (target[1] != 5) { return 2; }
+    match (simd::scatter(&mut target, indices, hidden, values)) {
+        Result::Ok(_) => {},
+        _ => { return 3; }
+    };
+    auto gathered = match (simd::gather(&target, indices, hidden, values)) {
+        Result::Ok(value) => value,
+        _ => { return 4; }
+    };
+    if (simd::reduce_add(gathered) != 100) { return 5; }
+    auto loaded = match (simd::load(&target, 1usize, hidden, values)) {
+        Result::Ok(value) => value.to_array(),
+        _ => { return 6; }
+    };
+    if (loaded[0] != 30 || loaded[2] != 10 || loaded[1] != 20) { return 7; }
+    match (simd::store(&mut target, 2usize, hidden, values)) {
+        Result::Err(simd::AccessError::Bounds) => {},
+        _ => { return 8; }
+    };
+    return if (target[2] == 6 && target[3] == 10) { 42 } else { 9 };
+}
+
+i32 math(i32 first) {
+    auto a = simd::Vector::<i32, 4>::from_array([first, 4, 8, 16]);
+    auto b = simd::Vector::<i32, 4>::from_array([2, 2, 2, 2]);
+    auto twice = simd::mul(a, b);
+    auto difference = simd::sub(twice, b);
+    auto ratio = simd::div(difference, b);
+    auto shift = simd::shr(simd::shl(ratio, b), b).to_array();
+    auto wrap = simd::wrapping_add(simd::Vector::<i32, 4>::from_array([i32::MAX; 4]), b).to_array();
+    if (shift[0] != first - 1 || shift[3] != 15 || wrap[2] != i32::MIN + 1) { return 10; }
+    auto x = simd::Vector::<f32, 4>::from_array([0.0, -2.5, 4.0, 8.0]);
+    auto y = simd::Vector::<f32, 4>::from_array([0.0, 0.5, 2.0, 2.0]);
+    auto divided = simd::div(x, y);
+    auto compared = simd::less_than(divided, x);
+    auto out = simd::select(compared, divided, x).to_array();
+    return if (out[0] == 0.0 && out[1] == -5.0 && out[2] == 2.0 && out[3] == 4.0) { 42 } else { 11 };
+}
+
+i32 main() {
+    i32 status = arrays();
+    return if (status == 42) { math(4) } else { status };
+}

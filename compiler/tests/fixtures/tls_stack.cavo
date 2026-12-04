@@ -1,0 +1,100 @@
+module tls_fixture;
+import std::http;
+import std::tls;
+import std::env;
+import std::io;
+import std::net;
+import std::signal;
+
+struct Site { http::Shutdown stop; }
+
+impl http::Handler for Site {
+    @effects(*)
+    Result<http::Handled, http::Error> handle(&self, &http::Request request, http::ResponseWriter writer) {
+        auto fields = http::Headers::new();
+        if (std::str::cmp(request.target.as_str(), "/stop") == 0) {
+            self.stop.request();
+        }
+        if (std::str::cmp(request.target.as_str(), "/downgrade") == 0) {
+            match (fields.append("Location", std::str::as_bytes("http://127.0.0.1:1/"))) {
+                Result::Err(error) => { auto closed = writer.abort(); return Result::Err(move error); }, _ => {},
+            };
+            return writer.send(302, &fields, &[65u8]);
+        }
+        if (std::str::cmp(request.target.as_str(), "/collect") == 0) {
+            auto body = match (writer.collect_body()) {
+                Result::Ok(body) => move body,
+                Result::Err(error) => { auto closed = writer.abort(); return Result::Err(move error); },
+            };
+            return writer.send(200, &fields, body.as_slice());
+        }
+        return writer.send(200, &fields, &[65u8, 0, 255, 10]);
+    }
+}
+
+Result<void, http::Error> serve(&str cert, &str key, bool with_signals) {
+    auto config = tls::ServerConfig::from_pem(cert, key, tls::Alpn::Http11)?;
+    auto listener = net::TcpListener::bind_loopback(0)?;
+    auto site = Site { stop: http::Shutdown::new() };
+    auto options = http::ServerOptions::defaults();
+    options.connections = 4;
+    if (with_signals) {
+        auto signals = signal::SignalSet::subscribe()?;
+        io::println_i32(listener.local_port()? as i32)?;
+        return http::serve_tls_with_signals(&listener, &config, &site, &mut signals, options);
+    }
+    io::println_i32(listener.local_port()? as i32)?;
+    return http::serve_tls(&listener, &config, &site, &site.stop, options);
+}
+
+bool matches_body(&[u8] data, &str expected) {
+    u8[4] pattern = [65, 0, 255, 10];
+    if (std::str::cmp(expected, "ok") == 0) { return slice::eq_bytes(data, &pattern); }
+    if (std::str::cmp(expected, "large") != 0) { return false; }
+    if (slice::len(data) != 80000) { return false; }
+    for (usize i = 0; i < slice::len(data); i += 1) {
+        if (data[i] != pattern[i % 4]) { return false; }
+    }
+    return true;
+}
+
+Result<bool, http::Error> request(&str address, &str ca, &str expected) {
+    auto options = http::ClientOptions::defaults();
+    options.timeouts.connect_ns = if (std::str::cmp(expected, "deadline") == 0) { 200000000 } else { 3000000000 };
+    auto client = if (std::str::cmp(ca, "-") == 0) { http::Client::new(options) }
+                  else { http::Client::with_tls(options, tls::ClientConfig::with_ca_file(ca)?) };
+    auto headers = http::Headers::new();
+    headers.append("Authorization", std::str::as_bytes("fixture"))?;
+    auto request = http::ClientRequest {
+        method: "GET", target: address, headers: &headers, body: std::str::as_bytes(""),
+    };
+    return match (client.request(&request)) {
+        Result::Err(http::Error::Tls(tls::Error::Certificate)) => Result::Ok(std::str::cmp(expected, "certificate") == 0),
+        Result::Err(http::Error::InsecureRedirect) => Result::Ok(std::str::cmp(expected, "downgrade") == 0),
+        Result::Err(http::Error::Deadline) => Result::Ok(std::str::cmp(expected, "deadline") == 0),
+        Result::Err(error) => Result::Err(move error),
+        Result::Ok(response) => {
+            auto owned = move response;
+            auto body = owned.collect_body()?;
+            Result::Ok(owned.response.status == 200 && matches_body(body.as_slice(), expected))
+        },
+    };
+}
+
+Option<String> argument(usize index) {
+    return match (env::arg(index)) { Result::Ok(value) => move value, _ => none };
+}
+
+i32 main() {
+    auto mode = match (argument(1)) { Option::Some(v) => move v, _ => { return 1; } };
+    auto first = match (argument(2)) { Option::Some(v) => move v, _ => { return 1; } };
+    auto second = match (argument(3)) { Option::Some(v) => move v, _ => { return 1; } };
+    bool with_signals = std::str::cmp(mode.as_str(), "serve") == 0;
+    if (with_signals || std::str::cmp(mode.as_str(), "serve-loopback") == 0) {
+        return if (serve(first.as_str(), second.as_str(), with_signals).is_ok()) { 0 } else { 2 };
+    }
+    auto expected = match (argument(4)) { Option::Some(v) => move v, _ => { return 1; } };
+    return if (match (request(first.as_str(), second.as_str(), expected.as_str())) {
+        Result::Ok(true) => true, _ => false,
+    }) { 0 } else { 3 };
+}

@@ -12,7 +12,21 @@ pub(super) fn metadata(program: &Program) -> Result<(), InvariantError> {
             )?;
         }
     }
-    for definition in &program.definitions {
+    let bodies: std::collections::HashSet<_> = program
+        .functions
+        .iter()
+        .map(|function| function.definition)
+        .collect();
+    for (index, definition) in program.definitions.iter().enumerate() {
+        if definition.c_variadic {
+            require(
+                definition.kind == DefinitionKind::Function
+                    && definition.foreign_abi.as_deref() == Some("C")
+                    && !bodies.contains(&DefId(index as u32))
+                    && matches!(program.types.get(definition.ty), Ty::Function { parameters, .. } if !parameters.is_empty()),
+                "variadic ABI metadata requires a bodyless C prototype with fixed parameters",
+            )?;
+        }
         declaration(program, definition)?;
     }
     for record in &program.records {
@@ -117,7 +131,8 @@ fn enum_metadata(program: &Program, enumeration: &Enum) -> Result<(), InvariantE
         "enum has an invalid definition ID",
     )?;
     require(
-        enumeration.discriminants.len() == enumeration.variants.len(),
+        enumeration.discriminants.len() == enumeration.variants.len()
+            && enumeration.named_fields.len() == enumeration.variants.len(),
         "enum discriminant dimensions do not match",
     )?;
     for (index, (&variant, discriminant)) in enumeration
@@ -136,6 +151,9 @@ fn enum_metadata(program: &Program, enumeration: &Enum) -> Result<(), InvariantE
                 }),
             "enum has an invalid variant ID",
         )?;
+        if let Some(names) = &enumeration.named_fields[index] {
+            named_payload(program, variant, names)?;
+        }
         require(
             program
                 .types
@@ -154,4 +172,19 @@ fn enum_metadata(program: &Program, enumeration: &Enum) -> Result<(), InvariantE
         )?;
     }
     Ok(())
+}
+
+fn named_payload(
+    program: &Program,
+    variant: DefId,
+    names: &[Symbol],
+) -> Result<(), InvariantError> {
+    let Ty::Function { parameters, .. } = program.types.get(program.definitions[variant].ty) else {
+        return require(false, "named payload has no constructor signature");
+    };
+    let unique: std::collections::HashSet<_> = names.iter().copied().collect();
+    require(
+        parameters.len() == names.len() && unique.len() == names.len(),
+        "named payload labels differ from the constructor parameters",
+    )
 }

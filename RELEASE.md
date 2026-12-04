@@ -1,0 +1,43 @@
+# Install the Cavo 0.1 release candidate
+
+The candidate includes `cavoite`, the LLAM 3.0.1 managed SDK, and prebuilt
+standard library interfaces and objects. Choose the archive for your system.
+
+| Tested packaging environment | Archive |
+| --- | --- |
+| macOS 26 arm64 | `cavo-0.1.0-rc.1-macos-arm64.tar.gz` |
+| Ubuntu 24.04 x86_64 | `cavo-0.1.0-rc.1-linux-x86_64.tar.gz` |
+| Ubuntu 24.04 arm64 | `cavo-0.1.0-rc.1-linux-arm64.tar.gz` |
+
+Install LLVM 23.1.2 and a system linker. On macOS, install the Xcode Command
+Line Tools and use the LLVM installation matching the SDK manifest. On
+Ubuntu, the native tools use the system C development files and liburing.
+
+Download your archive and `SHA256SUMS` into the same directory. Substitute
+your archive name and LLVM installation path in these commands.
+
+```sh
+archive=cavo-0.1.0-rc.1-macos-arm64.tar.gz
+awk -v name="$archive" '$2 == name' SHA256SUMS | shasum -a 256 -c -
+tar -xzf "$archive"
+export CAVO_LLVM_BIN=/absolute/path/to/llvm-23.1.2/bin
+export PATH="$PWD/${archive%.tar.gz}/bin:$PATH"
+cavoite doctor
+printf 'i32 main() { return 0; }\n' > hello.cavo
+cavoite run -O2 hello.cavo
+```
+
+On Linux, `sha256sum -c -` can replace `shasum -a 256 -c -`. The launcher
+selects the bundled SDK. If your LLVM installation or system SDK changes,
+run `cavoite sdk --prebuild-std -o /absolute/path/to/extracted/sdk` to
+regenerate the standard library cache for that toolchain.
+
+In desktop VS Code, verify the VSIX against its entry in `SHA256SUMS`, then
+run **Extensions: Install from VSIX…**. If VS Code does not inherit your
+shell's `PATH`, set `cavo.server.path` in user settings to the absolute path
+to the extracted `bin/cavoite`. Open a trusted Cavo project to start the
+language server. [Editor features](editors/vscode/README.md)
+
+The compiler is distributed under the [MIT license](LICENSE). The SDK's
+license and redistribution notices are included in the archive's `sdk/`
+directory.

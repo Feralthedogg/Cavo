@@ -37,8 +37,34 @@ pub struct Label {
     pub message: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applicability {
+    Advice,
+    ExactEdit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Suggestion {
+    pub span: Span,
+    pub applicability: Applicability,
+    pub message: String,
+    copied: Option<Span>,
+    prefix: &'static str,
+    suffix: &'static str,
+}
+
+impl Suggestion {
+    pub fn replacement(&self, sources: &SourceMap) -> String {
+        let original = self
+            .copied
+            .map_or("", |span| sources.file(span.file).slice(span));
+        format!("{}{original}{}", self.prefix, self.suffix)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
+    warning: bool,
     pub code: &'static str,
     pub message: String,
     pub primary: Span,
@@ -46,11 +72,27 @@ pub struct Diagnostic {
     pub labels: Vec<Label>,
     pub notes: Vec<String>,
     pub helps: Vec<String>,
+    pub suggestions: Vec<Suggestion>,
 }
 
 impl Diagnostic {
+    pub(crate) fn project(mut self, mut map: impl FnMut(Span) -> Option<Span>) -> Option<Self> {
+        self.primary = map(self.primary)?;
+        for label in &mut self.labels {
+            label.span = map(label.span)?;
+        }
+        for suggestion in &mut self.suggestions {
+            suggestion.span = map(suggestion.span)?;
+            if let Some(source) = &mut suggestion.copied {
+                *source = map(*source)?;
+            }
+        }
+        Some(self)
+    }
+
     pub fn error(code: &'static str, message: impl Into<String>, primary: Span) -> Self {
         Self {
+            warning: false,
             code,
             message: message.into(),
             primary,
@@ -58,6 +100,14 @@ impl Diagnostic {
             labels: Vec::new(),
             notes: Vec::new(),
             helps: Vec::new(),
+            suggestions: Vec::new(),
+        }
+    }
+
+    pub(crate) fn warning(code: &'static str, message: impl Into<String>, primary: Span) -> Self {
+        Self {
+            warning: true,
+            ..Self::error(code, message, primary)
         }
     }
 
@@ -84,8 +134,28 @@ impl Diagnostic {
         self
     }
 
+    pub(crate) fn advise(
+        mut self,
+        span: Span,
+        copied: Option<Span>,
+        prefix: &'static str,
+        suffix: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
+        self.suggestions.push(Suggestion {
+            span,
+            applicability: Applicability::Advice,
+            message: message.into(),
+            copied,
+            prefix,
+            suffix,
+        });
+        self
+    }
+
     pub fn render(&self, sources: &SourceMap) -> String {
-        let mut output = format!("error[{}]: {}\n", self.code, self.message);
+        let level = if self.warning { "warning" } else { "error" };
+        let mut output = format!("{level}[{}]: {}\n", self.code, self.message);
         let mut files: BTreeMap<FileId, Vec<Annotation<'_>>> = BTreeMap::new();
         files
             .entry(self.primary.file)
@@ -115,7 +185,7 @@ impl Diagnostic {
             render_source(&mut output, sources.file(file), &annotations, ":::");
         }
         let indent = " ".repeat(width + 1);
-        if !self.notes.is_empty() || !self.helps.is_empty() {
+        if !self.notes.is_empty() || !self.helps.is_empty() || !self.suggestions.is_empty() {
             let _ = writeln!(output, "{indent}|");
         }
         for note in &self.notes {
@@ -123,6 +193,15 @@ impl Diagnostic {
         }
         for help in &self.helps {
             render_message(&mut output, &indent, "help", help);
+        }
+        for suggestion in &self.suggestions {
+            let replacement = suggestion.replacement(sources);
+            let message = if replacement.len() <= 120 && !replacement.contains('\n') {
+                format!("write `{replacement}` to {}", suggestion.message)
+            } else {
+                suggestion.message.clone()
+            };
+            render_message(&mut output, &indent, "help", &message);
         }
         output.push('\n');
         output

@@ -66,7 +66,9 @@ pub(super) fn function(
     source: &ast::Function,
     types: &HashMap<Symbol, TyId>,
 ) -> Result<Function, Error> {
-    let Ty::Function { parameters, result } = context
+    let Ty::Function {
+        parameters, result, ..
+    } = context
         .program
         .types
         .get(context.definition(owner).ty)

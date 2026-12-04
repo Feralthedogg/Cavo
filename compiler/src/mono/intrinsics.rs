@@ -37,7 +37,26 @@ impl Builder<'_> {
         item.bounds.clear();
         let output = hir::DefId(self.program.definitions.len() as u32);
         self.program.definitions.push(item);
-        let role = self.program.contracts.intrinsics[&definition];
+        use crate::{contracts::Intrinsic, std_scalar::ScalarOp};
+        let role = match self.program.contracts.intrinsics[&definition] {
+            Intrinsic::Scalar(operation @ (ScalarOp::Size | ScalarOp::Align)) => {
+                let [GenericArg::Type(ty)] = arguments else {
+                    return Err(problem(
+                        span,
+                        "E-MONO-TYPE",
+                        "layout query needs one concrete type",
+                    ));
+                };
+                let ty =
+                    ctfe::normalize_type_constants(&mut self.program, *ty, self.options.constants)
+                        .map_err(|error| problem(error.span, error.code, error.message))?;
+                Intrinsic::Scalar(ScalarOp::LayoutType {
+                    ty,
+                    alignment: operation == ScalarOp::Align,
+                })
+            }
+            role => role,
+        };
         self.program.contracts.intrinsics.insert(output, role);
         self.intrinsic_instances.insert(key, output);
         Ok(output)

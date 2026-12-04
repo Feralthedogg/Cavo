@@ -1,0 +1,202 @@
+module service_fixture;
+import std::http;
+import std::io;
+import std::net;
+import std::time;
+import std::sync;
+import std::sync::atomic;
+
+struct App {
+    http::Router<u8> router;
+    atomic::Atomic<u64> requests;
+    sync::Latch entered;
+    sync::Latch release;
+}
+
+impl http::Handler for App {
+    @effects(*)
+    Result<http::Handled, http::Error> handle(&self, &http::Request request, http::ResponseWriter writer) {
+        self.requests.fetch_add(1, atomic::Ordering::Relaxed);
+        auto route = match (self.router.route(request.method.as_str(), request.target.as_str())) {
+            Result::Ok(Option::Some(route)) => move route,
+            Result::Err(error) => { auto closed = writer.abort(); return Result::Err(move error); },
+            _ => { return writer.send(404, &http::Headers::new(), std::str::as_bytes("")); },
+        };
+        if (route.id == 1) { return redirect(move writer, "/echo/a%2Fb?q=redirect"); }
+        if (route.id == 3) { return redirect(move writer, "/loop"); }
+        if (route.id == 5) { return echo_body(move writer); }
+        if (route.id == 4) {
+            u8[1] body = [0];
+            if (!match (writer.read_body(&mut body)) { Result::Ok(1) => body[0] == 88, _ => false }) {
+                auto closed = writer.abort();
+                return Result::Err(http::Error::InvalidMessage);
+            }
+            self.entered.count_down(1);
+            self.release.wait();
+            return writer.send(200, &http::Headers::new(), std::str::as_bytes(""));
+        }
+        auto key = match (route.param("name")) {
+            Option::Some(key) => key, _ => { auto closed = writer.abort(); return Result::Err(http::Error::InvalidMessage); },
+        };
+        auto headers = http::Headers::new();
+        auto payload = io::reader(key);
+        return writer.send_from::<effect(io::MemoryStream)>(200u16, &headers, move payload);
+    }
+}
+
+Result<http::Handled, http::Error> echo_body(http::ResponseWriter writer) {
+    auto bytes = match (writer.collect_body()) {
+        Result::Ok(bytes) => move bytes,
+        Result::Err(error) => { auto closed = writer.abort(); return Result::Err(move error); },
+    };
+    return writer.send(200, &http::Headers::new(), bytes.as_slice());
+}
+
+Result<http::Handled, http::Error> redirect(http::ResponseWriter writer, &str location) {
+    auto headers = http::Headers::new();
+    match (headers.append("Location", std::str::as_bytes(location))) {
+        Result::Err(error) => { auto closed = writer.abort(); return Result::Err(move error); },
+        _ => {},
+    };
+    return writer.send(303, &headers, std::str::as_bytes(""));
+}
+
+Result<String, http::Error> address(u16 port, &str path) {
+    auto result = String::from_str("http://127.0.0.1:")?;
+    usize number = port as usize;
+    u8[5] digits = [0; 5];
+    usize at = 5;
+    while (true) {
+        at -= 1;
+        digits[at] = ((number % 10) as u8) + 48;
+        number /= 10;
+        if (number == 0) { break; }
+    }
+    for (usize i = at; i < 5; i += 1) {
+        match (std::str::from_codepoint(digits[i] as u32)) { Option::Some(ch) => { result.push(ch)?; }, _ => {} };
+    }
+    result.push_str(path)?;
+    return Result::Ok(move result);
+}
+
+Result<bool, http::Error> stream_body(&mut http::Client client, u16 port) {
+    auto url = address(port, "/body")?;
+    auto end = match (time::Deadline::after(time::Duration::from_nanos(2000000000))) {
+        Option::Some(end) => end, _ => { return Result::Err(http::Error::Deadline); },
+    };
+    u8[9000] bytes = [255; 9000];
+    bytes[4096] = 0;
+    auto reply = client.request_from_until::<effect(io::MemoryStream)>(
+        "POST", url.as_str(), &http::Headers::new(), io::reader(&bytes), end
+    )?;
+    auto body = reply.collect_body()?;
+    bool equal = reply.response.status == 200 && slice::eq_bytes(body.as_slice(), &bytes);
+    client.release(move reply);
+    return Result::Ok(equal);
+}
+
+Result<bool, http::Error> round_trip(u16 port) {
+    auto options = http::ClientOptions::defaults();
+    options.redirects = 2;
+    auto client = http::Client::new(options);
+    auto headers = http::Headers::new();
+    auto target = address(port, "/go")?;
+    auto request = http::ClientRequest {
+        method: "GET", target: target.as_str(), headers: &headers, body: std::str::as_bytes(""),
+    };
+    auto reply = client.request(&request)?;
+    auto body = reply.collect_body()?;
+    if (reply.response.status != 200 || !slice::eq_bytes(body.as_slice(), std::str::as_bytes("a/b"))) {
+        return Result::Ok(false);
+    }
+    client.release(move reply);
+    if (!stream_body(&mut client, port)?) { return Result::Ok(false); }
+    auto loopback = address(port, "/loop")?;
+    auto loop_request = http::ClientRequest {
+        method: "GET", target: loopback.as_str(), headers: &headers, body: std::str::as_bytes(""),
+    };
+    return Result::Ok(match (client.request(&loop_request)) {
+        Result::Err(http::Error::RedirectLimit) => true, _ => false,
+    });
+}
+
+Result<bool, http::Error> overload_response(u16 port) {
+    auto client = http::Client::new(http::ClientOptions::defaults());
+    auto headers = http::Headers::new();
+    auto url = address(port, "/echo/extra")?;
+    auto request = http::ClientRequest {
+        method: "GET", target: url.as_str(), headers: &headers, body: std::str::as_bytes(""),
+    };
+    auto reply = client.request(&request)?;
+    return Result::Ok(reply.response.status == 503);
+}
+
+Result<net::TcpStream, http::Error> hold_slot(u16 port) {
+    auto end = match (time::Deadline::after(time::Duration::from_nanos(2000000000))) {
+        Option::Some(end) => end, _ => { return Result::Err(http::Error::Deadline); },
+    };
+    auto peer = net::SocketAddr::V4([127u8, 0, 0, 1], port);
+    while (!end.elapsed()) {
+        auto active = net::TcpStream::connect_until(peer, end)?;
+        active.write_fully(std::str::as_bytes(
+            "GET /hold HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n"
+        ), some(end))?;
+        u8[12] prefix = [0; 12];
+        active.read_exact(&mut prefix, some(end))?;
+        if (slice::eq_bytes(&prefix, std::str::as_bytes("HTTP/1.1 100"))) {
+            active.write_fully(std::str::as_bytes("X"), some(end))?;
+            return Result::Ok(move active);
+        }
+        if (!slice::eq_bytes(&prefix, std::str::as_bytes("HTTP/1.1 503"))) {
+            return Result::Err(http::Error::InvalidMessage);
+        }
+    }
+    return Result::Err(http::Error::Deadline);
+}
+
+Result<bool, http::Error> saturation(u16 port, &App app, &http::Shutdown stop) {
+    auto active = hold_slot(port)?;
+    app.entered.wait();
+    auto overloaded = overload_response(port);
+    stop.request();
+    app.release.count_down(1);
+    auto end = match (time::Deadline::after(time::Duration::from_nanos(2000000000))) {
+        Option::Some(end) => end, _ => { return Result::Err(http::Error::Deadline); },
+    };
+    u8[25] lines = [0; 25];
+    active.read_exact(&mut lines, some(end))?;
+    return Result::Ok((move overloaded)?
+        && slice::eq_bytes(&lines, std::str::as_bytes(" Continue\r\n\r\nHTTP/1.1 200")));
+}
+
+Result<bool, http::Error> run() {
+    auto listener = net::TcpListener::bind_loopback(0)?;
+    auto router = http::Router::<u8>::new();
+    router.add("GET", "/go", 1)?;
+    router.add("GET", "/echo/:name", 2)?;
+    router.add("GET", "/loop", 3)?;
+    router.add("GET", "/hold", 4)?;
+    router.add("POST", "/body", 5)?;
+    auto app = App { router: move router, requests: atomic::Atomic::new(0u64),
+        entered: sync::Latch::new(1), release: sync::Latch::new(1) };
+    auto stop = http::Shutdown::new();
+    auto options = http::ServerOptions::defaults();
+    options.connections = 1;
+    options.timeouts.read_ns = 300000000;
+    bool result = false;
+    scope {
+        auto server = match (spawn http::serve(&listener, &app, &stop, options)) {
+            Result::Ok(server) => move server, _ => { return Result::Ok(false); },
+        };
+        u16 port = listener.local_port()?;
+        auto exchanged = round_trip(port);
+        auto overloaded = saturation(port, &app, &stop);
+        stop.request();
+        bool finished = match (server.join()) { Result::Ok(Result::Ok(_)) => true, _ => false };
+        result = (move exchanged)? && (move overloaded)? && finished
+            && app.requests.load(atomic::Ordering::Relaxed) == 7;
+    }
+    return Result::Ok(result);
+}
+
+i32 main() { return if (match (run()) { Result::Ok(true) => true, _ => false }) { 0 } else { 1 }; }

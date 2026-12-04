@@ -4,6 +4,10 @@
 use super::*;
 use crate::mir::{LocalId, Place, Projection};
 use std::collections::{BTreeMap, BTreeSet};
+mod numeric;
+mod slots;
+pub(crate) use numeric::{Affine, Bounds, Comparison, Symbol};
+use slots::Slots;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum AllocationId {
@@ -40,12 +44,33 @@ pub(crate) struct Allocation {
     pub initialized: Truth,
     pub initialized_ranges: BTreeSet<(u64, u64, u32)>,
     pub uninitialized_ranges: BTreeSet<(u64, u64)>,
+    pub symbolic_cell: Option<SymbolicCell>,
     pub extent: Option<u64>,
+    pub dynamic_extent: Option<Affine>,
     pub alignment: u64,
     pub owned: Truth,
     pub basis: Basis,
     pub invalidation: Option<Basis>,
     pub active_union: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SymbolicCell {
+    pub offset: Affine,
+    pub ty: crate::types::TyId,
+    pub initialized: bool,
+}
+
+impl Allocation {
+    pub fn typed_contents_intact(&self) -> bool {
+        self.initialized == Truth::Yes && !self.raw_touched && self.uninitialized_ranges.is_empty()
+    }
+
+    pub fn byte_extent(&self) -> Option<Affine> {
+        self.extent
+            .map(Affine::constant)
+            .or_else(|| self.dynamic_extent.clone())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,11 +80,35 @@ pub(crate) struct Pointer {
     pub raw: bool,
     pub allocation: AllocationId,
     pub offset: Option<u64>,
+    pub dynamic_offset: Option<Affine>,
+    pub slice_length: Option<Affine>,
+    pub checked_element: Option<CheckedElement>,
     pub readable: Truth,
     pub writable: Truth,
     pub unaligned: bool,
     pub expired: bool,
     pub basis: Basis,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CheckedElement {
+    Borrow(crate::types::TyId),
+    Slice(crate::types::TyId),
+}
+
+impl Pointer {
+    pub fn byte_offset(&self) -> Option<Affine> {
+        self.offset
+            .map(Affine::constant)
+            .or_else(|| self.dynamic_offset.clone())
+    }
+
+    pub fn set_offset(&mut self, offset: Option<Affine>) {
+        self.offset = offset.as_ref().and_then(Affine::as_constant);
+        self.dynamic_offset = offset.filter(|_| self.offset.is_none());
+        self.checked_element = None;
+        self.slice_length = None;
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -70,11 +119,20 @@ pub(crate) struct Value {
     pub function: Option<hir::DefId>,
     pub pointer: Option<Pointer>,
     pub integer: Option<u64>,
+    pub number: Option<Affine>,
+    pub comparison: Option<Comparison>,
     pub boolean: Option<bool>,
+    pub branch_bounds: Option<Box<[Bounds; 2]>>,
     pub fields: BTreeMap<Vec<u32>, Value>,
 }
 
 impl Value {
+    pub fn amount(&self) -> Option<Affine> {
+        self.integer
+            .map(Affine::constant)
+            .or_else(|| self.number.clone())
+    }
+
     pub fn aggregate(fields: BTreeMap<Vec<u32>, Value>, active_union: Option<u32>) -> Self {
         let trust = fields
             .values()
@@ -87,31 +145,109 @@ impl Value {
             ..Self::default()
         }
     }
+    #[cfg(test)]
     pub fn join(&mut self, other: &Self) {
-        self.opaque_references |= other.opaque_references;
-        if self.active_union != other.active_union {
+        let _ = self.join_changed(other);
+    }
+
+    pub fn join_changed(&mut self, other: &Self) -> bool {
+        let mut changed = self.join_branch_bounds(other);
+        let opaque = self.opaque_references | other.opaque_references;
+        changed |= opaque != self.opaque_references;
+        self.opaque_references = opaque;
+        if self.active_union != other.active_union && self.active_union.is_some() {
             self.active_union = None;
+            changed = true;
         }
+        let trust_before = self.trust.len();
         self.trust.extend(other.trust.iter().cloned());
-        if self.function != other.function {
+        changed |= self.trust.len() != trust_before;
+        if self.function != other.function && self.function.is_some() {
             self.function = None;
+            changed = true;
         }
-        if self.pointer != other.pointer {
+        if self.pointer != other.pointer && self.pointer.is_some() {
             self.pointer = None;
+            changed = true;
         }
-        if self.integer != other.integer {
+        if self.integer != other.integer && self.integer.is_some() {
             self.integer = None;
+            changed = true;
         }
-        if self.boolean != other.boolean {
+        changed |= clear_opt(&mut self.number, &other.number);
+        changed |= clear_opt(&mut self.comparison, &other.comparison);
+        if self.boolean != other.boolean && self.boolean.is_some() {
             self.boolean = None;
+            changed = true;
         }
+        let fields_before = self.fields.len();
         self.fields.retain(|path, value| {
             let Some(other) = other.fields.get(path) else {
                 return false;
             };
-            value.join(other);
+            changed |= value.join_changed(other);
             true
         });
+        changed |= self.fields.len() != fields_before;
+        changed
+    }
+
+    pub fn capture_branch_bounds(&mut self, ambient: &Bounds) {
+        if !self.trust.is_empty() {
+            return;
+        }
+        let bounds = std::array::from_fn(|index| {
+            let taken = index != 0;
+            if self.boolean == Some(!taken) {
+                return Bounds::default();
+            }
+            let mut facts = self.branch_facts(taken).cloned().unwrap_or_default();
+            if let Some(comparison) = &self.comparison {
+                comparison.refine(taken, &mut facts);
+            }
+            facts.extend(ambient);
+            facts.limit_branch_snapshot();
+            facts
+        });
+        if bounds.iter().any(|facts| !facts.is_empty()) {
+            self.branch_bounds = Some(Box::new(bounds));
+        }
+    }
+
+    pub fn branch_facts(&self, taken: bool) -> Option<&Bounds> {
+        Some(&self.branch_bounds.as_ref()?[usize::from(taken)])
+    }
+
+    fn join_branch_bounds(&mut self, other: &Self) -> bool {
+        if self.branch_bounds.is_none() && other.branch_bounds.is_none() {
+            return false;
+        }
+        // Each outcome must retain only the facts shared by incoming paths
+        // that can produce it. A short-circuited constant may rule out one.
+        let facts = std::array::from_fn(|index| {
+            let taken = index != 0;
+            if self.boolean == Some(!taken) {
+                return other.branch_facts(taken).cloned().unwrap_or_default();
+            }
+            let mut facts = self.branch_facts(taken).cloned().unwrap_or_default();
+            if other.boolean != Some(!taken) {
+                if let Some(other) = other.branch_facts(taken) {
+                    facts.merge(other);
+                } else {
+                    return Bounds::default();
+                }
+            }
+            facts
+        });
+        let merged = facts
+            .iter()
+            .any(|facts| !facts.is_empty())
+            .then(|| Box::new(facts));
+        if self.branch_bounds == merged {
+            return false;
+        }
+        self.branch_bounds = merged;
+        true
     }
 
     pub fn havoc(&mut self) {
@@ -119,7 +255,10 @@ impl Value {
         self.pointer = None;
         self.function = None;
         self.integer = None;
+        self.number = None;
+        self.comparison = None;
         self.boolean = None;
+        self.branch_bounds = None;
         self.active_union = None;
         for field in self.fields.values_mut() {
             field.havoc();
@@ -140,10 +279,11 @@ impl Value {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct State {
-    pub places: Vec<Option<CapturedPlace>>,
+    pub places: Slots<Option<CapturedPlace>>,
     pub scopes: Vec<crate::mir::ScopeId>,
-    pub values: Vec<Value>,
+    pub values: Slots<Value>,
     pub allocations: BTreeMap<AllocationId, Allocation>,
+    pub bounds: Bounds,
     pub assumptions: Vec<Fact>,
     pub contents: BTreeMap<(AllocationId, u64), Value>,
 }
@@ -173,7 +313,7 @@ pub(crate) struct Fact {
     pub scope: crate::mir::ScopeId,
     pub predicate: MemoryPredicate,
     pub value: Value,
-    pub count: Option<u64>,
+    pub count: Option<Affine>,
     pub ty: crate::types::TyId,
     pub basis: Basis,
     pub operands: Vec<Value>,
@@ -206,67 +346,50 @@ impl State {
     }
     pub fn new(locals: usize) -> Self {
         Self {
-            places: vec![None; locals],
+            places: Slots::new(locals),
             scopes: Vec::new(),
-            values: vec![Value::default(); locals],
+            values: Slots::new(locals),
             allocations: BTreeMap::new(),
+            bounds: Bounds::default(),
             assumptions: Vec::new(),
             contents: BTreeMap::new(),
         }
     }
 
     pub fn merge(&mut self, other: &Self) -> bool {
-        let old = self.clone();
-        for (place, other) in self.places.iter_mut().zip(&other.places) {
-            if place != other {
+        let mut changed = self.places.join_changed(&other.places, |place, other| {
+            if place != other && place.is_some() {
                 *place = None;
+                true
+            } else {
+                false
             }
-        }
-        for (value, other) in self.values.iter_mut().zip(&other.values) {
-            value.join(other);
-        }
+        });
+        changed |= self.values.join_changed(&other.values, Value::join_changed);
+        changed |= self.bounds.merge(&other.bounds);
+        let allocations_before = self.allocations.len();
         self.allocations.retain(|id, allocation| {
             let Some(right) = other.allocations.get(id) else {
                 return false;
             };
-            allocation.live = allocation.live.join(right.live);
-            if allocation.initialized_type != right.initialized_type {
-                allocation.initialized_type = None;
-            }
-            allocation.raw_touched |= right.raw_touched;
-            allocation.initialized = allocation.initialized.join(right.initialized);
-            allocation
-                .initialized_ranges
-                .retain(|range| right.initialized_ranges.contains(range));
-            allocation
-                .uninitialized_ranges
-                .retain(|range| right.uninitialized_ranges.contains(range));
-            allocation.owned = allocation.owned.join(right.owned);
-            if allocation.extent != right.extent {
-                allocation.extent = None;
-            }
-            if allocation.active_union != right.active_union {
-                allocation.active_union = None;
-            }
-            if allocation.invalidation != right.invalidation {
-                allocation.invalidation = None;
-            }
-            allocation
-                .basis
-                .trust
-                .extend(right.basis.trust.iter().cloned());
+            changed |= merge_allocation(allocation, right);
             true
         });
+        changed |= self.allocations.len() != allocations_before;
+        let assumptions_before = self.assumptions.len();
         self.assumptions
             .retain(|fact| other.assumptions.contains(fact));
+        changed |= self.assumptions.len() != assumptions_before;
+        let contents_before = self.contents.len();
         self.contents.retain(|key, value| {
             let Some(right) = other.contents.get(key) else {
                 return false;
             };
-            value.join(right);
+            changed |= value.join_changed(right);
             true
         });
-        *self != old
+        changed |= self.contents.len() != contents_before;
+        changed
     }
 
     pub fn expire(&mut self, id: AllocationId, basis: Basis) {
@@ -275,18 +398,32 @@ impl State {
             allocation.owned = Truth::No;
             allocation.invalidation = Some(basis);
         }
-        for value in &mut self.values {
+        // Expiring an allocation leaves the exact default Value unchanged.
+        for value in self.values.iter_mut() {
             value.expire(id);
         }
-        for value in self.contents.values_mut() {
-            value.expire(id);
+        for capture in self.places.iter_mut() {
+            if let Some(CapturedPlace::Indirect { pointer, .. }) = capture
+                && pointer.allocation == id
+            {
+                pointer.expired = true;
+            }
         }
+        self.contents.retain(|(allocation, _), value| {
+            value.expire(id);
+            *allocation != id
+        });
         self.assumptions.retain(|fact| {
             fact.value
                 .pointer
                 .as_ref()
                 .is_none_or(|p| p.allocation != id)
         });
+    }
+
+    pub fn canonicalize(&mut self) {
+        self.values.canonicalize();
+        self.places.canonicalize();
     }
 
     pub fn local(&self, local: LocalId) -> &Value {
@@ -317,6 +454,9 @@ impl State {
         let (mut value, steps) = match place {
             CapturedPlace::Local { local, steps } => (self.local(*local).clone(), steps),
             CapturedPlace::Indirect { pointer, steps } => {
+                if pointer.expired {
+                    return Value::default();
+                }
                 let value = match pointer.allocation {
                     AllocationId::Local(local) if pointer.offset == Some(0) => {
                         self.values[local as usize].clone()
@@ -387,4 +527,62 @@ impl State {
         }
         value
     }
+}
+
+fn join_truth(target: &mut Truth, right: Truth) -> bool {
+    let joined = target.join(right);
+    let changed = joined != *target;
+    *target = joined;
+    changed
+}
+
+fn clear_opt<T: PartialEq>(target: &mut Option<T>, right: &Option<T>) -> bool {
+    if target != right && target.is_some() {
+        *target = None;
+        return true;
+    }
+    false
+}
+
+fn retain_set<T: Ord>(target: &mut BTreeSet<T>, right: &BTreeSet<T>) -> bool {
+    let before = target.len();
+    target.retain(|item| right.contains(item));
+    target.len() != before
+}
+
+fn merge_allocation(allocation: &mut Allocation, right: &Allocation) -> bool {
+    let mut changed = join_truth(&mut allocation.live, right.live);
+    changed |= clear_opt(&mut allocation.initialized_type, &right.initialized_type);
+    if right.raw_touched && !allocation.raw_touched {
+        allocation.raw_touched = true;
+        changed = true;
+    }
+    changed |= join_truth(&mut allocation.initialized, right.initialized);
+    if allocation.initialized == Truth::No
+        && allocation.initialized_ranges != right.initialized_ranges
+    {
+        allocation.initialized = Truth::Unknown;
+        changed = true;
+    }
+    changed |= retain_set(
+        &mut allocation.initialized_ranges,
+        &right.initialized_ranges,
+    );
+    changed |= retain_set(
+        &mut allocation.uninitialized_ranges,
+        &right.uninitialized_ranges,
+    );
+    changed |= clear_opt(&mut allocation.symbolic_cell, &right.symbolic_cell);
+    changed |= join_truth(&mut allocation.owned, right.owned);
+    changed |= clear_opt(&mut allocation.extent, &right.extent);
+    changed |= clear_opt(&mut allocation.dynamic_extent, &right.dynamic_extent);
+    changed |= clear_opt(&mut allocation.active_union, &right.active_union);
+    changed |= clear_opt(&mut allocation.invalidation, &right.invalidation);
+    let trust_before = allocation.basis.trust.len();
+    allocation
+        .basis
+        .trust
+        .extend(right.basis.trust.iter().cloned());
+    changed |= allocation.basis.trust.len() != trust_before;
+    changed
 }

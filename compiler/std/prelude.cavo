@@ -1,0 +1,359 @@
+module std::prelude;
+
+pub const u64 U64_MAX = u64::MAX;
+pub const usize USIZE_MAX = usize::MAX;
+
+@lang(copy) pub trait Copy {}
+@lang(send) pub trait Send {}
+@lang(sync) pub trait Sync {}
+@lang(task_transfer) pub trait TaskTransfer {}
+@lang(suspend_safe) pub trait SuspendSafe {}
+@lang(drop) pub trait Drop { @effects(write_memory, free_memory, ffi) @bounded void drop(&mut self); }
+@lang(from) pub trait From<T> { @effects(write_memory, free_memory, ffi) Self from(T value); }
+pub trait TryFrom<T, E> { @effects() Result<Self, E> try_from(T value); }
+
+pub trait PartialEq { @effects(*) bool eq(&self, &Self other); }
+pub trait Eq: PartialEq {}
+pub trait Clone {
+    @effects(write_memory, free_memory, poll, async_preempt, park, cancel, panic, ffi, block, thread)
+    Self clone(&self);
+}
+pub trait TryClone { @effects(*) Result<Self, AllocError> try_clone(&self); }
+pub trait Hasher {
+    @effects(*) void write_u64(&mut self, u64 word);
+    @effects(*) u64 finish(&self);
+}
+pub trait Hash: Eq { @effects(*) void hash<H: Hasher>(&self, &mut H state); }
+@intrinsic(char_codepoint) @effects() @bounded
+pub u32 char_codepoint(char value);
+
+pub struct DefaultHasher { u64 state; }
+impl DefaultHasher {
+    @effects() @bounded pub Self new() { return Self { state: 0x6a09_e667_f3bc_c909u64 }; }
+}
+impl Hasher for DefaultHasher {
+    @effects(write_memory) @bounded
+    void write_u64(&mut self, u64 word) { self.state = ((self.state << 5) | (self.state >> 59)) ^ word; }
+    @effects() @bounded u64 finish(&self) { return self.state; }
+}
+
+@derive(PartialEq, Eq, Hash) @lang(option) pub enum Option<T> { Some(T), None }
+impl<T: Copy> Copy for Option<T> {}
+impl<T> Option<T> {
+    @effects() @bounded
+    pub bool is_some(&self) { return match (*self) { Option::Some(_) => true, Option::None => false }; }
+
+    @effects() @bounded
+    pub bool is_none(&self) { return !self.is_some(); }
+}
+@derive(PartialEq, Eq, Hash) @lang(result) pub enum Result<T, E> { Ok(T), Err(E) }
+impl<T: Copy, E: Copy> Copy for Result<T, E> {}
+impl<T, E> Result<T, E> {
+    @effects() @bounded
+    pub bool is_ok(&self) { return match (*self) { Result::Ok(_) => true, Result::Err(_) => false }; }
+
+    @effects() @bounded
+    pub bool is_err(&self) { return !self.is_ok(); }
+}
+
+pub struct AllocError {}
+impl Copy for AllocError {}
+pub struct AllocFailed<T> { pub T value; }
+pub type Box<T> = std::boxed::Box<T>;
+pub type Vec<T> = std::vec::Vec<T>;
+pub type String = std::string::String;
+pub struct SpawnError {}
+pub struct JoinError {}
+pub struct IoError { pub i32 code; }
+impl Copy for IoError {}
+pub enum Error {
+    Allocation(AllocError),
+    Spawn(SpawnError),
+    Join(JoinError),
+    Io(IoError)
+}
+
+impl From<AllocError> for Error {
+    @effects() @bounded Error from(AllocError value) { return Error::Allocation(value); }
+}
+impl From<SpawnError> for Error {
+    @effects() @bounded Error from(SpawnError value) { return Error::Spawn(move value); }
+}
+impl From<JoinError> for Error {
+    @effects() @bounded Error from(JoinError value) { return Error::Join(move value); }
+}
+impl From<IoError> for Error {
+    @effects() @bounded Error from(IoError value) { return Error::Io(value); }
+}
+
+impl<T> From<AllocFailed<T>> for AllocError {
+    @effects(write_memory, free_memory, drop(T)) @bounded
+    AllocError from(AllocFailed<T> failure) { return AllocError {}; }
+}
+
+@intrinsic(panic) @effects(panic) pub void panic(&str message);
+@intrinsic(assert) @effects(panic) pub void assert(bool condition, &str message);
+
+// Scalar equality compares values, never object padding.
+impl PartialEq for i8 { @effects() @bounded bool eq(&self, &Self other) { return *self == *other; } }
+impl Eq for i8 {}
+impl PartialEq for i16 { @effects() @bounded bool eq(&self, &Self other) { return *self == *other; } }
+impl Eq for i16 {}
+impl PartialEq for i32 { @effects() @bounded bool eq(&self, &Self other) { return *self == *other; } }
+impl Eq for i32 {}
+impl PartialEq for i64 { @effects() @bounded bool eq(&self, &Self other) { return *self == *other; } }
+impl Eq for i64 {}
+impl PartialEq for i128 { @effects() @bounded bool eq(&self, &Self other) { return *self == *other; } }
+impl Eq for i128 {}
+impl PartialEq for isize { @effects() @bounded bool eq(&self, &Self other) { return *self == *other; } }
+impl Eq for isize {}
+impl PartialEq for u8 { @effects() @bounded bool eq(&self, &Self other) { return *self == *other; } }
+impl Eq for u8 {}
+impl PartialEq for u16 { @effects() @bounded bool eq(&self, &Self other) { return *self == *other; } }
+impl Eq for u16 {}
+impl PartialEq for u32 { @effects() @bounded bool eq(&self, &Self other) { return *self == *other; } }
+impl Eq for u32 {}
+impl PartialEq for u64 { @effects() @bounded bool eq(&self, &Self other) { return *self == *other; } }
+impl Eq for u64 {}
+impl PartialEq for u128 { @effects() @bounded bool eq(&self, &Self other) { return *self == *other; } }
+impl Eq for u128 {}
+impl PartialEq for usize { @effects() @bounded bool eq(&self, &Self other) { return *self == *other; } }
+impl Eq for usize {}
+impl PartialEq for bool { @effects() @bounded bool eq(&self, &Self other) { return *self == *other; } }
+impl Eq for bool {}
+impl PartialEq for char { @effects() @bounded bool eq(&self, &Self other) { return *self == *other; } }
+impl Eq for char {}
+impl PartialEq for void { @effects() @bounded bool eq(&self, &Self other) { return true; } }
+impl Eq for void {}
+impl PartialEq for f32 { @effects() @bounded bool eq(&self, &Self other) { return *self == *other; } }
+impl PartialEq for f64 { @effects() @bounded bool eq(&self, &Self other) { return *self == *other; } }
+
+impl<'a, T: PartialEq> PartialEq for &'a T {
+    bool eq(&self, &Self other) { return std::prelude::PartialEq::eq(*self, *other); }
+}
+impl<'a, T: Eq> Eq for &'a T {}
+impl<'a, T: PartialEq> PartialEq for &'a mut T {
+    bool eq(&self, &Self other) { return std::prelude::PartialEq::eq(&**self, &**other); }
+}
+impl<'a, T: Eq> Eq for &'a mut T {}
+impl<T: PartialEq, const usize N> PartialEq for T[N] {
+    bool eq(&self, &Self other) {
+        usize index = 0;
+        while (index < N) {
+            if (!std::prelude::PartialEq::eq(&self[index], &other[index])) { return false; }
+            index += 1;
+        }
+        return true;
+    }
+}
+impl<T: Eq, const usize N> Eq for T[N] {}
+
+impl PartialEq for str {
+    bool eq(&self, &Self other) {
+        auto left = std::str::as_bytes(self);
+        auto right = std::str::as_bytes(other);
+        usize length = std::slice::len(left);
+        if (length != std::slice::len(right)) { return false; }
+        usize index = 0;
+        while (index < length) {
+            if (left[index] != right[index]) { return false; }
+            index += 1;
+        }
+        return true;
+    }
+}
+impl Eq for str {}
+
+// Primitive clones preserve value semantics without allocation.
+impl Clone for i8 { @effects() @bounded Self clone(&self) { return *self; } }
+impl TryClone for i8 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl Clone for i16 { @effects() @bounded Self clone(&self) { return *self; } }
+impl TryClone for i16 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl Clone for i32 { @effects() @bounded Self clone(&self) { return *self; } }
+impl TryClone for i32 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl Clone for i64 { @effects() @bounded Self clone(&self) { return *self; } }
+impl TryClone for i64 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl Clone for i128 { @effects() @bounded Self clone(&self) { return *self; } }
+impl TryClone for i128 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl Clone for isize { @effects() @bounded Self clone(&self) { return *self; } }
+impl TryClone for isize { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl Clone for u8 { @effects() @bounded Self clone(&self) { return *self; } }
+impl TryClone for u8 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl Clone for u16 { @effects() @bounded Self clone(&self) { return *self; } }
+impl TryClone for u16 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl Clone for u32 { @effects() @bounded Self clone(&self) { return *self; } }
+impl TryClone for u32 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl Clone for u64 { @effects() @bounded Self clone(&self) { return *self; } }
+impl TryClone for u64 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl Clone for u128 { @effects() @bounded Self clone(&self) { return *self; } }
+impl TryClone for u128 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl Clone for usize { @effects() @bounded Self clone(&self) { return *self; } }
+impl TryClone for usize { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl Clone for bool { @effects() @bounded Self clone(&self) { return *self; } }
+impl TryClone for bool { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl Clone for char { @effects() @bounded Self clone(&self) { return *self; } }
+impl TryClone for char { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl Clone for void { @effects() @bounded Self clone(&self) { return (); } }
+impl TryClone for void { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(()); } }
+impl Clone for f32 { @effects() @bounded Self clone(&self) { return *self; } }
+impl TryClone for f32 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl Clone for f64 { @effects() @bounded Self clone(&self) { return *self; } }
+impl TryClone for f64 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+
+impl<'a, T> Clone for &'a T { @effects() @bounded Self clone(&self) { return *self; } }
+impl Clone for AllocError { @effects() @bounded Self clone(&self) { return *self; } }
+impl TryClone for AllocError { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl Clone for IoError { @effects() @bounded Self clone(&self) { return *self; } }
+impl TryClone for IoError { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl<'a, T> TryClone for &'a T { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl<T: Copy, const usize N> Clone for T[N] { @effects() @bounded Self clone(&self) { return *self; } }
+impl<T: Copy, const usize N> TryClone for T[N] { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl<T: Clone> Clone for Option<T> {
+    Self clone(&self) { return match (*self) { Option::Some(ref value) => Option::Some(std::prelude::Clone::clone(value)), Option::None => Option::None }; }
+}
+impl<T: TryClone> TryClone for Option<T> {
+    Result<Self, AllocError> try_clone(&self) { return Result::Ok(match (*self) { Option::Some(ref value) => Option::Some(std::prelude::TryClone::try_clone(value)?), Option::None => Option::None }); }
+}
+impl<T: Clone, E: Clone> Clone for Result<T, E> {
+    Self clone(&self) { return match (*self) { Result::Ok(ref value) => Result::Ok(std::prelude::Clone::clone(value)), Result::Err(ref error) => Result::Err(std::prelude::Clone::clone(error)) }; }
+}
+impl<T: TryClone, E: TryClone> TryClone for Result<T, E> {
+    Result<Self, AllocError> try_clone(&self) { return Result::Ok(match (*self) { Result::Ok(ref value) => Result::Ok(std::prelude::TryClone::try_clone(value)?), Result::Err(ref error) => Result::Err(std::prelude::TryClone::try_clone(error)?) }); }
+}
+
+// Signed magnitude is formed in the negative domain, including i128::MIN.
+impl Hash for i8 {
+    void hash<H: Hasher>(&self, &mut H state) {
+        i128 value = *self as i128;
+        u128 bits = 0;
+        if (value < 0) { state.write_u64(1); bits = (-(value + 1)) as u128; }
+        else { state.write_u64(0); bits = value as u128; }
+        state.write_u64((bits & 18_446_744_073_709_551_615u128) as u64);
+        state.write_u64((bits >> 64) as u64);
+    }
+}
+impl Hash for i16 {
+    void hash<H: Hasher>(&self, &mut H state) {
+        i128 value = *self as i128;
+        u128 bits = 0;
+        if (value < 0) { state.write_u64(1); bits = (-(value + 1)) as u128; }
+        else { state.write_u64(0); bits = value as u128; }
+        state.write_u64((bits & 18_446_744_073_709_551_615u128) as u64);
+        state.write_u64((bits >> 64) as u64);
+    }
+}
+impl Hash for i32 {
+    void hash<H: Hasher>(&self, &mut H state) {
+        i128 value = *self as i128;
+        u128 bits = 0;
+        if (value < 0) { state.write_u64(1); bits = (-(value + 1)) as u128; }
+        else { state.write_u64(0); bits = value as u128; }
+        state.write_u64((bits & 18_446_744_073_709_551_615u128) as u64);
+        state.write_u64((bits >> 64) as u64);
+    }
+}
+impl Hash for i64 {
+    void hash<H: Hasher>(&self, &mut H state) {
+        i128 value = *self as i128;
+        u128 bits = 0;
+        if (value < 0) { state.write_u64(1); bits = (-(value + 1)) as u128; }
+        else { state.write_u64(0); bits = value as u128; }
+        state.write_u64((bits & 18_446_744_073_709_551_615u128) as u64);
+        state.write_u64((bits >> 64) as u64);
+    }
+}
+impl Hash for i128 {
+    void hash<H: Hasher>(&self, &mut H state) {
+        i128 value = *self as i128;
+        u128 bits = 0;
+        if (value < 0) { state.write_u64(1); bits = (-(value + 1)) as u128; }
+        else { state.write_u64(0); bits = value as u128; }
+        state.write_u64((bits & 18_446_744_073_709_551_615u128) as u64);
+        state.write_u64((bits >> 64) as u64);
+    }
+}
+impl Hash for isize {
+    void hash<H: Hasher>(&self, &mut H state) {
+        i128 value = *self as i128;
+        u128 bits = 0;
+        if (value < 0) { state.write_u64(1); bits = (-(value + 1)) as u128; }
+        else { state.write_u64(0); bits = value as u128; }
+        state.write_u64((bits & 18_446_744_073_709_551_615u128) as u64);
+        state.write_u64((bits >> 64) as u64);
+    }
+}
+impl Hash for u8 {
+    void hash<H: Hasher>(&self, &mut H state) {
+        u128 bits = *self as u128;
+        state.write_u64((bits & 18_446_744_073_709_551_615u128) as u64);
+        state.write_u64((bits >> 64) as u64);
+    }
+}
+impl Hash for u16 {
+    void hash<H: Hasher>(&self, &mut H state) {
+        u128 bits = *self as u128;
+        state.write_u64((bits & 18_446_744_073_709_551_615u128) as u64);
+        state.write_u64((bits >> 64) as u64);
+    }
+}
+impl Hash for u32 {
+    void hash<H: Hasher>(&self, &mut H state) {
+        u128 bits = *self as u128;
+        state.write_u64((bits & 18_446_744_073_709_551_615u128) as u64);
+        state.write_u64((bits >> 64) as u64);
+    }
+}
+impl Hash for u64 {
+    void hash<H: Hasher>(&self, &mut H state) {
+        u128 bits = *self as u128;
+        state.write_u64((bits & 18_446_744_073_709_551_615u128) as u64);
+        state.write_u64((bits >> 64) as u64);
+    }
+}
+impl Hash for u128 {
+    void hash<H: Hasher>(&self, &mut H state) {
+        u128 bits = *self as u128;
+        state.write_u64((bits & 18_446_744_073_709_551_615u128) as u64);
+        state.write_u64((bits >> 64) as u64);
+    }
+}
+impl Hash for usize {
+    void hash<H: Hasher>(&self, &mut H state) {
+        u128 bits = *self as u128;
+        state.write_u64((bits & 18_446_744_073_709_551_615u128) as u64);
+        state.write_u64((bits >> 64) as u64);
+    }
+}
+
+impl Hash for bool { void hash<H: Hasher>(&self, &mut H state) { if (*self) { state.write_u64(1); } else { state.write_u64(0); } } }
+impl Hash for char { void hash<H: Hasher>(&self, &mut H state) { state.write_u64(char_codepoint(*self) as u64); } }
+impl Hash for void { void hash<H: Hasher>(&self, &mut H state) { state.write_u64(0); } }
+impl<'a, T: Hash> Hash for &'a T { void hash<H: Hasher>(&self, &mut H state) { std::prelude::Hash::hash(*self, state); } }
+impl<'a, T: Hash> Hash for &'a mut T { void hash<H: Hasher>(&self, &mut H state) { std::prelude::Hash::hash(&**self, state); } }
+impl<T: Hash, const usize N> Hash for T[N] {
+    void hash<H: Hasher>(&self, &mut H state) {
+        state.write_u64(N as u64);
+        usize index = 0;
+        while (index < N) { std::prelude::Hash::hash(&self[index], state); index += 1; }
+    }
+}
+impl Hash for str {
+    void hash<H: Hasher>(&self, &mut H state) {
+        auto bytes = std::str::as_bytes(self);
+        usize length = std::slice::len(bytes);
+        state.write_u64(length as u64);
+        u64 word = 0;
+        u64 shift = 0;
+        for (usize index = 0; index < length; index += 1) {
+            word |= (bytes[index] as u64) << shift;
+            if (shift == 56) {
+                state.write_u64(word);
+                word = 0;
+                shift = 0;
+            } else {
+                shift += 8;
+            }
+        }
+        if (shift != 0) { state.write_u64(word); }
+    }
+}

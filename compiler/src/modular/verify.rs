@@ -15,49 +15,185 @@ pub(crate) fn analyze(
     borrows: &mir::borrow::Report,
     effects: &mir::effects::Report,
 ) -> Report {
+    analyze_inner(mir, hir, borrows, effects, None)
+}
+
+#[derive(Default)]
+pub(crate) struct Refinements {
+    entries: BTreeMap<hir::DefId, Refinement>,
+}
+
+struct Memo<'a> {
+    previous: Option<(&'a Refinements, &'a mir::editor::SpanMap)>,
+    next: Refinements,
+}
+
+struct Refinement {
+    effect_failure: bool,
+    alias: Option<Diagnostic>,
+    memory: Option<FunctionSummary>,
+    callback: bool,
+    retains: bool,
+    diagnostics: Vec<Diagnostic>,
+}
+
+struct Facts<'a> {
+    effect_failure: bool,
+    alias: Option<&'a Diagnostic>,
+    memory: Option<&'a FunctionSummary>,
+    callback: bool,
+    retains: bool,
+}
+
+pub(crate) fn analyze_editor(
+    mir: &mir::Program,
+    hir: &mut hir::Program,
+    borrows: &mir::borrow::Report,
+    effects: &mir::effects::Report,
+    previous: Option<(&Refinements, &mir::editor::SpanMap)>,
+) -> (Report, Refinements) {
+    let mut memo = Memo {
+        previous,
+        next: Refinements::default(),
+    };
+    let report = analyze_inner(mir, hir, borrows, effects, Some(&mut memo));
+    (report, memo.next)
+}
+
+fn analyze_inner(
+    mir: &mir::Program,
+    hir: &mut hir::Program,
+    borrows: &mir::borrow::Report,
+    effects: &mir::effects::Report,
+    mut memo: Option<&mut Memo<'_>>,
+) -> Report {
     let properties = Properties::compute(hir);
     let mut report = Report::default();
     validate_union_storage(mir, hir, &properties, &mut report);
+    let summaries: BTreeMap<_, _> = borrows
+        .summaries
+        .iter()
+        .map(|summary| (summary.definition, summary))
+        .collect();
     for (&definition, contract) in &hir.modular.functions {
         let Some(actual) = effects.get(definition) else {
             continue;
         };
-        let frame = Frame::declaration(definition, hir, &properties);
-        let summary = borrows
-            .summaries
-            .iter()
-            .find(|s| s.definition == definition);
-        let effect_failure = !actual.effects.is_subset(&contract.upper)
+        let summary = summaries.get(&definition).copied();
+        let effect_failure = !actual
+            .effects
+            .refines(contract.row, &contract.upper, &hir.types)
             || contract.bounded && actual.bounded != Boundedness::Established
             || !actual.unknown.is_empty() && contract.upper != mir::effects::all_effects();
-        if effect_failure {
+        let facts = Facts {
+            effect_failure,
+            alias: effects
+                .alias_conflicts
+                .get(&definition)
+                .filter(|_| effect_failure),
+            memory: summary.filter(|_| has_memory_bounds(contract)),
+            callback: contract.no_callback
+                && may_callback(definition, mir, hir, &mut BTreeSet::new()),
+            retains: contract.no_retain
+                && summary.is_none_or(|s| !s.complete || s.accesses.iter().any(|a| a.write)),
+        };
+        let saved = memo
+            .as_deref()
+            .and_then(|memo| memo.previous)
+            .and_then(|(old, spans)| old.entries.get(&definition)?.reuse(&facts, spans));
+        let diagnostics = saved.unwrap_or_else(|| refine(&facts, contract, hir, &properties));
+        if let Some(memo) = memo.as_deref_mut() {
+            memo.next
+                .entries
+                .insert(definition, facts.save(diagnostics.clone()));
+        }
+        report.diagnostics.extend(diagnostics);
+    }
+    report
+}
+
+impl Facts<'_> {
+    fn save(&self, diagnostics: Vec<Diagnostic>) -> Refinement {
+        Refinement {
+            effect_failure: self.effect_failure,
+            alias: self.alias.cloned(),
+            memory: self.memory.cloned(),
+            callback: self.callback,
+            retains: self.retains,
+            diagnostics,
+        }
+    }
+}
+
+impl Refinement {
+    fn reuse(&self, current: &Facts<'_>, spans: &mir::editor::SpanMap) -> Option<Vec<Diagnostic>> {
+        if self.effect_failure != current.effect_failure
+            || self.callback != current.callback
+            || self.retains != current.retains
+            || self.memory.as_ref() != current.memory
+            || self.alias.is_some() != current.alias.is_some()
+        {
+            return None;
+        }
+        if let Some(alias) = self.alias.clone()
+            && alias.project(|span| spans.project(span)).as_ref() != current.alias
+        {
+            return None;
+        }
+        self.diagnostics
+            .iter()
+            .cloned()
+            .map(|entry| entry.project(|span| spans.project(span)))
+            .collect()
+    }
+}
+
+fn refine(
+    facts: &Facts<'_>,
+    contract: &Contract,
+    hir: &hir::Program,
+    properties: &Properties,
+) -> Vec<Diagnostic> {
+    let mut report = Report::default();
+    if facts.effect_failure {
+        if let Some(diagnostic) = facts.alias {
+            report.diagnostics.push(diagnostic.clone());
+        } else {
             reject(
                 &mut report,
                 contract,
                 "implementation exceeds its declared effect or termination bound",
             );
         }
-        if let Some(summary) = summary {
-            validate_memory(summary, contract, &frame, &mut report);
-        }
-        if contract.no_callback && may_callback(definition, mir, hir, &mut BTreeSet::new()) {
-            reject(
-                &mut report,
-                contract,
-                "implementation may invoke a callback or an unbounded opaque call",
-            );
-        }
-        if contract.no_retain
-            && summary.is_none_or(|s| !s.complete || s.accesses.iter().any(|a| a.write))
-        {
-            reject(
-                &mut report,
-                contract,
-                "no_retain requires established absence of outward stores",
-            );
-        }
     }
-    report
+    if let Some(summary) = facts.memory {
+        let frame = Frame::declaration(summary.definition, hir, properties);
+        validate_memory(summary, contract, &frame, &mut report);
+    }
+    if facts.callback {
+        reject(
+            &mut report,
+            contract,
+            "implementation may invoke a callback or an unbounded opaque call",
+        );
+    }
+    if facts.retains {
+        reject(
+            &mut report,
+            contract,
+            "no_retain requires established absence of outward stores",
+        );
+    }
+    report.diagnostics
+}
+
+fn has_memory_bounds(contract: &Contract) -> bool {
+    contract.reads.is_some()
+        || contract.writes.is_some()
+        || contract.returns.is_some()
+        || !contract.normal.is_empty()
+        || !contract.panic.is_empty()
+        || !contract.cancel.is_empty()
 }
 
 fn validate_union_storage(
@@ -96,15 +232,6 @@ fn validate_memory(
     frame: &Frame,
     report: &mut Report,
 ) {
-    if contract.reads.is_none()
-        && contract.writes.is_none()
-        && contract.returns.is_none()
-        && contract.normal.is_empty()
-        && contract.panic.is_empty()
-        && contract.cancel.is_empty()
-    {
-        return;
-    }
     if !actual.complete || actual.limited || !frame.complete {
         reject(report, contract, "memory refinement coverage is incomplete");
         return;
@@ -149,7 +276,13 @@ fn validate_memory(
 }
 
 fn covers(allowed: &summary::Footprint, actual: &summary::Footprint) -> bool {
-    allowed.input == actual.input && actual.path.starts_with(&allowed.path)
+    allowed.input == actual.input
+        && allowed.path.len() <= actual.path.len()
+        && allowed
+            .path
+            .iter()
+            .zip(&actual.path)
+            .all(|(&a, &b)| a == b || matches!((a, b), (Step::Element, Step::Index(_))))
 }
 
 fn validate_outcome(
@@ -255,12 +388,19 @@ fn origin_sources(
 fn format_path(parameter: u32, path: &[Step]) -> String {
     let mut value = parameter.to_string();
     for step in path {
+        if matches!(step, Step::Split { .. } | Step::Window) {
+            // A public footprint conservatively covers the parent slice.
+            continue;
+        }
         value.push('.');
         value.push_str(&match step {
+            Step::Owned => "owned".into(),
+            Step::TaskResult => "task-result".into(),
             Step::Deref => "*".into(),
-            Step::Element => "[]".into(),
+            Step::Element | Step::Index(_) => "[]".into(),
             Step::Field(field) => field.to_string(),
             Step::Variant(id) => format!("variant{}", id.0),
+            Step::Split { .. } | Step::Window => unreachable!("view erased from public footprint"),
         });
     }
     value

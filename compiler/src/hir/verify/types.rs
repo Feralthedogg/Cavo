@@ -11,6 +11,23 @@ pub(super) fn validate(program: &Program) -> Result<(), InvariantError> {
         types.len().saturating_add(constants.len()) <= 500_000,
         "HIR type/constant graph limit exceeded",
     )?;
+    for row in program.types.effect_rows() {
+        require(
+            row.terms.len() <= 4096,
+            "effect row exceeds the verification budget",
+        )?;
+        for term in &row.terms {
+            match term {
+                crate::types::EffectTerm::Parameter { owner, index } => {
+                    parameter(program, *owner, *index, GenericParamKind::Effect)?
+                }
+                crate::types::EffectTerm::Drop(ty) => require(
+                    *ty != TyId::ERROR && (ty.0 as usize) < types.len(),
+                    "invalid type in effect row",
+                )?,
+            }
+        }
+    }
     for (index, ty) in types.iter().enumerate() {
         validate_type(program, index, ty)?;
     }
@@ -24,9 +41,9 @@ pub(super) fn validate(program: &Program) -> Result<(), InvariantError> {
         "type/constant",
         |node, visit| {
             if node < types.len() {
-                type_children(&types[node], types.len(), visit);
+                type_children(program, &types[node], types.len(), visit);
             } else {
-                constant_children(&constants[node - types.len()], types.len(), visit);
+                constant_children(program, &constants[node - types.len()], types.len(), visit);
             }
         },
     )
@@ -34,7 +51,9 @@ pub(super) fn validate(program: &Program) -> Result<(), InvariantError> {
 
 fn validate_type(program: &Program, index: usize, ty: &Ty) -> Result<(), InvariantError> {
     let mut invalid = false;
-    type_ids(ty, &mut |child| invalid |= child.0 as usize >= index);
+    type_ids(program, ty, &mut |child| {
+        invalid |= child.0 as usize >= index
+    });
     require(!invalid, "type has a non-earlier structural child ID")?;
     match ty {
         Ty::Named {
@@ -53,6 +72,18 @@ fn validate_type(program: &Program, index: usize, ty: &Ty) -> Result<(), Invaria
         }
         Ty::Parameter { owner, index } => {
             parameter(program, *owner, *index, GenericParamKind::Type)?
+        }
+        Ty::Function { effects, .. } => {
+            for &(a, b) in &effects.requires_outlives {
+                region_valid(program, a)?;
+                region_valid(program, b)?;
+            }
+            if let Some(row) = effects.row {
+                program
+                    .types
+                    .validate_effect_row(row)
+                    .map_err(|error| InvariantError(error.to_string()))?;
+            }
         }
         Ty::Reference { region, .. } => region_valid(program, *region)?,
         Ty::SymbolicArray { length, .. } => {
@@ -94,6 +125,18 @@ pub(super) fn argument(program: &Program, argument: GenericArg) -> Result<(), In
         .validate_generic_arg(argument)
         .map_err(|error| InvariantError(error.to_string()))?;
     match argument {
+        GenericArg::Effect(id) => {
+            for term in &program.types.effect_row(id).terms {
+                if let crate::types::EffectTerm::Drop(ty) = term {
+                    require(
+                        program.types.valid_region_scope(*ty),
+                        "effect argument has an escaping bound region",
+                    )?;
+                }
+            }
+            Ok(())
+        }
+
         GenericArg::Type(ty) => require(
             ty != TyId::ERROR && program.types.valid_region_scope(ty),
             "generic type argument has an error or escaping bound region",
@@ -173,7 +216,7 @@ fn validate_constant(
         "constant term has an invalid type",
     )?;
     let mut invalid = false;
-    constant_children(term, program.types.values().len(), &mut |child| {
+    constant_children(program, term, program.types.values().len(), &mut |child| {
         if child >= program.types.values().len() && child - program.types.values().len() >= index {
             invalid = true;
         }
@@ -210,18 +253,28 @@ fn validate_constant(
     Ok(())
 }
 
-fn generic_children(args: &[GenericArg], offset: usize, visit: &mut dyn FnMut(usize)) {
+fn generic_children(
+    program: &Program,
+    args: &[GenericArg],
+    offset: usize,
+    visit: &mut dyn FnMut(usize),
+) {
     for argument in args {
         match argument {
             GenericArg::Type(ty) => visit(ty.0 as usize),
             GenericArg::Const(id) => visit(offset + id.0 as usize),
             GenericArg::Lifetime(_) => {}
+            GenericArg::Effect(id) => program.types.effect_row(*id).visit_arguments(|arg| {
+                if let GenericArg::Type(ty) = arg {
+                    visit(ty.0 as usize);
+                }
+            }),
         }
     }
 }
 
-fn type_children(ty: &Ty, offset: usize, visit: &mut dyn FnMut(usize)) {
-    type_ids(ty, &mut |id| visit(id.0 as usize));
+fn type_children(program: &Program, ty: &Ty, offset: usize, visit: &mut dyn FnMut(usize)) {
+    type_ids(program, ty, &mut |id| visit(id.0 as usize));
     match ty {
         Ty::Named { arguments, .. } | Ty::Dynamic { arguments, .. } => {
             for argument in arguments {
@@ -235,11 +288,20 @@ fn type_children(ty: &Ty, offset: usize, visit: &mut dyn FnMut(usize)) {
     }
 }
 
-fn type_ids(ty: &Ty, visit: &mut dyn FnMut(TyId)) {
+fn type_ids(program: &Program, ty: &Ty, visit: &mut dyn FnMut(TyId)) {
     match ty {
         Ty::Named { arguments, .. } | Ty::Dynamic { arguments, .. } => {
-            for ty in arguments.iter().filter_map(|argument| argument.ty()) {
-                visit(ty);
+            for argument in arguments {
+                if let GenericArg::Type(ty) = argument {
+                    visit(*ty);
+                }
+                if let GenericArg::Effect(id) = argument {
+                    program.types.effect_row(*id).visit_arguments(|arg| {
+                        if let GenericArg::Type(ty) = arg {
+                            visit(ty);
+                        }
+                    });
+                }
             }
         }
         Ty::Reference { inner, .. }
@@ -248,7 +310,18 @@ fn type_ids(ty: &Ty, visit: &mut dyn FnMut(TyId)) {
         | Ty::SymbolicArray { inner, .. }
         | Ty::Slice(inner)
         | Ty::ForAll { inner, .. } => visit(*inner),
-        Ty::Function { parameters, result } => {
+        Ty::Function {
+            parameters,
+            result,
+            effects,
+        } => {
+            if let Some(row) = effects.row {
+                program.types.effect_row(row).visit_arguments(|arg| {
+                    if let GenericArg::Type(ty) = arg {
+                        visit(ty);
+                    }
+                });
+            }
             for ty in parameters {
                 visit(*ty);
             }
@@ -258,7 +331,12 @@ fn type_ids(ty: &Ty, visit: &mut dyn FnMut(TyId)) {
     }
 }
 
-fn constant_children(term: &crate::types::ConstTerm, offset: usize, visit: &mut dyn FnMut(usize)) {
+fn constant_children(
+    program: &Program,
+    term: &crate::types::ConstTerm,
+    offset: usize,
+    visit: &mut dyn FnMut(usize),
+) {
     visit(term.ty.0 as usize);
     match &term.kind {
         ConstKind::Unary { operand, .. } => visit(offset + operand.0 as usize),
@@ -271,7 +349,7 @@ fn constant_children(term: &crate::types::ConstTerm, offset: usize, visit: &mut 
             arguments,
             ..
         } => {
-            generic_children(type_arguments, offset, visit);
+            generic_children(program, type_arguments, offset, visit);
             for id in arguments {
                 visit(offset + id.0 as usize);
             }

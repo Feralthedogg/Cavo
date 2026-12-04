@@ -1,0 +1,5 @@
+[package]
+name = "todo_api"
+version = "0.1.0"
+edition = "0.1"
+sources = ["src/json_api.cavo", "src/store.cavo", "main.cavo"]

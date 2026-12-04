@@ -1,9 +1,12 @@
 //! HIR specialization before MIR optimization. Concrete bodies are lowered
 //! afresh, so this API never silently discards an optimized MIR input.
 
+mod callables;
 mod function;
+mod function_values;
 mod glue;
 mod intrinsics;
+pub(crate) mod native;
 mod types;
 
 use crate::{
@@ -15,7 +18,7 @@ use crate::{
     types::{GenericArg, GenericParamKind, Region, TyId},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt,
     fmt::Write,
 };
@@ -74,6 +77,8 @@ pub struct Context<'a> {
 }
 #[derive(Debug)]
 pub struct Program {
+    pub external: Vec<SummaryReport>,
+    pub call_sites: std::collections::BTreeMap<(crate::source::FileId, u32), String>,
     pub hir: hir::Program,
     pub mir: mir::Program,
     pub instances: Vec<Instance>,
@@ -135,6 +140,36 @@ pub fn instantiate(
     context: Context<'_>,
     options: Options,
 ) -> Result<Program, Error> {
+    instantiate_linked(source, roots, context, options, &BTreeSet::new())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ImageInstance {
+    Function,
+    Destructor,
+}
+
+pub(crate) type InstanceProvider<'a> =
+    dyn Fn(&hir::Program, &InstanceKey) -> Option<ImageInstance> + 'a;
+
+pub(crate) fn instantiate_linked(
+    source: &hir::Program,
+    roots: &[InstanceKey],
+    context: Context<'_>,
+    options: Options,
+    linked: &BTreeSet<hir::DefId>,
+) -> Result<Program, Error> {
+    instantiate_with_provider(source, roots, context, options, linked, None)
+}
+
+pub(crate) fn instantiate_with_provider(
+    source: &hir::Program,
+    roots: &[InstanceKey],
+    context: Context<'_>,
+    options: Options,
+    linked: &BTreeSet<hir::DefId>,
+    provider: Option<&InstanceProvider<'_>>,
+) -> Result<Program, Error> {
     let span = fallback(source);
     source
         .validate()
@@ -146,7 +181,7 @@ pub fn instantiate(
             "constant evaluation and layout targets disagree",
         ));
     }
-    let mut builder = Builder::new(source, options);
+    let mut builder = Builder::new(source, options, linked, provider);
     let roots = roots
         .iter()
         .cloned()
@@ -173,9 +208,23 @@ fn finish(
         .map_err(|error| problem(span, "E-MONO-VERIFY", error.to_string()))?;
     let mir =
         mir::lower(&mut hir).map_err(|error| problem(error.span, "E-MONO-LOWER", error.message))?;
-    mir.validate(&mut hir)
-        .map_err(|error| problem(span, "E-MONO-VERIFY", error.to_string()))?;
-    let layout_roots = storage_types(&mir, &mut hir)?;
+    mir.validate(&mut hir).map_err(|error| {
+        if let Some(diagnostic) = error.user_diagnostic(span) {
+            problem(diagnostic.primary, diagnostic.code, diagnostic.message)
+        } else {
+            problem(span, "E-MONO-VERIFY", error.to_string())
+        }
+    })?;
+    let mut layout_roots = storage_types(&mir, &mut hir)?;
+    for role in hir.contracts.intrinsics.values() {
+        if let crate::contracts::Intrinsic::Scalar(crate::std_scalar::ScalarOp::LayoutType {
+            ty,
+            ..
+        }) = role
+        {
+            layout_roots.push(*ty);
+        }
+    }
     let layouts = layout::compute(
         &mut hir,
         options.target,
@@ -191,7 +240,7 @@ fn finish(
         context.external,
         context.sources,
     )
-    .map_err(|error| problem(span, error.code, error.message))?;
+    .map_err(|error| problem(error.span.unwrap_or(span), error.code, error.message))?;
     let mut diagnostics = Vec::new();
     analysis.diagnostics(&mut diagnostics);
     if let Some(error) = diagnostics.into_iter().next() {
@@ -201,7 +250,10 @@ fn finish(
         .drops
         .require_concrete()
         .map_err(|error| problem(span, "E-MONO-DROP", error.to_string()))?;
+    let call_sites = call_sites(&mir, context.sources);
     Ok(Program {
+        external: context.external.to_vec(),
+        call_sites,
         hir,
         mir,
         instances,
@@ -212,12 +264,48 @@ fn finish(
     })
 }
 
+fn call_sites(
+    mir: &mir::Program,
+    sources: &SourceMap,
+) -> std::collections::BTreeMap<(crate::source::FileId, u32), String> {
+    mir.functions
+        .iter()
+        .flat_map(|body| &body.blocks)
+        .filter_map(|block| {
+            if !matches!(block.terminator, mir::Terminator::Call { .. }) {
+                return None;
+            }
+            let source = sources.file(block.span.file);
+            let (line, column) = source.location(block.span.start);
+            Some((
+                (block.span.file, block.span.start),
+                format!("{}:{line}:{column}", source.path.display()),
+            ))
+        })
+        .collect()
+}
+
 fn storage_types(program: &mir::Program, hir: &mut hir::Program) -> Result<Vec<TyId>, Error> {
     use crate::types::Ty;
     let properties = crate::local::properties::Structural::compute(hir);
     let mut seen = HashSet::new();
     let mut roots = Vec::new();
     let mut pending = storage_seeds(program);
+    for definition in &hir.definitions {
+        if definition.foreign_abi.as_deref() == Some("C")
+            && let Ty::Function {
+                parameters, result, ..
+            } = hir.types.get(definition.ty)
+        {
+            pending.extend(
+                parameters
+                    .iter()
+                    .copied()
+                    .chain([*result])
+                    .map(|ty| (ty, definition.span, 0)),
+            );
+        }
+    }
     while let Some((ty, span, depth)) = pending.pop() {
         if !seen.insert(ty) {
             continue;
@@ -271,6 +359,17 @@ fn storage_types(program: &mir::Program, hir: &mut hir::Program) -> Result<Vec<T
 fn storage_seeds(program: &mir::Program) -> Vec<(TyId, Span, usize)> {
     let mut seeds = Vec::new();
     for body in &program.functions {
+        for block in &body.blocks {
+            if let mir::Terminator::Spawn {
+                child_result,
+                capture_type,
+                ..
+            } = block.terminator
+            {
+                seeds.push((child_result, block.span, 0));
+                seeds.push((capture_type, block.span, 0));
+            }
+        }
         seeds.extend(body.locals.iter().map(|local| (local.ty, local.span, 0)));
         for block in &body.blocks {
             // Call ABI references can carry different lifetime identities from
@@ -295,6 +394,9 @@ fn storage_seeds(program: &mir::Program) -> Vec<(TyId, Span, usize)> {
 
 struct Builder<'a> {
     source: &'a hir::Program,
+    linked: &'a BTreeSet<hir::DefId>,
+    provider: Option<&'a InstanceProvider<'a>>,
+    provided: HashSet<InstanceId>,
     program: hir::Program,
     options: Options,
     source_bodies: Vec<Option<usize>>,
@@ -310,7 +412,12 @@ struct Builder<'a> {
     remaining: usize,
 }
 impl<'a> Builder<'a> {
-    fn new(source: &'a hir::Program, options: Options) -> Self {
+    fn new(
+        source: &'a hir::Program,
+        options: Options,
+        linked: &'a BTreeSet<hir::DefId>,
+        provider: Option<&'a InstanceProvider<'a>>,
+    ) -> Self {
         let mut source_bodies = vec![None; source.definitions.len()];
         for (index, function) in source.functions.iter().enumerate() {
             source_bodies[function.definition.0 as usize] = Some(index);
@@ -329,6 +436,9 @@ impl<'a> Builder<'a> {
         program.functions.clear();
         Self {
             source,
+            linked,
+            provider,
+            provided: HashSet::new(),
             program,
             options,
             source_bodies,
@@ -356,20 +466,37 @@ impl<'a> Builder<'a> {
                     "instance names an invalid definition",
                 )
             })?;
-        if self.source_bodies[key.definition.0 as usize].is_none() {
+        self.normalize_key(&mut key)?;
+        if let Some(&id) = self.indices.get(&key) {
+            return Ok(id);
+        }
+        let from_image = self
+            .provider
+            .and_then(|provide| provide(&self.program, &key));
+        let linked = from_image.is_some() || self.linked.contains(&key.definition);
+        if !linked && self.source_bodies[key.definition.0 as usize].is_none() {
             return Err(problem(
                 source.span,
                 "E-MONO-ROOT",
                 "instance has no source function body",
             ));
         }
-        self.normalize_key(&mut key)?;
-        if let Some(&id) = self.indices.get(&key) {
-            return Ok(id);
-        }
-        self.check_budget(&key)?;
+        self.check_budget(&key, linked)?;
         let (definition, mapping) = self.create_definition(&key)?;
+        if linked {
+            self.copy_modular_contract(key.definition, definition, &key.arguments)?;
+            self.program
+                .modular
+                .imported
+                .insert(definition, "checked native instance".into());
+        }
+        if matches!(from_image, Some(ImageInstance::Destructor)) {
+            self.program.modular.image_drops.insert(definition);
+        }
         let id = InstanceId(self.instances.len() as u32);
+        if linked {
+            self.provided.insert(id);
+        }
         self.counts[key.definition.0 as usize] += 1;
         self.indices.insert(key.clone(), id);
         self.instances.push(Instance { key, definition });
@@ -446,7 +573,7 @@ impl<'a> Builder<'a> {
         }
         Ok(())
     }
-    fn check_budget(&mut self, key: &InstanceKey) -> Result<(), Error> {
+    fn check_budget(&mut self, key: &InstanceKey, linked: bool) -> Result<(), Error> {
         let definition = &self.source.definitions[key.definition];
         if self.instances.len() >= self.options.limits.instances
             || self.counts[key.definition.0 as usize]
@@ -458,14 +585,18 @@ impl<'a> Builder<'a> {
                 "generic instantiation count limit exceeded",
             ));
         }
-        let function =
-            &self.source.functions[self.source_bodies[key.definition.0 as usize].unwrap()];
-        let cost = function
-            .expressions
-            .len()
-            .saturating_add(function.statements.len())
-            .saturating_add(function.locals.len())
-            .saturating_add(1);
+        let cost = if linked {
+            1
+        } else {
+            let function =
+                &self.source.functions[self.source_bodies[key.definition.0 as usize].unwrap()];
+            function
+                .expressions
+                .len()
+                .saturating_add(function.statements.len())
+                .saturating_add(function.locals.len())
+                .saturating_add(1)
+        };
         self.remaining = self.remaining.checked_sub(cost).ok_or_else(|| {
             problem(
                 definition.span,
@@ -493,20 +624,7 @@ impl<'a> Builder<'a> {
             self.program.definitions.push(declaration.clone());
         }
         let mut mapping = types::Mapping::default();
-        let substitution = types::Substitution {
-            owner: key.definition,
-            arguments: &key.arguments,
-            destination: id,
-        };
-        let mut mapper = types::Mapper::new(
-            &mut self.program,
-            substitution,
-            self.options.constants,
-            &mut mapping,
-        );
-        declaration.ty = mapper
-            .ty(declaration.ty)
-            .map_err(|message| problem(declaration.span, "E-MONO-TYPE", message))?;
+        declaration.ty = self.declaration_types(key, id, declaration.ty, &mut mapping)?;
         declaration
             .generic_parameter_kinds
             .retain(|kind| *kind == GenericParamKind::Lifetime);
@@ -530,10 +648,50 @@ impl<'a> Builder<'a> {
         }
         Ok((id, mapping))
     }
+
+    fn declaration_types(
+        &mut self,
+        key: &InstanceKey,
+        destination: hir::DefId,
+        ty: TyId,
+        mapping: &mut types::Mapping,
+    ) -> Result<TyId, Error> {
+        let span = self.source.definitions[key.definition].span;
+        let signature = self
+            .program
+            .types
+            .generalize_callable(ty, key.definition)
+            .ok_or_else(|| problem(span, "E-MONO-TYPE", "callable binder limit exceeded"))?;
+        let mut mapper = types::Mapper::new(
+            &mut self.program,
+            types::Substitution {
+                owner: key.definition,
+                arguments: &key.arguments,
+                destination,
+            },
+            self.options.constants,
+            mapping,
+        );
+        let declaration = mapper
+            .ty(ty)
+            .map_err(|message| problem(span, "E-MONO-TYPE", message))?;
+        let signature = mapper
+            .ty(signature)
+            .map_err(|message| problem(span, "E-MONO-TYPE", message))?;
+        mapper
+            .program
+            .types
+            .register_declaration_callable(destination, declaration, signature);
+        Ok(declaration)
+    }
     fn expand(&mut self) -> Result<(), Error> {
         let mut index = 0;
         while index < self.instances.len() {
             let instance = self.instances[index].clone();
+            if self.provided.contains(&InstanceId(index as u32)) {
+                index += 1;
+                continue;
+            }
             let source_index =
                 self.source_bodies[instance.key.definition.0 as usize].expect("queued source body");
             let source = self.source;

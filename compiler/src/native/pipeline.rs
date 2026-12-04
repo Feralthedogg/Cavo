@@ -1,5 +1,82 @@
 use super::*;
+use crate::build_cache::{timing, trace, workers};
 use std::ffi::OsString;
+use std::thread;
+mod objects;
+mod package;
+mod runtime;
+mod shared;
+pub(crate) use objects::{PackageObject, owns_cache_object};
+pub(crate) use package::PackageSession;
+
+#[derive(Default)]
+struct RuntimeSupport {
+    io: bool,
+    sys_io: bool,
+    format: bool,
+    wide: bool,
+    atomic: bool,
+    cell: bool,
+    shared: bool,
+    channel: bool,
+    time: bool,
+    supervised: bool,
+    task_local: bool,
+    std_math: bool,
+    std_system: bool,
+    tls: bool,
+}
+
+impl RuntimeSupport {
+    fn bits(&self) -> u16 {
+        [
+            self.io,
+            self.sys_io,
+            self.format,
+            self.wide,
+            self.atomic,
+            self.cell,
+            self.shared,
+            self.channel,
+            self.time,
+            self.supervised,
+            self.task_local,
+            self.std_math,
+            self.std_system,
+            self.tls,
+        ]
+        .into_iter()
+        .enumerate()
+        .fold(0, |bits, (index, value)| bits | (u16::from(value) << index))
+    }
+
+    fn from_bits(bits: u16) -> Self {
+        let has = |index: u32| bits & (1u16 << index) != 0;
+        Self {
+            io: has(0),
+            sys_io: has(1),
+            format: has(2),
+            wide: has(3),
+            atomic: has(4),
+            cell: has(5),
+            shared: has(6),
+            channel: has(7),
+            time: has(8),
+            supervised: has(9),
+            task_local: has(10),
+            std_math: has(11),
+            std_system: has(12),
+            tls: has(13),
+        }
+    }
+}
+
+pub(super) struct Incremental<'a> {
+    pub directory: &'a Path,
+    pub toolchain: crate::external::Digest,
+    pub units: Option<Vec<codegen::partitions::Unit>>,
+    pub previous_link: Option<crate::external::Digest>,
+}
 
 pub(super) fn build(
     tools: &Tools,
@@ -7,8 +84,121 @@ pub(super) fn build(
     artifact: codegen::Artifact,
     kind: OutputKind,
     output: &Path,
-    optimization: Optimization,
+    options: &Options,
 ) -> Result<(), Error> {
+    build_cached(tools, sdk, &artifact, kind, output, options, None).map(|_| ())
+}
+
+pub(super) fn build_package(
+    tools: &Tools,
+    sdk: Option<&sdk::Sdk>,
+    artifact: codegen::Artifact,
+    output: &Path,
+    options: &Options,
+    incremental: Incremental<'_>,
+) -> Result<Option<crate::external::Digest>, Error> {
+    let kind = OutputKind::Executable;
+    let split = incremental.units.is_some();
+    let result = build_cached(
+        tools,
+        sdk,
+        &artifact,
+        kind,
+        output,
+        options,
+        Some(&incremental),
+    );
+    if split && let Err(error) = &result {
+        // The whole-module pipeline remains available for object shapes that
+        // a target's machine qualification cannot admit across a linker edge.
+        if trace() {
+            eprintln!(
+                "cavo cache: whole-module fallback ({}) {}",
+                error.code, error.message
+            );
+        }
+        let whole = Incremental {
+            units: None,
+            ..incremental
+        };
+        return build_cached(tools, sdk, &artifact, kind, output, options, Some(&whole));
+    }
+    result
+}
+
+fn build_cached(
+    tools: &Tools,
+    sdk: Option<&sdk::Sdk>,
+    artifact: &codegen::Artifact,
+    kind: OutputKind,
+    output: &Path,
+    options: &Options,
+    incremental: Option<&Incremental<'_>>,
+) -> Result<Option<crate::external::Digest>, Error> {
+    let output = output_path(output)?;
+    let parent = output.parent().expect("validated output parent");
+    let scratch = scratch::Scratch::new(parent)?;
+    if kind == OutputKind::Shared {
+        return shared::build(tools, sdk, &scratch, artifact, &output, options);
+    }
+    if kind == OutputKind::Object && !options.c_objects.is_empty() {
+        return Err(failure(
+            "E-C-ABI-OBJECT",
+            "link C objects when building an executable",
+        ));
+    }
+    let c_objects = c_object::validate(
+        tools,
+        &scratch,
+        &options.c_objects,
+        &artifact.c_abi,
+        &artifact.external,
+    )?;
+    let cache = incremental.map(|config| objects::Objects {
+        directory: config.directory,
+        toolchain: config.toolchain,
+        profile: options.optimization.profile(),
+        runtime: options.runtime,
+    });
+    let units = incremental.and_then(|config| config.units.as_deref());
+    let (mut objects, support) = match &cache {
+        Some(cache) => cached_objects(
+            tools,
+            sdk,
+            &scratch,
+            artifact,
+            options.optimization,
+            cache,
+            units,
+        )?,
+        None => program_objects(tools, sdk, &scratch, artifact, options.optimization)?,
+    };
+    objects.extend(c_objects);
+    let link = cache.as_ref().map(|cache| LinkCache {
+        objects: cache,
+        previous: incremental.and_then(|incremental| incremental.previous_link),
+    });
+    let result = linked_output(tools, sdk, &scratch, kind, objects, support, link)?;
+    publish(result, &output)
+}
+
+fn publish(result: Linked, output: &Path) -> Result<Option<crate::external::Digest>, Error> {
+    let Some(path) = result.path else {
+        return Ok(result.key);
+    };
+    std::fs::rename(&path, output).map_err(|error| {
+        failure(
+            "E-NATIVE-OUTPUT",
+            format!(
+                "{}: {error}; previous output was preserved",
+                output.display()
+            ),
+        )
+    })?;
+    Ok(result.key)
+}
+
+fn output_path(output: &Path) -> Result<PathBuf, Error> {
     if std::fs::symlink_metadata(output)
         .is_ok_and(|metadata| !metadata.is_file() || metadata.file_type().is_symlink())
     {
@@ -21,42 +211,480 @@ pub(super) fn build(
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let parent = parent
-        .canonicalize()
+    let parent = tools::canonical_path(parent)
         .map_err(|error| failure("E-NATIVE-OUTPUT", error.to_string()))?;
     let name = output
         .file_name()
         .ok_or_else(|| failure("E-NATIVE-OUTPUT", "native output needs a file name"))?;
     let output = parent.join(name);
-    let scratch = scratch::Scratch::new(&parent)?;
-    let input = scratch.write("program.ll", &artifact.llvm_ir)?;
-    let optimized = scratch.file("optimized.ll");
-    optimize(tools, sdk, &input, &optimized, optimization)?;
+    Ok(output)
+}
+
+fn program_objects(
+    tools: &Tools,
+    sdk: Option<&sdk::Sdk>,
+    scratch: &scratch::Scratch,
+    artifact: &codegen::Artifact,
+    optimization: Optimization,
+) -> Result<(Vec<PathBuf>, RuntimeSupport), Error> {
     let object = scratch.file("program.o");
-    object_file(tools, sdk, &scratch, &optimized, &object, optimization)?;
-    let result = if kind == OutputKind::Object {
-        object
+    if !tools.managed_libraries.is_empty() {
+        let input = input_ir(tools, scratch, artifact)?;
+        let mut support = compile_input(tools, sdk, scratch, &input, &object, optimization)?;
+        support.io &= artifact.io;
+        return Ok((vec![object], support));
+    }
+    let mut support = compile_ir(
+        tools,
+        sdk,
+        scratch,
+        &artifact.llvm_ir,
+        &object,
+        optimization,
+    )?;
+    support.io &= artifact.io;
+    let mut objects = vec![object];
+    if !artifact.c_bridge.is_empty() {
+        let bridge = scratch.file("c-abi.o");
+        c_bridge(
+            tools,
+            scratch,
+            &artifact.c_bridge,
+            &bridge,
+            BridgeKind::Object,
+        )?;
+        objects.push(bridge);
+    }
+    Ok((objects, support))
+}
+
+fn compile_ir(
+    tools: &Tools,
+    sdk: Option<&sdk::Sdk>,
+    scratch: &scratch::Scratch,
+    ir: &str,
+    object: &Path,
+    optimization: Optimization,
+) -> Result<RuntimeSupport, Error> {
+    let input = scratch.write("program.ll", ir)?;
+    compile_input(tools, sdk, scratch, &input, object, optimization)
+}
+
+fn compile_input(
+    tools: &Tools,
+    sdk: Option<&sdk::Sdk>,
+    scratch: &scratch::Scratch,
+    input: &Path,
+    object: &Path,
+    optimization: Optimization,
+) -> Result<RuntimeSupport, Error> {
+    let optimized = scratch.file("optimized.ll");
+    let instrument = tools.sanitizer.uses_fibers();
+    optimize(
+        tools,
+        sdk.filter(|_| !instrument),
+        input,
+        &optimized,
+        optimization,
+    )?;
+    // Default MIR roots include checked std bodies. Only surviving helper
+    // calls require I/O linkage, host state or a SIGPIPE policy change.
+    let support = retained_support(&read_optimized_ir(
+        &optimized,
+        sdk.is_some() && !instrument,
+    )?);
+    let input = instrument_ir(tools, sdk, scratch, optimized)?;
+    let qualified;
+    let input = if let Some(sdk) = sdk.filter(|_| instrument) {
+        qualified = scratch.file("instrumented-qualified.ll");
+        qualify_optimized(tools, sdk, &input, &qualified)?;
+        drop(read_optimized_ir(&qualified, true)?);
+        &qualified
     } else {
-        let result = scratch.file(if cfg!(windows) {
-            "program.exe"
-        } else {
-            "program"
-        });
-        link(tools, sdk, &scratch, &object, &result)?;
-        if let Some(sdk) = sdk {
-            verify(tools, sdk, &result)?;
-        }
-        result
+        &input
     };
-    std::fs::rename(&result, &output).map_err(|error| {
-        failure(
-            "E-NATIVE-OUTPUT",
-            format!(
-                "{}: {error}; previous output was preserved",
-                output.display()
-            ),
-        )
+    object_file(tools, sdk, scratch, input, object, optimization)?;
+    Ok(support)
+}
+
+fn instrument_ir(
+    tools: &Tools,
+    sdk: Option<&sdk::Sdk>,
+    scratch: &scratch::Scratch,
+    input: PathBuf,
+) -> Result<PathBuf, Error> {
+    let (attribute, passes) = match tools.sanitizer {
+        Sanitizer::Address => ("sanitize_address", "asan<use-after-scope>"),
+        Sanitizer::Thread => ("sanitize_thread", "tsan-module,function(tsan)"),
+        _ => return Ok(input),
+    };
+    let output = scratch.file("instrumented.ll");
+    // Resolve optimizer-private calling conventions before ASan records
+    // function addresses in its stack diagnostics.
+    let prepare = if sdk.is_some() {
+        "llam-managed-abi,"
+    } else {
+        ""
+    };
+    let mut args = vec![
+        format!("--force-attribute={attribute}").into(),
+        format!("-passes={prepare}forceattrs,{passes},verify").into(),
+        "-S".into(),
+        input.into_os_string(),
+        "-o".into(),
+        output.as_os_str().into(),
+    ];
+    if tools.sanitizer == Sanitizer::Address {
+        // Keep compiler-rt's real-stack fallback in the function entry. An
+        // ASan fake stack is still used when use-after-return checking is on.
+        args.push("-asan-stack-dynamic-alloca=false".into());
+    } else {
+        // Cavo propagates panic and cancellation through its status ABI.
+        // Instrument accesses and normal returns without synthetic C++ EH.
+        args.push("-tsan-handle-cxx-exceptions=false".into());
+    }
+    if let Some(sdk) = sdk {
+        args.push(format!("-load-pass-plugin={}", sdk.plugin().display()).into());
+    }
+    tools.invoke("opt", args, false)?;
+    Ok(output)
+}
+
+fn cached_objects(
+    tools: &Tools,
+    sdk: Option<&sdk::Sdk>,
+    scratch: &scratch::Scratch,
+    artifact: &codegen::Artifact,
+    optimization: Optimization,
+    cache: &objects::Objects<'_>,
+    units: Option<&[codegen::partitions::Unit]>,
+) -> Result<(Vec<PathBuf>, RuntimeSupport), Error> {
+    let compile = |name: &str, input: &str| {
+        cache.cached(objects::Unit { name, input }, scratch, |path| {
+            let unit_scratch = scratch::Scratch::new(&scratch.path)?;
+            compile_ir(tools, sdk, &unit_scratch, input, path, optimization)
+                .map(|support| support.bits())
+        })
+    };
+    let mut support = 0;
+    let mut objects = Vec::new();
+    if let Some(units) = units {
+        for (unit, object) in units.iter().zip(compile_units(units, compile)?) {
+            object.trace(&unit.name);
+            support |= object.flags;
+            objects.push(object.path);
+        }
+    } else {
+        let object = compile("program", &artifact.llvm_ir)?;
+        object.trace("program");
+        support |= object.flags;
+        objects.push(object.path);
+    }
+    if !artifact.c_bridge.is_empty() {
+        let bridge = scratch.file("c-abi.o");
+        c_bridge(
+            tools,
+            scratch,
+            &artifact.c_bridge,
+            &bridge,
+            BridgeKind::Object,
+        )?;
+        objects.push(bridge);
+    }
+    let mut support = RuntimeSupport::from_bits(support);
+    support.io &= artifact.io;
+    Ok((objects, support))
+}
+
+fn compile_units(
+    units: &[codegen::partitions::Unit],
+    compile: impl Fn(&str, &str) -> Result<PackageObject, Error> + Sync,
+) -> Result<Vec<PackageObject>, Error> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let workers = workers(units.len());
+    if workers <= 1 {
+        return units
+            .iter()
+            .map(|unit| compile(&unit.name, &unit.ir))
+            .collect();
+    }
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let batches = thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    while !failed.load(Ordering::Relaxed) {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(unit) = units.get(index) else {
+                            break;
+                        };
+                        match compile(&unit.name, &unit.ir) {
+                            Ok(object) => done.push((index, object)),
+                            Err(error) => {
+                                failed.store(true, Ordering::Relaxed);
+                                return Err(error);
+                            }
+                        }
+                    }
+                    Ok(done)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|job| job.join().expect("native object compiler panicked"))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    let mut ordered: Vec<Option<PackageObject>> = (0..units.len()).map(|_| None).collect();
+    for (index, object) in batches.into_iter().flatten() {
+        ordered[index] = Some(object);
+    }
+    Ok(ordered
+        .into_iter()
+        .map(|slot| slot.expect("compiled unit"))
+        .collect())
+}
+
+fn retained_support(text: &str) -> RuntimeSupport {
+    // Emission uses direct calls to these compiler-owned leaves; LLVM cannot
+    // synthesize an indirect helper call. Declarations/metadata are not uses.
+    let mut support = RuntimeSupport::default();
+    for line in text.lines().map(str::trim_start) {
+        if !line.contains("call ")
+            || !(line.starts_with('%')
+                || line.starts_with("call ")
+                || line.starts_with("tail call ")
+                || line.starts_with("notail call "))
+        {
+            continue;
+        }
+        support.io |= line.contains("@cavo_rt_io_") || line.contains("@cavo_rt_format_i64(");
+        support.sys_io |= line.contains("@cavo_rt_sys_") || line.contains("@cavo_rt_env_var_");
+        support.format |= line.contains("@cavo_rt_format_prepare(");
+        support.wide |= line.contains("@cavo_rt_wide_");
+        support.atomic |= line.contains("@cavo_rt_atomic_");
+        support.supervised |= line.contains("@cavo_rt_supervised_");
+        support.task_local |= line.contains("@cavo_rt_local_");
+        support.std_math |= line.contains("@cavo_rt_std_math_");
+        support.std_system |= line.contains("@cavo_rt_std_system_");
+        support.tls |= line.contains("@cavo_rt_tls_");
+        support.time |= line.contains("@cavo_rt_time_");
+        support.channel |= line.contains("@cavo_rt_channel_");
+        support.cell |= line.contains("@cavo_rt_cell_");
+        support.shared |= line.contains("@cavo_rt_shared_") || line.contains("@cavo_rt_weak_");
+    }
+    support
+}
+
+fn linked_output(
+    tools: &Tools,
+    sdk: Option<&sdk::Sdk>,
+    scratch: &scratch::Scratch,
+    kind: OutputKind,
+    mut objects: Vec<PathBuf>,
+    support: RuntimeSupport,
+    cache: Option<LinkCache<'_>>,
+) -> Result<Linked, Error> {
+    if kind == OutputKind::Object {
+        if objects.len() == 1 {
+            return Ok(Linked {
+                path: objects.pop(),
+                key: None,
+            });
+        }
+        let output = scratch.file("combined.o");
+        relocatable(tools, &objects, &output)?;
+        return Ok(Linked {
+            path: Some(output),
+            key: None,
+        });
+    }
+    link_executable(
+        tools,
+        sdk,
+        scratch,
+        &objects,
+        support,
+        include_str!("../../runtime/host.c"),
+        cache,
+    )
+}
+
+struct LinkCache<'a> {
+    objects: &'a objects::Objects<'a>,
+    previous: Option<crate::external::Digest>,
+}
+
+struct Linked {
+    path: Option<PathBuf>,
+    key: Option<crate::external::Digest>,
+}
+
+fn link_executable(
+    tools: &Tools,
+    sdk: Option<&sdk::Sdk>,
+    scratch: &scratch::Scratch,
+    objects: &[PathBuf],
+    support: RuntimeSupport,
+    host: &str,
+    cache: Option<LinkCache<'_>>,
+) -> Result<Linked, Error> {
+    let output = scratch.file(if cfg!(windows) {
+        "program.exe"
+    } else {
+        "program"
+    });
+    let runtime = runtime::RuntimeInputs {
+        support: &support,
+        host: Some(host),
+    };
+    let started = std::time::Instant::now();
+    let command = runtime::prepare(
+        tools,
+        sdk,
+        scratch,
+        objects,
+        &output,
+        runtime,
+        cache.as_ref().map(|c| c.objects),
+    )?;
+    timing("link-inputs", "ready", started.elapsed());
+    if command.key.is_some() && command.key == cache.and_then(|c| c.previous) {
+        timing("link", "hit", std::time::Duration::ZERO);
+        timing("admission", "hit", std::time::Duration::ZERO);
+        return Ok(Linked {
+            path: None,
+            key: command.key,
+        });
+    }
+    let started = std::time::Instant::now();
+    tools.invoke("clang", command.args, false)?;
+    timing("link", "built", started.elapsed());
+    if let Some(sdk) = sdk {
+        let started = std::time::Instant::now();
+        seal_image(sdk, &output)?;
+        timing("admission", "verified", started.elapsed());
+    }
+    Ok(Linked {
+        path: Some(output),
+        key: command.key,
     })
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn qualified_fixture(
+    tools: &Tools,
+    sdk: &sdk::Sdk,
+    scratch: &scratch::Scratch,
+    artifact: &codegen::Artifact,
+    optimization: Optimization,
+    host: &str,
+) -> Result<PathBuf, Error> {
+    let (objects, support) = program_objects(tools, Some(sdk), scratch, artifact, optimization)?;
+    link_executable(tools, Some(sdk), scratch, &objects, support, host, None)
+        .map(|image| image.path.expect("fixtures always link"))
+}
+
+pub(super) fn llvm_ir(tools: &Tools, artifact: codegen::Artifact) -> Result<String, Error> {
+    if artifact.c_bridge.is_empty() {
+        return Ok(artifact.llvm_ir);
+    }
+    let scratch = scratch::Scratch::new(Path::new("."))?;
+    let input = input_ir(tools, &scratch, &artifact)?;
+    std::fs::read_to_string(input).map_err(|error| failure("E-NATIVE-OUTPUT", error.to_string()))
+}
+
+fn input_ir(
+    tools: &Tools,
+    scratch: &scratch::Scratch,
+    artifact: &codegen::Artifact,
+) -> Result<PathBuf, Error> {
+    let input = scratch.write("program.ll", &artifact.llvm_ir)?;
+    if artifact.c_bridge.is_empty() {
+        return Ok(input);
+    }
+    let bridge_ir = scratch.file("c-abi.ll");
+    c_bridge(
+        tools,
+        scratch,
+        &artifact.c_bridge,
+        &bridge_ir,
+        BridgeKind::Ir,
+    )?;
+    let combined = scratch.file("combined.ll");
+    tools.invoke(
+        "llvm-link",
+        vec![
+            "-S".into(),
+            input.into_os_string(),
+            bridge_ir.into_os_string(),
+            "-o".into(),
+            combined.as_os_str().into(),
+        ],
+        false,
+    )?;
+    Ok(combined)
+}
+
+enum BridgeKind {
+    Ir,
+    Object,
+}
+
+fn c_bridge(
+    tools: &Tools,
+    scratch: &scratch::Scratch,
+    source: &str,
+    output: &Path,
+    kind: BridgeKind,
+) -> Result<(), Error> {
+    let bridge = scratch.write("c-abi.c", source)?;
+    let mut arguments: Vec<OsString> = [
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fno-stack-protector",
+        "-fno-builtin",
+        "-fno-optimize-sibling-calls",
+        "-fno-crash-diagnostics",
+        "-Xclang",
+        "-fstack-clash-protection",
+    ]
+    .map(OsString::from)
+    .to_vec();
+    arguments.extend(tools.system_flags.iter().cloned());
+    match kind {
+        BridgeKind::Ir => arguments.extend(["-S".into(), "-emit-llvm".into(), "-fPIC".into()]),
+        BridgeKind::Object => {
+            arguments.push("-c".into());
+            arguments.extend(tools.sanitizer.flags().iter().map(OsString::from));
+            if let Some(linker) = &tools.linker {
+                linker.add_c_flags(&mut arguments);
+            }
+        }
+    }
+    arguments.extend([
+        bridge.into_os_string(),
+        "-o".into(),
+        output.as_os_str().into(),
+    ]);
+    tools.invoke("clang", arguments, false)?;
+    Ok(())
+}
+
+fn relocatable(tools: &Tools, objects: &[PathBuf], output: &Path) -> Result<(), Error> {
+    let mut arguments: Vec<OsString> = ["-nostdlib", "-r", "-fno-crash-diagnostics"]
+        .map(OsString::from)
+        .to_vec();
+    arguments.extend(tools.system_flags.iter().cloned());
+    arguments.extend(objects.iter().map(|object| object.as_os_str().into()));
+    arguments.extend(["-o".into(), output.as_os_str().into()]);
+    tools.invoke("clang", arguments, false)?;
+    Ok(())
 }
 
 fn optimize(
@@ -71,34 +699,156 @@ fn optimize(
     } else {
         output.into()
     };
-    let args = vec![
-        format!("-passes=verify,default<{}>,verify", optimization.llvm()).into(),
+    // Promote locals used only by loads and stores so facts such as a
+    // masked cast's zero high bits reach the simplifier in debug builds.
+    // The managed pipeline simplifies the resulting CFG after qualification.
+    let debug_passes = match (optimization, sdk.is_some()) {
+        (Optimization::O0, true) => "function(mem2reg,instsimplify),",
+        (Optimization::O0, false) => "function(mem2reg,instsimplify,simplifycfg),",
+        (Optimization::O2, _) => "",
+    };
+    let mut args = vec![
+        format!(
+            "-passes=verify,globaldce,{debug_passes}{}<{}>,verify",
+            tools.ir_pipeline(),
+            optimization.llvm()
+        )
+        .into(),
         "-S".into(),
         input.as_os_str().into(),
         "-o".into(),
         optimized.as_os_str().into(),
     ];
+    if sdk.is_some() && tools.target.starts_with("x86_64-") {
+        // SimplifyCFG can encode cases as a shifted bit mask. The x86
+        // backend selects BT for the ensuing branch, outside LLAM 3.0.1's
+        // managed machine profile.
+        args.push("-switch-to-lookup=false".into());
+    }
     tools.invoke("opt", args, false)?;
     if let Some(sdk) = sdk {
-        // Loading the plugin only for its named pass avoids the automatic
-        // OptimizerLast hook and qualifies the module exactly once at O0/O2.
-        tools.invoke(
-            "opt",
-            vec![
-                format!("-load-pass-plugin={}", sdk.plugin().display()).into(),
-                // Normalize unreachable guard-leave tails produced for fatal
-                // foreign calls. O0 codegen otherwise retains those tails and
-                // violates the SDK's noreturn-boundary certificate shape.
-                "-passes=llam-managed,simplifycfg,verify".into(),
-                "-S".into(),
-                optimized.into_os_string(),
-                "-o".into(),
-                output.as_os_str().into(),
-            ],
-            true,
-        )?;
+        qualify_optimized(tools, sdk, &optimized, output)?;
     }
     Ok(())
+}
+
+fn qualify_optimized(
+    tools: &Tools,
+    sdk: &sdk::Sdk,
+    input: &Path,
+    output: &Path,
+) -> Result<(), Error> {
+    super::intrinsics::legalize(input)?;
+    // Loading the plugin only for its named pass avoids the automatic
+    // OptimizerLast hook and qualifies the module exactly once at O0/O2.
+    tools.invoke(
+        "opt",
+        vec![
+            format!("-load-pass-plugin={}", sdk.plugin().display()).into(),
+            // Remove unreachable guard-leave tails of noreturn foreign calls.
+            "-passes=verify,always-inline,globaldce,llam-managed,simplifycfg,verify".into(),
+            "-S".into(),
+            input.as_os_str().to_owned(),
+            "-o".into(),
+            output.as_os_str().to_owned(),
+        ],
+        true,
+    )?;
+    Ok(())
+}
+
+fn read_optimized_ir(path: &Path, qualified: bool) -> Result<String, Error> {
+    let text = std::fs::read_to_string(path).map_err(|e| failure("E-LLVM-TOOL", e.to_string()))?;
+    // Preserve distinct target sites through IR optimization and qualification.
+    // LLVM 23's MIR reader rejects the call flags it emits for nomerge.
+    if qualified && let Some(rewritten) = strip_nomerge_ir(&text) {
+        std::fs::write(path, &rewritten).map_err(|e| failure("E-LLVM-TOOL", e.to_string()))?;
+        return Ok(rewritten);
+    }
+    Ok(text)
+}
+
+fn strip_nomerge_ir(text: &str) -> Option<String> {
+    if !text.contains("nomerge") {
+        return None;
+    }
+    let mut removed_groups = std::collections::HashSet::new();
+    let mut changed = false;
+    let mut pass1 = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if let Some(group) = parse_attribute_group(line)
+            && let Some(rewritten) = rewrite_attribute_group(group.0, group.1, line.ends_with('\n'))
+        {
+            changed = true;
+            if rewritten.is_empty() {
+                removed_groups.insert(group.0);
+            } else {
+                pass1.push_str(&rewritten);
+            }
+            continue;
+        }
+        pass1.push_str(line);
+    }
+    if !changed {
+        return None;
+    }
+    if removed_groups.is_empty() {
+        return Some(pass1);
+    }
+    let mut pass2 = String::with_capacity(pass1.len());
+    for line in pass1.split_inclusive('\n') {
+        if line.starts_with("define ") || line.starts_with("declare ") || line.contains(" call ") {
+            strip_group_ref(line, &removed_groups, &mut pass2);
+        } else {
+            pass2.push_str(line);
+        }
+    }
+    Some(pass2)
+}
+
+fn parse_attribute_group(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix("attributes ")?;
+    let (group, body) = rest.split_once(" = {")?;
+    let body = body.trim_end_matches('\n').strip_suffix('}')?;
+    Some((group, body))
+}
+
+fn rewrite_attribute_group(group: &str, body: &str, newline: bool) -> Option<String> {
+    let tokens: Vec<&str> = body.split_whitespace().collect();
+    if !tokens.contains(&"nomerge") {
+        return None;
+    }
+    let remaining: Vec<&str> = tokens
+        .into_iter()
+        .filter(|&token| token != "nomerge")
+        .collect();
+    if remaining.is_empty() {
+        return Some(String::new());
+    }
+    let end = if newline { "\n" } else { "" };
+    Some(format!(
+        "attributes {group} = {{ {} }}{end}",
+        remaining.join(" ")
+    ))
+}
+
+fn strip_group_ref(line: &str, removed: &std::collections::HashSet<&str>, output: &mut String) {
+    let trimmed = line.trim_end_matches('\n');
+    let newline = if line.ends_with('\n') { "\n" } else { "" };
+    let (head, suffix) = if let Some(prefix) = trimmed.strip_suffix(" {") {
+        (prefix, " {")
+    } else {
+        (trimmed, "")
+    };
+    if let Some((before, token)) = head.rsplit_once(' ')
+        && removed.contains(token)
+    {
+        output.push_str(before);
+        output.push_str(suffix);
+        output.push_str(newline);
+        return;
+    }
+    output.push_str(line);
 }
 
 fn object_file(
@@ -112,53 +862,54 @@ fn object_file(
     if let Some(sdk) = sdk {
         let machine = scratch.file("program.mir");
         let labelled = scratch.file("labelled.mir");
-        let mut args = machine_arguments(input, &machine);
-        args.extend([
-            format!("-{}", optimization.llvm()).into(),
-            "-stop-after=unpack-mi-bundles".into(),
-        ]);
+        let mut args = managed_machine_arguments(tools, input, &machine, optimization);
+        args.push("-stop-after=unpack-mi-bundles".into());
         tools.invoke("llc", args, true)?;
-        let mut args = machine_arguments(&machine, &labelled);
+        if tools.target.starts_with("x86_64") {
+            super::machine::legalize_managed_x86_stores(&machine)?;
+        }
+        super::frames::check(&machine)?;
+        let mut args = managed_machine_arguments(tools, &machine, &labelled, optimization);
         args.extend([
             format!("-load={}", sdk.plugin().display()).into(),
-            format!("-{}", optimization.llvm()).into(),
             "-run-pass=llam-managed-machine".into(),
             "-verify-machineinstrs".into(),
         ]);
         tools.invoke("llc", args, true)?;
-        let mut args = machine_arguments(&labelled, output);
+        let mut args = managed_machine_arguments(tools, &labelled, output, optimization);
         args.extend([
             "-start-after=unpack-mi-bundles".into(),
-            format!("-{}", optimization.llvm()).into(),
             "-verify-machineinstrs".into(),
             "-filetype=obj".into(),
         ]);
         tools.invoke("llc", args, true)?;
+        let started = std::time::Instant::now();
+        run_verifier(sdk, output, Some("--verify-object-if-managed"))?;
+        timing("object-precheck", "verified", started.elapsed());
     } else {
-        let mut args = machine_arguments(input, output);
-        args.extend([
-            format!("-{}", optimization.llvm()).into(),
-            "-filetype=obj".into(),
-        ]);
+        let mut args = machine_arguments(tools, input, output, optimization);
+        args.push("-filetype=obj".into());
         tools.invoke("llc", args, false)?;
     }
     Ok(())
 }
 
-fn machine_arguments(input: &Path, output: &Path) -> Vec<OsString> {
-    // The SDK proves register provenance for immutable guard bindings, not
-    // arbitrary spill memory. Keep its selector/allocator profile explicit
-    // while retaining the selected O0/O2 IR and machine optimization levels.
-    let mut arguments = [
-        "--enable-new-pm=0",
-        "-relocation-model=pic",
-        "-fast-isel=false",
-        "-global-isel=false",
-        "-optimize-regalloc=true",
-        "-regalloc=greedy",
-    ]
-    .map(OsString::from)
-    .to_vec();
+fn machine_arguments(
+    tools: &Tools,
+    input: &Path,
+    output: &Path,
+    optimization: Optimization,
+) -> Vec<OsString> {
+    // The SDK tracks register provenance for immutable guard bindings.
+    // Retain optimized allocation at O0. LLVM already uses it at O2.
+    let mut arguments = vec![
+        "-relocation-model=pic".into(),
+        format!("-{}", optimization.llvm()).into(),
+    ];
+    if optimization == Optimization::O0 {
+        arguments.push("-optimize-regalloc=true".into());
+    }
+    arguments.extend(tools.selector.arguments().map(OsString::from));
     arguments.extend([
         input.as_os_str().into(),
         "-o".into(),
@@ -167,44 +918,26 @@ fn machine_arguments(input: &Path, output: &Path) -> Vec<OsString> {
     arguments
 }
 
-fn link(
+fn managed_machine_arguments(
     tools: &Tools,
-    sdk: Option<&sdk::Sdk>,
-    scratch: &scratch::Scratch,
-    object: &Path,
+    input: &Path,
     output: &Path,
-) -> Result<(), Error> {
-    scratch.write("cavo.h", include_str!("../../runtime/cavo.h"))?;
-    let support = scratch.write("support.c", include_str!("../../runtime/support.c"))?;
-    let host = scratch.write("host.c", include_str!("../../runtime/host.c"))?;
-    let mut args = vec![
-        "-std=c11".into(),
-        "-O2".into(),
-        "-Wall".into(),
-        "-Wextra".into(),
-        "-Werror".into(),
-        "-fno-crash-diagnostics".into(),
-    ];
-    args.extend(tools.system_flags.iter().cloned());
-    if let Some(sdk) = sdk {
-        args.extend([
-            "-DCAVO_WITH_LLAM".into(),
-            "-I".into(),
-            sdk.root.join("include").into_os_string(),
-        ]);
+    optimization: Optimization,
+) -> Vec<OsString> {
+    let mut arguments = machine_arguments(tools, input, output, optimization);
+    match tools.target.split('-').next() {
+        Some("aarch64" | "arm64") => {
+            // The managed profile admits baseline Armv8 and LSE instructions.
+            // Keep RCpc loads disabled on hosts whose defaults enable them.
+            arguments.push("-mattr=+lse,-rcpc,-rcpc-immo".into());
+        }
+        Some("x86_64") => {
+            // LLVM also lowers groups of switch cases directly to BT in ISel.
+            arguments.push("-min-bit-test-cmps=4294967295".into());
+        }
+        _ => {}
     }
-    args.extend([
-        support.into_os_string(),
-        host.into_os_string(),
-        object.as_os_str().into(),
-    ]);
-    if let Some(sdk) = sdk {
-        args.push(sdk.library().into_os_string());
-        args.extend(platform_link_flags(&tools.target));
-    }
-    args.extend(["-o".into(), output.as_os_str().into()]);
-    tools.invoke("clang", args, false)?;
-    Ok(())
+    arguments
 }
 
 fn platform_link_flags(target: &str) -> Vec<OsString> {
@@ -221,49 +954,37 @@ fn platform_link_flags(target: &str) -> Vec<OsString> {
         ]
         .map(OsString::from)
         .to_vec()
+    } else if target.contains("windows") && target.contains("gnu") {
+        [
+            "-fuse-ld=lld",
+            "-Wl,--build-id",
+            "-lws2_32",
+            "-lmswsock",
+            "-lsynchronization",
+            "-ladvapi32",
+        ]
+        .map(OsString::from)
+        .to_vec()
     } else {
         vec!["-Wl,--build-id".into()]
     }
 }
 
-fn verify(tools: &Tools, sdk: &sdk::Sdk, image: &Path) -> Result<(), Error> {
-    let mut seal = verifier_arguments(tools, sdk, image);
-    seal.push("--seal".into());
-    let report = tools::run(Path::new("python3"), seal, false)?;
-    managed_entry_count(&report)?;
-    if tools.target.contains("apple") {
-        tools::run(
-            Path::new("/usr/bin/codesign"),
-            [
-                "--force".into(),
-                "--sign".into(),
-                "-".into(),
-                image.as_os_str().into(),
-            ],
-            false,
-        )?;
-    }
-    check_image(tools, sdk, image)?;
-    Ok(())
+fn seal_image(sdk: &sdk::Sdk, image: &Path) -> Result<(), Error> {
+    managed_entry_count(&run_verifier(sdk, image, Some("--seal-and-verify"))?).map(|_| ())
 }
 
-fn verifier_arguments(tools: &Tools, sdk: &sdk::Sdk, image: &Path) -> Vec<OsString> {
-    vec![
-        sdk.verifier().into_os_string(),
-        image.as_os_str().into(),
-        "--objdump".into(),
-        tools.path("llvm-objdump").into_os_string(),
-    ]
+pub(super) fn check_image(sdk: &sdk::Sdk, image: &Path) -> Result<u64, Error> {
+    managed_entry_count(&run_verifier(sdk, image, None)?)
 }
 
-pub(super) fn check_image(tools: &Tools, sdk: &sdk::Sdk, image: &Path) -> Result<u64, Error> {
-    let report = tools::run(
-        Path::new("python3"),
-        verifier_arguments(tools, sdk, image),
-        false,
-    )
-    .map_err(|error| failure("E-LLAM-VERIFY", error.message))?;
-    managed_entry_count(&report)
+fn run_verifier(sdk: &sdk::Sdk, input: &Path, mode: Option<&str>) -> Result<String, Error> {
+    let arguments = mode
+        .into_iter()
+        .map(OsString::from)
+        .chain([input.as_os_str().to_owned()]);
+    tools::run(&sdk.verifier(), arguments, false)
+        .map_err(|error| failure("E-LLAM-VERIFY", error.message))
 }
 
 fn managed_entry_count(report: &str) -> Result<u64, Error> {
@@ -289,4 +1010,36 @@ fn managed_entry_count(report: &str) -> Result<u64, Error> {
             "the final image contains no admitted managed entries",
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_nomerge_ir;
+
+    #[test]
+    fn strip_nomerge_removes_sole_and_mixed_attribute_groups_safely() {
+        let ir = concat!(
+            "declare ptr @__llam_managed_target(ptr) #0\n",
+            "define hidden i32 @caller() #1 {\n",
+            "  %a = notail call i32 @fn_a.llam.body() #0\n",
+            "  %b = notail call i32 @fn_b.llam.body() #10\n",
+            "  ret i32 %a\n",
+            "}\n",
+            "attributes #0 = { nomerge }\n",
+            "attributes #1 = { noinline nomerge }\n",
+            "attributes #10 = { noinline }\n",
+        );
+        let expected = concat!(
+            "declare ptr @__llam_managed_target(ptr)\n",
+            "define hidden i32 @caller() #1 {\n",
+            "  %a = notail call i32 @fn_a.llam.body()\n",
+            "  %b = notail call i32 @fn_b.llam.body() #10\n",
+            "  ret i32 %a\n",
+            "}\n",
+            "attributes #1 = { noinline }\n",
+            "attributes #10 = { noinline }\n",
+        );
+        assert_eq!(strip_nomerge_ir(ir).as_deref(), Some(expected));
+        assert_eq!(strip_nomerge_ir(expected), None);
+    }
 }

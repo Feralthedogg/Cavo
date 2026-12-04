@@ -1,16 +1,36 @@
 mod body;
+mod body_scope;
+mod callable_bounds;
+mod callable_effects;
 mod const_generics;
 mod constants;
+mod effect_arguments;
 mod layout;
 mod literal;
+pub(crate) use literal::decode_format_text;
 mod moves;
+mod names;
+mod visibility;
+mod where_clause;
 pub(crate) use moves::suggest_copy;
 pub(crate) use moves::{requires_execution_mir, validate as validate_moves};
+mod atomic;
 mod attributes;
+mod cell;
+mod channel;
 mod contracts;
+mod derive;
 mod discriminants;
+mod effect_aliases;
+mod locks;
+mod owned;
+mod select;
+mod shared;
+mod supervised;
+mod task_local;
 mod tasks;
 mod traits;
+mod vector;
 pub(crate) use discriminants::enum_discriminants;
 pub(crate) use traits::validate_destructors;
 
@@ -42,7 +62,47 @@ pub fn check(
     symbols: &Interner,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> hir::Program {
-    check_with_modules(ast, sources, symbols, diagnostics, &Default::default())
+    check_with_modules(
+        ast,
+        sources,
+        symbols,
+        diagnostics,
+        ModuleProviders {
+            verified: &Default::default(),
+            bundled: &Default::default(),
+            omit_bundled_bodies: false,
+            native_function_roots: None,
+            editor_body: None,
+            navigation: None,
+        },
+        &Default::default(),
+        false,
+    )
+}
+
+pub(crate) struct ModuleProviders<'a> {
+    pub verified: &'a std::collections::BTreeMap<
+        crate::source::FileId,
+        crate::modular::capsule::VerifiedImport,
+    >,
+    pub bundled: &'a std::collections::BTreeSet<crate::source::FileId>,
+    pub omit_bundled_bodies: bool,
+    pub native_function_roots: Option<&'a std::collections::HashSet<Span>>,
+    pub editor_body: Option<Span>,
+    pub navigation: Option<&'a mut Navigation>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Navigation {
+    pub definitions: HashMap<Span, DefId>,
+    pub fields: HashMap<Span, FieldReference>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FieldReference {
+    pub definition: Span,
+    pub ty: TyId,
+    pub shorthand: bool,
 }
 
 pub(crate) fn check_with_modules(
@@ -50,33 +110,78 @@ pub(crate) fn check_with_modules(
     sources: &SourceMap,
     symbols: &Interner,
     diagnostics: &mut Vec<Diagnostic>,
-    verified_modules: &std::collections::BTreeMap<
-        crate::source::FileId,
-        crate::modular::capsule::VerifiedImport,
-    >,
+    providers: ModuleProviders<'_>,
+    derives: &crate::derive::Expansion,
+    capture_interface_effects: bool,
 ) -> hir::Program {
-    let mut context = Context::new(ast, sources, symbols, diagnostics, verified_modules);
+    let mut context = Context::new(ast, sources, symbols, diagnostics, providers.verified);
+    context.navigation = providers.navigation;
+    if let Some(navigation) = &mut context.navigation {
+        **navigation = Navigation::default();
+    }
+    if capture_interface_effects {
+        context.program.modular.interface_effects = Some(Default::default());
+    }
+    context.check_source_names();
+    if !context.diagnostics.is_empty() {
+        return context.program;
+    }
     context.collect();
+    if !context.resolve_effect_aliases() {
+        return context.program;
+    }
     context.collect_trait_members();
     context
         .record_indices
         .resize(context.program.definitions.len(), None);
     context.prepare_implementations();
+    context.prepare_associated_types();
     context.signatures();
     context.register_task_roles();
+    context.register_owned_role();
+    context.register_vector_role();
+    context.register_owned_string_role();
+    context.register_atomic_roles();
+    context.register_cell_role();
+    context.register_shared_roles();
+    context.register_lock_roles();
+    context.register_channel_roles();
+    context.register_local_key();
+    context.register_supervised();
     context.result_item = body::result_item(&mut context);
+    context.option_item = body::option_item(&mut context);
     context.program.tasks.result = context.result_item;
-    context.register_contract_roles();
+    context.program.option = context.option_item;
+    context.register_select_roles();
+    context.register_contract_roles(providers.bundled);
     context.validate_task_intrinsics();
+    context.validate_owned_intrinsics();
+    context.validate_vector_intrinsics();
     context.check_constant_declarations();
     context.check_attribute_constants();
     context.check_enum_discriminants();
     context.check_assert_declarations();
     context.validate_implementations();
+    context.validate_local_snapshots();
+    context.validate_cell_cleanup();
+    context.validate_shared_cleanup();
+    context.validate_lock_cleanup();
+    context.validate_channel_cleanup();
+    context.check_api_visibility();
+    context.validate_debug_implementations(derives);
+    context.bind_core_derives(derives);
     context.register_modular_contracts();
+    context.bind_callable_contracts();
     context.bind_verified_modules();
     context.record_cycles();
-    context.check_bodies();
+    if let Some(body) = providers.editor_body {
+        context.check_editor_bodies(body);
+        return context.program;
+    } else if let Some(roots) = providers.native_function_roots {
+        context.check_native_bodies(roots);
+    } else {
+        context.check_bodies(providers.omit_bundled_bodies.then_some(providers.bundled));
+    }
     context.validate_trait_contracts();
     tasks::validate_callable_identities(&mut context);
     tasks::validate_escapes(&mut context);
@@ -85,6 +190,7 @@ pub(crate) fn check_with_modules(
 }
 
 struct Context<'a> {
+    navigation: Option<&'a mut Navigation>,
     verified_modules: &'a std::collections::BTreeMap<
         crate::source::FileId,
         crate::modular::capsule::VerifiedImport,
@@ -110,8 +216,13 @@ struct Context<'a> {
     type_depth: usize,
     region_binders: Vec<Vec<Symbol>>,
     result_item: Option<DefId>,
+    option_item: Option<DefId>,
     constant_queries: constants::Queries,
     trait_state: traits::State,
+    debug_plan: Option<DefId>,
+    partial_eq: Option<DefId>,
+    properties_cache: Option<std::rc::Rc<crate::local::properties::Properties>>,
+    copy_cache: HashMap<TyId, bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -132,6 +243,7 @@ impl<'a> Context<'a> {
         >,
     ) -> Self {
         Self {
+            navigation: None,
             verified_modules,
             ast,
             sources,
@@ -139,6 +251,27 @@ impl<'a> Context<'a> {
             diagnostics,
             unresolved_names: HashMap::new(),
             program: hir::Program {
+                cell: None,
+                thread_executor: None,
+                local_spawner: None,
+                supervisor: None,
+                observation: None,
+                local_key: None,
+                select_op: None,
+                select_result: None,
+                sender: None,
+                receiver: None,
+                mutex: None,
+                mutex_guard: None,
+                condvar: None,
+                arc: None,
+                weak: None,
+                atomic: None,
+                atomic_ordering: None,
+                owned: None,
+                vector: None,
+                owned_string: None,
+                option: None,
                 modular: crate::modular::Declarations::default(),
                 tasks: crate::tasks::Declarations::default(),
                 contracts: crate::contracts::Declarations::default(),
@@ -152,7 +285,10 @@ impl<'a> Context<'a> {
                 functions: Vec::new(),
                 closures: Vec::new(),
                 traits: Vec::new(),
-                implementations: Vec::new(),
+                associated: Default::default(),
+                specialized_drops: Default::default(),
+                obligations: Default::default(),
+                implementations: Default::default(),
                 vtables: Vec::new(),
             },
             module_paths: HashMap::new(),
@@ -170,9 +306,42 @@ impl<'a> Context<'a> {
             type_depth: 0,
             region_binders: Vec::new(),
             result_item: None,
+            option_item: None,
             constant_queries: constants::Queries::default(),
             trait_state: traits::State::default(),
+            debug_plan: None,
+            partial_eq: None,
+            properties_cache: None,
+            copy_cache: HashMap::new(),
         }
+    }
+
+    fn properties(&mut self) -> std::rc::Rc<crate::local::properties::Properties> {
+        if let Some(cached) = &self.properties_cache
+            && cached.covers(&self.program)
+        {
+            return std::rc::Rc::clone(cached);
+        }
+        let updated = match self.properties_cache.take().map(std::rc::Rc::try_unwrap) {
+            Some(Ok(mut properties)) => {
+                properties.sync(&mut self.program);
+                std::rc::Rc::new(properties)
+            }
+            _ => std::rc::Rc::new(crate::local::properties::Properties::compute(
+                &mut self.program,
+            )),
+        };
+        self.properties_cache = Some(std::rc::Rc::clone(&updated));
+        updated
+    }
+
+    fn is_copy(&mut self, ty: TyId) -> bool {
+        if let Some(&copy) = self.copy_cache.get(&ty) {
+            return copy;
+        }
+        let copy = hir::traits::is_copy(&mut self.program, ty);
+        self.copy_cache.insert(ty, copy);
+        copy
     }
 }
 
@@ -185,46 +354,69 @@ enum AliasState {
 }
 
 impl Context<'_> {
-    fn check_bodies(&mut self) {
+    fn check_bodies(
+        &mut self,
+        omitted: Option<&std::collections::BTreeSet<crate::source::FileId>>,
+    ) {
         let ast = self.ast;
         for (index, item) in ast.items.iter().enumerate() {
-            let (Some(definition), Some(module)) =
-                (self.item_definitions[index], self.item_modules[index])
-            else {
+            if omitted.is_some_and(|files| files.contains(&item.span.file)) {
                 continue;
-            };
-            match &item.kind {
-                ItemKind::Function(function) => {
-                    if let Some(body) = &function.body {
-                        let checked =
-                            body::check_function(self, module, definition, function, body);
-                        self.program.functions.push(checked);
-                    } else {
-                        body::check_signature(self, module, definition, function, item.span);
-                    }
+            }
+            self.check_item_body(index);
+        }
+    }
+
+    fn check_editor_bodies(&mut self, edited: Span) {
+        for (index, item) in self.ast.items.iter().enumerate() {
+            // Const evaluation and contract lookup may need these bodies even
+            // when only one ordinary function is being edited.
+            if item.name.is_some_and(|name| name.span == edited)
+                || matches!(&item.kind, ItemKind::Function(f) if f.constant)
+                || matches!(item.kind, ItemKind::Contract { .. })
+            {
+                self.check_item_body(index);
+            }
+        }
+    }
+
+    fn check_item_body(&mut self, index: usize) {
+        let item = &self.ast.items[index];
+        let (Some(definition), Some(module)) =
+            (self.item_definitions[index], self.item_modules[index])
+        else {
+            return;
+        };
+        match &item.kind {
+            ItemKind::Function(function) => {
+                if let Some(body) = &function.body {
+                    let checked = body::check_function(self, module, definition, function, body);
+                    self.program.functions.push(checked);
+                } else {
+                    body::check_signature(self, module, definition, function, item.span);
                 }
-                ItemKind::Contract {
+            }
+            ItemKind::Contract {
+                parameters,
+                requirements,
+                ..
+            } => {
+                let checked = body::check_predicate(
+                    self,
+                    module,
+                    definition,
                     parameters,
                     requirements,
-                    ..
-                } => {
-                    let checked = body::check_predicate(
-                        self,
-                        module,
-                        definition,
-                        parameters,
-                        requirements,
-                        item.span,
-                    );
-                    self.program
-                        .contracts
-                        .predicates
-                        .get_mut(&definition)
-                        .expect("registered predicate")
-                        .body = Some(checked);
-                }
-                _ => {}
+                    item.span,
+                );
+                self.program
+                    .contracts
+                    .predicates
+                    .get_mut(&definition)
+                    .expect("registered predicate")
+                    .body = Some(checked);
             }
+            _ => {}
         }
     }
 
@@ -247,7 +439,15 @@ impl Context<'_> {
         let ast = self.ast;
         let mut module_ids = Vec::new();
         for module in &ast.modules {
-            let path: Vec<_> = module.name.iter().map(|name| name.symbol).collect();
+            let path: Vec<_> = if module.name.is_empty() {
+                vec![
+                    self.symbols
+                        .lookup("main")
+                        .expect("parser interns the standalone module name"),
+                ]
+            } else {
+                module.name.iter().map(|name| name.symbol).collect()
+            };
             let id = if let Some(&id) = self.module_paths.get(&path) {
                 id
             } else {
@@ -285,6 +485,30 @@ impl Context<'_> {
                         import.span,
                     );
                 }
+            }
+        }
+        self.collect_std_imports();
+    }
+
+    fn collect_std_imports(&mut self) {
+        let Some(std) = self.symbols.lookup("std") else {
+            return;
+        };
+        let aliases: Vec<_> = self
+            .program
+            .modules
+            .iter()
+            .enumerate()
+            .filter_map(|(index, module)| match module.path.as_slice() {
+                [root, name] if *root == std && self.symbols.get(*name) != "prelude" => {
+                    Some((*name, ModuleId(index as u32)))
+                }
+                _ => None,
+            })
+            .collect();
+        for imports in &mut self.imports {
+            for &(name, module) in &aliases {
+                imports.entry(name).or_insert(module);
             }
         }
     }
@@ -338,6 +562,7 @@ impl Context<'_> {
         let kind = match item.kind {
             ItemKind::Function(_) => D::Function,
             ItemKind::TypeAlias { .. } => D::TypeAlias,
+            ItemKind::EffectAlias(_) => D::EffectAlias,
             ItemKind::Record { union: false, .. } => D::Record,
             ItemKind::Record { union: true, .. } => D::Union,
             ItemKind::Enum { .. } => D::Enum,
@@ -347,7 +572,9 @@ impl Context<'_> {
             // Assertions create no value/type definition; their module is
             // retained above for the dedicated constant-assertion phase.
             ItemKind::StaticAssert(_) => return,
-            ItemKind::Extern { .. } | ItemKind::Impl { .. } => unreachable!(),
+            ItemKind::Extern { .. } | ItemKind::Impl { .. } | ItemKind::AssociatedType(_) => {
+                unreachable!()
+            }
         };
         let definition = self.add_definition(name, module, kind, item.visibility, foreign_abi);
         if let ItemKind::Function(function) = &item.kind {
@@ -422,6 +649,18 @@ impl Context<'_> {
             }
             self.program.enums.push(hir::Enum {
                 definition,
+                named_fields: children
+                    .iter()
+                    .map(|id| {
+                        let D::Variant { index, .. } = self.definition(*id).kind else {
+                            unreachable!()
+                        };
+                        variants[index as usize]
+                            .named_fields
+                            .as_ref()
+                            .map(|fields| fields.iter().map(|f| f.name.symbol).collect())
+                    })
+                    .collect(),
                 discriminants: (0..children.len())
                     .map(|index| self.program.types.const_value(index as u64))
                     .collect(),
@@ -448,6 +687,7 @@ impl Context<'_> {
             span: name.span,
             attributes: Vec::new(),
             foreign_abi: foreign.map(str::to_owned),
+            c_variadic: false,
             lifetime_parameters: Vec::new(),
             type_parameter_count: 0,
             generic_parameter_kinds: Vec::new(),
@@ -477,8 +717,15 @@ impl Context<'_> {
                         .iter()
                         .map(|p| {
                             let ty = self.resolve_type(p.ty, module, definition, &parameters);
-                            if ty == TyId::VOID
-                                || ty == TyId::STR
+                            if ty == TyId::VOID && self.definition(definition).foreign_abi.is_some()
+                            {
+                                self.error(
+                                    "E-C-ABI-VOID",
+                                    "C ABI void is a return type, not a parameter value type",
+                                    p.name.span,
+                                );
+                            }
+                            if ty == TyId::STR
                                 || matches!(
                                     self.program.types.get(ty),
                                     Ty::Slice(_) | Ty::Dynamic { .. }
@@ -504,12 +751,20 @@ impl Context<'_> {
                         self.error("E-TYPE-SIZED", "return type must be sized", item.span);
                     }
                     let ty = self.program.types.intern(Ty::Function {
+                        effects: Default::default(),
                         parameters: args,
                         result,
                     });
                     self.program.definitions[definition].ty = ty;
                     if function.variadic {
-                        self.unsupported("variadic call promotion", item.span);
+                        if self.definition(definition).foreign_abi.as_deref() != Some("C")
+                            || function.body.is_some()
+                            || function.parameters.is_empty()
+                        {
+                            self.error("E-C-ABI-VARIADIC", "variadic declarations require an extern C prototype and at least one fixed parameter", item.span);
+                        } else {
+                            self.program.definitions[definition].c_variadic = true;
+                        }
                     }
                 }
                 ItemKind::Record { union, fields, .. } => {
@@ -527,8 +782,7 @@ impl Context<'_> {
                                 self.error("E-NAME-DUPLICATE", "duplicate field", field.name.span);
                             }
                             let ty = self.resolve_type(field.ty, module, definition, &parameters);
-                            if ty == TyId::VOID
-                                || ty == TyId::STR
+                            if ty == TyId::STR
                                 || matches!(
                                     self.program.types.get(ty),
                                     Ty::Slice(_) | Ty::Dynamic { .. }
@@ -568,18 +822,19 @@ impl Context<'_> {
                         else {
                             continue;
                         };
-                        if !variant.named_fields.is_empty() {
-                            self.unsupported("named enum fields", variant.name.span);
-                        }
-                        let fields: Vec<_> = variant
-                            .fields
-                            .iter()
-                            .map(|&ty| self.resolve_type(ty, module, definition, &parameters))
-                            .collect();
-                        let ty = if fields.is_empty() {
+                        let fields = self.enum_payload_types(
+                            variant,
+                            const_generics::TypeScope {
+                                module,
+                                owner: definition,
+                                parameters: &parameters,
+                            },
+                        );
+                        let ty = if fields.is_empty() && variant.named_fields.is_none() {
                             result
                         } else {
                             self.program.types.intern(Ty::Function {
+                                effects: Default::default(),
                                 parameters: fields,
                                 result,
                             })
@@ -709,6 +964,14 @@ impl Context<'_> {
         let ast = self.ast;
         let node = ast.ty(id);
         let ty = match &node.kind {
+            TypeKind::CallableBound { .. } => {
+                self.error(
+                    "E-TYPE-CALLABLE-BOUND",
+                    "Fn, FnMut and FnOnce signatures belong in generic bounds",
+                    node.span,
+                );
+                return TyId::ERROR;
+            }
             TypeKind::Path { path, arguments } => {
                 return self.resolve_path_type(
                     path,
@@ -805,9 +1068,6 @@ impl Context<'_> {
                 result,
                 attributes,
             } => {
-                if !attributes.is_empty() {
-                    self.unsupported("callable effect bound checking", node.span);
-                }
                 if !lifetimes.is_empty() {
                     let mut names = Vec::new();
                     for name in lifetimes {
@@ -831,6 +1091,7 @@ impl Context<'_> {
                     }
                     self.region_binders.push(names);
                 }
+                let effects = self.callable_effects(owner, attributes);
                 let args = args
                     .iter()
                     .map(|&arg| {
@@ -840,6 +1101,7 @@ impl Context<'_> {
                 let result =
                     self.resolve_type_with_bindings(*result, module, owner, parameters, bindings);
                 let inner = self.program.types.intern(Ty::Function {
+                    effects,
                     parameters: args,
                     result,
                 });
@@ -898,6 +1160,21 @@ impl Context<'_> {
             );
             return None;
         }
+        if found.kind == D::EffectAlias {
+            report(
+                self.diagnostics,
+                Diagnostic::error(
+                    "E-EFFECT-DECL",
+                    "an effect alias can only appear in an effect row",
+                    span,
+                )
+                .label(found.span, "effect alias declared here"),
+            );
+            return None;
+        }
+        if let Some(navigation) = &mut self.navigation {
+            navigation.definitions.insert(path.last()?.span, definition);
+        }
         Some(definition)
     }
 
@@ -927,11 +1204,20 @@ impl Context<'_> {
         }
         let name = self.path_name(path);
         let index = self.diagnostics.len();
-        report(
-            self.diagnostics,
+        let mut diagnostic =
             Diagnostic::error("E-NAME-UNKNOWN", format!("unknown name '{name}'"), span)
-                .primary_label(format!("'{name}' is not defined in this scope")),
-        );
+                .primary_label(format!("'{name}' is not defined in this scope"));
+        let root = self.symbols.get(path[0].symbol);
+        if absent_root
+            && crate::stdlib::IMPORTED
+                .iter()
+                .any(|&(module, _, _)| module == root)
+        {
+            diagnostic = diagnostic.help(format!(
+                "`{root}` is a bundled module that loads on import; add `import std::{root};`"
+            ));
+        }
+        report(self.diagnostics, diagnostic);
         if self.diagnostics.len() > index {
             self.unresolved_names.insert(
                 key,
@@ -962,26 +1248,33 @@ impl Context<'_> {
             && self.visible(visibility, self.definition(definition).module, requester)
     }
 
+    fn field_reference(&mut self, span: Span, definition: Span, ty: TyId, shorthand: bool) {
+        if let Some(navigation) = &mut self.navigation {
+            navigation.fields.insert(
+                span,
+                FieldReference {
+                    definition,
+                    ty,
+                    shorthand,
+                },
+            );
+        }
+    }
+
     fn package(&self, module: ModuleId) -> Option<Symbol> {
         package_identity(&self.program, self.symbols, module)
     }
     fn lookup(&self, module: ModuleId, path: &[Name]) -> Option<DefId> {
         if path.len() == 1 {
-            return self.names[module.0 as usize].get(&path[0].symbol).copied();
+            return self.names[module.0 as usize]
+                .get(&path[0].symbol)
+                .copied()
+                .or_else(|| self.prelude_name(path[0].symbol));
         }
-        let module_path: Vec<_> = path[..path.len() - 1]
-            .iter()
-            .map(|name| name.symbol)
-            .collect();
-        if let Some(&target) = self.module_paths.get(&module_path) {
+        if let Some(target) = self.qualified_module(module, &path[..path.len() - 1]) {
             return self.names[target.0 as usize]
                 .get(&path.last()?.symbol)
                 .copied();
-        }
-        if path.len() == 2
-            && let Some(&target) = self.imports[module.0 as usize].get(&path[0].symbol)
-        {
-            return self.names[target.0 as usize].get(&path[1].symbol).copied();
         }
         let mut parent = self.lookup(module, &path[..path.len() - 1])?;
         if self.definition(parent).kind == D::TypeAlias
@@ -998,6 +1291,22 @@ impl Context<'_> {
             .get(&(parent, path.last()?.symbol))
             .copied()
             .or_else(|| self.lookup_associated(parent, path.last().expect("nonempty path").symbol))
+    }
+    fn qualified_module(&self, module: ModuleId, path: &[Name]) -> Option<ModuleId> {
+        let keys: Vec<_> = path.iter().map(|name| name.symbol).collect();
+        if let Some(&target) = self.module_paths.get(&keys) {
+            return Some(target);
+        }
+        let alias = self.imports[module.0 as usize].get(keys.first()?)?;
+        let mut imported = self.program.modules[*alias].path.clone();
+        imported.extend_from_slice(&keys[1..]);
+        self.module_paths.get(&imported).copied()
+    }
+    fn prelude_name(&self, name: Symbol) -> Option<DefId> {
+        let path = [self.symbols.lookup("std")?, self.symbols.lookup("prelude")?];
+        let module = self.module_paths.get(path.as_slice())?;
+        let definition = self.names[module.0 as usize].get(&name).copied()?;
+        (self.definition(definition).visibility == Visibility::Public).then_some(definition)
     }
     fn is_namespace(&mut self, module: ModuleId, path: &[Name]) -> bool {
         let symbols: Vec<_> = path.iter().map(|name| name.symbol).collect();
@@ -1023,6 +1332,54 @@ impl Context<'_> {
             .collect::<Vec<_>>()
             .join("::")
     }
+    fn enum_payload_types(
+        &mut self,
+        variant: &ast::Variant,
+        scope: const_generics::TypeScope<'_>,
+    ) -> Vec<TyId> {
+        if let Some(fields) = &variant.named_fields {
+            let mut names = HashSet::new();
+            for field in fields {
+                if !names.insert(field.name.symbol) {
+                    self.error(
+                        "E-NAME-DUPLICATE",
+                        "duplicate named payload field",
+                        field.name.span,
+                    );
+                }
+                if field.visibility != Visibility::Private {
+                    self.error(
+                        "E-VISIBILITY-TARGET",
+                        "enum payload labels are public and take no visibility modifier",
+                        field.name.span,
+                    );
+                }
+            }
+        }
+        variant
+            .fields
+            .iter()
+            .copied()
+            .chain(variant.named_fields.iter().flatten().map(|f| f.ty))
+            .map(|syntax| {
+                let ty = self.resolve_type(syntax, scope.module, scope.owner, scope.parameters);
+                if ty == TyId::STR
+                    || matches!(
+                        self.program.types.get(ty),
+                        Ty::Slice(_) | Ty::Dynamic { .. }
+                    )
+                {
+                    self.error(
+                        "E-TYPE-SIZED",
+                        "enum payloads require sized value types",
+                        self.ast.ty(syntax).span,
+                    );
+                }
+                ty
+            })
+            .collect()
+    }
+
     fn record_cycles(&mut self) {
         layout::check(self);
     }

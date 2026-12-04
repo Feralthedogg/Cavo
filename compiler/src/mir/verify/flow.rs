@@ -1,9 +1,14 @@
 use super::*;
-use std::collections::VecDeque;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ops::{Index, IndexMut},
+};
 
+mod obligations;
 mod paths;
 mod sites;
 mod transfer;
+pub(super) use obligations::check_generic_drops;
 use paths::Paths;
 use sites::{Site, Sites};
 
@@ -16,15 +21,60 @@ enum Init {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct State {
-    registries: Vec<Registry>,
-    live: Vec<bool>,
-    init: Vec<Init>,
-    moves: Vec<Option<MoveCause>>,
-    captures: Vec<Option<usize>>,
-    predicates: Vec<Option<usize>>,
+    registries: Slots<Registry>,
+    live: Slots<bool>,
+    init: Slots<Init>,
+    obligation_live: Slots<bool>,
+    moves: Slots<Option<MoveCause>>,
+    captures: Slots<Option<usize>>,
+    predicates: Slots<Option<usize>>,
     scopes: Vec<ScopeId>,
     bounds: HashSet<(Place, LocalId)>,
     variants: HashSet<usize>,
+}
+
+/// Absent slots have the column's semantic default, not an unknown fact. Writes
+/// may temporarily store that default; inputs are canonicalized before equality
+/// or retention accounting so dead temporaries cannot accumulate across blocks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Slots<T> {
+    values: BTreeMap<usize, T>,
+    default: T,
+}
+impl<T: Copy + Eq> Slots<T> {
+    fn new(default: T) -> Self {
+        Self {
+            values: BTreeMap::new(),
+            default,
+        }
+    }
+    fn canonicalize(&mut self) {
+        self.values.retain(|_, value| *value != self.default);
+    }
+    fn merge(&mut self, other: Self, join: impl Fn(T, T) -> T) -> bool {
+        for &index in other.values.keys() {
+            self.values.entry(index).or_insert(self.default);
+        }
+        let mut changed = false;
+        self.values.retain(|index, old| {
+            let merged = join(*old, other[*index]);
+            changed |= *old != merged;
+            *old = merged;
+            merged != self.default
+        });
+        changed
+    }
+}
+impl<T> Index<usize> for Slots<T> {
+    type Output = T;
+    fn index(&self, index: usize) -> &T {
+        self.values.get(&index).unwrap_or(&self.default)
+    }
+}
+impl<T: Copy> IndexMut<usize> for Slots<T> {
+    fn index_mut(&mut self, index: usize) -> &mut T {
+        self.values.entry(index).or_insert(self.default)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,14 +128,15 @@ impl Registry {
 }
 
 impl State {
-    fn new(body: &Body, paths: &Paths) -> Self {
+    fn new() -> Self {
         Self {
-            registries: vec![Registry::Closed; body.locals.len()],
-            live: vec![false; body.locals.len()],
-            init: vec![Init::No; paths.leaves],
-            moves: vec![None; paths.leaves],
-            captures: vec![None; body.locals.len()],
-            predicates: vec![None; body.locals.len()],
+            registries: Slots::new(Registry::Closed),
+            live: Slots::new(false),
+            init: Slots::new(Init::No),
+            obligation_live: Slots::new(false),
+            moves: Slots::new(None),
+            captures: Slots::new(None),
+            predicates: Slots::new(None),
             scopes: Vec::new(),
             bounds: HashSet::new(),
             variants: HashSet::new(),
@@ -101,26 +152,24 @@ impl State {
             "inconsistent storage lifetime at CFG join",
         )?;
         let mut changed = false;
-        for (left, right) in self.registries.iter_mut().zip(other.registries) {
-            let merged = left.join(right);
-            changed |= *left != merged;
-            *left = merged;
-        }
-        for (old, new) in self.init.iter_mut().zip(other.init) {
-            let joined = if *old == new { new } else { Init::Maybe };
-            changed |= *old != joined;
-            *old = joined;
-        }
+        changed |= self.registries.merge(other.registries, Registry::join);
+        changed |= self.init.merge(
+            other.init,
+            |old, new| if old == new { new } else { Init::Maybe },
+        );
+        changed |= self
+            .obligation_live
+            .merge(other.obligation_live, |old, new| old || new);
         // A definite cause must hold on both paths, even when both are Init::No:
         // one path can be moved while the other was never initialized. Evidence
         // never changes the initialization lattice; strong writes clear it.
-        for (old, new) in self.moves.iter_mut().zip(other.moves) {
-            let joined = MoveCause::join(*old, new);
-            changed |= *old != joined;
-            *old = joined;
-        }
-        changed |= intersect_slots(&mut self.captures, other.captures);
-        changed |= intersect_slots(&mut self.predicates, other.predicates);
+        changed |= self.moves.merge(other.moves, MoveCause::join);
+        changed |= self
+            .captures
+            .merge(other.captures, |a, b| if a == b { a } else { None });
+        changed |= self
+            .predicates
+            .merge(other.predicates, |a, b| if a == b { a } else { None });
         let before = self.bounds.len() + self.variants.len();
         self.bounds.retain(|fact| other.bounds.contains(fact));
         self.variants.retain(|fact| other.variants.contains(fact));
@@ -129,23 +178,33 @@ impl State {
     fn forget_guards(&mut self) {
         self.bounds.clear();
         self.variants.clear();
-        self.predicates.fill(None);
+        self.predicates.values.clear();
+    }
+    fn canonicalize(&mut self) {
+        self.registries.canonicalize();
+        self.live.canonicalize();
+        self.init.canonicalize();
+        self.obligation_live.canonicalize();
+        self.moves.canonicalize();
+        self.captures.canonicalize();
+        self.predicates.canonicalize();
+    }
+    fn units(&self) -> usize {
+        1 + self.scopes.len()
+            + self.live.values.len()
+            + self.obligation_live.values.len()
+            + self.variants.len()
+            + 2 * (self.registries.values.len()
+                + self.init.values.len()
+                + self.moves.values.len()
+                + self.captures.values.len()
+                + self.predicates.values.len()
+                + self.bounds.len())
     }
 }
 
 fn span_key(span: Span) -> (crate::source::FileId, u32, u32) {
     (span.file, span.start, span.end)
-}
-
-fn intersect_slots(slots: &mut [Option<usize>], other: Vec<Option<usize>>) -> bool {
-    let mut changed = false;
-    for (old, new) in slots.iter_mut().zip(other) {
-        if *old != new && old.is_some() {
-            *old = None;
-            changed = true;
-        }
-    }
-    changed
 }
 
 #[derive(Clone, Debug)]
@@ -174,14 +233,13 @@ struct Worklist {
     queue: VecDeque<BlockId>,
     queued: Vec<bool>,
     remaining: usize,
-    width: usize,
     retained: usize,
+    joins: Vec<bool>,
 }
 impl Worklist {
-    fn new(body: &Body, paths: &Paths) -> Self {
-        let width = paths.leaves * 2 + body.locals.len() * 3 + body.scopes.len();
+    fn new(body: &Body) -> Self {
         let mut inputs = vec![None; body.blocks.len()];
-        inputs[body.entry.0 as usize] = Some(State::new(body, paths));
+        inputs[body.entry.0 as usize] = Some(State::new());
         let mut queued = vec![false; body.blocks.len()];
         queued[body.entry.0 as usize] = true;
         Self {
@@ -189,37 +247,66 @@ impl Worklist {
             queue: VecDeque::from([body.entry]),
             queued,
             remaining: WORK_LIMIT,
-            width,
-            retained: width,
+            retained: 1,
+            joins: join_points(body),
         }
     }
     fn charge(&mut self, cost: usize) -> Result<(), InvariantError> {
         self.remaining = self
             .remaining
             .checked_sub(cost)
-            .ok_or_else(|| InvariantError::new("MIR verifier work budget exceeded".into()))?;
+            .ok_or_else(|| InvariantError::resource_limit("work"))?;
         Ok(())
     }
-    fn push(&mut self, body: &Body, target: BlockId, state: State) -> Result<(), InvariantError> {
-        self.charge(self.width + state.bounds.len() + state.variants.len())?;
+    fn input(&mut self, id: BlockId) -> Result<State, InvariantError> {
+        let index = id.0 as usize;
+        self.queued[index] = false;
+        if self.joins[index] {
+            self.charge(
+                self.inputs[index]
+                    .as_ref()
+                    .expect("queued join state")
+                    .units(),
+            )?;
+            return Ok(self.inputs[index]
+                .as_ref()
+                .expect("queued join state")
+                .clone());
+        }
+        // A sole predecessor supplies the complete next input. Consuming it
+        // avoids retaining every straight-line prefix of a growing function.
+        // Joins (including the entry's implicit predecessor) retain the lattice
+        // state so loop convergence and all incoming-path checks are unchanged.
+        let state = self.inputs[index].take().expect("queued state");
+        self.retained -= state.units();
+        Ok(state)
+    }
+    fn push(
+        &mut self,
+        body: &Body,
+        target: BlockId,
+        mut state: State,
+    ) -> Result<(), InvariantError> {
         let block = body.block(target);
         if matches!(block.terminator, Terminator::Abort) && block.statements.is_empty() {
             return Ok(());
         }
+        state.canonicalize();
         let index = target.0 as usize;
+        self.charge(1 + self.inputs[index].as_ref().map_or(0, State::units) + state.units())?;
         let changed = if let Some(previous) = &mut self.inputs[index] {
-            previous.merge(state)?
+            let before = previous.units();
+            let changed = previous.merge(state)?;
+            self.retained = self.retained - before + previous.units();
+            changed
         } else {
-            self.retained = self
-                .retained
-                .saturating_add(self.width + state.bounds.len() + state.variants.len());
-            require(
-                self.retained <= STATE_LIMIT,
-                "MIR verifier state budget exceeded",
-            )?;
+            self.retained = self.retained.saturating_add(state.units());
             self.inputs[index] = Some(state);
             true
         };
+        if self.retained > STATE_LIMIT {
+            return Err(InvariantError::resource_limit("state"));
+        }
         if changed && !self.queued[index] {
             self.queued[index] = true;
             self.queue.push_back(target);
@@ -228,32 +315,48 @@ impl Worklist {
     }
 }
 
+fn join_points(body: &Body) -> Vec<bool> {
+    let mut predecessors = vec![0u8; body.blocks.len()];
+    predecessors[body.entry.0 as usize] = 1;
+    for block in &body.blocks {
+        for target in crate::mir::borrow::successors(&block.terminator) {
+            let count = &mut predecessors[target.0 as usize];
+            *count = count.saturating_add(1);
+        }
+    }
+    predecessors.into_iter().map(|count| count > 1).collect()
+}
+
 struct Flow<'a, 'p> {
     verifier: &'a Verifier<'p>,
     paths: Paths,
     sites: Sites<'p>,
     source_span: Span,
+    dropped_params: std::collections::BTreeSet<u32>,
 }
 impl Verifier<'_> {
-    pub(super) fn flow(&self) -> Result<(), InvariantError> {
+    pub(super) fn flow(&self) -> Result<std::collections::BTreeSet<u32>, InvariantError> {
         Flow {
             verifier: self,
-            paths: Paths::build(self.body, self.properties)?,
+            paths: Paths::build(
+                self.body,
+                self.properties,
+                !self.program.obligations.required.is_empty(),
+            )?,
             sites: Sites::build(self.body),
             source_span: self.source.body.span,
+            dropped_params: std::collections::BTreeSet::new(),
         }
         .run()
+        .map_err(|error| error.at(self.source.body.span))
     }
 }
 
 impl Flow<'_, '_> {
-    fn run(mut self) -> Result<(), InvariantError> {
+    fn run(mut self) -> Result<std::collections::BTreeSet<u32>, InvariantError> {
         let body = self.verifier.body;
-        let mut work = Worklist::new(body, &self.paths);
-        require(
-            work.width <= STATE_LIMIT,
-            "MIR verifier state budget exceeded",
-        )?;
+        let mut work = Worklist::new(body);
+        let path_cost = self.paths.max_root_width();
         let projection_cost = self
             .sites
             .captures
@@ -264,17 +367,15 @@ impl Flow<'_, '_> {
             .max(1);
         let mut rejected = None;
         while let Some(id) = work.queue.pop_front() {
-            work.queued[id.0 as usize] = false;
             let block = body.block(id);
-            let cost = work
-                .width
+            let mut state = work.input(id)?;
+            let cost = state
+                .units()
+                .saturating_add(path_cost)
                 .saturating_mul(block.statements.len() + 1)
-                .saturating_mul(projection_cost);
+                .saturating_mul(projection_cost)
+                .saturating_add(1);
             work.charge(cost)?;
-            let mut state = work.inputs[id.0 as usize]
-                .as_ref()
-                .expect("queued state")
-                .clone();
             let edges = match self.transfer(id, block, &mut state) {
                 Ok(edges) => edges,
                 Err(error) if error.user_code().is_some() => {
@@ -288,11 +389,15 @@ impl Flow<'_, '_> {
                 }
                 Err(error) => return Err(error.context(format!("bb{}", id.0))),
             };
+            work.charge(edges.iter().map(|(_, state)| state.units()).sum())?;
             for (target, state) in edges {
                 work.push(body, target, state)?;
             }
         }
-        rejected.map_or(Ok(()), |(_, error)| Err(error))
+        match rejected {
+            Some((_, error)) => Err(error),
+            None => Ok(self.dropped_params),
+        }
     }
 
     fn guards(&self, place: &Place, state: &State) -> Result<(), InvariantError> {
@@ -489,16 +594,30 @@ impl Flow<'_, '_> {
             | Rvalue::Repeat { value: operand, .. }
             | Rvalue::RepeatConst { value: operand, .. }
             | Rvalue::ArrayToSlice(operand)
+            | Rvalue::PointerToConst(operand)
+            | Rvalue::IntegerCast { operand, .. }
             | Rvalue::DynCoerce { value: operand, .. } => self.consume(operand, state)?,
             Rvalue::Binary { left, right, .. } => {
                 self.consume(left, state)?;
                 self.consume(right, state)?;
             }
-            Rvalue::Borrow { place, .. } | Rvalue::Length(place) => {
+            Rvalue::Borrow {
+                place,
+                mutable: true,
+            } => {
+                self.read(place, state)?;
+                self.restore_obligation_live(place.local, state);
+            }
+            Rvalue::Borrow {
+                place,
+                mutable: false,
+            }
+            | Rvalue::Length(place) => {
                 self.read(place, state)?;
             }
             Rvalue::AddressOf(place) => {
                 self.access(place, state, 0)?;
+                self.restore_obligation_live(place.local, state);
             }
             Rvalue::IsVariant { place, .. } => self.read_tag(place, state)?,
             Rvalue::Array(values) | Rvalue::Variant { fields: values, .. } => {
@@ -536,9 +655,9 @@ impl Flow<'_, '_> {
     fn invalidate_captures(&self, written: &Access, state: &mut State) {
         let invalid: Vec<_> = state
             .captures
+            .values
             .iter()
-            .enumerate()
-            .filter_map(|(local, capture)| {
+            .filter_map(|(&local, capture)| {
                 let capture = capture.as_ref()?;
                 let access = self.access(self.sites.captures[*capture], state, 1).ok()?;
                 let affected = if let Some(written) = written.node.filter(|_| !written.indexed) {
@@ -570,7 +689,7 @@ impl Flow<'_, '_> {
                 && (fresh || !place.projection.contains(&Projection::Deref))
         };
         state.variants.retain(keep);
-        for predicate in &mut state.predicates {
+        for predicate in state.predicates.values.values_mut() {
             if predicate.is_some_and(|id| !keep(&id)) {
                 *predicate = None;
             }
@@ -583,4 +702,56 @@ fn guarded(place: &Place) -> bool {
         .projection
         .iter()
         .any(|projection| matches!(projection, Projection::Downcast(_)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absent_initialization_is_no_and_does_not_erase_a_missing_path() {
+        let mut left = Slots::new(Init::No);
+        let mut right = Slots::new(Init::No);
+        right[7] = Init::Yes;
+        assert!(left.merge(right, |a, b| if a == b { a } else { Init::Maybe }));
+        assert_eq!(left[7], Init::Maybe);
+        assert_eq!(left[8], Init::No);
+        assert!(!left.merge(Slots::new(Init::No), |a, b| if a == b {
+            a
+        } else {
+            Init::Maybe
+        }));
+        left[7] = Init::No;
+        left.canonicalize();
+        assert!(left.values.is_empty());
+    }
+
+    #[test]
+    fn sparse_move_witnesses_keep_definite_and_possible_paths_distinct() {
+        let span = Span::new(crate::source::FileId(0), 4, 8);
+        let moved = MoveCause {
+            span,
+            certainty: MoveCertainty::Definite,
+        };
+        let mut state = State::new();
+        state.moves[2] = Some(moved);
+        let same = state.clone();
+        assert!(!state.merge(same).unwrap());
+        assert_eq!(state.moves[2].unwrap().certainty, MoveCertainty::Definite);
+        assert!(state.merge(State::new()).unwrap());
+        assert_eq!(state.moves[2].unwrap().certainty, MoveCertainty::Possible);
+    }
+
+    #[test]
+    fn verifier_limits_are_source_diagnostics_and_do_not_claim_unsafety() {
+        let span = Span::new(crate::source::FileId(0), 4, 8);
+        let error = InvariantError::resource_limit("state")
+            .at(span)
+            .context("function #99: bb88".into());
+        let diagnostic = error.user_diagnostic(span).unwrap();
+        assert_eq!(diagnostic.code, "E-FRONTEND-LIMIT");
+        assert!(!diagnostic.message.contains("function #"));
+        assert_eq!(diagnostic.primary, span);
+        assert!(!diagnostic.helps.is_empty());
+    }
 }

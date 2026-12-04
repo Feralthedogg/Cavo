@@ -1,5 +1,5 @@
 use super::*;
-use crate::types::GenericParamKind;
+use crate::{ctfe, types::GenericParamKind};
 
 impl Context<'_> {
     pub(in crate::sema) fn prepare_implementations(&mut self) {
@@ -58,6 +58,7 @@ impl Context<'_> {
 
     pub(in crate::sema) fn validate_implementations(&mut self) {
         self.collect_trait_bounds();
+        self.bind_lifetime_contracts();
         self.activate_bound_checks();
         self.reject_supertrait_cycles();
         self.validate_language_roles();
@@ -65,6 +66,7 @@ impl Context<'_> {
             self.validate_implementation(index);
         }
         self.validate_trait_requirements();
+        self.validate_associated_cycles();
         self.reject_overlapping_implementations();
         self.validate_dynamic_types();
     }
@@ -171,6 +173,7 @@ impl Context<'_> {
             for generic in generics {
                 self.collect_parameter_bounds(owner, module, generic, &parameters);
             }
+            self.collect_where_bounds(owner, module, &item.where_clause, &parameters);
         }
         self.inherit_method_bounds();
         self.inherit_trait_bounds();
@@ -194,11 +197,14 @@ impl Context<'_> {
         };
         let parameter = *index;
         for &bound in bounds {
+            if self.collect_callable_bound(owner, parameters[&name.symbol], bound, parameters) {
+                continue;
+            }
             if let Some(trait_ref) = self.trait_reference(bound, module, owner, parameters) {
                 self.program.definitions[owner]
                     .bounds
                     .push(model::TraitBound {
-                        parameter,
+                        subject: model::BoundSubject::Parameter(parameter),
                         trait_ref,
                     });
             }
@@ -215,23 +221,120 @@ impl Context<'_> {
         owners.sort_unstable_by_key(|(method, _)| method.0);
         for (method, owner) in owners {
             let arguments = self.program.types.generic_arguments(method);
+            self.inherit_where_contract(owner, method, &arguments);
             let bounds = self.definition(owner).bounds.clone();
-            for mut bound in bounds {
+            for bound in bounds {
+                if let Some(bound) = self.inherited_bound(bound, owner, method, &arguments) {
+                    self.program.definitions[method].bounds.push(bound);
+                }
+            }
+        }
+    }
+
+    pub(in crate::sema) fn inherit_where_contract(
+        &mut self,
+        owner: DefId,
+        method: DefId,
+        arguments: &[GenericArg],
+    ) {
+        self.inherit_callable_bounds(owner, method, arguments);
+        self.inherit_effect_bounds(owner, method, arguments);
+        let edges = self.program.types.declared_outlives(owner).to_vec();
+        for (longer, shorter) in edges {
+            let mapped = self
+                .program
+                .types
+                .substitute_arg(GenericArg::Lifetime(longer), owner, arguments)
+                .and_then(|longer| {
+                    self.program
+                        .types
+                        .substitute_arg(GenericArg::Lifetime(shorter), owner, arguments)
+                        .map(|shorter| (longer, shorter))
+                });
+            match mapped {
+                Ok((GenericArg::Lifetime(a), GenericArg::Lifetime(b))) => {
+                    self.program.types.declare_outlives(method, a, b)
+                }
+                _ => self.error(
+                    "E-REGION-BOUND",
+                    "cannot inherit the lifetime obligation",
+                    self.definition(method).span,
+                ),
+            }
+        }
+    }
+
+    fn inherit_effect_bounds(&mut self, owner: DefId, method: DefId, arguments: &[GenericArg]) {
+        for (index, upper) in self.program.types.effect_constraints(owner) {
+            let Some(GenericArg::Effect(actual)) = arguments.get(index as usize) else {
+                continue;
+            };
+            let value = self.program.types.effect_row(*actual);
+            let mut terms = value.terms.iter();
+            let (
+                Some(crate::types::EffectTerm::Parameter {
+                    owner: found,
+                    index: destination,
+                }),
+                None,
+            ) = (terms.next(), terms.next())
+            else {
+                continue;
+            };
+            if *found != method || !value.fixed.is_empty() {
+                continue;
+            }
+            let destination = *destination;
+            match self
+                .program
+                .types
+                .substitute_effect_row(upper, owner, arguments)
+            {
+                Ok(row) => self
+                    .program
+                    .types
+                    .constrain_effect(method, destination, row),
+                Err(error) => self.error(
+                    "E-EFFECT-BOUND",
+                    error.to_string(),
+                    self.definition(method).span,
+                ),
+            }
+        }
+    }
+
+    pub(in crate::sema) fn inherited_bound(
+        &mut self,
+        mut bound: model::TraitBound,
+        owner: DefId,
+        method: DefId,
+        arguments: &[GenericArg],
+    ) -> Option<model::TraitBound> {
+        let subject = bound.subject.ty(&mut self.program.types, owner);
+        let mapped = self
+            .program
+            .types
+            .substitute_generics(subject, owner, arguments)
+            .and_then(|subject| {
+                bound.subject =
+                    model::BoundSubject::from_type(&self.program.types, method, subject);
                 for argument in &mut bound.trait_ref.arguments {
-                    match self
+                    *argument = self
                         .program
                         .types
-                        .substitute_arg(*argument, owner, &arguments)
-                    {
-                        Ok(value) => *argument = value,
-                        Err(error) => self.error(
-                            "E-TRAIT-BOUND",
-                            error.to_string(),
-                            self.definition(method).span,
-                        ),
-                    }
+                        .substitute_arg(*argument, owner, arguments)?;
                 }
-                self.program.definitions[method].bounds.push(bound);
+                Ok(bound)
+            });
+        match mapped {
+            Ok(bound) => Some(bound),
+            Err(error) => {
+                self.error(
+                    "E-TRAIT-BOUND",
+                    error.to_string(),
+                    self.definition(method).span,
+                );
+                None
             }
         }
     }
@@ -243,34 +346,24 @@ impl Context<'_> {
             for method in trait_.methods {
                 let arguments = self.program.types.generic_arguments(method.definition);
                 let inherited = &arguments[1..method.inherited_parameters as usize];
+                self.inherit_where_contract(trait_.definition, method.definition, inherited);
                 self.program.definitions[method.definition]
                     .bounds
                     .push(model::TraitBound {
-                        parameter: 0,
+                        subject: model::BoundSubject::Parameter(0),
                         trait_ref: model::TraitRef {
                             definition: trait_.definition,
                             arguments: inherited.to_vec(),
                         },
                     });
-                for mut bound in trait_bounds.clone() {
-                    bound.parameter += 1;
-                    for argument in &mut bound.trait_ref.arguments {
-                        match self.program.types.substitute_arg(
-                            *argument,
-                            trait_.definition,
-                            inherited,
-                        ) {
-                            Ok(value) => *argument = value,
-                            Err(error) => self.error(
-                                "E-TRAIT-BOUND",
-                                error.to_string(),
-                                self.definition(method.definition).span,
-                            ),
-                        }
+                for bound in trait_bounds.clone() {
+                    if let Some(bound) =
+                        self.inherited_bound(bound, trait_.definition, method.definition, inherited)
+                    {
+                        self.program.definitions[method.definition]
+                            .bounds
+                            .push(bound);
                     }
-                    self.program.definitions[method.definition]
-                        .bounds
-                        .push(bound);
                 }
             }
         }
@@ -300,6 +393,8 @@ impl Context<'_> {
         if matches!(
             role,
             model::LanguageItem::Copy
+                | model::LanguageItem::SimdLane
+                | model::LanguageItem::SimdIntegerLane
                 | model::LanguageItem::Send
                 | model::LanguageItem::Sync
                 | model::LanguageItem::TaskTransfer
@@ -343,7 +438,9 @@ impl Context<'_> {
         method: &model::TraitMethod,
         role: model::LanguageItem,
     ) -> bool {
-        let Ty::Function { parameters, result } = self
+        let Ty::Function {
+            parameters, result, ..
+        } = self
             .program
             .types
             .get(self.definition(method.definition).ty)
@@ -361,6 +458,8 @@ impl Context<'_> {
             .map(|index| TyId(index as u32));
         match role {
             model::LanguageItem::Copy
+            | model::LanguageItem::SimdLane
+            | model::LanguageItem::SimdIntegerLane
             | model::LanguageItem::Send
             | model::LanguageItem::Sync
             | model::LanguageItem::TaskTransfer
@@ -456,6 +555,23 @@ impl Context<'_> {
             return;
         };
         let trait_ = self.program.traits[trait_index].clone();
+        let invalid_lane = match trait_.language_item {
+            Some(model::LanguageItem::SimdLane) => {
+                !crate::simd::lane(&self.program.types, implementation.target)
+            }
+            Some(model::LanguageItem::SimdIntegerLane) => {
+                !crate::simd::lane(&self.program.types, implementation.target)
+                    || !self.program.types.integer(implementation.target)
+            }
+            _ => false,
+        };
+        if invalid_lane {
+            self.error(
+                "E-SIMD-LANE",
+                "SIMD lanes require a supported primitive integer or float",
+                self.definition(implementation.definition).span,
+            );
+        }
         self.validate_transfer_implementation(&implementation, trait_.language_item);
         if self
             .program
@@ -577,6 +693,24 @@ impl Context<'_> {
         let Some(method) = self.bind_impl_method(index, implementation, declaration) else {
             return;
         };
+        let Some(expected_arguments) = self.implementation_method_arguments(implementation, method)
+        else {
+            return;
+        };
+        self.inherit_where_contract(declaration.definition, method, &expected_arguments);
+        self.attach_callable_premises(method);
+        self.program
+            .modular
+            .method_arguments
+            .insert(method, expected_arguments.clone());
+        self.compare_method_signature(declaration.definition, method, &expected_arguments);
+    }
+
+    fn implementation_method_arguments(
+        &mut self,
+        implementation: &model::Impl,
+        method: DefId,
+    ) -> Option<Vec<GenericArg>> {
         let inherited = self
             .definition(implementation.definition)
             .generic_parameter_kinds
@@ -593,7 +727,7 @@ impl Context<'_> {
                 "implementation Self substitution failed",
                 self.definition(method).span,
             );
-            return;
+            return None;
         };
         let mut expected_arguments = vec![GenericArg::Type(target)];
         for argument in &implementation
@@ -614,12 +748,12 @@ impl Context<'_> {
                         error.to_string(),
                         self.definition(method).span,
                     );
-                    return;
+                    return None;
                 }
             }
         }
         expected_arguments.extend_from_slice(&arguments[inherited..]);
-        self.compare_method_signature(declaration.definition, method, &expected_arguments);
+        Some(expected_arguments)
     }
 
     fn bind_impl_method(
@@ -673,11 +807,11 @@ impl Context<'_> {
             );
             return;
         }
-        let expected = self.program.types.substitute_generics(
-            self.definition(declaration).ty,
-            declaration,
-            arguments,
-        );
+        let expected = self
+            .program
+            .types
+            .substitute_generics(self.definition(declaration).ty, declaration, arguments)
+            .and_then(|ty| self.with_impl_lifetime_context(ty, implementation));
         let actual = self.definition(implementation).ty;
         // Elided receiver lifetimes are universally callable on both sides.
         // Compare their closed binders, retaining all explicit relationships.
@@ -687,6 +821,9 @@ impl Context<'_> {
             .generalize_callable(actual, implementation);
         let expected = expected
             .ok()
+            .and_then(|ty| {
+                ctfe::normalize_type_constants(&mut self.program, ty, ctfe::Limits::default()).ok()
+            })
             .and_then(|ty| self.program.types.generalize_callable(ty, implementation));
         if !actual
             .zip(expected)
@@ -700,6 +837,11 @@ impl Context<'_> {
         }
         let required = self.definition(declaration).attributes.clone();
         for attribute in required {
+            if crate::modular::is_contract_attribute(self.symbols.get(attribute.name)) {
+                // The structured contract pass owns effect inheritance and
+                // refinement; inherited tokens are not a second declaration.
+                continue;
+            }
             if !self.program.definitions[implementation]
                 .attributes
                 .iter()
@@ -712,6 +854,47 @@ impl Context<'_> {
                     .push(attribute);
             }
         }
+    }
+
+    fn with_impl_lifetime_context(
+        &mut self,
+        ty: TyId,
+        method: DefId,
+    ) -> Result<TyId, crate::types::ConstError> {
+        let Some(&owner) = self.trait_state.method_owners.get(&method) else {
+            return Ok(ty);
+        };
+        let Ty::Function {
+            parameters,
+            result,
+            mut effects,
+        } = self.program.types.get(ty).clone()
+        else {
+            return Ok(ty);
+        };
+        let arguments = self.program.types.generic_arguments(method);
+        for (a, b) in self.program.types.declared_outlives(owner).to_vec() {
+            let GenericArg::Lifetime(a) =
+                self.program
+                    .types
+                    .substitute_arg(GenericArg::Lifetime(a), owner, &arguments)?
+            else {
+                return Err(crate::types::ConstError::Kind);
+            };
+            let GenericArg::Lifetime(b) =
+                self.program
+                    .types
+                    .substitute_arg(GenericArg::Lifetime(b), owner, &arguments)?
+            else {
+                return Err(crate::types::ConstError::Kind);
+            };
+            effects.requires_outlives.push((a, b));
+        }
+        Ok(self.program.types.intern(Ty::Function {
+            parameters,
+            result,
+            effects,
+        }))
     }
 
     fn validate_dynamic_types(&mut self) {

@@ -1,0 +1,110 @@
+import std::channel;
+import std::sync;
+import std::sync::atomic;
+
+// The test host records these sites. The waits run through their usual paths.
+const u64 RECV_PARK = 1;
+const u64 SELECT_PARK = 2;
+const u64 COND_PARK = 3;
+const u64 INNER_DRAIN = 4;
+const u64 OUTER_DRAIN = 5;
+const u64 QUEUED_LEFT = 6;
+const u64 QUEUED_RIGHT = 7;
+const u64 PENDING_LEFT = 8;
+const u64 PENDING_RIGHT = 9;
+const u64 UNEXPECTED_RETURN = 11;
+
+@bounded @effects(write_memory)
+void mark(u64 event) {
+    auto marker = atomic::Atomic::<u64>::new(0);
+    marker.fetch_add(event, atomic::Ordering::SeqCst);
+}
+
+struct Counts { i32 recv; i32 select; i32 cond; }
+struct Loan<'a> { &'a mut i32 drops; }
+impl<'a> Drop for Loan<'a> {
+    void drop(&mut self) { *self.drops += 1; }
+}
+
+struct Message { u64 event; }
+impl Drop for Message {
+    void drop(&mut self) { mark(self.event); }
+}
+
+void receive(&channel::Receiver<i32> receiver, Loan note) {
+    mark(RECV_PARK);
+    receiver.recv();
+    mark(UNEXPECTED_RETURN);
+    panic("recv returned normally during stop");
+}
+
+void select_send(&channel::Sender<Message> left, &channel::Sender<Message> right, Loan note) {
+    auto set = channel::SelectSet::<Message>::new();
+    match (set.send(left, Message { event: PENDING_LEFT })) {
+        Result::Ok(_) => {}, _ => { panic("left select admission"); }
+    };
+    match (set.send(right, Message { event: PENDING_RIGHT })) {
+        Result::Ok(_) => {}, _ => { panic("right select admission"); }
+    };
+    mark(SELECT_PARK);
+    set.wait();
+    mark(UNEXPECTED_RETURN);
+    panic("select returned normally during stop");
+}
+
+void cond_wait(&sync::Condvar condition, &sync::Mutex<i32> lock, Loan note) {
+    auto guard = lock.lock();
+    mark(COND_PARK);
+    condition.wait(move guard);
+    mark(UNEXPECTED_RETURN);
+    panic("Condvar returned normally during stop");
+}
+
+void nested_waiters(&mut Counts counts) {
+    auto recv = match (channel::bounded::<i32>(1)) {
+        Result::Ok(value) => move value, _ => { panic("recv queue"); return; }
+    };
+    auto left = match (channel::bounded::<Message>(1)) {
+        Result::Ok(value) => move value, _ => { panic("left queue"); return; }
+    };
+    auto right = match (channel::bounded::<Message>(1)) {
+        Result::Ok(value) => move value, _ => { panic("right queue"); return; }
+    };
+    auto lock = match (sync::Mutex::new(42)) {
+        Result::Ok(value) => move value, _ => { panic("mutex"); return; }
+    };
+    auto condition = match (sync::Condvar::new()) {
+        Result::Ok(value) => move value, _ => { panic("condvar"); return; }
+    };
+    match (left.sender.send(Message { event: QUEUED_LEFT })) {
+        Result::Ok(_) => {}, _ => { panic("could not fill left queue"); }
+    };
+    match (right.sender.send(Message { event: QUEUED_RIGHT })) {
+        Result::Ok(_) => {}, _ => { panic("could not fill right queue"); }
+    };
+    scope {
+        match (spawn receive(&recv.receiver, Loan { drops: &mut counts.recv })) {
+            Result::Ok(_) => {}, _ => { panic("recv admission"); }
+        };
+        match (spawn select_send(&left.sender, &right.sender, Loan { drops: &mut counts.select })) {
+            Result::Ok(_) => {}, _ => { panic("select admission"); }
+        };
+        match (spawn cond_wait(&condition, &lock, Loan { drops: &mut counts.cond })) {
+            Result::Ok(_) => {}, _ => { panic("Condvar admission"); }
+        };
+        mark(INNER_DRAIN);
+    }
+    // Destroying the queues and mutex here also checks for remaining waiters
+    // and that Condvar's interrupted reacquire was followed by an unlock.
+}
+
+i32 main() {
+    Counts counts = Counts { recv: 0, select: 0, cond: 0 };
+    scope {
+        match (spawn nested_waiters(&mut counts)) {
+            Result::Ok(_) => {}, Result::Err(_) => { return 90; }
+        };
+        mark(OUTER_DRAIN);
+    }
+    return if (counts.recv == 1 && counts.select == 1 && counts.cond == 1) { 42 } else { 91 };
+}

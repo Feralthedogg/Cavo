@@ -1,0 +1,452 @@
+module std::net;
+import std::io;
+import std::str;
+import std::time;
+
+pub struct TcpListener { i64 handle; }
+pub struct TcpStream { i64 handle; }
+pub struct UdpSocket { i64 handle; }
+
+// IP octets are in network order. The last V6 field is the interface scope ID.
+pub enum SocketAddr { V4(u8[4], u16), V6(u8[16], u16, u32) }
+impl Copy for SocketAddr {}
+
+pub struct Datagram { pub usize received; pub SocketAddr peer; }
+pub enum ResolveError { Os(io::Error), Allocation, InvalidAddresses }
+pub enum ConnectError { Resolve(ResolveError), Io(io::Error), NoAddresses }
+pub enum Shutdown { Read, Write, Both }
+impl Copy for Shutdown {}
+
+const usize ENDPOINT_BYTES = 23;
+const usize RESOLVE_CAPACITY = 64 * ENDPOINT_BYTES;
+
+@intrinsic(sys_net_bind) @effects(write_memory, ffi, block)
+i32 bind_raw(&[u8] ip, u16 port, u32 scope_id, &mut i64 out_handle);
+@intrinsic(sys_net_local_port) @effects(write_memory, ffi) @bounded
+i32 local_port_raw(i64 handle, &mut u16 out_port);
+@intrinsic(sys_net_accept) @effects(write_memory, ffi, park, cancel)
+i32 accept_raw(i64 handle, u64 deadline, &mut i64 out_stream);
+@intrinsic(sys_net_connect) @effects(write_memory, ffi, park, cancel)
+i32 connect_raw(&[u8] ip, u16 port, u32 scope_id, u64 deadline, &mut i64 out_stream);
+@intrinsic(system_net_endpoint) @effects(write_memory, ffi) @bounded
+i32 endpoint_raw(i64 handle, i32 kind, &mut [u8] output);
+@intrinsic(system_net_control) @effects(write_memory, ffi) @bounded
+i32 control_raw(i64 handle, i32 action, i32 value);
+@intrinsic(system_net_disconnected) @effects(ffi) @bounded
+i32 disconnected_raw(i32 error);
+@intrinsic(sys_net_resolve) @effects(io::OsStream)
+i32 resolve_raw(&str host, u16 port, u64 deadline, &mut [u8] addresses, &mut usize bytes);
+@intrinsic(sys_udp_bind) @effects(write_memory, ffi, block)
+i32 udp_bind_raw(&[u8] ip, u16 port, u32 scope_id, &mut i64 out_handle);
+@intrinsic(sys_udp_send) @effects(write_memory, ffi, park, cancel)
+i32 udp_send_raw(i64 handle, &[u8] data, &[u8] ip, u16 port, u32 scope_id, &mut usize count);
+@intrinsic(sys_udp_recv) @effects(write_memory, ffi, park, cancel)
+i32 udp_recv_raw(i64 handle, &mut [u8] data, &mut [u8] peer, &mut usize count);
+@intrinsic(sys_read) @effects(write_memory, ffi, park, cancel)
+i32 read_raw(i64 handle, &mut [u8] buffer, u64 deadline, &mut usize read_bytes);
+@intrinsic(sys_write) @effects(write_memory, ffi, park, cancel)
+i32 write_raw(i64 handle, &[u8] buffer, usize offset, u64 deadline, &mut usize written_bytes);
+@intrinsic(sys_close) @effects(write_memory, ffi) @bounded
+i32 close_raw(i64 handle);
+@intrinsic(sys_is_timeout) @effects() @bounded
+bool is_timeout_raw(i32 code);
+
+@effects() @bounded
+pub bool is_timeout(io::Error error) {
+    return error.code == io::DEADLINE_EXPIRED || is_timeout_raw(error.code);
+}
+
+@effects(ffi) @bounded
+pub bool is_disconnected(io::Error error) { return disconnected_raw(error.code) != 0; }
+
+@effects() @bounded
+io::Error expired_connection() { return io::Error { code: io::DEADLINE_EXPIRED, written: 0 }; }
+
+@effects(write_memory, ffi, poll, cancel)
+Result<SocketAddr, io::Error> socket_endpoint(i64 handle, i32 kind) {
+    u8[23] encoded = [0; 23];
+    finish_unit(endpoint_raw(handle, kind, &mut encoded))?;
+    return Result::Ok(decode_socket_address(&encoded, 0));
+}
+
+@effects(write_memory, ffi) @bounded
+Result<void, io::Error> socket_shutdown(i64 handle, Shutdown direction) {
+    i32 value = match (direction) { Shutdown::Read => 0, Shutdown::Write => 1, Shutdown::Both => 2 };
+    return finish_unit(control_raw(handle, 2, value));
+}
+
+@effects() @bounded
+Result<usize, io::Error> finish_count(i32 code, usize count) {
+    if (code != 0) { return Result::Err(io::Error { code: code, written: count }); }
+    return Result::Ok(count);
+}
+
+@effects() @bounded
+Result<void, io::Error> finish_unit(i32 code) {
+    if (code != 0) { return Result::Err(io::Error { code: code, written: 0 }); }
+    return Result::Ok(());
+}
+
+impl Drop for TcpListener {
+    @effects(write_memory, ffi) @bounded
+    void drop(&mut self) {
+        if (self.handle >= 0) {
+            i64 handle = self.handle;
+            self.handle = -1;
+            i32 ignored = close_raw(handle);
+        }
+    }
+}
+
+impl Drop for TcpStream {
+    @effects(write_memory, ffi) @bounded
+    void drop(&mut self) {
+        if (self.handle >= 0) {
+            i64 handle = self.handle;
+            self.handle = -1;
+            i32 ignored = close_raw(handle);
+        }
+    }
+}
+
+impl Drop for UdpSocket {
+    @effects(write_memory, ffi) @bounded
+    void drop(&mut self) {
+        if (self.handle >= 0) {
+            i64 handle = self.handle;
+            self.handle = -1;
+            i32 ignored = close_raw(handle);
+        }
+    }
+}
+
+impl UdpSocket {
+    @effects(write_memory, ffi, block, poll, cancel)
+    pub Result<Self, io::Error> bind(SocketAddr address) {
+        i64 handle = -1;
+        i32 code = match (address) {
+            SocketAddr::V4(ip, port) => udp_bind_raw(&ip, port, 0, &mut handle),
+            SocketAddr::V6(ip, port, scope_id) => udp_bind_raw(&ip, port, scope_id, &mut handle),
+        };
+        finish_unit(code)?;
+        return Result::Ok(Self { handle });
+    }
+
+    @effects(write_memory, ffi) @bounded
+    pub Result<u16, io::Error> local_port(&self) {
+        u16 port = 0;
+        finish_unit(local_port_raw(self.handle, &mut port))?;
+        return Result::Ok(port);
+    }
+
+    @effects(write_memory, ffi, poll, cancel)
+    pub Result<SocketAddr, io::Error> local_addr(&self) { return socket_endpoint(self.handle, 0); }
+
+    @effects(io::OsStream)
+    pub Result<usize, io::Error> send_to(&mut self, &[u8] data, SocketAddr peer) {
+        usize count = 0;
+        i32 code = match (peer) {
+            SocketAddr::V4(ip, port) => udp_send_raw(self.handle, data, &ip, port, 0, &mut count),
+            SocketAddr::V6(ip, port, scope_id) => udp_send_raw(self.handle, data, &ip, port, scope_id, &mut count),
+        };
+        return finish_count(code, count);
+    }
+
+    // A successful receive consumes one datagram. Excess bytes are discarded
+    // if the datagram exceeds the buffer, and zero means an empty receive.
+    @effects(io::OsStream)
+    pub Result<Datagram, io::Error> recv_from(&mut self, &mut [u8] data) {
+        u8[23] peer = [0; 23];
+        usize count = 0;
+        i32 code = udp_recv_raw(self.handle, data, &mut peer, &mut count);
+        usize received = finish_count(code, count)?;
+        return Result::Ok(Datagram { received, peer: decode_socket_address(&peer, 0) });
+    }
+
+    @effects(write_memory, ffi) @bounded
+    pub Result<void, io::Error> close(move self) {
+        i64 handle = self.handle;
+        self.handle = -1;
+        return finish_unit(close_raw(handle));
+    }
+}
+
+@effects(write_memory, poll, cancel)
+SocketAddr decode_socket_address(&[u8] peer, usize start) {
+    u16 port = (peer[start + 17] as u16) | ((peer[start + 18] as u16) << 8);
+    if (peer[start] == 4) {
+        return SocketAddr::V4([peer[start + 1], peer[start + 2], peer[start + 3], peer[start + 4]], port);
+    }
+    u8[16] ip = [0; 16];
+    for (usize index = 0; index < 16; index += 1) { ip[index] = peer[start + index + 1]; }
+    u32 scope_id = (peer[start + 19] as u32) | ((peer[start + 20] as u32) << 8)
+        | ((peer[start + 21] as u32) << 16) | ((peer[start + 22] as u32) << 24);
+    return SocketAddr::V6(ip, port, scope_id);
+}
+
+// Use the OS resolver's order, with the requested TCP port on every address.
+@effects(io::OsStream, alloc, free_memory)
+pub Result<Vec<SocketAddr>, ResolveError> resolve(&str host, u16 port) {
+    return resolve_at(host, port, u64::MAX);
+}
+
+@effects(io::OsStream, alloc, free_memory)
+pub Result<Vec<SocketAddr>, ResolveError> resolve_until(&str host, u16 port, time::Deadline deadline) {
+    if (deadline.elapsed()) { return Result::Err(ResolveError::Os(expired_connection())); }
+    return resolve_at(host, port, deadline.as_nanos());
+}
+
+@effects(io::OsStream, alloc, free_memory)
+Result<Vec<SocketAddr>, ResolveError> resolve_at(&str host, u16 port, u64 deadline) {
+    u8[RESOLVE_CAPACITY] buffer = [0; RESOLVE_CAPACITY];
+    usize count = 0;
+    i32 code = resolve_raw(host, port, deadline, &mut buffer, &mut count);
+    if (code != 0) { return Result::Err(ResolveError::Os(io::Error { code, written: 0 })); }
+    if (count > RESOLVE_CAPACITY || count % ENDPOINT_BYTES != 0) {
+        return Result::Err(ResolveError::InvalidAddresses);
+    }
+    auto addresses = match (Vec::<SocketAddr>::with_capacity(count / ENDPOINT_BYTES)) {
+        Result::Ok(list) => move list,
+        Result::Err(_) => { return Result::Err(ResolveError::Allocation); }
+    };
+    for (usize start = 0; start < count; start += ENDPOINT_BYTES) {
+        if (buffer[start] != 4 && buffer[start] != 16) { return Result::Err(ResolveError::InvalidAddresses); }
+        if (addresses.push(decode_socket_address(&buffer, start)).is_err()) {
+            return Result::Err(ResolveError::Allocation);
+        }
+    }
+    return Result::Ok(move addresses);
+}
+
+impl io::Reader<effect(io::OsStream)> for TcpStream {
+    @effects(io::OsStream)
+    Result<usize, io::Error> read_chunk(&mut self, &mut [u8] buffer, usize start, Option<time::Deadline> deadline) {
+        return match (slice::split_at_mut(buffer, start)) {
+            Option::Some(parts) => match (deadline) {
+                Option::Some(end) => self.read_until(move parts.right, end),
+                Option::None => self.read(move parts.right),
+            },
+            Option::None => Result::Err(io::Error { code: io::INVALID_TRANSFER, written: 0 }),
+        };
+    }
+}
+
+impl io::Writer<effect(io::OsStream)> for TcpStream {
+    @effects(io::OsStream)
+    Result<usize, io::Error> write_chunk(&mut self, &[u8] buffer, Option<time::Deadline> deadline) {
+        return match (deadline) {
+            Option::Some(end) => self.write_until(buffer, end),
+            Option::None => self.write(buffer),
+        };
+    }
+}
+
+impl TcpListener {
+    @effects(write_memory, ffi, block, poll, cancel)
+    pub Result<TcpListener, io::Error> bind(SocketAddr address) {
+        i64 handle = -1;
+        i32 code = match (address) {
+            SocketAddr::V4(ip, port) => bind_raw(&ip, port, 0, &mut handle),
+            SocketAddr::V6(ip, port, scope_id) => bind_raw(&ip, port, scope_id, &mut handle),
+        };
+        if (code != 0) { return Result::Err(io::Error { code: code, written: 0 }); }
+        return Result::Ok(TcpListener { handle: handle });
+    }
+
+    @effects(write_memory, ffi, block, poll, cancel)
+    pub Result<TcpListener, io::Error> bind_loopback(u16 port) {
+        return Self::bind(SocketAddr::V4([127, 0, 0, 1], port));
+    }
+
+    @effects(write_memory, ffi) @bounded
+    pub Result<u16, io::Error> local_port(&self) {
+        u16 port = 0;
+        i32 code = local_port_raw(self.handle, &mut port);
+        if (code != 0) { return Result::Err(io::Error { code: code, written: 0 }); }
+        return Result::Ok(port);
+    }
+
+    @effects(write_memory, ffi, poll, park, cancel)
+    pub Result<TcpStream, io::Error> accept(&self) {
+        return self.accept_with_deadline(u64::MAX);
+    }
+
+    @effects(io::OsStream)
+    pub Result<TcpStream, io::Error> accept_until(&self, time::Deadline deadline) {
+        if (deadline.elapsed()) { return Result::Err(expired_connection()); }
+        return self.accept_with_deadline(deadline.as_nanos());
+    }
+
+    @effects(io::OsStream)
+    Result<TcpStream, io::Error> accept_with_deadline(&self, u64 deadline) {
+        i64 stream = -1;
+        i32 code = accept_raw(self.handle, deadline, &mut stream);
+        if (code != 0) { return Result::Err(io::Error { code: code, written: 0 }); }
+        return Result::Ok(TcpStream { handle: stream });
+    }
+
+    @effects(write_memory, ffi, poll, cancel)
+    pub Result<SocketAddr, io::Error> local_addr(&self) { return socket_endpoint(self.handle, 0); }
+
+    @effects(write_memory, ffi) @bounded
+    pub Result<void, io::Error> close(move self) {
+        i64 handle = self.handle;
+        self.handle = -1;
+        return finish_unit(close_raw(handle));
+    }
+}
+
+impl TcpStream {
+    @effects(write_memory, ffi, poll, park, cancel)
+    pub Result<TcpStream, io::Error> connect(SocketAddr address) {
+        return Self::connect_with_deadline(address, u64::MAX);
+    }
+
+    @effects(io::OsStream)
+    pub Result<TcpStream, io::Error> connect_until(SocketAddr address, time::Deadline deadline) {
+        if (deadline.elapsed()) { return Result::Err(expired_connection()); }
+        return Self::connect_with_deadline(address, deadline.as_nanos());
+    }
+
+    @effects(io::OsStream)
+    Result<TcpStream, io::Error> connect_with_deadline(SocketAddr address, u64 deadline) {
+        i64 stream = -1;
+        i32 code = match (address) {
+            SocketAddr::V4(ip, port) => connect_raw(&ip, port, 0, deadline, &mut stream),
+            SocketAddr::V6(ip, port, scope_id) => connect_raw(&ip, port, scope_id, deadline, &mut stream),
+        };
+        if (code != 0) { return Result::Err(io::Error { code: code, written: 0 }); }
+        return Result::Ok(TcpStream { handle: stream });
+    }
+
+    @effects(write_memory, ffi, poll, park, cancel)
+    pub Result<TcpStream, io::Error> connect_loopback(u16 port) {
+        return Self::connect(SocketAddr::V4([127, 0, 0, 1], port));
+    }
+
+    @effects(io::OsStream, alloc, free_memory)
+    pub Result<TcpStream, ConnectError> connect_host(&str host, u16 port, time::Deadline deadline) {
+        if (deadline.elapsed()) { return Result::Err(ConnectError::Io(expired_connection())); }
+        match (parse_ip(host)) {
+            Option::Some(ip) => {
+                return connect_result(Self::connect_until(SocketAddr::from_ip(ip, port), deadline));
+            },
+            Option::None => {},
+        };
+        auto addresses = match (resolve_until(host, port, deadline)) {
+            Result::Ok(values) => move values,
+            Result::Err(ResolveError::Os(error)) => {
+                if (is_timeout(error)) { return Result::Err(ConnectError::Io(error)); }
+                return Result::Err(ConnectError::Resolve(ResolveError::Os(error)));
+            },
+            Result::Err(error) => { return Result::Err(ConnectError::Resolve(move error)); },
+        };
+        return connect_addresses(addresses.as_slice(), deadline);
+    }
+
+    @effects(write_memory, ffi, poll, cancel)
+    pub Result<SocketAddr, io::Error> local_addr(&self) { return socket_endpoint(self.handle, 0); }
+
+    @effects(write_memory, ffi, poll, cancel)
+    pub Result<SocketAddr, io::Error> peer_addr(&self) { return socket_endpoint(self.handle, 1); }
+
+    @effects(write_memory, ffi) @bounded
+    pub Result<void, io::Error> set_nodelay(&self, bool enabled) {
+        return finish_unit(control_raw(self.handle, 0, if (enabled) { 1 } else { 0 }));
+    }
+
+    @effects(write_memory, ffi) @bounded
+    pub Result<void, io::Error> set_keepalive(&self, bool enabled) {
+        return finish_unit(control_raw(self.handle, 1, if (enabled) { 1 } else { 0 }));
+    }
+
+    @effects(write_memory, ffi) @bounded
+    pub Result<void, io::Error> shutdown(&self, Shutdown direction) {
+        return socket_shutdown(self.handle, direction);
+    }
+
+    @effects(write_memory, ffi, poll, park, cancel)
+    pub Result<usize, io::Error> read(&mut self, &mut [u8] buffer) {
+        usize count = 0;
+        i32 code = read_raw(self.handle, buffer, u64::MAX, &mut count);
+        return finish_count(code, count);
+    }
+
+    @effects(write_memory, ffi, poll, park, cancel)
+    pub Result<usize, io::Error> read_until(&mut self, &mut [u8] buffer, time::Deadline deadline) {
+        usize count = 0;
+        i32 code = read_raw(self.handle, buffer, deadline.as_nanos(), &mut count);
+        return finish_count(code, count);
+    }
+
+    @effects(write_memory, ffi, poll, park, cancel)
+    pub Result<usize, io::Error> write(&mut self, &[u8] buffer) {
+        usize count = 0;
+        i32 code = write_raw(self.handle, buffer, 0, u64::MAX, &mut count);
+        return finish_count(code, count);
+    }
+
+    @effects(write_memory, ffi, poll, park, cancel)
+    pub Result<usize, io::Error> write_until(&mut self, &[u8] buffer, time::Deadline deadline) {
+        usize count = 0;
+        i32 code = write_raw(self.handle, buffer, 0, deadline.as_nanos(), &mut count);
+        return finish_count(code, count);
+    }
+
+    @effects(io::OsStream)
+    pub Result<usize, io::Error> read_registered(&mut self, &mut io::RegisteredBuffer buffer,
+                                                 Option<time::Deadline> deadline) {
+        return self.read_exact(buffer.bytes_mut(), deadline);
+    }
+
+    @effects(io::OsStream)
+    pub Result<usize, io::Error> write_registered(&mut self, &io::RegisteredBuffer buffer,
+                                                  Option<time::Deadline> deadline) {
+        return self.write_fully(buffer.bytes(), deadline);
+    }
+
+    @effects(write_memory, ffi, poll, park, cancel)
+    pub Result<usize, io::Error> write_all(&mut self, &[u8] buffer) {
+        usize total = std::slice::len(buffer);
+        usize offset = 0;
+        while (offset < total) {
+            usize count = 0;
+            i32 code = write_raw(self.handle, buffer, offset, u64::MAX, &mut count);
+            if (code != 0) { return Result::Err(io::Error { code: code, written: offset }); }
+            if (count == 0) { return Result::Err(io::Error { code: 5, written: offset }); }
+            offset += count;
+        }
+        return Result::Ok(offset);
+    }
+
+    @must_use("handle the TCP stream close result")
+    @effects(write_memory, ffi) @bounded
+    pub Result<void, io::Error> close(move self) {
+        i64 handle = self.handle;
+        self.handle = -1;
+        return finish_unit(close_raw(handle));
+    }
+}
+
+@effects(write_memory, ffi, free_memory, poll, cancel)
+Result<TcpStream, ConnectError> connect_result(Result<TcpStream, io::Error> result) {
+    return match (move result) {
+        Result::Ok(stream) => Result::Ok(move stream),
+        Result::Err(error) => Result::Err(ConnectError::Io(error)),
+    };
+}
+
+@effects(io::OsStream, free_memory)
+Result<TcpStream, ConnectError> connect_addresses(&[SocketAddr] addresses, time::Deadline deadline) {
+    ConnectError last = ConnectError::NoAddresses;
+    for (usize index = 0; index < slice::len(addresses); index += 1) {
+        match (TcpStream::connect_until(addresses[index], deadline)) {
+            Result::Ok(stream) => { return Result::Ok(move stream); },
+            Result::Err(error) => {
+                if (is_timeout(error)) { return Result::Err(ConnectError::Io(error)); }
+                last = ConnectError::Io(error);
+            },
+        };
+    }
+    return Result::Err(move last);
+}

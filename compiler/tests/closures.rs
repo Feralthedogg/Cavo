@@ -51,7 +51,7 @@ fn move_capture_of_copy_data_remains_a_reusable_shared_callable() {
 #[test]
 fn mutable_captures_are_callable_repeatedly_and_release_after_last_use() {
     let (_, hir) = checked(
-        "i32 f() { i32 value = 0; auto update = [&mut value]() { value += 1; }; update(); update(); return value; }",
+        "i32 f() { i32 value = 0; auto update = [&mut value]() -> void { value += 1; }; update(); update(); return value; }",
     );
     assert_eq!(hir.closures[0].kind, hir::ClosureKind::FnMut);
 }
@@ -97,8 +97,8 @@ fn consuming_a_closure_twice_and_using_a_moved_capture_are_rejected() {
 fn captures_are_explicit_unique_and_respect_binding_mutability() {
     for source in [
         "i32 f(i32 value) { auto callback = []() -> i32 { return value; }; return callback(); }",
-        "void f(i32 value) { auto callback = [&value, move value]() {}; }",
-        "void f() { const i32 value = 1; auto callback = [&mut value]() {}; }",
+        "void f(i32 value) { auto callback = [&value, move value]() -> void {}; }",
+        "void f() { const i32 value = 1; auto callback = [&mut value]() -> void {}; }",
     ] {
         let mut compilation = parse(source);
         assert!(compilation.check_mir().is_none());
@@ -139,9 +139,9 @@ fn fresh_closures_have_a_scoped_owned_environment() {
 }
 
 #[test]
-fn inferred_returns_and_nested_closures_keep_their_own_capture_scopes() {
+fn explicit_returns_and_nested_closures_keep_their_own_capture_scopes() {
     let (_, hir) = checked(
-        "i32 f(i32 value) { auto outer = [move value]() { auto inner = [move value]() { return value; }; return inner(); }; return outer(); }",
+        "i32 f(i32 value) { auto outer = [move value]() -> i32 { auto inner = [move value]() -> i32 { return value; }; return inner(); }; return outer(); }",
     );
     assert_eq!(hir.closures.len(), 2);
     assert!(
@@ -152,9 +152,27 @@ fn inferred_returns_and_nested_closures_keep_their_own_capture_scopes() {
 }
 
 #[test]
+fn closure_tails_keep_return_types_and_consumed_captures() {
+    let (_, program) = checked(
+        "T f<T>(T owned) { auto take = [move owned]() -> T { move owned }; return (move take)(); }",
+    );
+    assert_eq!(program.closures[0].kind, hir::ClosureKind::FnOnce);
+    checked(
+        "i32 f(bool early) { auto c = [move early]() -> i32 { if (early) { return 3; } 4 }; return c(); }",
+    );
+    let mut bad = parse("i32 f() { auto callback = []() -> i32 { false }; return callback(); }");
+    assert!(bad.check_mir().is_none());
+    assert!(
+        bad.diagnostics.iter().any(|d| d.code == "E-TYPE-MISMATCH"),
+        "{:#?}",
+        bad.diagnostics
+    );
+}
+
+#[test]
 fn closures_remap_const_and_type_parameters_to_their_generated_owners() {
     checked(
-        "usize count<const usize N>() { auto callback = []() { return N; }; return callback(); } usize f() { return count::<3>(); }",
+        "usize count<const usize N>() { auto callback = []() -> usize { return N; }; return callback(); } usize f() { return count::<3>(); }",
     );
     checked(
         "T take<T, const usize N>(T value) { auto callback = [move value]() -> T { return move value; }; return (move callback)(); } i32 f() { return take::<i32, 2>(7); }",
@@ -180,7 +198,7 @@ fn generated_closure_functions_keep_the_owners_copy_bound() {
 #[test]
 fn an_uncaptured_local_cannot_expose_a_shadowed_const_parameter() {
     let mut compilation = parse(
-        "usize f<const usize N>() { usize N = 2; auto callback = []() { return N; }; return callback(); }",
+        "usize f<const usize N>() { usize N = 2; auto callback = []() -> usize { return N; }; return callback(); }",
     );
     assert!(compilation.check_mir().is_none());
     assert!(
@@ -196,7 +214,7 @@ fn captured_borrows_cannot_escape_or_hide_a_live_loan() {
     for source in [
         "&i32 bad() { i32 value = 1; auto callback = [&value]() -> &i32 { return &value; }; return callback(); }",
         "i32 bad() { i32 value = 1; auto callback = [&value]() -> i32 { return value; }; value = 2; return callback(); }",
-        "void bad() { i32 value = 1; &mut i32 reference = &mut value; auto callback = [&reference]() { *reference = 2; }; callback(); }",
+        "void bad() { i32 value = 1; &mut i32 reference = &mut value; auto callback = [&reference]() -> void { *reference = 2; }; callback(); }",
     ] {
         let mut compilation = parse(source);
         assert!(
@@ -229,7 +247,52 @@ fn stronger_closures_satisfy_consuming_callable_bounds_through_real_adapters() {
         "[move value](i32 extra) -> i32 { value += extra; return value; }",
     ] {
         checked(&format!(
-            "@lang(fn_once) trait Consume<A, R> {{ R call(Self self, A value); }} i32 apply<F: Consume<i32, i32>>(F callback) {{ return (move callback)(2); }} i32 f(i32 value) {{ auto callback = {closure}; return apply(move callback); }}"
+            "@lang(fn_once) trait Consume<A, R> {{ R call(move self, A value); }} i32 apply<F: Consume<i32, i32>>(F callback) {{ return (move callback)(2); }} i32 f(i32 value) {{ auto callback = {closure}; return apply(move callback); }}"
         ));
     }
+}
+
+#[test]
+fn omitted_closure_results_are_rejected_with_a_local_repair_hint() {
+    for expression in ["[]() {}", "[]() { return 1; }", "[](i32 n) { return n; }"] {
+        let source =
+            format!("void f() {{ auto callback = {expression}; }} i32 after() {{ return 0; }}");
+        let mut compilation = parse(&source);
+        assert_eq!(
+            compilation.diagnostics.len(),
+            1,
+            "{:#?}",
+            compilation.diagnostics
+        );
+        let diagnostic = &compilation.diagnostics[0];
+        assert_eq!(diagnostic.code, "E-PARSE-CLOSURE-RETURN");
+        assert!(
+            diagnostic
+                .helps
+                .iter()
+                .any(|help| help.contains("-> Type") && help.contains("-> void"))
+        );
+        assert_eq!(compilation.ast.modules[0].items.len(), 2);
+        assert!(compilation.check_mir().is_none());
+    }
+}
+
+#[test]
+fn declared_closure_result_types_check_values_fallthrough_and_placeholders() {
+    for (expression, code) in [
+        ("[]() -> i32 { return true; }", "E-TYPE-MISMATCH"),
+        ("[]() -> i32 {}", "E-RETURN-MISSING"),
+        ("[]() -> void { return 1; }", "E-TYPE-MISMATCH"),
+        ("[]() -> auto { return 1; }", "E-TYPE-INFER"),
+        ("[]() -> _ { return 1; }", "E-TYPE-INFER"),
+    ] {
+        let mut compilation = parse(&format!("void f() {{ auto callback = {expression}; }}"));
+        assert!(compilation.check_mir().is_none());
+        assert!(
+            compilation.diagnostics.iter().any(|d| d.code == code),
+            "{expression}: {:#?}",
+            compilation.diagnostics
+        );
+    }
+    checked("void f() { auto callback = []() -> void {}; callback(); }");
 }

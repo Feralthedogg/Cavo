@@ -1,0 +1,220 @@
+module std::db;
+
+// ------------------------------------------------------- owned row sorting
+
+@effects(ReadCore)
+void sift(&mut [Row] rows, usize root, usize end) {
+    usize parent = root;
+    while (true) {
+        usize child = 2 * parent + 1;
+        if (child >= end) { return; }
+        if (child + 1 < end && order(rows[child].key.as_bytes(), rows[child + 1].key.as_bytes()) < 0) {
+            child += 1;
+        }
+        if (order(rows[parent].key.as_bytes(), rows[child].key.as_bytes()) >= 0) { return; }
+        slice::swap(rows, parent, child);
+        parent = child;
+    }
+}
+
+@effects(ReadCore)
+void heapify_rows(&mut [Row] items) {
+    usize length = slice::len(&*items);
+    usize start = length / 2;
+    while (start > 0) {
+        start -= 1;
+        sift(items, start, length);
+    }
+}
+
+// In-place heapsort by key: O(n log n), no allocation.
+@effects(ReadCore)
+void sort_rows(&mut Vec<Row> rows) {
+    auto items = rows.as_mut_slice();
+    usize length = slice::len(&*items);
+    if (length < 2) { return; }
+    heapify_rows(items);
+    usize end = length;
+    while (end > 1) {
+        end -= 1;
+        slice::swap(items, 0, end);
+        sift(items, 0, end);
+    }
+}
+
+// ------------------------------------------------------------------ filters
+
+impl Filter for Everything {
+    @effects(write_memory, poll, cancel)
+    bool accept(&self, &Row row) { return true; }
+}
+
+impl<'a> Filter for KeyRange<'a> {
+    @effects(write_memory, poll, cancel)
+    bool accept(&self, &Row row) {
+        auto key = row.key.as_bytes();
+        return order(key, std::str::as_bytes(self.low)) >= 0 && order(key, std::str::as_bytes(self.high)) < 0;
+    }
+}
+
+impl<'a> Filter for ValueIs<'a> {
+    @effects(write_memory, poll, cancel)
+    bool accept(&self, &Row row) { return same(row.value.as_bytes(), std::str::as_bytes(self.value)); }
+}
+
+struct OverlayFilter<'a> { &'a StagedWrites writes; &'a dyn Filter filter; }
+impl<'a> Filter for OverlayFilter<'a> {
+    @effects(ReadCore)
+    bool accept(&self, &Row row) {
+        return self.writes.get_bytes(row.key.as_bytes()).is_none() && self.filter.accept(row);
+    }
+}
+
+// Moves every row of `rows` into `merged`.
+@effects(StoreAlloc)
+Result<void, DbError> append_rows(&mut Vec<Row> merged, Vec<Row> rows) {
+    while (true) {
+        match (rows.pop()) {
+            Option::Some(row) => { merged.push(move row)?; },
+            Option::None => { return Result::Ok(()); }
+        };
+    }
+    return Result::Ok(());
+}
+
+// Selects over the inboxes that are still open until every shard has
+// answered or closed, or the deadline passes. Reuses one SelectSet and slot
+// index buffer across rounds via clear().
+@effects(StoreIo)
+Result<void, DbError> gather(&Vec<channel::Receiver<Result<Vec<Row>, DbError>>> inboxes, &mut Vec<bool> delivered,
+                             &mut Vec<Row> merged, u64 deadline) {
+    Vec<bool> settled = Vec::<bool>::with_capacity(inboxes.len())?;
+    for (usize i = 0; i < inboxes.len(); i += 1) { settled.push(false)?; }
+    auto selector = channel::SelectSet::<Result<Vec<Row>, DbError>>::new();
+    Vec<usize> slots = Vec::<usize>::with_capacity(inboxes.len())?;
+    usize pending = inboxes.len();
+    while (pending > 0) {
+        selector.clear();
+        slots.clear();
+        for (usize i = 0; i < inboxes.len(); i += 1) {
+            bool done = match (settled.get(i)) { Option::Some(flag) => *flag, Option::None => true };
+            if (done) { continue; }
+            match (inboxes.get(i)) {
+                Option::Some(inbox) => { selector.recv(inbox)?; slots.push(i)?; },
+                Option::None => {}
+            };
+        }
+        usize shard = match (selector.wait_until(deadline)) {
+            Result::Ok(channel::Selection::Received(index, batch)) => {
+                usize found = match (slots.get(index)) { Option::Some(found) => *found, Option::None => { return Result::Err(DbError::Failed); } };
+                append_rows(merged, (move batch)?)?;
+                match (delivered.get_mut(found)) { Option::Some(flag) => { *flag = true; }, Option::None => {} };
+                found
+            },
+            Result::Ok(channel::Selection::Closed(index)) => match (slots.get(index)) {
+                Option::Some(found) => *found,
+                Option::None => { return Result::Err(DbError::Failed); }
+            },
+            Result::Ok(channel::Selection::TimedOut) => { return Result::Err(DbError::Timeout); },
+            Result::Err(channel::SelectError::Allocation) => { return Result::Err(DbError::Capacity); },
+            _ => { return Result::Err(DbError::Failed); }
+        };
+        match (settled.get_mut(shard)) { Option::Some(flag) => { *flag = true; }, Option::None => {} };
+        pending -= 1;
+    }
+    return Result::Ok(());
+}
+
+struct ScanPosition {
+    usize staged;
+    usize shard;
+    Option<IndexResume> resume;
+    Vec<ByteRow> batch;
+}
+
+struct ScanStep { Option<ScanPosition> position; Option<Result<Row, DbError>> item; }
+
+impl ScanPosition {
+    @effects(StoreAlloc)
+    Result<Option<Row>, DbError> next_staged(&mut self, &StagedWrites writes, &[u8] prefix) {
+        usize cursor = self.staged;
+        while (true) {
+            auto entry = writes.next_entry(&mut cursor);
+            self.staged = cursor;
+            auto write = match (move entry) {
+                Option::Some(entry) => move entry,
+                Option::None => { return Result::Ok(Option::None); }
+            };
+            if (!has_prefix(write.key.as_slice(), prefix)) { continue; }
+            match (*write.value) {
+                Option::Some(ref value) => {
+                    auto row = text_row(copy_byte_row(write.key.as_slice(), value.as_slice(), 0)?);
+                    if (row.is_some()) { return Result::Ok(move row); }
+                },
+                Option::None => {}
+            };
+        }
+        return Result::Ok(Option::None);
+    }
+
+    @effects(StoreIo)
+    Result<Option<Row>, DbError> next_stored(&mut self, &Transaction tx, &[u8] prefix) {
+        auto engine = tx.engine.get();
+        ScanQuery query = ScanQuery { bounds: ScanBounds::Prefix(prefix), after: Option::None };
+        ScanView view = ScanView { snapshot: tx.view, deadline: Option::None };
+        while (true) {
+            match (self.batch.pop()) {
+                Option::Some(row) => {
+                    if (!overridden(Option::Some(&tx.writes), row.key.as_slice())) {
+                        auto text = text_row(move row);
+                        if (text.is_some()) { return Result::Ok(move text); }
+                    }
+                    continue;
+                },
+                Option::None => {}
+            };
+            auto shard = match (engine.shards.get(self.shard)) {
+                Option::Some(shard) => shard,
+                Option::None => { return Result::Ok(Option::None); }
+            };
+            auto batch = collect_index(shard, query, &self.resume, view, INDEX_BATCH)?;
+            if (batch.next.is_none()) { self.shard += 1; }
+            auto old = mem::replace(&mut self.resume, move batch.next);
+            auto consumed = mem::replace(&mut self.batch, move batch.rows);
+        }
+        return Result::Ok(Option::None);
+    }
+
+    // The step owns the batch while it reads the pinned transaction.
+    @effects(StoreIo)
+    pub ScanStep advance(move self, &Transaction tx, &[u8] prefix) {
+        Result<Option<Row>, DbError> item = try {
+            match (self.next_staged(&tx.writes, prefix)?) {
+                Option::Some(row) => Option::Some(move row),
+                Option::None => self.next_stored(tx, prefix)?
+            }
+        };
+        return match (move item) {
+            Result::Ok(Option::Some(row)) => ScanStep {
+                position: Option::Some(move self), item: Option::Some(Result::Ok(move row))
+            },
+            Result::Ok(Option::None) => ScanStep { position: Option::None, item: Option::None },
+            Result::Err(error) => ScanStep { position: Option::None, item: Option::Some(Result::Err(error)) }
+        };
+    }
+}
+
+impl<'a> iter::Iterator for ScanIter<'a> {
+    type Item = Result<Row, DbError>;
+
+    @effects(StoreIo, writes(self.*.position))
+    Option<Self::Item> next(&mut self) {
+        auto position = match (mem::replace(&mut self.position, Option::None)) {
+            Option::Some(active) => move active,
+            Option::None => { return Option::None; }
+        };
+        auto step = position.advance(self.tx, self.prefix);
+        auto empty = mem::replace(&mut self.position, move step.position);
+        return move step.item;
+    }
+}

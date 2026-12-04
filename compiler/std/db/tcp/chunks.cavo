@@ -1,0 +1,90 @@
+module std::db;
+
+// Each continuation carries exactly min(remaining field bytes, frame limit).
+// An empty field has no chunks. A sized stream starts with a u32 LE length.
+const u8 TCP_CHUNK = 135;
+
+@effects() @bounded
+usize tcp_chunk_size(usize remaining) {
+    return if (remaining > TCP_MAX_FRAME_BYTES) { TCP_MAX_FRAME_BYTES } else { remaining };
+}
+
+@effects(StoreIo)
+Result<void, TcpError> send_tcp_chunks(&mut net::TcpStream stream, &[u8] bytes, Option<time::Deadline> deadline) {
+    usize size = slice::len(bytes);
+    usize start = 0;
+    while (start < size) {
+        usize end = start + tcp_chunk_size(size - start);
+        auto chunk = match (slice::range(bytes, start, end)) {
+            Option::Some(part) => part,
+            Option::None => { return Result::Err(TcpError::Protocol); },
+        };
+        write_tcp_frame(stream, TCP_CHUNK, chunk, deadline)?;
+        start = end;
+    }
+    return Result::Ok(());
+}
+
+@effects(StoreIo)
+Result<usize, TcpError> read_tcp_chunk_length(&mut net::TcpStream stream, usize remaining,
+                                              Option<time::Deadline> deadline) {
+    auto frame = read_tcp_frame_header(stream, false, deadline)?;
+    if (frame.tag != TCP_CHUNK || frame.length != tcp_chunk_size(remaining)) {
+        return Result::Err(TcpError::Protocol);
+    }
+    return Result::Ok(frame.length);
+}
+
+@effects(StoreIo)
+Result<void, TcpError> read_tcp_chunks_into(&mut net::TcpStream stream, &mut Vec<u8> output, usize length,
+                                            Option<time::Deadline> deadline) {
+    usize remaining = length;
+    while (remaining > 0) {
+        usize chunk = read_tcp_chunk_length(stream, remaining, deadline)?;
+        read_tcp_body_into(stream, output, chunk, deadline)?;
+        remaining -= chunk;
+    }
+    return Result::Ok(());
+}
+
+@effects(StoreIo)
+Result<Vec<u8>, TcpError> read_tcp_chunks(&mut net::TcpStream stream, usize length) {
+    if (length == 0) { return Result::Ok(Vec::<u8>::new()); }
+    // Grow from received chunks. The declaration alone allocates no body data.
+    usize first = read_tcp_chunk_length(stream, length, Option::None)?;
+    auto bytes = read_tcp_body(stream, first, Option::None)?;
+    read_tcp_chunks_into(stream, &mut bytes, length - first, Option::None)?;
+    return Result::Ok(move bytes);
+}
+
+@effects(StoreIo)
+Result<void, TcpError> send_tcp_sized_stream(&mut net::TcpStream stream, u8 tag, &[u8] bytes,
+                                             Option<time::Deadline> deadline) {
+    usize len = slice::len(bytes);
+    if (len > u32::MAX as usize) { return Result::Err(TcpError::FrameTooLarge); }
+    u8[4] size = [0; 4];
+    store_le(&mut size, len as u64, 4);
+    write_tcp_frame(stream, tag, &size, deadline)?;
+    return send_tcp_chunks(stream, bytes, deadline);
+}
+
+@effects(ReadCore)
+Result<usize, TcpError> tcp_sized_stream_len(&[u8] header, usize maximum) {
+    if (slice::len(header) != 4) { return Result::Err(TcpError::Protocol); }
+    usize len = tcp_word(header, 0, 4)? as usize;
+    if (len <= TCP_MAX_FRAME_BYTES || len > maximum) { return Result::Err(TcpError::Protocol); }
+    return Result::Ok(len);
+}
+
+@effects(StoreIo)
+Result<TcpFrame, TcpError> read_tcp_sized_request(&mut net::TcpStream stream, usize header_size, u8 tag,
+                                                 &mut TcpReassembly reassembly, Option<time::Deadline> deadline) {
+    if (header_size != 4) { return Result::Err(TcpError::Protocol); }
+    u8[4] header = [0; 4];
+    read_tcp_exact(stream, &mut header, false, deadline)?;
+    usize maximum = if (tag == TCP_SCAN) { TCP_MAX_SCAN_REQUEST_BYTES } else { TCP_MAX_POINT_BYTES };
+    usize len = tcp_sized_stream_len(&header, maximum)?;
+    auto body = reassembly.allocate(len)?;
+    read_tcp_chunks_into(stream, &mut body, len, deadline)?;
+    return Result::Ok(TcpFrame { tag, body: move body });
+}

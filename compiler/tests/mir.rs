@@ -262,6 +262,13 @@ impl<'a> Path<'a> {
             let block = self.body.block(next);
             for statement in &block.statements {
                 match &statement.kind {
+                    mir::StatementKind::EndDeferCapture(local) => {
+                        assert!(self.live[local.0 as usize]);
+                        assert!(matches!(
+                            self.values[local.0 as usize],
+                            Some(Value::Address(_))
+                        ));
+                    }
                     mir::StatementKind::RegistryStart(_) => {
                         panic!("task registries use the task protocol observer")
                     }
@@ -303,7 +310,7 @@ impl<'a> Path<'a> {
                 }
             }
             next = match &block.terminator {
-                mir::Terminator::Goto(next) => *next,
+                mir::Terminator::Goto(next) | mir::Terminator::Poll { normal: next, .. } => *next,
                 mir::Terminator::Switch { condition, yes, no } => match self.operand(condition) {
                     Value::Bool(true) => *yes,
                     Value::Bool(false) => *no,
@@ -483,6 +490,31 @@ fn call_failure_keeps_the_old_assignment_value_and_never_initializes_its_result(
             assert_eq!(path.run(), Outcome::Resume(reason));
             assert_eq!(path.drops(), ["old"]);
         }
+    }
+}
+
+#[test]
+fn selected_defer_uses_the_actual_exit_kind_in_lifo_order() {
+    let (compilation, hir, mir) = checked(
+        "@effects() @bounded void success() {} @effects() @bounded void failure() {} @effects() @bounded void panic_only() {} @effects() @bounded void cancel_only() {} @effects() @bounded void always() {} void work() {} void f() { defer(success) { success(); } defer(error) { failure(); } defer(panic) { panic_only(); } defer(cancel) { cancel_only(); } defer { always(); } work(); }",
+    );
+    for (reason, selected) in [
+        (mir::ExitKind::Normal, "success"),
+        (mir::ExitKind::Panic, "panic_only"),
+        (mir::ExitKind::Cancel, "cancel_only"),
+    ] {
+        let mut path = Path::new(&compilation, &hir, &mir, "f", &[], &[]);
+        path.failure = (reason != mir::ExitKind::Normal).then_some(("work", reason));
+        let outcome = path.run();
+        assert_eq!(
+            outcome,
+            if reason == mir::ExitKind::Normal {
+                Outcome::Return(Value::Unit)
+            } else {
+                Outcome::Resume(reason)
+            }
+        );
+        assert_eq!(path.calls(), ["work", "always", selected]);
     }
 }
 
@@ -882,6 +914,7 @@ fn callable_operand_verification_preserves_universal_region_requirements() {
         inner,
     });
     let restricted = hir.types.intern(Ty::Function {
+        effects: Default::default(),
         parameters: vec![reference],
         result: reference,
     });

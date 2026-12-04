@@ -1,0 +1,23 @@
+import std::mem;
+import std::math;
+import std::bit;
+import std::bytes;
+import std::num;
+
+struct LayoutProbe { u8 left; u64 right; }
+i32 main() {
+    if (mem::size_of::<LayoutProbe>() != 16 || mem::align_of::<LayoutProbe>() != 8) { return 1; }
+    i32 slot = 4;
+    if (mem::take(&mut slot) != 4 || slot != 0) { return 2; }
+    if (bit::leading_zeros(0u8) != 8 || bit::trailing_zeros(0u128) != 128) { return 3; }
+    if (bit::count_ones(0xf0f0u16) != 8 || bit::rotate_left(0x13u8, 12) != 0x31) { return 4; }
+    if (bit::swap_bytes(0x12345678u32) != 0x78563412) { return 5; }
+    if (bytes::from_be_bytes_i128(bytes::to_be_bytes_i128(i128::MIN)) != i128::MIN) { return 6; }
+    if (num::wrapping_add(255u8, 2u8) != 1 || num::saturating_mul(-128i8, -1i8) != 127) { return 7; }
+    if (num::checked_add(255u8, 1u8).is_some()) { return 8; }
+    if (math::sqrt(4.0) != 2.0 || math::pow(2.0, 3.0) != 8.0 || math::fma_f32(2.0, 4.0, 1.0) != 9.0) { return 9; }
+    if (!math::is_nan(math::sqrt(-1.0)) || !math::is_infinite(math::exp(1000.0))) { return 10; }
+    if (!match (num::parse_f32("1.25e2")) { Result::Ok(x) => x == 125.0, _ => false }) { return 11; }
+    if (!match (num::parse_f64("1.2x")) { Result::Err(num::FloatParseError::Invalid(3)) => true, _ => false }) { return 12; }
+    return 0;
+}

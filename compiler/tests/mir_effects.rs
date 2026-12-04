@@ -55,6 +55,67 @@ fn recursive_components_and_loops_cannot_establish_cleanup_boundedness() {
 }
 
 #[test]
+fn checkpoints_have_cancellation_cleanup_and_respect_explicit_bounds() {
+    let (compilation, hir, program) = lowered(
+        "void spin(bool run) { while (run) {} } @nocancel void uncancellable(bool run) { while (run) {} }",
+    );
+    let spin = definition(&compilation, &hir, "spin");
+    let uncancellable = definition(&compilation, &hir, "uncancellable");
+    let body = program
+        .functions
+        .iter()
+        .find(|f| f.definition == spin)
+        .unwrap();
+    assert!(body.blocks.iter().any(|b| matches!(
+        b.terminator,
+        mir::Terminator::Poll {
+            reason: mir::PollReason::Loop,
+            ..
+        }
+    )));
+    assert!(
+        program
+            .functions
+            .iter()
+            .find(|f| f.definition == uncancellable)
+            .unwrap()
+            .blocks
+            .iter()
+            .any(|b| matches!(
+                b.terminator,
+                mir::Terminator::Poll {
+                    reason: mir::PollReason::Loop,
+                    ..
+                }
+            ))
+    );
+    let report = effects::analyze(&program, &hir, &compilation.symbols, &[]).unwrap();
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.definition == uncancellable),
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn even_an_empty_scope_requires_runtime_allocation() {
+    let (compilation, hir, program) = lowered("@noalloc void invalid() { scope {} }");
+    let invalid = definition(&compilation, &hir, "invalid");
+    let report = effects::analyze(&program, &hir, &compilation.symbols, &[]).unwrap();
+    let summary = report.get(invalid).unwrap();
+    assert!(summary.effects.contains(&Effect::Allocate));
+    assert!(summary.may_abort);
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|violation| violation.definition == invalid)
+    );
+}
+
+#[test]
 fn declaration_bounds_do_not_approve_unknown_indirect_effects() {
     let (compilation, hir, mir) = lowered(
         "@nosuspend void invoke(fn() -> void callback) { callback(); } void caller(fn() -> void callback) { invoke(callback); }",
@@ -64,21 +125,102 @@ fn declaration_bounds_do_not_approve_unknown_indirect_effects() {
     assert_eq!(report.violations.len(), 1);
     assert_eq!(report.violations[0].definition, invoke);
     for summary in &report.functions {
-        // The implementation retains its uncertainty; callers use the stable
-        // declaration. The failed refinement still rejects the whole program.
-        assert_eq!(
-            summary.unknown.contains(&Unknown::IndirectCall),
-            summary.definition == invoke
-        );
+        // The open callable's computed upper bound includes Park. It still
+        // cannot refine nosuspend; callers retain the declaration contract.
+        assert!(!summary.unknown.contains(&Unknown::IndirectCall));
+        if summary.definition == invoke {
+            assert!(summary.effects.contains(&Effect::Park));
+        }
         assert_eq!(summary.bounded, Boundedness::Unknown);
         assert!(!summary.cleanup_safe());
     }
 }
 
 #[test]
+fn closed_function_values_union_targets_and_open_types_keep_all_effects() {
+    let (compilation, hir, mir) = lowered(
+        "i32 a() { return 1; } i32 b() { return 2; } @nopanic i32 local(bool c) { auto op = a; if (c) { op = b; } return op(); } i32 open(fn() -> i32 op) { return op(); }",
+    );
+    let report = effects::analyze(&mir, &hir, &compilation.symbols, &[]).unwrap();
+    assert!(report.violations.is_empty(), "{report:#?}");
+    let local = report.get(definition(&compilation, &hir, "local")).unwrap();
+    assert!(local.unknown.is_empty(), "{local:#?}");
+    assert_eq!(local.bounded, Boundedness::Established);
+    for effect in [
+        Effect::Park,
+        Effect::Panic,
+        Effect::Allocate,
+        Effect::Ffi,
+        Effect::Block,
+    ] {
+        assert!(!local.effects.contains(&effect), "{local:#?}");
+    }
+    let open = report.get(definition(&compilation, &hir, "open")).unwrap();
+    assert!(open.unknown.is_empty());
+    for effect in [
+        Effect::Park,
+        Effect::Cancel,
+        Effect::Panic,
+        Effect::Ffi,
+        Effect::Block,
+        Effect::Allocate,
+    ] {
+        assert!(open.effects.contains(&effect));
+    }
+    assert_eq!(open.bounded, Boundedness::Unknown);
+}
+
+#[test]
+fn mutable_aliases_and_indirect_recursion_do_not_prove_pure_bounded_effects() {
+    let (compilation, hir, mir) = lowered(
+        "i32 plain() { return 1; } void change(&mut fn() -> i32 slot, fn() -> i32 other) { *slot = other; } @nopanic i32 alias(fn() -> i32 other) { auto op = plain; change(&mut op, other); return op(); } @effects(bounded) i32 recursive() { auto op = recursive; return op(); }",
+    );
+    let report = effects::analyze(&mir, &hir, &compilation.symbols, &[]).unwrap();
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.definition == definition(&compilation, &hir, "alias"))
+    );
+    assert_eq!(
+        report
+            .get(definition(&compilation, &hir, "recursive"))
+            .unwrap()
+            .bounded,
+        Boundedness::MayDiverge
+    );
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.definition == definition(&compilation, &hir, "recursive"))
+    );
+}
+
+#[test]
+fn open_callbacks_cannot_satisfy_nopanic_or_cleanup_promises() {
+    let (compilation, hir, mir) = lowered("@nopanic i32 invoke(fn() -> i32 op) { return op(); }");
+    let report = effects::analyze(&mir, &hir, &compilation.symbols, &[]).unwrap();
+    assert_eq!(report.violations.len(), 1);
+    assert!(report.functions[0].effects.contains(&Effect::Panic));
+    let mut compilation = Compilation::default();
+    let file = compilation
+        .sources
+        .add(
+            "cleanup.cavo",
+            "void invoke(fn() -> void op) { defer { op(); } }".into(),
+        )
+        .unwrap();
+    compilation.parse(file);
+    assert!(compilation.check_mir().is_none());
+    assert!(!compilation.diagnostics.is_empty());
+}
+
+#[test]
 fn effect_upper_bounds_are_checked_instead_of_becoming_evidence() {
-    let (compilation, hir, mir) =
-        lowered("extern \"C\" { void native(); } @effects() void caller() { native(); }");
+    let (compilation, hir, mir) = lowered(
+        "extern \"C\" { @effects(*) void native(); } @effects() void caller() { native(); }",
+    );
     let report = effects::analyze(&mir, &hir, &compilation.symbols, &[]).unwrap();
     assert_eq!(report.violations.len(), 1);
     let caller = report
@@ -108,6 +250,8 @@ fn external_assumption(
         not_established: Vec::new(),
         returns: Vec::new(),
         effects: external::Effects {
+            no_cancel: None,
+            bounded: None,
             no_retain: Some(true),
             no_free: Some(true),
             no_callback: Some(true),
@@ -126,7 +270,7 @@ fn external_assumption(
 #[test]
 fn trusted_external_absence_stays_assumed_and_does_not_prove_bounded_cleanup() {
     let (compilation, hir, mir) = lowered(
-        "extern \"C\" { void native(); } void middle() { native(); } void caller() { middle(); }",
+        "extern \"C\" { @effects(*) void native(); } void middle() { native(); } void caller() { middle(); }",
     );
     let native = definition(&compilation, &hir, "native");
     let assumption = external_assumption(native, hir.definitions[native].span);
@@ -136,6 +280,35 @@ fn trusted_external_absence_stays_assumed_and_does_not_prove_bounded_cleanup() {
         assert!(summary.unknown.contains(&Unknown::ExternalCall));
         assert_eq!(summary.bounded, Boundedness::Unknown);
         assert!(!summary.cleanup_safe());
+    }
+}
+
+#[test]
+fn schema_three_requires_explicit_control_effects_and_keeps_the_assumption() {
+    let (compilation, hir, mir) =
+        lowered("extern \"C\" { @effects(*) void native(); } void caller() { native(); }");
+    let native = definition(&compilation, &hir, "native");
+    let mut assumption = external_assumption(native, hir.definitions[native].span);
+    assumption.schema = 3;
+    assumption.effects.no_cancel = Some(true);
+    assumption.effects.bounded = Some(true);
+    let report = effects::analyze(&mir, &hir, &compilation.symbols, &[assumption.clone()]).unwrap();
+    assert!(report.functions[0].unknown.is_empty());
+    assert!(
+        report.functions[0]
+            .assumptions
+            .contains(&external::AssumptionId(7))
+    );
+    assert_eq!(report.functions[0].bounded, Boundedness::Established);
+    for incomplete in ["no_cancel", "bounded"] {
+        let mut missing = assumption.clone();
+        if incomplete == "no_cancel" {
+            missing.effects.no_cancel = None;
+        } else {
+            missing.effects.bounded = None;
+        }
+        let report = effects::analyze(&mir, &hir, &compilation.symbols, &[missing]).unwrap();
+        assert!(report.functions[0].unknown.contains(&Unknown::ExternalCall));
     }
 }
 
@@ -150,7 +323,7 @@ fn opaque_drop_glue_is_not_a_proven_pure_cleanup_operation() {
 #[test]
 fn concrete_drop_effects_propagate_and_destructor_recursion_is_not_bounded() {
     let mut compilation = Compilation::default();
-    let source = "@lang(drop) trait Drop { void drop(&mut Self self); } struct Marker {} impl Drop for Marker { void drop(&mut Self self) { Marker next = Marker {}; } } @effects(bounded) void caller() { Marker value = Marker {}; }";
+    let source = "@lang(drop) trait Drop { void drop(&mut self); } struct Marker {} impl Drop for Marker { void drop(&mut self) { Marker next = Marker {}; } } @effects(bounded) void caller() { Marker value = Marker {}; }";
     let file = compilation
         .sources
         .add("recursive-drop.cavo", source.into())

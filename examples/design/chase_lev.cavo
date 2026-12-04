@@ -1,0 +1,243 @@
+// Bounded Chase-Lev deque using the current Cavo std API.
+// Single owner / multiple thieves; CAP=8; copyable, non-owning u64 task IDs.
+// Every atomic operation uses SeqCst as a conservative ordering baseline.
+//
+// push/pop/steal are checked @bounded operations with no Cavo poll, park or
+// cancellation point. They do not disable asynchronous preemption. Scheduler or
+// preemption-handler integration must provide its own re-entry protection;
+// this example makes no whole-runtime lock-freedom or @nopreempt claim.
+
+module concurrency::chase_lev;
+
+import std::sync;
+import std::sync::atomic;
+
+const usize CAP = 8;
+// new_deque lists every slot explicitly; change it together with CAP.
+static_assert(CAP == 8, "new_deque initializes exactly eight slots");
+
+struct Core {
+    atomic::Atomic<usize> top;
+    atomic::Atomic<usize> bottom;
+    atomic::Atomic<u64>[CAP] slots;
+}
+
+// No publicly accessible constructor or clone: exactly one owner handle.
+pub struct Worker {
+    sync::Arc<Core> shared;
+}
+
+// Many thieves can share the same Core.
+pub struct Stealer {
+    sync::Arc<Core> shared;
+}
+
+pub struct DequePair {
+    pub Worker worker;
+    pub Stealer stealer;
+}
+
+pub enum StealResult {
+    Empty,
+    Retry,
+    Stolen(u64)
+}
+
+@effects(*) pub Result<DequePair, AllocError> new_deque() {
+    Core core = Core {
+        top: atomic::Atomic::<usize>::new(0),
+        bottom: atomic::Atomic::<usize>::new(0),
+        // Atomic<T> is non-Copy, so `[value; N]` does not apply; list every cell.
+        slots: [
+            atomic::Atomic::<u64>::new(0), atomic::Atomic::<u64>::new(0),
+            atomic::Atomic::<u64>::new(0), atomic::Atomic::<u64>::new(0),
+            atomic::Atomic::<u64>::new(0), atomic::Atomic::<u64>::new(0),
+            atomic::Atomic::<u64>::new(0), atomic::Atomic::<u64>::new(0)
+        ]
+    };
+
+    sync::Arc<Core> shared = sync::Arc::new(move core)?;
+    Worker worker = Worker { shared: shared.clone() };
+    Stealer stealer = Stealer { shared: move shared };
+    return Result::Ok(DequePair { worker: move worker, stealer: move stealer });
+}
+
+@effects(*) pub Stealer clone_stealer(&Stealer source) {
+    return Stealer { shared: source.shared.clone() };
+}
+
+// Only the Worker can publish jobs. No CAS needed on push.
+// False means either full or index exhaustion; the caller retains task_id.
+@effects(write_memory) @bounded
+pub bool push_bottom(&mut Worker worker, u64 task_id) {
+    auto core = worker.shared.get();
+    usize b = core.bottom.load(atomic::Ordering::SeqCst);
+    usize t = core.top.load(atomic::Ordering::SeqCst);
+
+    // All operations preserve 0 <= top <= bottom outside the owner's pop.
+    // Avoid index wrap/ABA. Reset only while quiescent, or rebuild the deque.
+    if (b == usize::MAX) {
+        return false;
+    }
+    if (b - t >= CAP) {
+        return false;
+    }
+
+    // Store slot *before* publishing the new bottom.
+    core.slots[b % CAP].store(task_id, atomic::Ordering::SeqCst);
+    core.bottom.store(b + 1, atomic::Ordering::SeqCst);
+    return true;
+}
+
+// Owner's LIFO pop; with one remaining job, race thieves via CAS(top).
+@effects(write_memory) @bounded
+pub Option<u64> pop_bottom(&mut Worker worker) {
+    auto core = worker.shared.get();
+    usize previous = core.bottom.load(atomic::Ordering::SeqCst);
+    // Avoid unsigned underflow on the very first empty pop.
+    if (previous == 0) {
+        return Option::None;
+    }
+
+    usize b = previous - 1;
+    core.bottom.store(b, atomic::Ordering::SeqCst);
+    // SeqCst store/load supplies the ordering required by Chase-Lev.
+    usize t = core.top.load(atomic::Ordering::SeqCst);
+
+    if (t > b) {
+        // Empty, or a thief already took the last item.
+        core.bottom.store(b + 1, atomic::Ordering::SeqCst);
+        return Option::None;
+    }
+
+    u64 task_id = core.slots[b % CAP].load(atomic::Ordering::SeqCst);
+    if (t == b) {
+        // Single last item. Exactly one of owner and thieves wins.
+        auto cas = core.top.compare_exchange(
+            t, t + 1, atomic::Ordering::SeqCst, atomic::Ordering::SeqCst);
+        core.bottom.store(b + 1, atomic::Ordering::SeqCst);
+        return match (move cas) {
+            Result::Ok(_) => Option::Some(task_id),
+            Result::Err(_) => Option::None
+        };
+    }
+
+    return Option::Some(task_id);
+}
+
+// Can be called concurrently by any number of Stealer handles.
+// Slot must be read *before* the CAS; don't dereference task IDs here.
+@effects(write_memory) @bounded
+pub StealResult steal_top(&Stealer thief) {
+    auto core = thief.shared.get();
+    usize t = core.top.load(atomic::Ordering::SeqCst);
+    usize b = core.bottom.load(atomic::Ordering::SeqCst);
+    if (t >= b) {
+        return StealResult::Empty;
+    }
+
+    u64 task_id = core.slots[t % CAP].load(atomic::Ordering::SeqCst);
+    auto cas = core.top.compare_exchange(
+        t, t + 1, atomic::Ordering::SeqCst, atomic::Ordering::SeqCst);
+
+    return match (move cas) {
+        Result::Ok(_) => StealResult::Stolen(task_id),
+        Result::Err(_) => StealResult::Retry
+    };
+}
+
+// ------------------------------------------ runnable demonstration
+
+bool demo_order() {
+    auto pair = match (new_deque()) { Result::Ok(value) => move value, Result::Err(_) => { return false; } };
+    match (pop_bottom(&mut pair.worker)) { Option::None => {}, _ => { return false; } };
+    for (u64 id = 1; id <= 8; id += 1) {
+        if (!push_bottom(&mut pair.worker, id)) { return false; }
+    }
+    if (push_bottom(&mut pair.worker, 9)) { return false; }
+    match (steal_top(&pair.stealer)) { StealResult::Stolen(1) => {}, _ => { return false; } };
+    match (steal_top(&pair.stealer)) { StealResult::Stolen(2) => {}, _ => { return false; } };
+    match (pop_bottom(&mut pair.worker)) { Option::Some(8) => {}, _ => { return false; } };
+    match (pop_bottom(&mut pair.worker)) { Option::Some(7) => {}, _ => { return false; } };
+    for (u64 expected = 3; expected <= 6; expected += 1) {
+        match (steal_top(&pair.stealer)) {
+            StealResult::Stolen(id) => { if (id != expected) { return false; } },
+            _ => { return false; }
+        };
+    }
+    match (pop_bottom(&mut pair.worker)) { Option::None => {}, _ => { return false; } };
+    return match (steal_top(&pair.stealer)) { StealResult::Empty => true, _ => false };
+}
+
+bool demo_reuse() {
+    auto pair = match (new_deque()) { Result::Ok(value) => move value, Result::Err(_) => { return false; } };
+    for (u64 round = 0; round < 64; round += 1) {
+        for (u64 slot = 0; slot < 8; slot += 1) {
+            if (!push_bottom(&mut pair.worker, round * 8 + slot)) { return false; }
+        }
+        for (u64 slot = 0; slot < 8; slot += 1) {
+            match (steal_top(&pair.stealer)) {
+                StealResult::Stolen(id) => { if (id != round * 8 + slot) { return false; } },
+                _ => { return false; }
+            };
+        }
+    }
+    return match (pop_bottom(&mut pair.worker)) { Option::None => true, _ => false };
+}
+
+StealResult demo_thief(Stealer thief) { return steal_top(&thief); }
+
+bool demo_last_item(u64 expected) {
+    auto pair = match (new_deque()) { Result::Ok(value) => move value, Result::Err(_) => { return false; } };
+    if (!push_bottom(&mut pair.worker, expected)) { return false; }
+    u32 winners = 0;
+    u64 found = 0;
+    scope {
+        auto first = match (spawn demo_thief(clone_stealer(&pair.stealer))) {
+            Result::Ok(value) => move value, Result::Err(_) => { return false; }
+        };
+        auto second = match (spawn demo_thief(clone_stealer(&pair.stealer))) {
+            Result::Ok(value) => move value, Result::Err(_) => { return false; }
+        };
+        match (pop_bottom(&mut pair.worker)) {
+            Option::Some(id) => { winners += 1; found = id; }, Option::None => {}
+        };
+        match (first.join()) {
+            Result::Ok(StealResult::Stolen(id)) => { winners += 1; found = id; },
+            Result::Ok(_) => {}, Result::Err(_) => { return false; }
+        };
+        match (second.join()) {
+            Result::Ok(StealResult::Stolen(id)) => { winners += 1; found = id; },
+            Result::Ok(_) => {}, Result::Err(_) => { return false; }
+        };
+    }
+    bool empty = match (steal_top(&pair.stealer)) { StealResult::Empty => true, _ => false };
+    return winners == 1 && found == expected && empty;
+}
+
+void demo_check(&mut i32 failures, bool ok, &str label) {
+    if (ok) {
+        io::println(f"  [ok]   {label}");
+    } else {
+        *failures += 1;
+        io::println(f"  [FAIL] {label}");
+    }
+}
+
+i32 main() {
+    io::println(f"Cavo Chase-Lev deque demo (capacity={CAP}, SeqCst)");
+    i32 failures = 0;
+    demo_check(&mut failures, demo_order(), "owner LIFO, thief FIFO, full and empty");
+    demo_check(&mut failures, demo_reuse(), "slot reuse: 512 task IDs");
+    bool races = true;
+    for (u64 round = 0; round < 64; round += 1) {
+        if (!demo_last_item(round)) { races = false; break; }
+    }
+    demo_check(&mut failures, races, "last item claimed once: owner + two thieves, 64 rounds");
+    if (failures == 0) {
+        io::println("all checks passed");
+    } else {
+        io::println(f"{failures} check(s) failed");
+    }
+    return failures;
+}

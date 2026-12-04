@@ -13,6 +13,14 @@ impl Emitter<'_, '_> {
                 ))
             }
             mir::Operand::Function { definition, ty } => {
+                if self.module.is_separate_library() {
+                    return Err(self.error(
+                        "function values in a library package require whole-program compilation",
+                    ));
+                }
+                if !self.module.local_functions.contains(definition) {
+                    return Err(self.error("function pointer values require a linked Cavo body; wrap a foreign or intrinsic call in a checked Cavo function"));
+                }
                 Ok((*ty, self.module.function(*definition)))
             }
             mir::Operand::Constant { value, ty } => Ok((*ty, self.constant(value, *ty)?)),
@@ -65,7 +73,7 @@ impl Emitter<'_, '_> {
         match operand {
             mir::Operand::Copy(place) | mir::Operand::Move(place) => {
                 let source = self.address(place)?;
-                self.copy(destination, &source.pointer, self.module.layout(ty)?.size)
+                self.copy_value(destination, &source.pointer, ty)
             }
             mir::Operand::Constant {
                 value: hir::Constant::String(value),
@@ -86,11 +94,31 @@ impl Emitter<'_, '_> {
                     .line(format!("store i64 {}, ptr {length}, align 1", value.len()));
                 Ok(())
             }
+            mir::Operand::Constant {
+                value: hir::Constant::LinkedText(slot),
+                ..
+            } => self.copy_linked_text(destination, *slot),
             _ => {
                 let (_, value) = self.scalar(operand)?;
                 self.store_scalar(destination, ty, &value)
             }
         }
+    }
+
+    fn copy_linked_text(&mut self, destination: &str, slot: u32) -> Result<(), Error> {
+        let name = hir::linked_text_symbol(slot);
+        let descriptor = "{ ptr, i64 }";
+        self.module.declare(
+            &name,
+            format!("@{name} = external hidden constant {descriptor}"),
+        )?;
+        let value = self
+            .ir
+            .temp(format!("load {descriptor}, ptr @{name}, align 8"));
+        self.ir.line(format!(
+            "store {descriptor} {value}, ptr {destination}, align 1"
+        ));
+        Ok(())
     }
 
     pub fn store_scalar(&mut self, destination: &str, ty: TyId, value: &str) -> Result<(), Error> {
@@ -102,7 +130,10 @@ impl Emitter<'_, '_> {
 
     pub fn value(&mut self, destination: &Address, value: &mir::Rvalue) -> Result<(), Error> {
         match value {
-            mir::Rvalue::Use(value) => {
+            mir::Rvalue::IntegerCast { .. } => {
+                Err(self.error("integer conversions require checked MIR control flow"))
+            }
+            mir::Rvalue::Use(value) | mir::Rvalue::PointerToConst(value) => {
                 self.copy_operand(&destination.pointer, value, destination.ty)
             }
             mir::Rvalue::Binary { op, left, right } => {

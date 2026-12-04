@@ -1,0 +1,178 @@
+module json_db;
+import std::db;
+import std::env;
+import std::io;
+import std::net;
+import std::num;
+import std::signal;
+import std::http;
+import std::json;
+import std::regex;
+
+enum Method { Get, Put, Delete }
+impl Copy for Method {}
+
+struct App {
+    db::Database store;
+    http::Router<Method> routes;
+    regex::Regex id_pattern;
+}
+
+@effects(*)
+Result<http::Handled, http::Error> send_json(http::ResponseWriter writer, u16 status, &[u8] body) {
+    auto headers = http::Headers::new();
+    match (headers.append("Content-Type", std::str::as_bytes("application/json"))) {
+        Result::Err(error) => { auto closed = writer.abort(); return Result::Err(move error); }, _ => {},
+    };
+    return writer.send(status, &headers, body);
+}
+
+@effects(*)
+Result<json::Document, json::BuildError> error_document(&str message) {
+    auto builder = json::Builder::new();
+    builder.begin_object(none)?;
+    builder.add(some("error"), json::Scalar::String(message))?;
+    builder.end()?;
+    return (move builder).finish();
+}
+
+@effects(*)
+Result<http::Handled, http::Error> send_error(http::ResponseWriter writer, u16 status, &str message) {
+    Result<Vec<u8>, json::Error> encoded = match (error_document(message)) {
+        Result::Ok(document) => json::encode(&document), _ => Result::Err(json::Error::Allocation),
+    };
+    return match (move encoded) {
+        Result::Ok(body) => send_json(move writer, status, body.as_slice()),
+        _ => send_json(move writer, 500, std::str::as_bytes("{\"error\":\"could not build response\"}")),
+    };
+}
+
+@effects(*)
+Result<http::Handled, http::Error> send_empty(http::ResponseWriter writer) {
+    return writer.send(204, &http::Headers::new(), std::str::as_bytes(""));
+}
+
+@effects(*)
+Result<http::Handled, http::Error> get_value(http::ResponseWriter writer, &db::Database store, &[u8] id) {
+    return match (store.get_bytes(id)) {
+        Result::Ok(Option::Some(value)) => send_json(move writer, 200, value.as_slice()),
+        Result::Ok(Option::None) => send_error(move writer, 404, "missing item"),
+        Result::Err(_) => send_error(move writer, 500, "database read failed"),
+    };
+}
+
+@effects(*)
+Result<http::Handled, http::Error> put_value(http::ResponseWriter writer, &db::Database store, &[u8] id) {
+    auto input = match (writer.collect_body()) {
+        Result::Ok(input) => move input,
+        Result::Err(error) => { auto closed = writer.abort(); return Result::Err(move error); },
+    };
+    auto document = match (json::parse(input.as_slice())) {
+        Result::Ok(document) => move document,
+        Result::Err(json::Error::Allocation) => {
+            return send_error(move writer, 500, "allocation failed");
+        },
+        Result::Err(json::Error::Limit(_, _)) => {
+            return send_error(move writer, 413, "JSON limit exceeded");
+        },
+        Result::Err(_) => {
+            return send_error(move writer, 400, "invalid JSON");
+        },
+    };
+    auto encoded = match (json::encode(&document)) {
+        Result::Ok(encoded) => move encoded,
+        Result::Err(json::Error::Limit(_, _)) => {
+            return send_error(move writer, 413, "JSON limit exceeded");
+        },
+        Result::Err(_) => {
+            return send_error(move writer, 500, "encoding failed");
+        },
+    };
+    if (store.put_bytes(id, encoded.as_slice()).is_err()) {
+        return send_error(move writer, 500, "database write failed");
+    }
+    return send_empty(move writer);
+}
+
+@effects(*)
+Result<http::Handled, http::Error> delete_value(http::ResponseWriter writer, &db::Database store, &[u8] id) {
+    if (store.delete_bytes(id).is_err()) {
+        return send_error(move writer, 500, "database delete failed");
+    }
+    return send_empty(move writer);
+}
+
+@effects(*)
+Result<bool, AllocError> valid_id(&regex::Regex pattern, &[u8] id) {
+    if (slice::len(id) > 64) { return Result::Ok(false); }
+    return match (std::str::from_utf8(id)) {
+        Result::Ok(text) => pattern.is_match(text), Result::Err(_) => Result::Ok(false),
+    };
+}
+
+impl http::Handler for App {
+    @effects(*)
+    Result<http::Handled, http::Error> handle(&self, &http::Request request, http::ResponseWriter writer) {
+        auto route = match (self.routes.route(request.method.as_str(), request.target.as_str())) {
+            Result::Ok(Option::Some(route)) => move route,
+            Result::Ok(Option::None) => {
+                return send_error(move writer, 404, "missing route");
+            },
+            Result::Err(error) => { auto closed = writer.abort(); return Result::Err(move error); },
+        };
+        auto id = match (route.param("id")) { Option::Some(id) => id, _ => std::str::as_bytes("") };
+        match (valid_id(&self.id_pattern, id)) {
+            Result::Ok(true) => {},
+            Result::Ok(false) => {
+                return send_error(move writer, 400, "invalid item ID");
+            },
+            Result::Err(_) => {
+                return send_error(move writer, 500, "allocation failed");
+            },
+        };
+        return match (route.id) {
+            Method::Get => get_value(move writer, &self.store, id),
+            Method::Put => put_value(move writer, &self.store, id),
+            Method::Delete => delete_value(move writer, &self.store, id),
+        };
+    }
+}
+
+@effects(*)
+Option<u16> port() {
+    return match (env::arg(1)) {
+        Result::Ok(Option::None) => some(8080u16),
+        Result::Ok(Option::Some(text)) => match (num::parse_u64(text.as_str(), 10)) {
+            Result::Ok(value) => if (value <= 65535) { some(value as u16) } else { none }, _ => none,
+        },
+        _ => none,
+    };
+}
+
+@effects(*)
+Result<void, http::Error> serve(&net::TcpListener listener, db::Database store, regex::Regex id_pattern) {
+    auto routes = http::Router::<Method>::new();
+    routes.add("GET", "/items/:id", Method::Get)?;
+    routes.add("PUT", "/items/:id", Method::Put)?;
+    routes.add("DELETE", "/items/:id", Method::Delete)?;
+    auto app = App { store: move store, id_pattern: move id_pattern, routes: move routes };
+    auto signals = signal::SignalSet::subscribe()?;
+    auto options = http::ServerOptions::defaults();
+    options.limits.body_bytes = json::Limits::defaults().input_bytes;
+    io::println_i32(listener.local_port()? as i32)?;
+    return http::serve_with_signals(listener, &app, &mut signals, options);
+}
+
+i32 main() {
+    u16 selected = match (port()) { Option::Some(selected) => selected, _ => { return 1; } };
+    auto listener = match (net::TcpListener::bind_loopback(selected)) {
+        Result::Ok(listener) => move listener, _ => { return 2; },
+    };
+    auto store = match (db::Database::new()) {
+        Result::Ok(store) => move store, _ => { return 3; },
+    };
+    auto id_pattern = match (regex::compile("^[A-Za-z0-9_-]+$")) {
+        Result::Ok(pattern) => move pattern, _ => { return 4; },
+    };
+    return if (serve(&listener, move store, move id_pattern).is_ok()) { 0 } else { 5 };
+}

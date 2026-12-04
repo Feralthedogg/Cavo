@@ -23,10 +23,13 @@ impl Builder<'_> {
         let value = self.eval(subject)?;
         self.assign(Place::local(owner), Rvalue::Use(value), span);
         let mut place = Place::local(owner);
-        if matches!(
-            self.program.types.get(self.source.expressions[subject].ty),
-            Ty::Reference { .. }
-        ) {
+        let subject_ty = self.source.expressions[subject].ty;
+        if let Some(pattern_ty) = arms.first().map(|arm| arm.pattern.ty)
+            && subject_ty != pattern_ty
+            && matches!(self.program.types.get(subject_ty),Ty::Reference { inner, .. } if *inner == pattern_ty)
+        {
+            // Only inspect_match's internal view is projected. A source &T
+            // matched as a reference remains &T throughout testing and binding.
             place = place.project(Projection::Deref);
         }
         let join = self.new_block(span, None)?;
@@ -49,14 +52,45 @@ impl Builder<'_> {
         join: BlockId,
         next: BlockId,
     ) -> Result<(), LowerError> {
+        if !has_binding_or(&arm.pattern) {
+            return self.match_alternative(&arm.pattern, arm, place, result, (join, next, next));
+        }
+        let alternatives = hir::patterns::alternatives(&arm.pattern).ok_or_else(|| LowerError {
+            span: arm.pattern.span,
+            message: "pattern alternatives exceed the lowering budget".into(),
+        })?;
+        let count = alternatives.len();
+        for (index, pattern) in alternatives.into_iter().enumerate() {
+            let failed = if index + 1 == count {
+                next
+            } else {
+                self.new_block(pattern.span, None)?
+            };
+            self.match_alternative(&pattern, arm, place.clone(), result, (join, failed, next))?;
+            if failed != next {
+                self.current = Some(failed);
+            }
+        }
+        Ok(())
+    }
+
+    fn match_alternative(
+        &mut self,
+        pattern: &Pattern,
+        arm: &hir::MatchArm,
+        place: Place,
+        result: LocalId,
+        targets: (BlockId, BlockId, BlockId),
+    ) -> Result<(), LowerError> {
+        let (join, failed, next) = targets;
         let span = arm.pattern.span;
         let depth = self.scopes.len();
         self.enter(span)?;
         let matched = self.new_block(span, None)?;
-        self.test_pattern(&arm.pattern, place.clone(), matched, next, depth)?;
+        self.test_pattern(pattern, place.clone(), matched, failed, depth)?;
         self.current = Some(matched);
         let mut bindings = Vec::new();
-        collect_bindings(&arm.pattern, place, &mut bindings);
+        collect_bindings(pattern, place, &mut bindings);
         self.preview_bindings(&mut bindings)?;
         if let Some(guard) = arm.guard {
             self.pattern_guard(guard, next, depth)?;
@@ -79,6 +113,15 @@ impl Builder<'_> {
     ) -> Result<(), LowerError> {
         self.charge(pattern.span)?;
         match &pattern.kind {
+            PatternKind::Record(fields) => self.test_fields(fields, place, yes, no, depth)?,
+            PatternKind::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                self.test_range(pattern, place, start, end, *inclusive, (yes, no, depth))?;
+            }
+            PatternKind::Or(choices) => self.test_or(choices, place, yes, no, depth)?,
             PatternKind::Wildcard | PatternKind::Binding { .. } => {
                 self.terminate(Terminator::Goto(yes))
             }
@@ -127,6 +170,38 @@ impl Builder<'_> {
         Ok(())
     }
 
+    fn test_or(
+        &mut self,
+        choices: &[Pattern],
+        place: Place,
+        yes: BlockId,
+        no: BlockId,
+        depth: usize,
+    ) -> Result<(), LowerError> {
+        let count = choices.len();
+        let or_depth = self.scopes.len();
+        for (index, choice) in choices.iter().enumerate() {
+            let is_last = index + 1 == count;
+            let next = if is_last {
+                no
+            } else {
+                self.new_block(choice.span, None)?
+            };
+            let matched = self.new_block(choice.span, None)?;
+            self.enter(choice.span)?;
+            let fail_depth = if is_last { depth } else { or_depth };
+            self.test_pattern(choice, place.clone(), matched, next, fail_depth)?;
+            self.current = Some(matched);
+            let done = self.cleanup_to(or_depth, yes, ExitKind::Normal)?;
+            self.terminate(Terminator::Goto(done));
+            self.scopes.pop();
+            if !is_last {
+                self.current = Some(next);
+            }
+        }
+        Ok(())
+    }
+
     fn test_fields(
         &mut self,
         fields: &[Pattern],
@@ -147,6 +222,53 @@ impl Builder<'_> {
             self.current = Some(next);
         }
         self.terminate(Terminator::Goto(yes));
+        Ok(())
+    }
+
+    fn test_range(
+        &mut self,
+        pattern: &Pattern,
+        place: Place,
+        start: &hir::Constant,
+        end: &hir::Constant,
+        inclusive: bool,
+        targets: (BlockId, BlockId, usize),
+    ) -> Result<(), LowerError> {
+        let (yes, no, depth) = targets;
+        let upper = self.new_block(pattern.span, None)?;
+        for (value, op, yes) in [
+            (start, BinaryOp::GreaterEqual, upper),
+            (
+                end,
+                if inclusive {
+                    BinaryOp::LessEqual
+                } else {
+                    BinaryOp::Less
+                },
+                yes,
+            ),
+        ] {
+            let condition = self.materialize(
+                TyId::BOOL,
+                Rvalue::Binary {
+                    op,
+                    left: Operand::Copy(place.clone()),
+                    right: Operand::Constant {
+                        value: value.clone(),
+                        ty: pattern.ty,
+                    },
+                },
+                pattern.span,
+            )?;
+            let failed = self.cleanup_to(depth, no, ExitKind::Normal)?;
+            self.terminate(Terminator::Switch {
+                condition,
+                yes,
+                no: failed,
+            });
+            self.current = Some(upper);
+        }
+        self.current = None;
         Ok(())
     }
 
@@ -238,6 +360,27 @@ impl Builder<'_> {
     }
 }
 
+fn has_binding_or(root: &Pattern) -> bool {
+    let mut pending = vec![(root, false)];
+    while let Some((pattern, inside_or)) = pending.pop() {
+        match &pattern.kind {
+            PatternKind::Binding { .. } if inside_or => return true,
+            PatternKind::Or(choices) => {
+                for choice in choices {
+                    pending.push((choice, true));
+                }
+            }
+            PatternKind::Variant { fields, .. } | PatternKind::Record(fields) => {
+                for field in fields {
+                    pending.push((field, inside_or));
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn collect_bindings(pattern: &Pattern, place: Place, output: &mut Vec<Binding>) {
     match &pattern.kind {
         PatternKind::Binding { local, mode } => output.push(Binding {
@@ -248,6 +391,15 @@ fn collect_bindings(pattern: &Pattern, place: Place, output: &mut Vec<Binding>) 
         }),
         PatternKind::Variant { definition, fields } => {
             let place = place.project(Projection::Downcast(*definition));
+            for (index, field) in fields.iter().enumerate() {
+                collect_bindings(
+                    field,
+                    place.clone().project(Projection::Field(index as u32)),
+                    output,
+                );
+            }
+        }
+        PatternKind::Record(fields) => {
             for (index, field) in fields.iter().enumerate() {
                 collect_bindings(
                     field,

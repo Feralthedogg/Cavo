@@ -28,6 +28,13 @@ pub struct Ast {
 }
 
 impl Ast {
+    pub(crate) fn ungrouped_expr(&self, mut id: ExprId) -> &Expr {
+        while let ExprKind::Group(inner) = self.expr(id).kind {
+            id = inner;
+        }
+        self.expr(id)
+    }
+
     pub fn expr(&self, id: ExprId) -> &Expr {
         &self.expressions[id]
     }
@@ -90,11 +97,12 @@ pub enum Visibility {
     Package,
     Public,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Attribute {
     pub expression: Option<ExprId>,
     pub name: Name,
     pub arguments: Vec<Token>,
+    pub drop_types: Vec<(Span, TypeId)>,
     pub span: Span,
 }
 #[derive(Debug)]
@@ -102,8 +110,32 @@ pub struct Item {
     pub name: Option<Name>,
     pub visibility: Visibility,
     pub attributes: Vec<Attribute>,
+    pub where_clause: Vec<WherePredicate>,
     pub kind: ItemKind,
     pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct WherePredicate {
+    pub subject: WhereSubject,
+    pub bounds: Vec<WhereBound>,
+    pub span: Span,
+}
+#[derive(Clone, Debug)]
+pub enum WhereSubject {
+    Type(TypeId),
+    Lifetime(Name),
+}
+#[derive(Clone, Debug)]
+pub enum WhereBound {
+    Type(TypeId),
+    Lifetime(Name),
+    Effects(EffectTokens),
+}
+#[derive(Clone, Debug)]
+pub struct EffectTokens {
+    pub tokens: Vec<Token>,
+    pub drop_types: Vec<(Span, TypeId)>,
 }
 #[derive(Debug)]
 pub enum ItemKind {
@@ -112,6 +144,7 @@ pub enum ItemKind {
         generics: Vec<GenericParam>,
         target: TypeId,
     },
+    EffectAlias(Vec<Vec<Name>>),
     Record {
         union: bool,
         generics: Vec<GenericParam>,
@@ -127,6 +160,7 @@ pub enum ItemKind {
         bounds: Vec<TypeId>,
         methods: Vec<ItemId>,
     },
+    AssociatedType(Option<TypeId>),
     Impl {
         negative: bool,
         generics: Vec<GenericParam>,
@@ -157,11 +191,12 @@ pub struct Function {
     pub body: Option<Block>,
     pub variadic: bool,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum GenericParam {
     Type { name: Name, bounds: Vec<TypeId> },
     Const { name: Name, ty: TypeId },
     Lifetime(Name),
+    Effect(Name),
 }
 #[derive(Clone, Debug)]
 pub enum GenericArg {
@@ -170,6 +205,23 @@ pub enum GenericArg {
     /// A simple path is resolved according to the declaration's parameter kind.
     Path(Vec<Name>),
     Lifetime(Name),
+    Effect(EffectSyntax),
+}
+
+#[derive(Clone, Debug)]
+pub struct EffectSyntax {
+    pub kind: EffectSyntaxKind,
+    pub span: Span,
+}
+#[derive(Clone, Debug)]
+pub enum EffectSyntaxKind {
+    Top,
+    Union(Vec<EffectAtom>),
+}
+#[derive(Clone, Debug)]
+pub enum EffectAtom {
+    Path(Vec<Name>),
+    Drop { ty: TypeId, span: Span },
 }
 #[derive(Debug)]
 pub struct StaticAssert {
@@ -177,7 +229,7 @@ pub struct StaticAssert {
     pub message: Option<ExprId>,
     pub span: Span,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Parameter {
     pub name: Name,
     pub ty: TypeId,
@@ -185,6 +237,7 @@ pub struct Parameter {
 }
 #[derive(Debug)]
 pub struct Field {
+    pub attributes: Vec<Attribute>,
     pub name: Name,
     pub ty: TypeId,
     pub visibility: Visibility,
@@ -193,7 +246,7 @@ pub struct Field {
 pub struct Variant {
     pub name: Name,
     pub fields: Vec<TypeId>,
-    pub named_fields: Vec<Field>,
+    pub named_fields: Option<Vec<Field>>,
     pub discriminant: Option<ExprId>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,6 +266,10 @@ pub struct Type {
 }
 #[derive(Debug)]
 pub enum TypeKind {
+    CallableBound {
+        name: Name,
+        signature: TypeId,
+    },
     Path {
         path: Vec<Name>,
         arguments: Vec<GenericArg>,
@@ -246,6 +303,23 @@ pub struct Expr {
 }
 #[derive(Debug)]
 pub enum ExprKind {
+    FunctionValue {
+        callee: ExprId,
+        arguments: Vec<GenericArg>,
+    },
+    /// Compiler-owned text with an original-source diagnostic location.
+    GeneratedString(String),
+    GeneratedInteger(u64),
+    Format(ExprId),
+    FormatPiece {
+        value: ExprId,
+        spec: super::format::Spec,
+    },
+    FormatSpec(super::format::Spec),
+    Cast {
+        value: ExprId,
+        target: TypeId,
+    },
     Literal(LiteralKind),
     Path(Vec<Name>),
     TypeMember {
@@ -253,7 +327,15 @@ pub enum ExprKind {
         name: Name,
     },
     Group(ExprId),
-    Block(Block),
+    Block {
+        body: Block,
+        value: Option<ExprId>,
+    },
+    If {
+        condition: ExprId,
+        yes: ExprId,
+        no: Option<ExprId>,
+    },
     Unary {
         op: UnaryOp,
         operand: ExprId,
@@ -276,14 +358,18 @@ pub enum ExprKind {
         base: ExprId,
         index: ExprId,
     },
-    Try(ExprId),
+    Try {
+        value: ExprId,
+        question: Option<Span>,
+    },
+    TryBlock(ExprId),
     Array(Vec<ExprId>),
     Repeat {
         value: ExprId,
         count: ExprId,
     },
     Record {
-        path: Vec<Name>,
+        target: RecordTarget,
         fields: Vec<(Name, ExprId)>,
     },
     Match {
@@ -293,16 +379,26 @@ pub enum ExprKind {
     Closure {
         captures: Vec<Capture>,
         parameters: Vec<Parameter>,
-        result: Option<TypeId>,
+        result: TypeId,
+        attributes: Vec<Attribute>,
         body: Block,
     },
     Error,
+}
+
+#[derive(Debug)]
+pub enum RecordTarget {
+    Path(Vec<Name>),
+    Type(TypeId),
+    Variant { owner: TypeId, name: Name },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LiteralKind {
     Integer,
     Float,
     String,
+    FormatText,
+    LinkedText(u32),
     Char,
     Bool(bool),
     Null,
@@ -364,6 +460,22 @@ pub struct Pattern {
 }
 #[derive(Debug)]
 pub enum PatternKind {
+    Or(Vec<Pattern>),
+    Range {
+        start: Box<Pattern>,
+        end: Box<Pattern>,
+        inclusive: bool,
+    },
+    Ref {
+        name: Name,
+        mutable: bool,
+    },
+    Negative(Span),
+    Record {
+        path: Vec<Name>,
+        fields: Vec<(Name, Pattern)>,
+        rest: bool,
+    },
     Wildcard,
     Path {
         path: Vec<Name>,
@@ -419,7 +531,10 @@ pub enum StmtKind {
         body: Block,
     },
     Contract(Block),
-    Defer(Block),
+    Defer {
+        when: DeferWhen,
+        body: Block,
+    },
     Assume {
         predicate: ExprId,
         reason: ExprId,
@@ -428,6 +543,15 @@ pub enum StmtKind {
     Continue,
     Empty,
     Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DeferWhen {
+    Always,
+    Success,
+    Error,
+    Cancel,
+    Panic,
 }
 #[derive(Debug)]
 pub struct Variable {

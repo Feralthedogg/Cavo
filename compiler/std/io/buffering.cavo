@@ -1,0 +1,217 @@
+module std::io;
+
+pub const i32 BUFFER_ALLOCATION_FAILED = -6;
+pub effect GrowingStream = effect(MemoryStream, alloc, free_memory);
+
+pub struct Stdin {}
+
+@effects() @bounded
+pub Stdin stdin() { return Stdin {}; }
+
+impl Reader<effect(OsStream)> for Stdin {
+    @effects(OsStream)
+    Result<usize, Error> read_chunk(&mut self, &mut [u8] buffer, usize start,
+                                   Option<std::time::Deadline> deadline) {
+        usize length = slice::len(&*buffer);
+        auto parts = match (slice::split_at_mut(buffer, start)) {
+            Option::Some(parts) => move parts,
+            Option::None => { return Result::Err(Error { code: INVALID_TRANSFER, written: 0 }); },
+        };
+        if (start == length) { return Result::Ok(0); }
+        u64 ticks = match (deadline) {
+            Option::Some(end) => end.as_nanos(),
+            Option::None => u64::MAX,
+        };
+        usize count = 0;
+        i32 code = read_fd_raw(0, move parts.right, ticks, &mut count);
+        return finish(code, count);
+    }
+}
+
+pub struct Cursor<T> { T inner; usize offset; }
+
+impl<T> Cursor<T> {
+    @effects(free_memory, drop(T), poll, cancel)
+    pub Self new(T value) { return Self { inner: move value, offset: 0 }; }
+
+    @effects() @bounded
+    pub usize position(&self) { return self.offset; }
+
+    @effects(write_memory) @bounded
+    pub void seek(&mut self, usize offset) { self.offset = offset; }
+
+    @effects() @bounded
+    pub &'a T get_ref<'a>(&'a self) { return &self.inner; }
+
+    @effects(free_memory, drop(T), poll, cancel)
+    pub T into_inner(move self) { return move self.inner; }
+}
+
+impl Reader<effect(MemoryStream)> for Cursor<Vec<u8>> {
+    @effects(MemoryStream)
+    Result<usize, Error> read_chunk(&mut self, &mut [u8] buffer, usize start,
+                                   Option<std::time::Deadline> deadline) {
+        if (start > slice::len(&*buffer)) { return Result::Err(Error { code: INVALID_TRANSFER, written: 0 }); }
+        if (deadline_expired(deadline)) { return Result::Err(Error { code: DEADLINE_EXPIRED, written: 0 }); }
+        usize length = self.inner.len();
+        if (self.offset >= length) { return Result::Ok(0); }
+        usize count = read_bytes(buffer, start, self.inner.as_slice(), self.offset, length);
+        self.offset += count;
+        return Result::Ok(count);
+    }
+}
+
+@effects(GrowingStream)
+Result<void, Error> cursor_capacity(&mut Vec<u8> bytes, usize size, usize offset) {
+    usize length = bytes.len();
+    if (size <= length) { return Result::Ok(()); }
+    if (bytes.reserve(size - length).is_err()) {
+        return Result::Err(Error { code: BUFFER_ALLOCATION_FAILED, written: 0 });
+    }
+    u8[128] zero = [0; 128];
+    while (bytes.len() < offset) {
+        usize remaining = offset - bytes.len();
+        usize count = if (remaining < 128) { remaining } else { 128 };
+        if (std::vec::extend_bytes(bytes, &zero, 0, count).is_err()) {
+            return Result::Err(Error { code: BUFFER_ALLOCATION_FAILED, written: 0 });
+        }
+    }
+    return Result::Ok(());
+}
+
+impl Writer<effect(GrowingStream)> for Cursor<Vec<u8>> {
+    @effects(GrowingStream)
+    Result<usize, Error> write_chunk(&mut self, &[u8] source, Option<std::time::Deadline> deadline) {
+        if (deadline_expired(deadline)) { return Result::Err(Error { code: DEADLINE_EXPIRED, written: 0 }); }
+        usize count = slice::len(source);
+        if (count == 0) { return Result::Ok(0); }
+        usize start = self.offset;
+        if (count > usize::MAX - start) { return Result::Err(Error { code: INVALID_TRANSFER, written: 0 }); }
+        cursor_capacity(&mut self.inner, start + count, start)?;
+        usize old = self.inner.len() - start;
+        usize overwrite = if (old < count) { old } else { count };
+        for (usize index = 0; index < overwrite; index += 1) {
+            self.inner.as_mut_slice()[start + index] = source[index];
+            self.offset += 1;
+        }
+        if (std::vec::extend_bytes(&mut self.inner, source, overwrite, count - overwrite).is_err()) {
+            return Result::Err(Error { code: BUFFER_ALLOCATION_FAILED, written: overwrite });
+        }
+        self.offset = start + count;
+        return Result::Ok(count);
+    }
+}
+
+pub struct BufWriter<W, const usize N, effect E> {
+    W writer;
+    u8[N] buffer;
+    usize start;
+    usize end;
+}
+
+pub struct FlushError<W, const usize N, effect E> { pub Error error; pub BufWriter<W, N, effect(E)> writer; }
+
+@effects(free_memory, drop(W), poll, cancel)
+pub BufWriter<W, N, effect(E)> buffered_writer<const usize N, effect E, W>(W writer) {
+    return BufWriter { writer: move writer, buffer: [0; N], start: 0, end: 0 };
+}
+
+impl<W, const usize N, effect E> BufWriter<W, N, effect(E)> where W: Writer<effect(E)> {
+    @effects(E, write_memory, poll, cancel)
+    pub Result<void, Error> flush(&mut self, Option<std::time::Deadline> deadline) {
+        usize start = self.start;
+        while (self.start < self.end) {
+            auto pending = match (slice::range::<u8>(&self.buffer, self.start, self.end)) {
+                Option::Some(bytes) => bytes,
+                Option::None => { return Result::Err(Error { code: INVALID_TRANSFER, written: self.start - start }); },
+            };
+            match (self.writer.write_chunk(pending, deadline)) {
+                Result::Ok(count) => {
+                    if (count == 0 || count > self.end - self.start) {
+                        i32 code = if (count == 0) { WRITE_ZERO } else { INVALID_TRANSFER };
+                        return Result::Err(Error { code, written: self.start - start });
+                    }
+                    self.start += count;
+                },
+                Result::Err(error) => {
+                    if (error.written > self.end - self.start) {
+                        return Result::Err(Error { code: INVALID_TRANSFER, written: self.start - start });
+                    }
+                    self.start += error.written;
+                    return Result::Err(Error { code: error.code, written: self.start - start });
+                },
+            };
+        }
+        self.start = 0;
+        self.end = 0;
+        return Result::Ok(());
+    }
+
+    @effects(E, write_memory, free_memory, poll, cancel, drop(W))
+    pub Result<W, FlushError<W, N, effect(E)>> finish(move self, Option<std::time::Deadline> deadline) {
+        auto result = self.flush(deadline);
+        return match (result) {
+            Result::Ok(_) => Result::Ok(move self.writer),
+            Result::Err(error) => Result::Err(FlushError { error, writer: move self }),
+        };
+    }
+}
+
+impl<W, const usize N, effect E> Writer<effect(E, MemoryStream)> for BufWriter<W, N, effect(E)>
+where W: Writer<effect(E)> {
+    @effects(E, MemoryStream)
+    Result<usize, Error> write_chunk(&mut self, &[u8] bytes, Option<std::time::Deadline> deadline) {
+        if (deadline_expired(deadline)) { return Result::Err(Error { code: DEADLINE_EXPIRED, written: 0 }); }
+        usize length = slice::len(bytes);
+        if (length == 0) { return Result::Ok(0); }
+        if (N == 0) { return self.writer.write_chunk(bytes, deadline); }
+        if (self.end == N) {
+            match (self.flush(deadline)) {
+                Result::Ok(_) => {},
+                Result::Err(error) => { return Result::Err(Error { code: error.code, written: 0 }); },
+            };
+        }
+        if (self.end == 0 && length >= N) { return self.writer.write_chunk(bytes, deadline); }
+        usize available = N - self.end;
+        usize count = if (available < length) { available } else { length };
+        for (usize i = 0; i < count; i += 1) {
+            self.buffer[self.end] = bytes[i];
+            self.end += 1;
+        }
+        return Result::Ok(count);
+    }
+}
+
+@effects(E, write_memory, poll, cancel)
+Result<usize, Error> write_copy_chunk<W, effect E>(&mut W writer, &[u8] bytes, usize count,
+                                                  usize total, Option<std::time::Deadline> deadline)
+where W: Writer<effect(E)> {
+    if (count > usize::MAX - total) { return Result::Err(Error { code: INVALID_TRANSFER, written: total }); }
+    auto prefix = match (slice::range(bytes, 0, count)) {
+        Option::Some(prefix) => prefix,
+        Option::None => { return Result::Err(Error { code: INVALID_TRANSFER, written: total }); },
+    };
+    return match (writer.write_fully(prefix, deadline)) {
+        Result::Ok(written) => Result::Ok(total + written),
+        Result::Err(error) => Result::Err(Error { code: error.code, written: total + error.written }),
+    };
+}
+
+@effects(R, W, write_memory, poll, cancel)
+pub Result<usize, Error> copy<effect R, effect W, S, D>(&mut S reader, &mut D writer,
+                                                     Option<std::time::Deadline> deadline)
+where S: Reader<effect(R)>, D: Writer<effect(W)> {
+    u8[4096] buffer = [0; 4096];
+    usize total = 0;
+    while (true) {
+        match (reader.read_chunk(&mut buffer, 0, deadline)) {
+            Result::Ok(0) => { return Result::Ok(total); },
+            Result::Ok(count) => { total = write_copy_chunk::<D, effect(W)>(writer, &buffer, count, total, deadline)?; },
+            Result::Err(error) => {
+                total = write_copy_chunk::<D, effect(W)>(writer, &buffer, error.written, total, deadline)?;
+                return Result::Err(Error { code: error.code, written: total });
+            },
+        };
+    }
+    return Result::Ok(total);
+}

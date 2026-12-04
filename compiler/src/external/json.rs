@@ -1,11 +1,12 @@
 //! Small bounded JSON reader for summary documents. Duplicate members are errors.
 use std::collections::BTreeMap;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Json {
     Null,
     Bool(bool),
     Number(u64),
+    OtherNumber(String),
     String(String),
     Array(Vec<Json>),
     Object(BTreeMap<String, Json>),
@@ -15,10 +16,28 @@ pub(super) fn parse(text: &str) -> Result<Json, String> {
 }
 
 pub(crate) fn parse_bounded(text: &str, bytes: usize, nodes: usize) -> Result<Json, String> {
+    parse_with_numbers(text, bytes, nodes, false)
+}
+
+pub(crate) fn parse_rpc(text: &str, bytes: usize, nodes: usize) -> Result<Json, String> {
+    parse_with_numbers(text, bytes, nodes, true)
+}
+
+fn parse_with_numbers(
+    text: &str,
+    bytes: usize,
+    nodes: usize,
+    other_numbers: bool,
+) -> Result<Json, String> {
     if text.len() > bytes {
         return Err("JSON document exceeds its byte limit".into());
     }
-    let mut parser = Parser { text, at: 0, nodes };
+    let mut parser = Parser {
+        text,
+        at: 0,
+        nodes,
+        other_numbers,
+    };
     let value = parser.value(0)?;
     parser.space();
     if parser.at != text.len() {
@@ -50,6 +69,7 @@ struct Parser<'a> {
     text: &'a str,
     at: usize,
     nodes: usize,
+    other_numbers: bool,
 }
 impl Parser<'_> {
     fn error(&self, message: &str) -> String {
@@ -122,6 +142,7 @@ impl Parser<'_> {
                 }
                 Ok(Json::Array(items))
             }
+            Some(b'-' | b'0'..=b'9') if self.other_numbers => self.rpc_number(),
             Some(b'0'..=b'9') => {
                 let start = self.at;
                 self.at += 1;
@@ -155,6 +176,43 @@ impl Parser<'_> {
             }
         }
     }
+    fn rpc_number(&mut self) -> Result<Json, String> {
+        let start = self.at;
+        self.at += usize::from(self.text.as_bytes()[self.at] == b'-');
+        if self.text.as_bytes().get(self.at) == Some(&b'0') {
+            self.at += 1;
+        } else {
+            self.digits()?;
+        }
+        if self.text.as_bytes().get(self.at) == Some(&b'.') {
+            self.at += 1;
+            self.digits()?;
+        }
+        if matches!(self.text.as_bytes().get(self.at), Some(b'e' | b'E')) {
+            self.at += 1;
+            if matches!(self.text.as_bytes().get(self.at), Some(b'+' | b'-')) {
+                self.at += 1;
+            }
+            self.digits()?;
+        }
+        let written = &self.text[start..self.at];
+        Ok(written
+            .parse()
+            .map_or_else(|_| Json::OtherNumber(written.into()), Json::Number))
+    }
+
+    fn digits(&mut self) -> Result<(), String> {
+        let count = self.text.as_bytes()[self.at..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if count == 0 {
+            return Err(self.error("expected decimal digits"));
+        }
+        self.at += count;
+        Ok(())
+    }
+
     fn hex4(&mut self) -> Result<u16, String> {
         let bytes = self.text.as_bytes();
         let mut value = 0;

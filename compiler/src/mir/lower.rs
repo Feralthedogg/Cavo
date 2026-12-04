@@ -4,8 +4,12 @@ use crate::{
     local::properties::Properties,
     types::Ty,
 };
-use std::collections::HashMap;
+use std::{
+    cell::RefCell,
+    collections::{BTreeSet, HashMap},
+};
 
+mod compact_cleanup;
 mod contracts;
 mod deferred;
 mod dynamic;
@@ -13,8 +17,11 @@ mod logical;
 mod task_scopes;
 
 mod iteration;
+mod outcomes;
 mod owned_iteration;
 mod patterns;
+mod polls;
+mod try_blocks;
 
 #[derive(Debug)]
 pub struct LowerError {
@@ -31,6 +38,48 @@ impl std::error::Error for LowerError {}
 /// Lower only validated HIR. This does not promote the existing HIR borrow
 /// report to a proof about the newly introduced abnormal execution paths.
 pub fn lower(program: &mut hir::Program) -> Result<Program, LowerError> {
+    let prepared = prepare(program)?;
+    let functions = prepared
+        .program
+        .functions
+        .iter()
+        .map(|function| prepared.build(function, false).map(|(body, _)| body))
+        .collect::<Result<_, _>>()?;
+    Ok(Program { functions })
+}
+
+pub(super) struct Prepared<'a> {
+    pub program: &'a hir::Program,
+    properties: Properties,
+    usize_ty: TyId,
+    cleanup: super::effects::CleanupCandidates,
+}
+
+impl Prepared<'_> {
+    pub fn polls(&self, definition: hir::DefId) -> bool {
+        polls::enabled(definition, &self.cleanup)
+    }
+
+    pub fn build(
+        &self,
+        function: &hir::Function,
+        record_calls: bool,
+    ) -> Result<(Body, BTreeSet<hir::DefId>), LowerError> {
+        let calls = record_calls.then(RefCell::default);
+        let mut builder = Builder::new(
+            self.program,
+            function,
+            &self.properties,
+            self.usize_ty,
+            self.polls(function.definition),
+        );
+        builder.pure_calls = calls.as_ref();
+        let body = builder.build()?;
+        Ok((body, calls.map_or_else(BTreeSet::new, RefCell::into_inner)))
+    }
+}
+
+pub(super) fn prepare(program: &mut hir::Program) -> Result<Prepared<'_>, LowerError> {
     if let Err(error) = program.validate() {
         return Err(LowerError {
             span: program
@@ -40,16 +89,6 @@ pub fn lower(program: &mut hir::Program) -> Result<Program, LowerError> {
             message: format!("invalid input HIR: {error}"),
         });
     }
-    // This API is also used directly by passes/tests, outside Compilation's
-    // source checks. Abort successors alone cannot establish cleanup effects.
-    let mut diagnostics = Vec::new();
-    super::effects::validate_defers(program, &mut diagnostics);
-    if let Some(error) = diagnostics.into_iter().next() {
-        return Err(LowerError {
-            span: error.primary,
-            message: error.message,
-        });
-    }
     // Iteration counters are internal usize values even when source code never
     // names that primitive type.
     let usize_ty = program.types.intern(Ty::Integer {
@@ -57,11 +96,27 @@ pub fn lower(program: &mut hir::Program) -> Result<Program, LowerError> {
         bits: 0,
     });
     let properties = Properties::compute(program);
-    let mut functions = Vec::with_capacity(program.functions.len());
-    for function in &program.functions {
-        functions.push(Builder::new(program, function, &properties, usize_ty).build()?);
+    let cleanup = super::effects::cleanup_candidates(program).map_err(|error| LowerError {
+        span: program
+            .functions
+            .first()
+            .map_or(Span::new(crate::source::FileId(0), 0, 0), |f| f.body.span),
+        message: error.to_string(),
+    })?;
+    // Direct MIR callers still need to prove defers against the current HIR.
+    // Use the same effect candidates that determine checkpoint placement.
+    if let Some(error) = super::effects::defer_errors(program, &cleanup).next() {
+        return Err(LowerError {
+            span: error.span,
+            message: error.message,
+        });
     }
-    Ok(Program { functions })
+    Ok(Prepared {
+        program,
+        properties,
+        usize_ty,
+        cleanup,
+    })
 }
 
 struct ActiveScope {
@@ -86,10 +141,11 @@ enum Cleanup {
     Drop(LocalId),
     Dead(LocalId),
     Exit(ScopeId),
-    Defer(hir::StmtId),
+    Defer(hir::StmtId, outcomes::NormalOutcome),
 }
 
 struct Builder<'a> {
+    polls: bool,
     program: &'a hir::Program,
     source: &'a hir::Function,
     properties: &'a Properties,
@@ -98,10 +154,11 @@ struct Builder<'a> {
     current: Option<BlockId>,
     scopes: Vec<ActiveScope>,
     loops: Vec<Loop>,
+    try_targets: Vec<try_blocks::Target>,
     sources: Vec<Option<LocalId>>,
     pattern_bindings: HashMap<hir::LocalId, Place>,
     cleanup: HashMap<(Cleanup, BlockId, ExitKind), BlockId>,
-    scope_cleanup: HashMap<(ScopeId, BlockId, ExitKind), Vec<BlockId>>,
+    scope_cleanup: HashMap<(ScopeId, BlockId, ExitKind, outcomes::NormalOutcome), Vec<BlockId>>,
     returned: BlockId,
     panicked: BlockId,
     cancelled: BlockId,
@@ -111,6 +168,7 @@ struct Builder<'a> {
     cleanup_depth: usize,
     old_parameters: Vec<(hir::LocalId, LocalId)>,
     contract_calls: Vec<hir::DefId>,
+    pure_calls: Option<&'a RefCell<BTreeSet<hir::DefId>>>,
 }
 
 impl<'a> Builder<'a> {
@@ -119,6 +177,7 @@ impl<'a> Builder<'a> {
         source: &'a hir::Function,
         properties: &'a Properties,
         usize_ty: TyId,
+        polls: bool,
     ) -> Self {
         let span = source.body.span;
         let mut body = Body {
@@ -142,9 +201,11 @@ impl<'a> Builder<'a> {
                 terminator,
                 span,
                 cleanup: None,
+                scalar_contract_guard: false,
             });
         }
         Self {
+            polls,
             program,
             source,
             properties,
@@ -157,6 +218,7 @@ impl<'a> Builder<'a> {
                 task: None,
             }],
             loops: Vec::new(),
+            try_targets: Vec::new(),
             sources: vec![None; source.locals.len()],
             pattern_bindings: HashMap::new(),
             cleanup: HashMap::new(),
@@ -170,6 +232,7 @@ impl<'a> Builder<'a> {
             cleanup_depth: 0,
             old_parameters: Vec::new(),
             contract_calls: Vec::new(),
+            pure_calls: None,
         }
     }
 
@@ -191,6 +254,7 @@ impl<'a> Builder<'a> {
                 self.source.locals[parameter].span,
             );
         }
+        self.poll(PollReason::Entry, span)?;
         self.prepare_contracts()?;
         for &statement in &self.source.body.statements {
             self.statement(statement)?;
@@ -207,6 +271,7 @@ impl<'a> Builder<'a> {
             let target = self.cleanup_to(0, self.returned, ExitKind::Normal)?;
             self.terminate(Terminator::Goto(target));
         }
+        compact_cleanup::run(&mut self.body);
         Ok(self.body)
     }
 
@@ -215,6 +280,13 @@ impl<'a> Builder<'a> {
             span,
             message: message.into(),
         })
+    }
+
+    fn pure_for_contract(&self, definition: hir::DefId) -> bool {
+        if let Some(calls) = self.pure_calls {
+            calls.borrow_mut().insert(definition);
+        }
+        crate::contracts::purity::eligible(self.program, definition)
     }
     fn charge(&mut self, span: Span) -> Result<(), LowerError> {
         if self.remaining == 0 {
@@ -231,6 +303,7 @@ impl<'a> Builder<'a> {
             terminator: Terminator::Unreachable,
             span,
             cleanup,
+            scalar_contract_guard: false,
         });
         Ok(id)
     }
@@ -267,7 +340,12 @@ impl<'a> Builder<'a> {
     ) -> Result<LocalId, LowerError> {
         self.charge(span)?;
         let local = LocalId(self.body.locals.len() as u32);
-        let scope = self.scopes.last_mut().expect("active lexical scope");
+        let Some(scope) = self.scopes.last_mut() else {
+            return Err(LowerError {
+                message: "MIR local allocation requires an active lexical scope".into(),
+                span,
+            });
+        };
         scope.registrations.push(Registration::Local(local));
         self.body.locals.push(Local {
             ty,
@@ -335,11 +413,28 @@ impl<'a> Builder<'a> {
         reason: ExitKind,
         exit: super::tasks::ScopeExit,
     ) -> Result<BlockId, LowerError> {
+        self.cleanup_outcome(
+            depth,
+            target,
+            reason,
+            exit,
+            outcomes::NormalOutcome::Success,
+        )
+    }
+
+    fn cleanup_outcome(
+        &mut self,
+        depth: usize,
+        target: BlockId,
+        reason: ExitKind,
+        exit: super::tasks::ScopeExit,
+        outcome: outcomes::NormalOutcome,
+    ) -> Result<BlockId, LowerError> {
         let mut next = target;
         for index in depth..self.scopes.len() {
             let scope = self.scopes[index].id;
             let count = self.scopes[index].registrations.len();
-            let key = (scope, next, reason);
+            let key = (scope, next, reason, outcome);
             let cached = self.scope_cleanup.get(&key);
             if let Some(&tail) = cached.and_then(|prefixes| prefixes.get(count)) {
                 next = tail;
@@ -358,9 +453,14 @@ impl<'a> Builder<'a> {
             }
             let start = prefixes.len() - 1;
             for local_index in start..count {
-                let tail = *prefixes.last().expect("cleanup prefix");
+                let Some(&tail) = prefixes.last() else {
+                    return Err(LowerError {
+                        message: "MIR cleanup chain missing prefix block".into(),
+                        span: self.body.scopes[scope.0 as usize].span,
+                    });
+                };
                 let registration = self.scopes[index].registrations[local_index];
-                let head = self.cleanup_registration(registration, tail, reason)?;
+                let head = self.cleanup_registration(registration, tail, reason, outcome)?;
                 prefixes.push(head);
             }
             next = prefixes[count];
@@ -392,15 +492,19 @@ impl<'a> Builder<'a> {
         if let Some(&block) = self.cleanup.get(&(action, next, reason)) {
             return Ok(block);
         }
-        if let Cleanup::Defer(id) = action {
-            let block = self.emit_deferred(id, next, reason)?;
+        if let Cleanup::Defer(id, outcome) = action {
+            let S::Defer { when, .. } = self.source.statements[id].kind else {
+                unreachable!("defer registration");
+            };
+            let selected = outcomes::selected(when, reason, outcome);
+            let block = self.emit_deferred(id, next, reason, selected)?;
             self.cleanup.insert((action, next, reason), block);
             return Ok(block);
         }
         let span = match action {
             Cleanup::Drop(l) | Cleanup::Dead(l) => self.body.local(l).span,
             Cleanup::Exit(s) | Cleanup::TaskDrain(s, _, _) => self.body.scopes[s.0 as usize].span,
-            Cleanup::Defer(_) => unreachable!("handled above"),
+            Cleanup::Defer(..) => unreachable!("handled above"),
         };
         let id = self.new_block(span, Some(reason))?;
         let block = &mut self.body.blocks[id];
@@ -431,7 +535,7 @@ impl<'a> Builder<'a> {
                 });
                 Terminator::Goto(next)
             }
-            Cleanup::Defer(_) => unreachable!("handled above"),
+            Cleanup::Defer(..) => unreachable!("handled above"),
         };
         self.cleanup.insert((action, next, reason), id);
         Ok(id)
@@ -548,15 +652,10 @@ impl<'a> Builder<'a> {
                     span,
                 );
                 self.contract_guards(crate::syntax::ast::ClauseKind::Ensures)?;
-                let target = self.cleanup_to_exit(
-                    0,
-                    self.returned,
-                    ExitKind::Normal,
-                    super::tasks::ScopeExit::Return,
-                )?;
-                self.terminate(Terminator::Goto(target));
+                self.return_cleanup(span)?;
                 self.scopes.pop();
             }
+            S::TryExit { value, boundary } => self.try_exit(*value, *boundary, span)?,
             S::Block(block) => self.block(block)?,
             S::Defer { captures, .. } => self.register_defer(id, captures, span)?,
             S::If {
@@ -632,6 +731,7 @@ impl<'a> Builder<'a> {
         let exit = self.new_block(span, None)?;
         self.goto(header);
         self.current = Some(header);
+        self.poll(PollReason::Loop, span)?;
         if let Some(condition) = condition {
             let stopped = self.cleanup_to(self.scopes.len() - 1, exit, ExitKind::Normal)?;
             self.condition(condition, entered, stopped)?;
@@ -751,6 +851,7 @@ impl<'a> Builder<'a> {
                 _ => self.fail(span, "MIR global value lowering is not implemented"),
             },
             H::Group(inner) => self.eval(*inner),
+            H::TryScope { body, boundary } => self.try_scope(*body, *boundary, ty, span),
             H::Local(_)
             | H::Field { .. }
             | H::VariantField { .. }
@@ -902,6 +1003,21 @@ impl<'a> Builder<'a> {
                 let value = self.eval(*value)?;
                 self.materialize(ty, Rvalue::ArrayToSlice(value), span)
             }
+            H::IntegerCast(value) => {
+                let operand = self.eval(*value)?;
+                self.operation(
+                    ty,
+                    Rvalue::IntegerCast {
+                        operand,
+                        target: ty,
+                    },
+                    span,
+                )
+            }
+            H::CoercePointerConst(value) => {
+                let value = self.eval(*value)?;
+                self.materialize(ty, Rvalue::PointerToConst(value), span)
+            }
             H::DynCoerce { value, vtable } => self.dyn_coerce(*value, *vtable, ty, span),
             H::DynCall {
                 receiver,
@@ -915,6 +1031,7 @@ impl<'a> Builder<'a> {
     }
     fn operation(&mut self, ty: TyId, value: Rvalue, span: Span) -> Result<Operand, LowerError> {
         let checked = match &value {
+            Rvalue::IntegerCast { .. } => true,
             Rvalue::Unary {
                 op: UnaryOp::Negate,
                 ..
@@ -992,11 +1109,25 @@ impl<'a> Builder<'a> {
         }
         let local = self.local(ty, LocalKind::Temporary, None, span)?;
         let normal = self.new_block(span, None)?;
-        let panic = self.abnormal(ExitKind::Panic)?;
-        let cancel = self.abnormal(ExitKind::Cancel)?;
+        let Some(callee) = function else {
+            return Err(LowerError {
+                message: "MIR call missing non-variant callee operand".into(),
+                span,
+            });
+        };
+        let slice_offset = matches!(&callee, Operand::Function { definition, .. }
+            if self.program.contracts.intrinsics.get(definition) == Some(&crate::contracts::Intrinsic::SlicePtr));
+        let (panic, cancel) = if slice_offset {
+            (self.abort, self.abort)
+        } else {
+            (
+                self.abnormal(ExitKind::Panic)?,
+                self.abnormal(ExitKind::Cancel)?,
+            )
+        };
         self.terminate_at(
             Terminator::Call {
-                callee: function.expect("non-variant callee"),
+                callee,
                 type_arguments: type_arguments.to_vec(),
                 arguments: values,
                 parameter_types: parameter_types.to_vec(),

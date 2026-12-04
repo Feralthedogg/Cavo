@@ -1,0 +1,162 @@
+module std::json;
+
+struct Parser {
+    usize offset;
+    Limits limits;
+    Document document;
+    Vec<Frame> frames;
+}
+
+@effects(*)
+pub Result<Document, Error> parse(&[u8] bytes) { return parse_with_limits(bytes, Limits::defaults()); }
+
+@effects(*)
+pub Result<Document, Error> parse_with_limits(&[u8] bytes, Limits limits) {
+    if (slice::len(bytes) > limits.input_bytes) { return Result::Err(Error::Limit(Limit::Input, limits.input_bytes)); }
+    auto text = match (std::str::from_utf8(bytes)) {
+        Result::Ok(text) => text, Result::Err(problem) => { return Result::Err(Error::Utf8(problem.valid_up_to)); },
+    };
+    auto parser = Parser {
+        offset: 0, limits, frames: Vec::new(),
+        document: Document::empty(),
+    };
+    parser.value(text, none)?;
+    while (!parser.frames.is_empty()) { parser.container(text)?; }
+    parser.space(text);
+    if (parser.offset != slice::len(bytes)) { return Result::Err(Error::Syntax(parser.offset)); }
+    return Result::Ok(move parser.document);
+}
+
+@effects(*)
+pub Result<Document, Error> read_from<effect R, S>(&mut S source, Limits limits, Option<time::Deadline> deadline)
+where S: io::Reader<effect(R)> {
+    auto bytes = Vec::<u8>::new();
+    u8[4096] buffer = [0; 4096];
+    while (true) {
+        usize remaining = limits.input_bytes - bytes.len();
+        usize capacity = if (remaining < 4096) { remaining + 1 } else { 4096 };
+        usize count = read_prefix::<effect(R)>(source, &mut buffer, capacity, deadline)?;
+        if (count == 0) { return parse_with_limits(bytes.as_slice(), limits); }
+        if (count > remaining) { return Result::Err(Error::Limit(Limit::Input, limits.input_bytes)); }
+        std::vec::extend_bytes(&mut bytes, &buffer, 0, count)?;
+    }
+    return Result::Err(Error::Syntax(bytes.len()));
+}
+
+@effects(*)
+Result<usize, Error> read_prefix<effect R, S>(&mut S source, &mut [u8] buffer, usize capacity, Option<time::Deadline> deadline)
+where S: io::Reader<effect(R)> {
+    auto split = match (slice::split_at_mut(buffer, capacity)) {
+        Option::Some(split) => move split, _ => { return Result::Err(Error::Syntax(0)); },
+    };
+    usize count = source.read_chunk(move split.left, 0, deadline)?;
+    if (count > capacity) { return Result::Err(Error::Io(io::Error { code: io::INVALID_TRANSFER, written: 0 })); }
+    return Result::Ok(count);
+}
+
+impl Parser {
+    @effects(*)
+    u8 peek(&self, &str source) {
+        return byte_at(std::str::as_bytes(source), self.offset);
+    }
+
+    @effects(*)
+    bool eat(&mut self, &str source, u8 expected) {
+        if (self.peek(source) != expected) { return false; }
+        self.offset += 1;
+        return true;
+    }
+
+    @effects(*)
+    Result<void, Error> expect(&mut self, &str source, u8 expected) {
+        return if (self.eat(source, expected)) { Result::Ok(()) } else { Result::Err(Error::Syntax(self.offset)) };
+    }
+
+    @effects(*)
+    void space(&mut self, &str source) {
+        while (match (self.peek(source)) { 32 | 9 | 10 | 13 => true, _ => false }) { self.offset += 1; }
+    }
+
+    @effects(*)
+    Result<void, Error> literal(&mut self, &str source, &str expected) {
+        auto bytes = std::str::as_bytes(expected);
+        for (usize i = 0; i < slice::len(bytes); i += 1) { self.expect(source, bytes[i])?; }
+        return Result::Ok(());
+    }
+
+    @effects(*)
+    Result<Data, Error> scalar(&mut self, &str source, u8 delimiter) {
+        return match (delimiter) {
+            110 => { self.literal(source, "null")?; Result::Ok(Data::Null) },
+            116 => { self.literal(source, "true")?; Result::Ok(Data::Bool(true)) },
+            102 => { self.literal(source, "false")?; Result::Ok(Data::Bool(false)) },
+            34 => Result::Ok(Data::String(self.quoted(source)?)),
+            45 | 48..=57 => Result::Ok(Data::Number(self.number_token(source)?)),
+            _ => Result::Err(Error::Syntax(self.offset)),
+        };
+    }
+
+    @effects(*)
+    Result<void, Error> value(&mut self, &str source, Option<Span> key) {
+        self.space(source);
+        usize index = self.document.nodes.len();
+        if (index >= self.limits.values) { return Result::Err(Error::Limit(Limit::Values, self.offset)); }
+        u8 delimiter = self.peek(source);
+        if (delimiter == 91 || delimiter == 123) { return self.open(index, key, delimiter == 123); }
+        auto data = self.scalar(source, delimiter)?;
+        if (self.document.nodes.push(Node { data, key, next: index + 1 }).is_err()) {
+            return Result::Err(Error::Allocation);
+        }
+        return Result::Ok(());
+    }
+
+    @effects(*)
+    Result<void, Error> open(&mut self, usize index, Option<Span> key, bool object) {
+        if (self.frames.len() >= self.limits.depth) { return Result::Err(Error::Limit(Limit::Depth, self.offset)); }
+        self.offset += 1;
+        auto node = Node { data: Data::Null, key, next: index + 1 };
+        auto frame = Frame::new(index, object);
+        if (self.document.nodes.push(node).is_err() || self.frames.push(frame).is_err()) {
+            return Result::Err(Error::Allocation);
+        }
+        return Result::Ok(());
+    }
+
+    @effects(*)
+    Result<Span, Error> member(&mut self, &str source, Frame frame) {
+        usize offset = self.offset;
+        auto key = self.quoted(source)?;
+        self.space(source);
+        self.expect(source, 58)?;
+        auto document = &self.document;
+        if (document.find_member(frame.node + 1, document.nodes.len(), frame.member_root, document.text_at(key)).is_some()) {
+            return Result::Err(Error::DuplicateKey(offset));
+        }
+        return Result::Ok(key);
+    }
+
+    @effects(*)
+    Result<void, Error> container(&mut self, &str source) {
+        self.space(source);
+        usize top = self.frames.len() - 1;
+        auto frame = self.frames.as_slice()[top];
+        if (self.eat(source, if (frame.object) { 125 } else { 93 })) {
+            auto removed = self.frames.pop();
+            self.document.seal_container(frame);
+            return Result::Ok(());
+        }
+        if (frame.count > 0) { self.expect(source, 44)?; self.space(source); }
+        if (frame.count >= self.limits.items) { return Result::Err(Error::Limit(Limit::Items, self.offset)); }
+        Option<Span> key = if (frame.object) { some(self.member(source, frame)?) } else { none };
+        if (!frame.object || frame.count < LINEAR_MEMBERS) {
+            self.frames.as_mut_slice()[top].count = frame.count + 1;
+            return self.value(source, key);
+        }
+        usize child = self.document.nodes.len();
+        self.document.reserve_members(frame)?;
+        self.value(source, key)?;
+        auto updated = self.document.record_child(frame, child)?;
+        self.frames.as_mut_slice()[top] = updated;
+        return Result::Ok(());
+    }
+}

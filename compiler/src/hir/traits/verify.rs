@@ -49,13 +49,16 @@ pub(crate) fn validate(program: &Program) -> Result<(), InvariantError> {
     validate_impls(program)?;
     for declaration in &program.definitions {
         for bound in &declaration.bounds {
-            require(
-                declaration
-                    .generic_parameter_kinds
-                    .get(bound.parameter as usize)
-                    == Some(&GenericParamKind::Type),
-                "trait bound does not constrain a type parameter",
-            )?;
+            let valid = match bound.subject {
+                BoundSubject::Parameter(index) => {
+                    declaration.generic_parameter_kinds.get(index as usize)
+                        == Some(&GenericParamKind::Type)
+                }
+                BoundSubject::Type(ty) => {
+                    ty != TyId::ERROR && (ty.0 as usize) < program.types.values().len()
+                }
+            };
+            require(valid, "trait bound has an invalid type subject")?;
             reference(program, &bound.trait_ref)?;
         }
     }
@@ -163,20 +166,15 @@ fn validate_negative(program: &Program, implementation: &Impl) -> Result<(), Inv
 fn validate_table(program: &Program, table: &Vtable) -> Result<(), InvariantError> {
     reference(program, &table.trait_ref)?;
     valid_type(program, table.concrete)?;
-    let mut methods = HashSet::new();
-    let expected = table_methods(program, table.trait_ref.definition)?;
+    let expected = dynamic_methods(program, table.trait_ref.definition)?;
     require(
         expected.len() == table.slots.len(),
         "vtable does not cover its trait methods",
     )?;
-    for slot in &table.slots {
+    for (slot, expected) in table.slots.iter().zip(expected) {
         require(
-            methods.insert(slot.declaration),
-            "duplicate vtable method slot",
-        )?;
-        require(
-            expected.contains(&slot.declaration),
-            "vtable method is outside its trait interface",
+            expected == slot.declaration,
+            "vtable slot does not match the declared method order",
         )?;
         require(
             definition(program, slot.declaration)?.kind == DefinitionKind::Function
@@ -213,11 +211,14 @@ fn validate_table(program: &Program, table: &Vtable) -> Result<(), InvariantErro
     Ok(())
 }
 
-fn table_methods(program: &Program, principal: DefId) -> Result<HashSet<DefId>, InvariantError> {
+pub(crate) fn dynamic_methods(
+    program: &Program,
+    principal: DefId,
+) -> Result<Vec<DefId>, InvariantError> {
     let mut seen = HashSet::new();
-    let mut methods = HashSet::new();
-    let mut pending = vec![principal];
-    while let Some(definition) = pending.pop() {
+    let mut methods = Vec::new();
+    let mut pending = std::collections::VecDeque::from([principal]);
+    while let Some(definition) = pending.pop_front() {
         if !seen.insert(definition) {
             continue;
         }
@@ -278,6 +279,8 @@ fn language_shape(program: &Program, trait_: &Trait) -> Result<(), InvariantErro
     if matches!(
         role,
         LanguageItem::Copy
+            | LanguageItem::SimdLane
+            | LanguageItem::SimdIntegerLane
             | LanguageItem::Send
             | LanguageItem::Sync
             | LanguageItem::TaskTransfer
@@ -314,7 +317,10 @@ fn language_method_shape(
             "callable language protocols cannot add source contract obligations",
         )?;
     }
-    let Ty::Function { parameters, result } = program.types.get(declaration.ty) else {
+    let Ty::Function {
+        parameters, result, ..
+    } = program.types.get(declaration.ty)
+    else {
         return Err(error("language trait method is not callable"));
     };
     let is_self = |ty: TyId| matches!(program.types.get(ty), Ty::Parameter { owner, index: 0 } if *owner == method.definition);
@@ -326,6 +332,8 @@ fn language_method_shape(
         });
     let valid = match role {
         LanguageItem::Copy
+        | LanguageItem::SimdLane
+        | LanguageItem::SimdIntegerLane
         | LanguageItem::Send
         | LanguageItem::Sync
         | LanguageItem::TaskTransfer
@@ -379,6 +387,10 @@ fn reference(program: &Program, reference: &TraitRef) -> Result<(), InvariantErr
 
 fn valid_argument(program: &Program, argument: GenericArg) -> Result<(), InvariantError> {
     match argument {
+        GenericArg::Effect(id) => program
+            .types
+            .validate_effect_row(id)
+            .map_err(|error| InvariantError(error.to_string())),
         GenericArg::Type(ty) => valid_type(program, ty),
         GenericArg::Const(value) => require(
             (value.0 as usize) < program.types.constant_terms().len(),

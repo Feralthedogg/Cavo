@@ -1,0 +1,160 @@
+module std::regex;
+
+const usize NONE = usize::MAX;
+const u32 END = u32::MAX;
+const usize LIMIT = 4096;
+
+struct Fragment { usize start; usize first; usize last; }
+impl Copy for Fragment {}
+
+struct Parser<'a> {
+    &'a [u32] input;
+    usize next;
+    Vec<Instruction> code;
+    Vec<Span> spans;
+}
+
+@effects(alloc, write_memory, free_memory, poll, cancel)
+Result<Vec<u32>, Error> symbols(&str pattern) {
+    usize length = std::str::len(pattern);
+    if (length > LIMIT) { return Result::Err(Error::TooComplex); }
+    auto result = Vec::<u32>::with_capacity(length)?;
+    auto input = std::str::chars(pattern);
+    while (true) {
+        match (input.next()) {
+            Option::Some(value) => {
+                if (result.push(char_codepoint(value)).is_err()) { return Result::Err(Error::Allocation); }
+            },
+            Option::None => { return Result::Ok(move result); },
+        };
+    }
+    return Result::Ok(move result);
+}
+
+@effects(alloc, write_memory, free_memory, poll, cancel)
+pub Result<Regex, Error> compile(&str pattern) {
+    auto input = symbols(pattern)?;
+    auto parser = Parser { input: input.as_slice(), next: 0, code: Vec::new(), spans: Vec::new() };
+    auto expression = parser.alternatives(0);
+    auto fragment = expression?;
+    if (parser.peek() != END) { return Result::Err(Error::Syntax(parser.next)); }
+    usize accept = parser.emit(Op::Accept, NONE, NONE)?;
+    parser.patch(fragment, accept);
+    return Result::Ok(Regex { instructions: move parser.code, spans: move parser.spans, entry: fragment.start });
+}
+
+impl<'a> Parser<'a> {
+    @effects() @bounded
+    u32 peek(&self) {
+        return if (self.next < slice::len(self.input)) { self.input[self.next] } else { END };
+    }
+
+    @effects(write_memory) @bounded
+    u32 take(&mut self) {
+        u32 code = self.peek();
+        if (code != END) { self.next += 1; }
+        return code;
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<usize, Error> emit(&mut self, Op op, usize first, usize second) {
+        usize index = self.code.len();
+        if (index >= LIMIT * 4) { return Result::Err(Error::TooComplex); }
+        if (self.code.push(Instruction { op, first, second }).is_err()) {
+            return Result::Err(Error::Allocation);
+        }
+        return Result::Ok(index);
+    }
+
+    // Pending slots are kept in the outgoing fields until they are patched.
+    @effects(write_memory) @bounded
+    usize link(&mut self, usize slot, usize target) {
+        auto node = &mut self.code.as_mut_slice()[slot / 2];
+        if (slot % 2 == 0) { return mem::replace(&mut node.first, target); }
+        return mem::replace(&mut node.second, target);
+    }
+
+    @effects(write_memory, poll, cancel)
+    void patch(&mut self, Fragment expression, usize target) {
+        usize slot = expression.first;
+        while (slot != NONE) { slot = self.link(slot, target); }
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<Fragment, Error> leaf(&mut self, Op op) {
+        usize start = self.emit(op, NONE, NONE)?;
+        return Result::Ok(Fragment { start, first: start * 2, last: start * 2 });
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<Fragment, Error> alternatives(&mut self, usize depth) {
+        auto expression = self.concatenation(depth)?;
+        while (self.peek() == 124) {
+            self.take();
+            auto right = self.concatenation(depth)?;
+            usize start = self.emit(Op::Split, expression.start, right.start)?;
+            self.link(expression.last, right.first);
+            expression = Fragment { start, first: expression.first, last: right.last };
+        }
+        return Result::Ok(expression);
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<Fragment, Error> concatenation(&mut self, usize depth) {
+        if (ends_concatenation(self.peek())) { return self.leaf(Op::Jump); }
+        auto expression = self.quantified(depth)?;
+        while (!ends_concatenation(self.peek())) {
+            auto after = self.quantified(depth)?;
+            self.patch(expression, after.start);
+            expression = Fragment { start: expression.start, first: after.first, last: after.last };
+        }
+        return Result::Ok(expression);
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<Fragment, Error> quantified(&mut self, usize depth) {
+        auto body = self.atom(depth)?;
+        u32 op = self.peek();
+        if (op != 42 && op != 43 && op != 63) { return Result::Ok(body); }
+        self.take();
+        usize branch = self.emit(Op::Split, body.start, NONE)?;
+        usize open = branch * 2 + 1;
+        if (op == 63) {
+            self.link(body.last, open);
+            return Result::Ok(Fragment { start: branch, first: body.first, last: open });
+        }
+        self.patch(body, branch);
+        usize start = if (op == 42) { branch } else { body.start };
+        return Result::Ok(Fragment { start, first: open, last: open });
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<Fragment, Error> atom(&mut self, usize depth) {
+        usize offset = self.next;
+        u32 code = self.take();
+        return match (code) {
+            40 => {
+                if (depth == 64) { return Result::Err(Error::TooComplex); }
+                auto body = self.alternatives(depth + 1)?;
+                if (self.take() != 41) { return Result::Err(Error::Syntax(self.next)); }
+                Result::Ok(body)
+            },
+            91 => {
+                auto class = self.character_class()?;
+                self.leaf(Op::Class(class))
+            },
+            92 => {
+                auto op = self.escape()?;
+                self.leaf(op)
+            },
+            46 => self.leaf(Op::Any),
+            94 => self.leaf(Op::Start),
+            36 => self.leaf(Op::End),
+            42 | 43 | 63 | 41 | 124 | 93 | 123 | 125 => Result::Err(Error::Syntax(offset)),
+            _ => if (code == END) { Result::Err(Error::Syntax(offset)) } else { self.leaf(Op::Literal(code)) },
+        };
+    }
+}
+
+@effects() @bounded
+bool ends_concatenation(u32 code) { return code == END || code == 124 || code == 41; }

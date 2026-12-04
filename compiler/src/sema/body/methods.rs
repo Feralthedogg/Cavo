@@ -5,12 +5,20 @@ use crate::{
 };
 
 impl Body<'_, '_> {
+    pub(super) fn associated_function_value_target(
+        &mut self,
+        callee: ast::ExprId,
+    ) -> Option<model::MethodSelection> {
+        let (target, name, _) = self.associated_target(callee)?;
+        self.select_method(target, name)
+    }
+
     pub(super) fn associated_call(
         &mut self,
         callee: ast::ExprId,
         explicit: &[ast::GenericArg],
         arguments: &[ast::ExprId],
-        expected: Option<TyId>,
+        expected: Option<ExpectedType>,
         span: Span,
     ) -> Option<ExprId> {
         let (mut target, name, explicit_owner) = self.associated_target(callee)?;
@@ -20,6 +28,14 @@ impl Body<'_, '_> {
         if let Ty::Named { definition, .. } = self.type_kind(target)
             && let Some(&variant) = self.context.variants.get(&(*definition, name.symbol))
         {
+            if self.context.program.named_variant_fields(variant).is_some() {
+                self.context.error(
+                    "E-VARIANT-FIELDS",
+                    "a named payload requires an initializer with field labels",
+                    span,
+                );
+                return Some(self.error_call(arguments, span));
+            }
             return if explicit_owner {
                 Some(self.typed_variant_call(variant, target, explicit, arguments, expected, span))
             } else {
@@ -27,7 +43,7 @@ impl Body<'_, '_> {
             };
         }
         if !explicit_owner
-            && let (Ty::Named { definition, .. }, Some(expected)) =
+            && let (Ty::Named { definition, .. }, Some(ExpectedType::Value { ty: expected, .. })) =
                 (self.type_kind(target), expected)
             && matches!(self.type_kind(expected), Ty::Named { definition: found, .. } if found == definition)
         {
@@ -45,14 +61,44 @@ impl Body<'_, '_> {
         let mut seeds = selection.type_arguments;
         if !explicit_owner
             && matches!(&self.context.ast.expr(callee).kind,
-                A::Path(path) if path.len() == 2 && !self.generic_types.contains_key(&path[0].symbol))
-            && let Ty::Named { definition, .. } = self.type_kind(target)
-            && self.context.definition(*definition).ty == target
+                A::Path(path) if path.len() >= 2 && !self.generic_types.contains_key(&path[0].symbol))
+            && let A::Path(path) = &self.context.ast.expr(callee).kind
+            && self.constructor_owner_is_unbound(path, target)
         {
             seeds.clear();
-        } // Infer the nominal's arguments from values/result.
+        } // Infer only unbound owner arguments from values/result.
         let target = self.associated_method_target(selection.definition, seeds, span);
         Some(self.call_resolved(target, explicit, arguments, expected, span))
+    }
+
+    fn constructor_owner_is_unbound(&self, path: &[ast::Name], target: TyId) -> bool {
+        let Ty::Named {
+            definition,
+            arguments,
+        } = self.type_kind(target)
+        else {
+            return false;
+        };
+        let Some(owner) = self.context.lookup(self.module, &path[..path.len() - 1]) else {
+            return false;
+        };
+        let declaration = self.context.definition(owner);
+        if declaration.ty != target || declaration.generic_parameter_kinds.is_empty() {
+            return false;
+        }
+        if *definition == owner {
+            return true;
+        }
+        // A full positional alias such as Box<T> is unbound. Fixed, repeated
+        // or reordered arguments must retain their selected substitutions.
+        arguments.len() == declaration.generic_parameter_kinds.len()
+            && arguments.iter().enumerate().all(|(position, argument)| {
+                let GenericArg::Type(ty) = argument else {
+                    return false;
+                };
+                matches!(self.type_kind(*ty), Ty::Parameter { owner: parameter_owner, index }
+                    if *parameter_owner == owner && *index as usize == position)
+            })
     }
 
     fn associated_method_target(
@@ -99,6 +145,17 @@ impl Body<'_, '_> {
         }
         if let Ty::Named { definition, .. } = self.type_kind(target)
             && let Some(&variant) = self.context.variants.get(&(*definition, name.symbol))
+            && self.context.program.named_variant_fields(variant).is_some()
+        {
+            self.context.error(
+                "E-VARIANT-FIELDS",
+                "a named payload requires an initializer with field labels",
+                span,
+            );
+            return (H::Error, TyId::ERROR);
+        }
+        if let Ty::Named { definition, .. } = self.type_kind(target)
+            && let Some(&variant) = self.context.variants.get(&(*definition, name.symbol))
             && !matches!(
                 self.context
                     .program
@@ -108,6 +165,14 @@ impl Body<'_, '_> {
             )
         {
             return (H::Definition(variant), target);
+        }
+        if let Some(selected) = self.select_method(target, name) {
+            return self.specialized_function_item(
+                selected.definition,
+                &selected.type_arguments,
+                &[],
+                span,
+            );
         }
         self.context.error(
             "E-TYPE-CONSTRUCTOR",
@@ -123,7 +188,7 @@ impl Body<'_, '_> {
         target: TyId,
         explicit: &[ast::GenericArg],
         arguments: &[ast::ExprId],
-        expected: Option<TyId>,
+        expected: Option<ExpectedType>,
         span: Span,
     ) -> ExprId {
         let Ty::Named {
@@ -180,7 +245,7 @@ impl Body<'_, '_> {
         callee: ast::ExprId,
         explicit: &[ast::GenericArg],
         arguments: &[ast::ExprId],
-        expected: Option<TyId>,
+        expected: Option<ExpectedType>,
         span: Span,
     ) -> Option<ExprId> {
         let A::Field { base, name } = self.context.ast.expr(callee).kind else {
@@ -197,7 +262,13 @@ impl Body<'_, '_> {
         if self.type_is_error(target) {
             return Some(self.error_call(arguments, span));
         }
-        if let Some(field) = self.callable_field(receiver, target, name) {
+        if matches!(self.type_kind(target), Ty::Dynamic { .. }) {
+            return Some(self.dynamic_call(receiver, target, name, explicit, arguments, span));
+        }
+        let candidates = self.method_candidates(target, name);
+        if candidates.is_empty()
+            && let Some(field) = self.callable_field(receiver, target, name)
+        {
             let target = ResolvedCall {
                 callee: field,
                 leading_arguments: Vec::new(),
@@ -206,10 +277,15 @@ impl Body<'_, '_> {
             };
             return Some(self.call_resolved(target, explicit, arguments, expected, span));
         }
-        if matches!(self.type_kind(target), Ty::Dynamic { .. }) {
-            return Some(self.dynamic_call(receiver, target, name, explicit, arguments, span));
+        let Some(selection) = self.unique_method(candidates, name) else {
+            return Some(self.error_call(arguments, span));
+        };
+        if let Some(navigation) = &mut self.context.navigation {
+            navigation
+                .definitions
+                .insert(name.span, selection.definition);
         }
-        let Some(target) = self.static_method_target(receiver, target, name, span) else {
+        let Some(target) = self.static_method_target(receiver, selection, name, span) else {
             return Some(self.error_call(arguments, span));
         };
         Some(self.call_resolved(target, explicit, arguments, expected, span))
@@ -218,11 +294,10 @@ impl Body<'_, '_> {
     fn static_method_target(
         &mut self,
         receiver: ExprId,
-        target: TyId,
+        selection: model::MethodSelection,
         name: ast::Name,
         span: Span,
     ) -> Option<ResolvedCall> {
-        let selection = self.select_method(target, name)?;
         if self.context.is_drop_method(selection.definition) {
             self.context.error(
                 "E-DROP-EXPLICIT",
@@ -318,25 +393,21 @@ impl Body<'_, '_> {
         &self,
         target: TyId,
     ) -> Option<(model::LanguageItem, model::MethodSelection)> {
-        let Ty::Parameter { owner, index } = *self.type_kind(target) else {
-            return None;
-        };
-        let bounds = &self.context.definition(owner).bounds;
+        let bounds = self.declared_type_bounds(target);
         for role in [
             model::LanguageItem::Fn,
             model::LanguageItem::FnMut,
             model::LanguageItem::FnOnce,
         ] {
-            for bound in bounds.iter().filter(|bound| bound.parameter == index) {
+            for reference in &bounds {
                 let Some(trait_) = self.context.program.traits.iter().find(|trait_| {
-                    trait_.definition == bound.trait_ref.definition
-                        && trait_.language_item == Some(role)
+                    trait_.definition == reference.definition && trait_.language_item == Some(role)
                 }) else {
                     continue;
                 };
                 let method = trait_.methods.first()?.definition;
                 let mut arguments = vec![GenericArg::Type(target)];
-                arguments.extend_from_slice(&bound.trait_ref.arguments);
+                arguments.extend_from_slice(&reference.arguments);
                 return Some((
                     role,
                     model::MethodSelection {
@@ -397,7 +468,7 @@ impl Body<'_, '_> {
         false
     }
 
-    fn receiver_type(&self, value: ExprId) -> TyId {
+    pub(super) fn receiver_type(&self, value: ExprId) -> TyId {
         match self.type_kind(self.ty(value)) {
             Ty::Reference { inner, .. } => *inner,
             _ => self.ty(value),
@@ -479,6 +550,8 @@ impl Body<'_, '_> {
             .types
             .substitute_generics(field_ty, definition, &arguments)
             .unwrap_or(TyId::ERROR);
+        self.context
+            .field_reference(name.span, field_span, ty, false);
         Some(self.add_expr(
             H::Field {
                 base: value,
@@ -490,10 +563,24 @@ impl Body<'_, '_> {
     }
 
     fn select_method(&mut self, target: TyId, name: ast::Name) -> Option<model::MethodSelection> {
-        let mut selections = self.bound_methods(target, name.symbol);
+        let selections = self.method_candidates(target, name);
+        self.unique_method(selections, name)
+    }
+
+    fn method_candidates(&mut self, target: TyId, name: ast::Name) -> Vec<model::MethodSelection> {
+        let selections = self.bound_methods(target, name.symbol);
         if selections.is_empty() {
-            selections = self.concrete_methods(target, name);
+            self.concrete_methods(target, name)
+        } else {
+            selections
         }
+    }
+
+    fn unique_method(
+        &mut self,
+        mut selections: Vec<model::MethodSelection>,
+        name: ast::Name,
+    ) -> Option<model::MethodSelection> {
         if selections.len() != 1 {
             self.context.error(
                 "E-METHOD-SELECTION",
@@ -596,18 +683,31 @@ impl Body<'_, '_> {
         Some(inferred)
     }
 
-    fn bound_methods(&mut self, target: TyId, name: Symbol) -> Vec<model::MethodSelection> {
-        let Ty::Parameter { owner, index } = *self.type_kind(target) else {
+    fn declared_type_bounds(&self, target: TyId) -> Vec<model::TraitRef> {
+        let Some(mut owners) = model::parameter_owners(&self.context.program.types, target) else {
             return Vec::new();
         };
-        let mut found = Vec::new();
-        let bounds = self.context.definition(owner).bounds.clone();
-        for bound in bounds {
-            if bound.parameter != index {
-                continue;
+        owners.insert(self.definition);
+        let mut references = Vec::new();
+        for owner in owners {
+            for bound in &self.context.definition(owner).bounds {
+                if bound
+                    .subject
+                    .matches(&self.context.program.types, owner, target)
+                    && !references.contains(&bound.trait_ref)
+                {
+                    references.push(bound.trait_ref.clone());
+                }
             }
-            let Ok(references) = model::supertraits(&mut self.context.program, &bound.trait_ref)
-            else {
+        }
+        references
+    }
+
+    fn bound_methods(&mut self, target: TyId, name: Symbol) -> Vec<model::MethodSelection> {
+        let mut found = Vec::new();
+        let bounds = self.declared_type_bounds(target);
+        for bound in bounds {
+            let Ok(references) = model::supertraits(&mut self.context.program, &bound) else {
                 continue;
             };
             for reference in references {
@@ -688,7 +788,30 @@ impl Body<'_, '_> {
     }
 
     pub(super) fn coerce_dynamic(&mut self, mut value: ExprId, expected: TyId) -> Option<ExprId> {
-        let (expected_mutable, reference) = self.dynamic_target(expected)?;
+        if let Some(target) = crate::owned::dynamic_element(&self.context.program, expected) {
+            let reference = self.object_trait(target)?;
+            let inner = crate::owned::element(&self.context.program, self.ty(value))?;
+            let properties = self.context.properties();
+            if !crate::owned::erasable_payload(&self.context.program, &properties, inner) {
+                let span = self.expr(value).span;
+                self.context.error(
+                    "E-TRAIT-OBJECT",
+                    "an owning trait object needs a concrete payload without borrowed references or raw addresses",
+                    span,
+                );
+                return Some(self.add_expr(H::Error, TyId::ERROR, span));
+            }
+            return Some(self.make_dynamic(value, expected, &reference, inner, true));
+        }
+        let Ty::Reference {
+            mutable: expected_mutable,
+            inner: target,
+            ..
+        } = *self.type_kind(expected)
+        else {
+            return None;
+        };
+        let reference = self.object_trait(target)?;
         let Ty::Reference { mutable, inner, .. } = self.type_kind(self.ty(value)).clone() else {
             return None;
         };
@@ -721,47 +844,53 @@ impl Body<'_, '_> {
                 span,
             );
         }
+        Some(self.make_dynamic(value, expected, &reference, inner, false))
+    }
+
+    fn make_dynamic(
+        &mut self,
+        value: ExprId,
+        expected: TyId,
+        reference: &TraitRef,
+        inner: TyId,
+        owned: bool,
+    ) -> ExprId {
         let table = super::super::traits::dynamic::plan_vtable(
             &mut self.context.program,
-            &reference,
+            reference,
             inner,
+            owned,
         );
         match table {
             Ok(table) => {
                 let vtable = self.context.program.vtables.len() as u32;
                 self.context.program.vtables.push(table);
-                Some(self.add_expr(
+                self.add_expr(
                     H::DynCoerce { value, vtable },
                     expected,
                     self.expr(value).span,
-                ))
+                )
             }
             Err(error) => {
                 self.context
                     .error("E-TRAIT-OBJECT", error.message, error.span);
-                Some(self.add_expr(H::Error, TyId::ERROR, self.expr(value).span))
+                self.add_expr(H::Error, TyId::ERROR, self.expr(value).span)
             }
         }
     }
 
-    fn dynamic_target(&self, ty: TyId) -> Option<(bool, TraitRef)> {
-        let Ty::Reference { mutable, inner, .. } = self.type_kind(ty) else {
-            return None;
-        };
+    fn object_trait(&self, ty: TyId) -> Option<TraitRef> {
         let Ty::Dynamic {
             trait_definition,
             arguments,
-        } = self.type_kind(*inner)
+        } = self.type_kind(ty)
         else {
             return None;
         };
-        Some((
-            *mutable,
-            TraitRef {
-                definition: *trait_definition,
-                arguments: arguments.clone(),
-            },
-        ))
+        Some(TraitRef {
+            definition: *trait_definition,
+            arguments: arguments.clone(),
+        })
     }
 
     fn dynamic_call(
@@ -776,6 +905,9 @@ impl Body<'_, '_> {
         let Some((method, trait_arguments)) = self.dynamic_method(target, name) else {
             return self.add_expr(H::Error, TyId::ERROR, span);
         };
+        if let Some(navigation) = &mut self.context.navigation {
+            navigation.definitions.insert(name.span, method);
+        }
         if self.context.is_drop_method(method) || !explicit.is_empty() {
             self.context.error(
                 "E-TRAIT-OBJECT",
@@ -912,7 +1044,10 @@ impl Body<'_, '_> {
                 return None;
             }
         };
-        let Ty::Function { parameters, result } = self.type_kind(signature).clone() else {
+        let Ty::Function {
+            parameters, result, ..
+        } = self.type_kind(signature).clone()
+        else {
             return None;
         };
         Some((parameters, result))

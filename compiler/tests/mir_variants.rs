@@ -77,7 +77,7 @@ fn ending_a_borrowed_value_cannot_expose_an_uninitialized_pointee() {
 #[test]
 fn retagging_invalidates_a_prior_variant_test() {
     let (compilation, mut hir, mut mir) = typed(
-        "enum E { Item(i32), Empty } i32 f(E value) { return match value { E::Item(x) => x, E::Empty => 0 }; }",
+        "enum E { Item(i32), Empty } i32 f(E value) { return match (value) { E::Item(x) => x, E::Empty => 0 }; }",
     );
     let empty = variant(&compilation, &hir, "Empty");
     let body = &mut mir.functions[0];
@@ -181,7 +181,7 @@ fn enum_payload_moves_invalidate_the_selected_owned_field() {
 #[test]
 fn internal_capture_cannot_hide_a_user_drop_ancestor_from_move_checks() {
     let (compilation, mut hir, mut mir) = typed(
-        "@lang(drop) trait Dispose { void drop(&mut Self self); } struct Owner { i32 value; } impl Dispose for Owner { void drop(&mut Self self) {} } i32 f(Owner owner) { owner.value += 1; return owner.value; }",
+        "@lang(drop) trait Dispose { void drop(&mut self); } struct Owner { i32 value; } impl Dispose for Owner { void drop(&mut self) {} } i32 f(Owner owner) { owner.value += 1; return owner.value; }",
     );
     let id = variant(&compilation, &hir, "f");
     let body = mir

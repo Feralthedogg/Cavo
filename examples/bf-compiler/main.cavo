@@ -1,0 +1,296 @@
+module bf_compiler;
+import std::env;
+import std::fs;
+import std::io;
+import std::num;
+import std::str;
+import std::time;
+
+// Host I/O is confined to CLI entry points.
+effect CliIo = effect(PureCompute, io::OsStream);
+
+@effects(write_memory, poll, cancel)
+bool str_eq(&str a, &str b) {
+    return slice::eq_bytes(std::str::as_bytes(a), std::str::as_bytes(b));
+}
+
+@effects(CliIo)
+Result<Vec<u8>, io::Error> read_file_bytes(&str path) {
+    auto file = fs::File::open(path)?;
+    auto out = Vec::<u8>::new();
+    u8[4096] chunk = [0; 4096];
+    while (true) {
+        usize n = file.read(&mut chunk)?;
+        if (n == 0) { break; }
+        if (std::vec::extend_bytes(&mut out, &chunk, 0, n).is_err()) {
+            return Result::Err(io::Error { code: -10, written: 0 });
+        }
+    }
+    auto ignored = file.close();
+    return Result::Ok(move out);
+}
+
+@effects(CliIo)
+Result<void, io::Error> write_file_bytes(&str path, &[u8] data) {
+    auto file = fs::File::create(path)?;
+    auto written = file.write_all(data)?;
+    return file.close();
+}
+
+@effects(CliIo)
+void print_compile_error(CompileError error) {
+    match (error) {
+        CompileError::UnmatchedOpen(line, col) => {
+            auto msg = f"error: unmatched '[' at line {line}, col {col}".to_string();
+            match (move msg) {
+                Result::Ok(s) => { auto _w = io::eprintln(s.as_str()); },
+                _ => { auto _w = io::eprintln("error: unmatched '['"); },
+            };
+        },
+        CompileError::UnmatchedClose(line, col) => {
+            auto msg = f"error: unmatched ']' at line {line}, col {col}".to_string();
+            match (move msg) {
+                Result::Ok(s) => { auto _w = io::eprintln(s.as_str()); },
+                _ => { auto _w = io::eprintln("error: unmatched ']'"); },
+            };
+        },
+        CompileError::Allocation => {
+            auto _w = io::eprintln("error: out of memory during compilation");
+        },
+    };
+}
+
+@effects(CliIo)
+void print_vm_error(VmError error) {
+    auto ignored = io::eprintln(vm_error_message(error));
+}
+
+struct RunOptions {
+    Vec<u8> input;
+    u64 step_limit;
+    bool stats;
+    bool reference;
+}
+
+@effects(alloc, write_memory, free_memory, ffi, poll, cancel)
+Option<String> read_arg(usize index) {
+    return match (env::arg(index)) {
+        Result::Ok(opt) => move opt,
+        Result::Err(_) => none,
+    };
+}
+
+@effects(CliIo)
+Result<RunOptions, &'static str> read_run_value(RunOptions options, &str flag, String value) {
+    if (str_eq(flag, "--input")) {
+        options.input = (move value).into_bytes();
+        return Result::Ok(move options);
+    }
+    if (str_eq(flag, "--input-file")) {
+        auto bytes = match (read_file_bytes(value.as_str())) {
+            Result::Ok(input) => move input,
+            Result::Err(_) => { return Result::Err("error: failed to read input bytes"); },
+        };
+        options.input = move bytes;
+        return Result::Ok(move options);
+    }
+    if (str_eq(flag, "--step-limit")) {
+        match (num::parse_u64(value.as_str(), 10)) {
+            Result::Ok(n) => { options.step_limit = n; return Result::Ok(move options); },
+            Result::Err(_) => { return Result::Err("error: invalid --step-limit"); },
+        };
+    }
+    return Result::Err("error: unknown run option");
+}
+
+@effects(CliIo)
+Result<RunOptions, &'static str> run_options(usize argc) {
+    auto options = RunOptions { input: Vec::<u8>::new(), step_limit: DEFAULT_STEP_LIMIT, stats: false, reference: false };
+    usize index = 3;
+    while (index < argc) {
+        auto flag = match (read_arg(index)) {
+            Option::Some(text) => move text,
+            Option::None => { return Result::Err("error: invalid option"); },
+        };
+        if (str_eq(flag.as_str(), "--stats")) {
+            options.stats = true;
+            index += 1;
+            continue;
+        }
+        if (str_eq(flag.as_str(), "--reference")) {
+            options.reference = true;
+            index += 1;
+            continue;
+        }
+        auto value = match (read_arg(index + 1)) {
+            Option::Some(text) => move text,
+            Option::None => { return Result::Err("error: missing option value"); },
+        };
+        options = read_run_value(move options, flag.as_str(), move value)?;
+        index += 2;
+    }
+    return Result::Ok(move options);
+}
+
+@effects(CliIo)
+void show_run_stats(CompileStats stats, &RunResult ran, u64 compile_us, u64 run_us) {
+    auto summary = f"[stats] raw={stats.raw_ops} rle={stats.rle_ops} opt={stats.opt_ops} (clear={stats.clear_loops} mul={stats.mul_loops} scan={stats.scan_loops}) executed={ran.ops_executed} max_cell={ran.max_cell} compile={compile_us}us run={run_us}us".to_string();
+    match (move summary) {
+        Result::Ok(text) => { auto ignored = io::eprintln(text.as_str()); },
+        Result::Err(_) => {},
+    };
+}
+
+@effects(CliIo)
+i32 finish_run(Result<RunResult, VmError> result, Option<CompileStats> stats, u64 compile_us, u64 run_us) {
+    auto ran = match (move result) {
+        Result::Ok(value) => move value,
+        Result::Err(err) => { print_vm_error(err); return 3; },
+    };
+    if (!ran.output.is_empty()) {
+        auto ignored = io::print_bytes(ran.output.as_slice(), ran.output.len());
+    }
+    match (stats) {
+        Option::Some(value) => { show_run_stats(value, &ran, compile_us, run_us); },
+        Option::None => {},
+    };
+    return 0;
+}
+
+@effects(CliIo)
+i32 run_source(&[u8] source, &RunOptions options) {
+    auto parse_started = time::Instant::now();
+    if (options.reference) {
+        auto commands = match (collect_commands(source)) {
+            Result::Ok(bytes) => move bytes,
+            Result::Err(err) => { print_compile_error(err); return 2; },
+        };
+        u64 parse_us = parse_started.elapsed().as_nanos() / 1000;
+        usize count = commands.len();
+        auto stats = CompileStats { raw_ops: count, rle_ops: count, opt_ops: count, clear_loops: 0, mul_loops: 0, scan_loops: 0 };
+        auto run_started = time::Instant::now();
+        auto ran = run_reference(commands.as_slice(), options.input.as_slice(), options.step_limit);
+        return finish_run(move ran, if (options.stats) { some(stats) } else { none }, parse_us, run_started.elapsed().as_nanos() / 1000);
+    }
+    auto compiled = match (compile_bf(source)) {
+        Result::Ok(program) => move program,
+        Result::Err(err) => { print_compile_error(err); return 2; },
+    };
+    u64 parse_us = parse_started.elapsed().as_nanos() / 1000;
+    auto run_started = time::Instant::now();
+    auto ran = run_vm(&compiled, options.input.as_slice(), options.step_limit);
+    Option<CompileStats> stats = if (options.stats) { some(compiled.stats) } else { none };
+    return finish_run(move ran, stats, parse_us, run_started.elapsed().as_nanos() / 1000);
+}
+
+@effects(CliIo)
+i32 run_diff(&[u8] source, &RunOptions options) {
+    auto compiled = match (compile_bf(source)) {
+        Result::Ok(program) => move program,
+        Result::Err(err) => { print_compile_error(err); return 2; },
+    };
+    auto reference_started = time::Instant::now();
+    auto ref_result = run_reference(compiled.commands.as_slice(), options.input.as_slice(), options.step_limit);
+    u64 ref_us = reference_started.elapsed().as_nanos() / 1000;
+    auto vm_started = time::Instant::now();
+    auto vm_result = run_vm(&compiled, options.input.as_slice(), options.step_limit);
+    u64 vm_us = vm_started.elapsed().as_nanos() / 1000;
+    return match (move ref_result) {
+        Result::Ok(reference) => match (move vm_result) {
+            Result::Ok(vm) if (same_run(&reference, &vm)) => {
+                auto msg = f"diff ok: output={vm.output.len()}B ref_ops={reference.ops_executed} ({ref_us}us) vm_ops={vm.ops_executed} ({vm_us}us) max_cell={vm.max_cell}".to_string();
+                match (move msg) {
+                    Result::Ok(text) => { auto ignored = io::println(text.as_str()); },
+                    Result::Err(_) => {},
+                };
+                0
+            },
+            _ => { auto ignored = io::eprintln("diff failed: outputs, budgets or tape extents differ"); 4 },
+        },
+        Result::Err(reference) => match (move vm_result) {
+            Result::Err(vm) if (vm_error_eq(reference, vm)) => {
+                auto ignored = io::println("diff ok: reference and optimized VM returned matching error");
+                0
+            },
+            _ => { auto ignored = io::eprintln("diff failed: reference and optimized VM returned different results"); 4 },
+        },
+    };
+}
+
+@effects(CliIo)
+i32 run_command(&str command, &str target, usize argc) {
+    auto options = match (run_options(argc)) {
+        Result::Ok(opts) => move opts,
+        Result::Err(err) => { auto ignored = io::eprintln(err); return 1; },
+    };
+    if (str_eq(command, "eval")) { return run_source(std::str::as_bytes(target), &options); }
+    auto source = match (read_file_bytes(target)) {
+        Result::Ok(bytes) => move bytes,
+        Result::Err(_) => { auto ignored = io::eprintln("error: failed to read source file"); return 1; },
+    };
+    if (str_eq(command, "diff")) { return run_diff(source.as_slice(), &options); }
+    return run_source(source.as_slice(), &options);
+}
+
+@effects(CliIo)
+i32 render_command(&str command, &str path, usize argc) {
+    auto source = match (read_file_bytes(path)) {
+        Result::Ok(bytes) => move bytes,
+        Result::Err(_) => { auto ignored = io::eprintln("error: failed to read source file"); return 1; },
+    };
+    auto program = match (compile_bf(source.as_slice())) {
+        Result::Ok(compiled) => move compiled,
+        Result::Err(err) => { print_compile_error(err); return 2; },
+    };
+    auto rendered = if (str_eq(command, "emit-c")) { emit_c(&program) } else { format_ir(&program) };
+    auto text = match (move rendered) {
+        Result::Ok(value) => move value,
+        Result::Err(_) => { auto ignored = io::eprintln("error: out of memory formatting output"); return 1; },
+    };
+    if (argc >= 5) {
+        auto flag = read_arg(3);
+        auto out_path = read_arg(4);
+        match (move flag) {
+            Option::Some(f) if (str_eq(f.as_str(), "-o")) => {
+                match (move out_path) {
+                    Option::Some(output) => {
+                        return match (write_file_bytes(output.as_str(), text.as_bytes())) {
+                            Result::Ok(_) => 0,
+                            Result::Err(_) => { auto ignored = io::eprintln("error: failed to write output file"); 1 },
+                        };
+                    },
+                    Option::None => {},
+                };
+            },
+            _ => {},
+        };
+    }
+    auto ignored = io::print_bytes(text.as_bytes(), text.len());
+    return 0;
+}
+
+@effects(CliIo)
+i32 main() {
+    usize argc = env::args_len();
+    auto cmd = match (read_arg(1)) {
+        Option::Some(value) => move value,
+        Option::None => {
+            auto ignored = io::eprintln("usage: bf-compiler selftest | run <file> | eval <code> | diff <file> | emit-c <file> [-o <out.c>] | dump-ir <file>\nrun, eval, diff: [--input TEXT | --input-file PATH] [--step-limit N]\nrun and eval also accept [--reference] [--stats]");
+            return 1;
+        },
+    };
+    if (str_eq(cmd.as_str(), "selftest")) { return run_selftest(); }
+    auto target = match (read_arg(2)) {
+        Option::Some(value) => move value,
+        Option::None => { auto ignored = io::eprintln("missing source argument"); return 1; },
+    };
+    auto command = cmd.as_str();
+    if (str_eq(command, "eval") || str_eq(command, "run") || str_eq(command, "diff")) {
+        return run_command(command, target.as_str(), argc);
+    }
+    if (str_eq(command, "emit-c") || str_eq(command, "dump-ir")) {
+        return render_command(command, target.as_str(), argc);
+    }
+    auto ignored = io::eprintln("unknown subcommand");
+    return 1;
+}

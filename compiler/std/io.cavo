@@ -1,0 +1,387 @@
+module std::io;
+
+pub effect MemoryStream = effect(write_memory, poll, cancel, ffi);
+pub effect OsStream = effect(MemoryStream, park);
+
+pub const i32 UNEXPECTED_EOF = -1;
+pub const i32 WRITE_ZERO = -2;
+pub const i32 INVALID_TRANSFER = -3;
+pub const i32 DEADLINE_UNSUPPORTED = -4;
+pub const i32 DEADLINE_EXPIRED = -5;
+
+pub trait Reader<effect E> {
+    @effects(E)
+    Result<usize, Error> read_chunk(&mut self, &mut [u8] buffer, usize start, Option<std::time::Deadline> deadline);
+
+    @must_use @effects(E, write_memory, poll, cancel)
+    Result<usize, Error> read_exact(&mut self, &mut [u8] buffer, Option<std::time::Deadline> deadline) {
+        usize length = slice::len(&*buffer);
+        usize offset = 0;
+        while (offset < length) {
+            auto result = self.read_chunk(&mut *buffer, offset, deadline);
+            offset = transfer_progress(result, offset, length, UNEXPECTED_EOF)?;
+        }
+        return Result::Ok(offset);
+    }
+}
+
+pub trait Writer<effect E> {
+    @effects(E)
+    Result<usize, Error> write_chunk(&mut self, &[u8] buffer, Option<std::time::Deadline> deadline);
+
+    @must_use @effects(E, write_memory, poll, cancel)
+    Result<usize, Error> write_fully(&mut self, &[u8] buffer, Option<std::time::Deadline> deadline) {
+        usize length = slice::len(buffer);
+        usize offset = 0;
+        while (offset < length) {
+            auto rest = match (slice::range(buffer, offset, length)) {
+                Option::Some(rest) => rest,
+                Option::None => { return Result::Err(Error { code: INVALID_TRANSFER, written: offset }); }
+            };
+            offset = transfer_progress(self.write_chunk(rest, deadline), offset, length, WRITE_ZERO)?;
+        }
+        return Result::Ok(offset);
+    }
+}
+
+// Stable-allocation backend for registered buffers. A transfer keeps its
+// storage loan until the stream finishes its last access, including on cancel.
+pub struct RegisteredBuffer { Vec<u8> storage; }
+
+impl RegisteredBuffer {
+    @effects(free_memory, poll, cancel) @bounded
+    pub Self register(Vec<u8> storage) { return Self { storage: move storage }; }
+
+    @effects(free_memory, poll, cancel) @bounded
+    pub Vec<u8> unregister(move self) { return move self.storage; }
+
+    @effects() @bounded
+    pub &'a [u8] bytes<'a>(&'a self) { return self.storage.as_slice(); }
+
+    @effects(write_memory) @bounded
+    pub &'a mut [u8] bytes_mut<'a>(&'a mut self) { return self.storage.as_mut_slice(); }
+}
+
+@effects() @bounded
+Result<usize, Error> transfer_progress(Result<usize, Error> result, usize offset, usize bound, i32 empty) {
+    usize remaining = bound - offset;
+    return match (result) {
+        Result::Ok(0) => Result::Err(Error { code: empty, written: offset }),
+        Result::Ok(count) => if (count <= remaining) {
+            Result::Ok(offset + count)
+        } else { Result::Err(Error { code: INVALID_TRANSFER, written: offset }) },
+        Result::Err(error) => if (error.written <= remaining) {
+            Result::Err(Error { code: error.code, written: offset + error.written })
+        } else { Result::Err(Error { code: INVALID_TRANSFER, written: offset }) },
+    };
+}
+
+pub struct SliceReader<'a> { &'a [u8] bytes; usize offset; }
+pub struct SliceWriter<'a> { &'a mut [u8] bytes; usize offset; }
+
+@effects() @bounded
+pub SliceReader<'a> reader<'a>(&'a [u8] bytes) { return SliceReader { bytes, offset: 0 }; }
+
+@effects() @bounded
+pub SliceWriter<'a> writer<'a>(&'a mut [u8] bytes) { return SliceWriter { bytes: move bytes, offset: 0 }; }
+
+@effects(ffi) @bounded
+bool deadline_expired(Option<std::time::Deadline> deadline) {
+    return match (deadline) {
+        Option::None => false,
+        Option::Some(end) => std::time::Instant::now().as_nanos() >= end.as_nanos(),
+    };
+}
+
+@effects(write_memory, poll, cancel)
+usize read_bytes(&mut [u8] output, usize start, &[u8] source, usize offset, usize end) {
+    usize limit = slice::len(&*output) - start;
+    usize available = end - offset;
+    usize count = if (available < limit) { available } else { limit };
+    for (usize index = 0; index < count; index += 1) { output[start + index] = source[offset + index]; }
+    return count;
+}
+
+impl<'a> Reader<effect(MemoryStream)> for SliceReader<'a> {
+    @effects(MemoryStream, writes(self.*.offset, buffer.*))
+    Result<usize, Error> read_chunk(&mut self, &mut [u8] buffer, usize start, Option<std::time::Deadline> deadline) {
+        if (start > slice::len(&*buffer)) { return Result::Err(Error { code: INVALID_TRANSFER, written: 0 }); }
+        if (deadline_expired(deadline)) { return Result::Err(Error { code: DEADLINE_EXPIRED, written: 0 }); }
+        usize count = read_bytes(buffer, start, self.bytes, self.offset, slice::len(self.bytes));
+        self.offset += count;
+        return Result::Ok(count);
+    }
+}
+
+impl<'a> Writer<effect(MemoryStream)> for SliceWriter<'a> {
+    @effects(MemoryStream, writes(self.*.offset, self.*.bytes.*))
+    Result<usize, Error> write_chunk(&mut self, &[u8] buffer, Option<std::time::Deadline> deadline) {
+        if (deadline_expired(deadline)) { return Result::Err(Error { code: DEADLINE_EXPIRED, written: 0 }); }
+        usize available = slice::len(&*self.bytes) - self.offset;
+        usize length = slice::len(buffer);
+        usize count = if (available < length) { available } else { length };
+        for (usize index = 0; index < count; index += 1) { self.bytes[self.offset + index] = buffer[index]; }
+        self.offset += count;
+        return Result::Ok(count);
+    }
+}
+
+pub struct BufferedReader<R, const usize N, effect E> {
+    R source;
+    u8[N] bytes;
+    usize offset;
+    usize end;
+}
+
+@effects(poll, cancel, drop(R))
+pub BufferedReader<R, N, effect(E)> buffered<const usize N, effect E, R>(R source) {
+    return BufferedReader { source: move source, bytes: [0u8; N], offset: 0, end: 0 };
+}
+
+impl<R, const usize N, effect E> Reader<effect(E, MemoryStream)> for BufferedReader<R, N, effect(E)>
+where R: Reader<effect(E)> {
+    @effects(E, MemoryStream)
+    Result<usize, Error> read_chunk(&mut self, &mut [u8] output, usize start, Option<std::time::Deadline> deadline) {
+        usize limit = slice::len(&*output);
+        if (start > limit) { return Result::Err(Error { code: INVALID_TRANSFER, written: 0 }); }
+        if (start == limit) { return Result::Ok(0); }
+        if (deadline_expired(deadline)) { return Result::Err(Error { code: DEADLINE_EXPIRED, written: 0 }); }
+        if (N == 0) { return self.source.read_chunk(output, start, deadline); }
+        if (self.offset == self.end) {
+            self.refill(deadline)?;
+        }
+        usize count = read_bytes(output, start, &self.bytes, self.offset, self.end);
+        self.offset += count;
+        return Result::Ok(count);
+    }
+}
+
+impl<R, const usize N, effect E> BufferedReader<R, N, effect(E)> where R: Reader<effect(E)> {
+    // Borrow the available prefix without advancing the read cursor.
+    @effects(E, MemoryStream)
+    pub Result<&'a [u8], Error> fill_buf<'a>(&'a mut self, Option<std::time::Deadline> deadline) {
+        if (deadline_expired(deadline)) {
+            return Result::Err(Error { code: DEADLINE_EXPIRED, written: 0 });
+        }
+        if (self.offset == self.end) { self.refill(deadline)?; }
+        return match (slice::range::<u8>(&self.bytes, self.offset, self.end)) {
+            Option::Some(bytes) => Result::Ok(bytes),
+            Option::None => Result::Err(Error { code: INVALID_TRANSFER, written: 0 }),
+        };
+    }
+
+    @effects(write_memory) @bounded
+    pub bool consume(&mut self, usize count) {
+        if (count > self.end - self.offset) { return false; }
+        self.offset += count;
+        return true;
+    }
+
+    @effects(E, MemoryStream)
+    Result<void, Error> refill(&mut self, Option<std::time::Deadline> deadline) {
+        match (self.source.read_chunk(&mut self.bytes, 0, deadline)) {
+            Result::Ok(count) => {
+                if (count > N) { return Result::Err(Error { code: INVALID_TRANSFER, written: 0 }); }
+                self.offset = 0;
+                self.end = count;
+                return Result::Ok(());
+            },
+            Result::Err(error) => {
+                if (error.written > N) { return Result::Err(Error { code: INVALID_TRANSFER, written: 0 }); }
+                // Refill bytes are owned by this buffer until a later read
+                // delivers them. The caller has received no bytes on this edge.
+                self.offset = 0;
+                self.end = error.written;
+                return Result::Err(Error { code: error.code, written: 0 });
+            },
+        };
+    }
+}
+
+impl<R, const usize N, effect E> BufferedReader<R, N, effect(E)> {
+    @effects() @bounded
+    pub usize buffered_len(&self) { return self.end - self.offset; }
+
+    @effects(free_memory, poll, cancel, drop(R))
+    pub R into_inner(move self) { return move self.source; }
+
+    // Use this for the write half of a duplex transport. Reads through this
+    // reference bypass the bytes already buffered by the reader.
+    @effects(write_memory) @bounded
+    pub &'a mut R source_mut<'a>(&'a mut self) {
+        return &mut self.source;
+    }
+}
+
+// code is the platform error number; written counts confirmed bytes, including
+// a newline if it was transferred. Partial output cannot be rolled back.
+@derive(Debug)
+pub struct Error { pub i32 code; pub usize written; }
+impl Copy for Error {}
+
+@intrinsic(io_write) @effects(park, cancel, write_memory)
+i32 write_text(&str text, i32 stream, bool newline, &mut usize written);
+@intrinsic(io_write_integer) @effects(park, cancel, write_memory)
+i32 write_i32(i32 value, i32 stream, bool newline, &mut usize written);
+@intrinsic(io_write_integer) @effects(park, cancel, write_memory)
+i32 write_i64(i64 value, i32 stream, bool newline, &mut usize written);
+@intrinsic(io_write_bytes) @effects(park, cancel, write_memory)
+i32 write_bytes(&[u8] bytes, usize length, i32 stream, bool newline, &mut usize written);
+
+@effects() @bounded
+Result<usize, Error> finish(i32 code, usize written) {
+    if (code != 0) { return Result::Err(Error { code: code, written: written }); }
+    return Result::Ok(written);
+}
+
+@intrinsic(io_write_format) @effects(park, cancel, write_memory)
+i32 write_parts<'a>(&[fmt::Piece<'a>] parts, i32 stream, bool newline, &mut usize written);
+@intrinsic(io_write_styled) @effects(park, cancel, write_memory)
+i32 write_styled_parts<'a>(&[fmt::Piece<'a>] parts, &[fmt::Spec] styles, i32 stream, bool newline, &mut usize written);
+
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> write_format<'a>(&[fmt::Piece<'a>] parts, i32 stream, bool newline) {
+    usize written = 0;
+    i32 code = write_parts(parts, stream, newline, &mut written);
+    return finish(code, written);
+}
+
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> write_styled<'a>(&[fmt::Piece<'a>] parts, &[fmt::Spec] styles, i32 stream, bool newline) {
+    usize written = 0;
+    i32 code = write_styled_parts(parts, styles, stream, newline, &mut written);
+    return finish(code, written);
+}
+
+@effects(park, cancel, write_memory, poll)
+Result<usize, Error> write_piece(fmt::Piece<'static> value, i32 stream, bool newline) {
+    auto parts = [value];
+    usize written = 0;
+    i32 code = write_parts(&parts, stream, newline, &mut written);
+    return finish(code, written);
+}
+
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> print_f32(f32 value) { return write_piece(fmt::piece_float32(value), 1, false); }
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> println_f32(f32 value) { return write_piece(fmt::piece_float32(value), 1, true); }
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> eprint_f32(f32 value) { return write_piece(fmt::piece_float32(value), 2, false); }
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> eprintln_f32(f32 value) { return write_piece(fmt::piece_float32(value), 2, true); }
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> print_f64(f64 value) { return write_piece(fmt::piece_float64(value), 1, false); }
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> println_f64(f64 value) { return write_piece(fmt::piece_float64(value), 1, true); }
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> eprint_f64(f64 value) { return write_piece(fmt::piece_float64(value), 2, false); }
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> eprintln_f64(f64 value) { return write_piece(fmt::piece_float64(value), 2, true); }
+
+pub trait Output {
+    @effects(poll, park, cancel, write_memory)
+    Result<usize, Error> emit(&self, i32 stream, bool newline);
+}
+impl<'a> Output for &'a str {
+    @effects(park, cancel, write_memory, poll)
+    Result<usize, Error> emit(&self, i32 stream, bool newline) {
+        usize written = 0;
+        i32 code = write_text(*self, stream, newline, &mut written);
+        return finish(code, written);
+    }
+}
+
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> print<T: Output + Copy>(T text) { return text.emit(1, false); }
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> println<T: Output + Copy>(T text) { return text.emit(1, true); }
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> eprint<T: Output + Copy>(T text) { return text.emit(2, false); }
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> eprintln<T: Output + Copy>(T text) { return text.emit(2, true); }
+
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> print_i32(i32 value) {
+    usize written = 0;
+    i32 code = write_i32(value, 1, false, &mut written);
+    return finish(code, written);
+}
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> println_i32(i32 value) {
+    usize written = 0;
+    i32 code = write_i32(value, 1, true, &mut written);
+    return finish(code, written);
+}
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> eprint_i32(i32 value) {
+    usize written = 0;
+    i32 code = write_i32(value, 2, false, &mut written);
+    return finish(code, written);
+}
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> eprintln_i32(i32 value) {
+    usize written = 0;
+    i32 code = write_i32(value, 2, true, &mut written);
+    return finish(code, written);
+}
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> print_i64(i64 value) {
+    usize written = 0;
+    i32 code = write_i64(value, 1, false, &mut written);
+    return finish(code, written);
+}
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> println_i64(i64 value) {
+    usize written = 0;
+    i32 code = write_i64(value, 1, true, &mut written);
+    return finish(code, written);
+}
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> eprint_i64(i64 value) {
+    usize written = 0;
+    i32 code = write_i64(value, 2, false, &mut written);
+    return finish(code, written);
+}
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> eprintln_i64(i64 value) {
+    usize written = 0;
+    i32 code = write_i64(value, 2, true, &mut written);
+    return finish(code, written);
+}
+
+// Only the first length bytes are written. An out-of-range prefix returns an
+// error with written == 0 before any byte, including the newline, is emitted.
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> print_bytes(&[u8] bytes, usize length) {
+    usize written = 0;
+    i32 code = write_bytes(bytes, length, 1, false, &mut written);
+    return finish(code, written);
+}
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> println_bytes(&[u8] bytes, usize length) {
+    usize written = 0;
+    i32 code = write_bytes(bytes, length, 1, true, &mut written);
+    return finish(code, written);
+}
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> eprint_bytes(&[u8] bytes, usize length) {
+    usize written = 0;
+    i32 code = write_bytes(bytes, length, 2, false, &mut written);
+    return finish(code, written);
+}
+@effects(park, cancel, write_memory, poll)
+pub Result<usize, Error> eprintln_bytes(&[u8] bytes, usize length) {
+    usize written = 0;
+    i32 code = write_bytes(bytes, length, 2, true, &mut written);
+    return finish(code, written);
+}
+
+@intrinsic(sys_read) @effects(write_memory, ffi, park, cancel)
+i32 read_fd_raw(i64 handle, &mut [u8] buffer, u64 deadline, &mut usize read_bytes);
+
+@effects(write_memory, ffi, poll, park, cancel)
+pub Result<usize, Error> read_stdin(&mut [u8] buffer) {
+    usize count = 0;
+    i32 code = read_fd_raw(0, buffer, u64::MAX, &mut count);
+    return finish(code, count);
+}

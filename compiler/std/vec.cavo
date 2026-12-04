@@ -1,0 +1,78 @@
+module std::vec;
+
+// Only the initialized prefix contains T. Capacity is never a count to Drop.
+@lang(owned_buffer) pub struct Vec<T> {}
+
+// Checked byte-prefix copy, shared by String and owned formatting. Invalid
+// length or failed growth leaves output unchanged; the source is never retained.
+@intrinsic(vector_extend_bytes) @effects(alloc, write_memory, free_memory) @bounded
+pub Result<void, AllocError> extend_bytes(&mut Vec<u8> output, &[u8] bytes, usize start, usize length);
+
+@effects(alloc, write_memory, free_memory, poll, cancel)
+pub Result<Vec<u8>, AllocError> zeroed_bytes(usize length) {
+    auto buffer = Vec::<u8>::with_capacity(length)?;
+    u8[256] zeroes = [0; 256];
+    while (buffer.len() < length) {
+        usize remaining = length - buffer.len();
+        usize count = if (remaining < 256) { remaining } else { 256 };
+        extend_bytes(&mut buffer, &zeroes, 0, count)?;
+    }
+    return Result::Ok(move buffer);
+}
+
+impl<T> Vec<T> {
+    @intrinsic(vector_new) @effects() @bounded
+    pub Self new();
+
+    @intrinsic(vector_with_capacity) @effects(alloc) @bounded
+    pub Result<Self, AllocError> with_capacity(usize capacity);
+
+    @intrinsic(vector_len) @effects() @bounded
+    pub usize len(&self);
+
+    @intrinsic(vector_capacity) @effects() @bounded
+    pub usize capacity(&self);
+
+    @effects() @bounded
+    pub bool is_empty(&self) { return self.len() == 0; }
+
+    @intrinsic(vector_reserve) @effects(alloc, write_memory, free_memory) @bounded
+    pub Result<void, AllocError> reserve(&mut self, usize additional);
+
+    @intrinsic(vector_push) @effects(alloc, write_memory, free_memory) @bounded
+    pub Result<void, AllocFailed<T>> push(&mut self, T value);
+
+    @intrinsic(vector_pop) @effects(write_memory) @bounded
+    pub Option<T> pop(&mut self);
+
+    @intrinsic(vector_get) @effects() @bounded
+    pub Option<&'a T> get<'a>(&'a self, usize index);
+
+    @intrinsic(vector_get_mut) @effects() @bounded
+    pub Option<&'a mut T> get_mut<'a>(&'a mut self, usize index);
+
+    @intrinsic(vector_slice) @effects() @bounded
+    pub &'a [T] as_slice<'a>(&'a self);
+
+    @intrinsic(vector_slice_mut) @effects() @bounded
+    pub &'a mut [T] as_mut_slice<'a>(&'a mut self);
+
+    @intrinsic(vector_clear) @effects(write_memory, free_memory, drop(T)) @bounded
+    pub void clear(&mut self);
+
+    @intrinsic(vector_truncate) @effects(write_memory, free_memory, drop(T)) @bounded
+    pub void truncate(&mut self, usize length);
+}
+
+impl<T: TryClone> TryClone for Vec<T> {
+    Result<Self, AllocError> try_clone(&self) {
+        auto values = self.as_slice();
+        usize count = slice::len(values);
+        auto cloned = Self::with_capacity(count)?;
+        for (usize index = 0; index < count; index += 1) {
+            auto item = std::prelude::TryClone::try_clone(&values[index])?;
+            cloned.push(move item)?;
+        }
+        return Result::Ok(move cloned);
+    }
+}

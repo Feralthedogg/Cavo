@@ -1,0 +1,503 @@
+// cavodb: a tour of std::db, the bundled concurrent MVCC key-value store.
+//
+//   1. Autocommit reads and writes: every commit publishes the next version.
+//   2. Snapshot isolation: open snapshots keep their view, staged writes stay
+//      private until commit, and the first committer of a key wins.
+//   3. transact: an FnMut body rerun after a conflict, an ambient task-local
+//      context, nesting refusal, and typed errors caught by a local try
+//      boundary with success/error-specific cleanup.
+//   4. Parallel prefix scans: one scoped child per shard, collected through a
+//      single-commit select with a deadline; &dyn Filter plug-ins, including
+//      one defined here, run outside every shard lock.
+//   5. Compaction keeps exactly the versions an open snapshot can still read.
+//   6. Four tasks increment one key; conflicts retry and no update is lost;
+//      a Condvar wakes a waiter on the next published commit.
+//   7. An actor service: typed requests and replies over channels.
+//   8. Errors describe themselves into fixed buffers.
+// Background compaction and auditing are in cavodb_maintenance.cavo.
+//
+// The exit code is the number of failed self-checks (0 = everything passed).
+
+import std::db;
+import std::task;
+import std::time;
+
+void check(&mut i32 failures, bool ok, &str what) {
+    if (ok) {
+        io::println(f"  [ok]   {what}");
+    } else {
+        *failures += 1;
+        io::println(f"  [FAIL] {what}");
+    }
+}
+
+void heading(&str title) {
+    io::println("");
+    io::println(f"== {title} ==");
+}
+
+bool value_is(Result<Option<String>, db::DbError> found, &str expected) {
+    return match (move found) {
+        Result::Ok(Option::Some(text)) => text.as_str().eq(expected),
+        _ => false
+    };
+}
+
+bool missing(Result<Option<String>, db::DbError> found) {
+    return match (move found) { Result::Ok(Option::None) => true, _ => false };
+}
+
+bool is_conflict(Result<u64, db::DbError> outcome) {
+    return match (move outcome) { Result::Err(db::DbError::Conflict { .. }) => true, _ => false };
+}
+
+void sleep_ms(u64 millis) {
+    match (time::Duration::from_millis(millis)) {
+        Option::Some(span) => {
+            match (time::Deadline::after(span)) { Option::Some(at) => { time::sleep_until(at); }, Option::None => {} };
+        },
+        Option::None => {}
+    };
+}
+
+bool keys_are(&Vec<db::Row> rows, &str a, &str b, &str c) {
+    if (rows.len() != 3) { return false; }
+    auto items = rows.as_slice();
+    return items[0].key.as_str().eq(a) && items[1].key.as_str().eq(b) && items[2].key.as_str().eq(c);
+}
+
+u64 parse(&[u8] digits) {
+    u64 value = 0;
+    for (usize i = 0; i < slice::len(digits); i += 1) { value = value * 10 + ((digits[i] - 48) as u64); }
+    return value;
+}
+
+// ------------------------------------------------------ 1. autocommit
+
+Result<void, db::DbError> basics(&mut i32 failures) {
+    auto store = db::Database::new()?;
+    u64 first = store.put("user:1", "alice")?;
+    u64 second = store.put("user:2", "bob")?;
+    check(failures, first == 1 && second == 2, "each autocommit publishes the next version");
+    check(failures, value_is(store.get("user:1"), "alice"), "get returns the committed value");
+    check(failures, missing(store.get("user:9")), "an absent key reads as None");
+    u64 third = store.put("user:1", "alice2")?;
+    check(failures, value_is(store.get("user:1"), "alice2") && third == 3, "an overwrite creates a newer version");
+    u64 fourth = store.delete("user:2")?;
+    check(failures, missing(store.get("user:2")) && fourth == 4, "delete writes a tombstone");
+    u64 ignored = store.delete("user:404")?;
+    check(failures, ignored == 5 && store.version() == 5, "deleting an absent key is an empty commit");
+    check(failures, match (db::Database::with_layout(0, 8, 8)) { Result::Err(db::DbError::Invalid) => true, _ => false },
+          "a zero-shard layout is rejected");
+    return Result::Ok(());
+}
+
+// ---------------------------------------------- 2. snapshot isolation
+
+Result<void, db::DbError> isolation(&mut i32 failures) {
+    auto store = db::Database::new()?;
+    store.put("k", "v1")?;
+    auto reader = store.begin()?;
+    Result<void, db::DbError> observed = try {
+        store.put("k", "v2")?;
+        check(failures, value_is(reader.get("k"), "v1"), "an open snapshot keeps reading the old version");
+        check(failures, value_is(store.get("k"), "v2"), "a new read sees the newer commit");
+        staged_writes(&store, failures)?;
+        commit_conflict(&store, failures)?;
+        auto stats = store.stats()?;
+        check(failures, stats.conflicts == 1 && stats.readers == 1, "conflicts and open readers are counted");
+        write_skew(&store, failures)?;
+    };
+    reader.abort();
+    return observed;
+}
+
+Result<void, db::DbError> staged_writes(&db::Database store, &mut i32 failures) {
+    auto writer = store.begin()?;
+    Result<void, db::DbError> staged = try {
+        writer.put("k", "mine")?;
+        writer.put("fresh", "new")?;
+    };
+    match (staged) {
+        Result::Ok(_) => {},
+        Result::Err(error) => { writer.abort(); return Result::Err(error); }
+    };
+    check(failures, value_is(writer.get("k"), "mine") && value_is(writer.get("fresh"), "new"),
+          "a transaction reads its own staged writes");
+    check(failures, value_is(store.get("k"), "v2") && missing(store.get("fresh")),
+          "staged writes stay invisible before commit");
+    u64 committed = writer.commit()?;
+    check(failures, value_is(store.get("fresh"), "new") && committed == store.version(),
+          "commit publishes every staged write at one version");
+    auto abandoned = store.begin()?;
+    auto written = abandoned.put("ghost", "boo");
+    abandoned.abort();
+    written?;
+    check(failures, missing(store.get("ghost")), "abort discards staged writes");
+    return Result::Ok(());
+}
+
+Result<void, db::DbError> commit_conflict(&db::Database store, &mut i32 failures) {
+    auto left = store.begin()?;
+    auto right = match (store.begin()) {
+        Result::Ok(tx) => move tx,
+        Result::Err(error) => { left.abort(); return Result::Err(error); }
+    };
+    Result<void, db::DbError> staged = try {
+        left.put("account", "left")?;
+        right.put("account", "right")?;
+    };
+    match (staged) {
+        Result::Ok(_) => {},
+        Result::Err(error) => { right.abort(); left.abort(); return Result::Err(error); }
+    };
+    auto winner = left.commit();
+    auto loser = right.commit();
+    check(failures, match (winner) { Result::Ok(_) => true, _ => false } && is_conflict(loser),
+          "the first committer wins a write-write conflict");
+    check(failures, value_is(store.get("account"), "left"), "the losing commit leaves no trace");
+    return Result::Ok(());
+}
+
+Result<void, db::DbError> go_off_call(&mut db::Transaction tx, &str own, &str other, bool protect) {
+    if (!value_is(tx.get(other), "yes")) { return Result::Ok(()); }
+    if (protect) { tx.put(other, "yes")?; }
+    return tx.put(own, "no");
+}
+
+Result<bool, db::DbError> off_call_pair(&db::Database store, bool protect) {
+    store.put("oncall:alice", "yes")?;
+    store.put("oncall:bob", "yes")?;
+    auto alice = store.begin()?;
+    auto bob = match (store.begin()) {
+        Result::Ok(tx) => move tx,
+        Result::Err(error) => { alice.abort(); return Result::Err(error); }
+    };
+    Result<void, db::DbError> staged = try {
+        go_off_call(&mut alice, "oncall:alice", "oncall:bob", protect)?;
+        go_off_call(&mut bob, "oncall:bob", "oncall:alice", protect)?;
+    };
+    match (staged) {
+        Result::Ok(_) => {},
+        Result::Err(error) => { bob.abort(); alice.abort(); return Result::Err(error); }
+    };
+    auto first = alice.commit();
+    auto second = bob.commit();
+    return Result::Ok(first.is_ok() && (if (protect) { is_conflict(second) } else { second.is_ok() }));
+}
+
+Result<void, db::DbError> write_skew(&db::Database store, &mut i32 failures) {
+    // Snapshot isolation only detects write-write conflicts. Two doctors each
+    // see the other on call and go off call: both commits succeed, which
+    // breaks the rule that someone stays on call (write skew).
+    bool skewed = off_call_pair(store, false)?;
+    check(failures, skewed && value_is(store.get("oncall:alice"), "no") && value_is(store.get("oncall:bob"), "no"),
+          "snapshot isolation lets two disjoint writes break a rule that spans keys");
+    // Writing back the key a decision read makes the two transactions
+    // conflict, so the second one fails and the rule holds.
+    bool protected = off_call_pair(store, true)?;
+    check(failures, protected && value_is(store.get("oncall:bob"), "yes"),
+          "writing back the keys a decision read turns write skew into a conflict");
+    return Result::Ok(());
+}
+
+// ------------------------------------------- 3. closures and retries
+
+// Reads the ambient transaction from a helper that receives no handle.
+bool inside_transaction(&db::Database store, u64 expected) {
+    return match (store.current()) {
+        Option::Some(context) => context.transaction == expected,
+        Option::None => false
+    };
+}
+
+Result<u64, db::DbError> transfer(&db::Database store, &str from, &str to, &mut i32 committed, &mut i32 rejected) {
+    defer(success) { *committed += 1; }
+    defer(error) { *rejected += 1; }
+    return store.transact_version([move store, move from, move to](&mut db::Transaction tx) -> Result<void, db::DbError> {
+        if (!inside_transaction(store, tx.id())) { return Result::Err(db::DbError::Failed); }
+        u64 balance = match (tx.get(from)?) { Option::Some(text) => parse(text.as_bytes()), Option::None => 0 };
+        if (balance < 40) { return Result::Err(db::DbError::Invalid); }
+        u64 credit = match (tx.get(to)?) { Option::Some(text) => parse(text.as_bytes()), Option::None => 0 };
+        auto debited = f"{balance - 40}".format::<24>();
+        auto credited = f"{credit + 40}".format::<24>();
+        auto low = debited.to_string();
+        auto high = credited.to_string();
+        return match (move low) {
+            Result::Ok(a) => match (move high) {
+                Result::Ok(b) => {
+                    tx.put(from, a.as_str())?;
+                    tx.put(to, b.as_str())?;
+                    Result::Ok(())
+                },
+                Result::Err(_) => Result::Err(db::DbError::Capacity)
+            },
+            Result::Err(_) => Result::Err(db::DbError::Capacity)
+        };
+    });
+}
+
+Result<void, db::DbError> transactions(&mut i32 failures) {
+    auto store = db::Database::new()?;
+    store.put("alice", "100")?;
+    store.put("bob", "0")?;
+    i32 committed = 0;
+    i32 rejected = 0;
+    Result<u64, db::DbError> outcome = try {
+        transfer(&store, "alice", "bob", &mut committed, &mut rejected)?;
+        transfer(&store, "alice", "bob", &mut committed, &mut rejected)?;
+        transfer(&store, "alice", "bob", &mut committed, &mut rejected)?
+    };
+    check(failures, outcome == Result::Err(db::DbError::Invalid), "try catches the insufficient balance without leaving the function");
+    check(failures, value_is(store.get("alice"), "20") && value_is(store.get("bob"), "80"),
+          "two transfers commit atomically through transact closures");
+    check(failures, committed == 2 && rejected == 1, "success/error defer counts the outcome of each transfer");
+    check(failures, match (store.current()) { Option::None => true, _ => false },
+          "the ambient task-local context ends with transact");
+
+    auto nested = store.transact([&store](&mut db::Transaction tx) -> Result<void, db::DbError> {
+        auto inner = store.transact([](&mut db::Transaction other) -> Result<void, db::DbError> { return Result::Ok(()); });
+        return match (inner) { Result::Err(db::DbError::Nested) => Result::Err(db::DbError::Nested), _ => Result::Ok(()) };
+    });
+    check(failures, match (nested) { Result::Err(db::DbError::Nested) => true, _ => false },
+          "transact refuses to nest on one task");
+
+    // The first run commits a rival write after its snapshot, so its own
+    // commit conflicts and transact reruns the same FnMut body.
+    u64 runs = 0;
+    auto result = store.transact([&mut runs, &store](&mut db::Transaction tx) -> Result<String, db::DbError> {
+        runs += 1;
+        if (runs == 1) { store.put("race", "theirs")?; }
+        tx.put("race", "ours")?;
+        return Result::Ok(String::from_str(if (runs == 1) { "first" } else { "second" })?);
+    })?;
+    check(failures, runs == 2 && result.as_str().eq("second") && value_is(store.get("race"), "ours"),
+          "a conflicting first attempt reruns the same FnMut body");
+    return Result::Ok(());
+}
+
+// ------------------------------------------------- 4. scans and filters
+
+// A plug-in filter: the trait's effect row forbids parking or allocating.
+struct LongerThan { usize bytes; }
+impl db::Filter for LongerThan {
+    @effects(write_memory, poll, cancel)
+    bool accept(&self, &db::Row row) { return row.value.len() > self.bytes; }
+}
+
+Result<void, db::DbError> scans(&mut i32 failures) {
+    auto store = db::Database::with_layout(4, 16, 16)?;
+    store.put("user:carol", "carol@example.com")?;
+    store.put("user:alice", "a@x.io")?;
+    store.put("item:pen", "9")?;
+    store.put("user:bob", "bob@example.com")?;
+    store.put("user:dave", "d@x.io")?;
+    store.delete("user:dave")?;
+    auto users = store.scan("user:", 10)?;
+    check(failures, keys_are(&users, "user:alice", "user:bob", "user:carol"),
+          "a parallel prefix scan merges shards in key order and skips tombstones");
+    auto limited = store.scan("user:", 2)?;
+    check(failures, limited.len() == 2 && limited.as_slice()[1].key.as_str().eq("user:bob"), "scan honours its limit");
+
+    transaction_scans(&store, failures)?;
+
+    db::KeyRange range = db::KeyRange { low: "user:b", high: "user:d" };
+    auto ranged = store.select("user:", &range, 10)?;
+    check(failures, ranged.len() == 2 && ranged.as_slice()[0].key.as_str().eq("user:bob"),
+          "a &dyn Filter key range selects matching rows");
+    LongerThan long_values = LongerThan { bytes: 10 };
+    auto verbose = store.select("", &long_values, 10)?;
+    check(failures, verbose.len() == 2 && verbose.as_slice()[1].key.as_str().eq("user:carol"),
+          "a user-defined filter plugs into the same scan");
+
+    auto later = match (time::Deadline::after(time::Duration::from_nanos(5000000000))) {
+        Option::Some(at) => at,
+        Option::None => time::Deadline::at(time::Instant::now())
+    };
+    auto timed = store.scan_until("user:", 10, later)?;
+    check(failures, timed.len() == 3, "a scan with a future deadline completes");
+
+    auto copy = match (users.as_slice()[0].try_clone()) { Result::Ok(row) => move row, Result::Err(_) => { return Result::Err(db::DbError::Capacity); } };
+    check(failures, copy == users.as_slice()[0], "rows derive TryClone and PartialEq");
+    match (fmt::try_format::<160>(f"  first row: {&copy:?}")) {
+        Result::Ok(line) => { line.println(); },
+        Result::Err(_) => { check(failures, false, "row Debug fits its buffer"); }
+    };
+    return Result::Ok(());
+}
+
+Result<void, db::DbError> transaction_scans(&db::Database store, &mut i32 failures) {
+    auto tx = store.begin()?;
+    Result<void, db::DbError> scanned = try {
+        tx.put("user:aaron", "draft")?;
+        tx.put("user:aaron", "0")?;
+        tx.delete("user:bob")?;
+        tx.put("user:alice", "short")?;
+        check(failures, tx.pending() == 3 && value_is(tx.get("user:aaron"), "0"),
+              "repeated writes replace the staged value for the same key");
+        auto overlay = tx.scan("user:", 10)?;
+        check(failures, keys_are(&overlay, "user:aaron", "user:alice", "user:carol"),
+              "a transaction scan overlays its staged writes");
+        auto none = store.scan("user:", 0)?;
+        auto staged_none = tx.scan("user:", 0)?;
+        check(failures, none.len() == 0 && staged_none.len() == 0, "a zero limit returns no rows without scanning");
+    };
+    tx.abort();
+    return scanned;
+}
+
+// ------------------------------------------------------- 5. compaction
+
+Result<void, db::DbError> compaction(&mut i32 failures) {
+    auto store = db::Database::new()?;
+    store.put("hot", "0")?;
+    auto pinned = store.begin()?;
+    Result<void, db::DbError> while_pinned = try {
+        for (i32 n = 1; n <= 20; n += 1) { store.put("hot", "x")?; }
+        store.put("cold", "gone")?;
+        store.delete("cold")?;
+        auto first = store.compact();
+        check(failures, value_is(pinned.get("hot"), "0"), "compaction keeps the version an open snapshot reads");
+        check(failures, first.pruned == 20, "compaction drops every version no snapshot can reach");
+    };
+    pinned.abort();
+    while_pinned?;
+    auto second = store.compact();
+    auto stats = store.stats()?;
+    check(failures, second.retired == 1 && stats.keys == 1 && stats.versions == 1,
+          "after the snapshot ends a deleted key retires and one version remains");
+    check(failures, value_is(store.get("hot"), "x") && missing(store.get("cold")),
+          "compaction never changes what a new snapshot reads");
+    return Result::Ok(());
+}
+
+// ------------------------------------------------- 6. concurrent writers
+
+Result<void, db::DbError> increment(&db::Database store, i32 rounds) {
+    for (i32 i = 0; i < rounds; i += 1) {
+        while (true) {
+            auto outcome = store.transact([](&mut db::Transaction tx) -> Result<void, db::DbError> {
+                u64 value = match (tx.get("counter")?) { Option::Some(text) => parse(text.as_bytes()), Option::None => 0 };
+                auto next = f"{value + 1}".format::<32>();
+                return match (next.to_string()) {
+                    Result::Ok(text) => tx.put("counter", text.as_str()),
+                    Result::Err(_) => Result::Err(db::DbError::Capacity)
+                };
+            });
+            match (move outcome) {
+                Result::Ok(_) => { break; },
+                Result::Err(db::DbError::Conflict { .. }) => {},
+                Result::Err(error) => { return Result::Err(error); }
+            };
+        }
+    }
+    return Result::Ok(());
+}
+
+u64 waiter(&db::Database store, u64 target) { return store.wait_for(target); }
+
+Result<void, db::DbError> concurrency(&mut i32 failures) {
+    auto store = db::Database::new()?;
+    bool all = true;
+    scope {
+        auto a = spawn increment(&store, 25);
+        auto b = spawn increment(&store, 25);
+        auto c = spawn increment(&store, 25);
+        auto d = spawn increment(&store, 25);
+        all = match (move a) { Result::Ok(t) => match (t.join()) { Result::Ok(Result::Ok(_)) => true, _ => false }, Result::Err(_) => false } && all;
+        all = match (move b) { Result::Ok(t) => match (t.join()) { Result::Ok(Result::Ok(_)) => true, _ => false }, Result::Err(_) => false } && all;
+        all = match (move c) { Result::Ok(t) => match (t.join()) { Result::Ok(Result::Ok(_)) => true, _ => false }, Result::Err(_) => false } && all;
+        all = match (move d) { Result::Ok(t) => match (t.join()) { Result::Ok(Result::Ok(_)) => true, _ => false }, Result::Err(_) => false } && all;
+    }
+    auto stats = store.stats()?;
+    check(failures, all && value_is(store.get("counter"), "100"),
+          "four tasks increment one key 100 times without a lost update");
+    check(failures, stats.commits == 100 && stats.aborts == stats.conflicts,
+          "every retried conflict is counted as one abort");
+
+    u64 target = store.version() + 1;
+    u64 observed = 0;
+    scope {
+        auto watcher = spawn waiter(&store, target);
+        sleep_ms(5);
+        store.put("signal", "go")?;
+        observed = match (move watcher) { Result::Ok(t) => match (t.join()) { Result::Ok(v) => v, Result::Err(_) => 0 }, Result::Err(_) => 0 };
+    }
+    check(failures, observed >= target, "wait_for wakes on the published commit through a Condvar");
+    return Result::Ok(());
+}
+
+// ---------------------------------------------------- 7. actor service
+
+Result<void, db::DbError> service(&mut i32 failures) {
+    auto store = db::Database::new()?;
+    auto endpoint = db::service(8)?;
+    auto client = endpoint.client.clone();
+    u64 served = 0;
+    scope {
+        auto server = spawn db::serve(&store, move endpoint.inbox);
+        auto version = client.put("city:seoul", "9.7m")?;
+        client.put("city:busan", "3.3m")?;
+        client.put("city:gone", "x")?;
+        client.delete("city:gone")?;
+        check(failures, value_is(client.get("city:seoul"), "9.7m") && version == 1, "a client reads its own write through the server");
+        auto rows = client.scan("city:", 10)?;
+        check(failures, rows.len() == 2 && rows.as_slice()[0].key.as_str().eq("city:busan"), "scan requests fan out and return ordered rows");
+        auto stats = client.stats()?;
+        check(failures, stats.keys == 2 && stats.version == 4, "stats travel through the reply channel");
+        client.shutdown()?;
+        served = match (move server) { Result::Ok(t) => match (t.join()) { Result::Ok(Result::Ok(count)) => count, _ => 0 }, Result::Err(_) => 0 };
+    }
+    check(failures, served == 8, "the server answers every request and stops on shutdown");
+    check(failures, match (client.get("city:seoul")) { Result::Err(db::DbError::Closed) => true, _ => false },
+          "a stopped service reports Closed");
+    return Result::Ok(());
+}
+
+// ---------------------------------------------------------- 8. diagnostics
+
+i32 diagnostics() {
+    i32 failures = 0;
+    heading("8. diagnostics");
+    auto conflict = db::DbError::Conflict { version: 7 }.describe::<96>();
+    conflict.println();
+    auto busy = db::DbError::Busy.describe::<96>();
+    busy.println();
+    check(&mut failures, !conflict.failed() && conflict.len() > 10, "errors describe themselves in fixed storage");
+    return failures;
+}
+
+i32 section(&str title, Result<void, db::DbError> outcome, i32 failures) {
+    return match (move outcome) {
+        Result::Ok(_) => failures,
+        Result::Err(error) => {
+            auto text = error.describe::<96>();
+            io::println(f"  [FAIL] {title} stopped early:");
+            text.println();
+            failures + 1
+        }
+    };
+}
+
+i32 main() {
+    io::println("cavodb: concurrent MVCC key-value store");
+    i32 failures = 0;
+    heading("1. autocommit");
+    failures = section("autocommit", basics(&mut failures), failures);
+    heading("2. snapshot isolation");
+    failures = section("isolation", isolation(&mut failures), failures);
+    heading("3. transact");
+    failures = section("transact", transactions(&mut failures), failures);
+    heading("4. scans and filters");
+    failures = section("scans", scans(&mut failures), failures);
+    heading("5. compaction");
+    failures = section("compaction", compaction(&mut failures), failures);
+    heading("6. concurrency");
+    failures = section("concurrency", concurrency(&mut failures), failures);
+    heading("7. service");
+    failures = section("service", service(&mut failures), failures);
+    failures += diagnostics();
+    io::println("");
+    if (failures == 0) { io::println("all checks passed"); } else { io::println(f"{failures} check(s) failed"); }
+    return failures;
+}

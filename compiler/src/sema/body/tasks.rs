@@ -1,10 +1,16 @@
 use super::*;
 use crate::{
-    local::properties::Properties,
     tasks::transfer::{self, Property},
     types::GenericArg,
 };
+use std::collections::BTreeMap;
 mod capture;
+
+struct TransferFinding {
+    cause: TyId,
+    uses: BTreeMap<usize, TyId>,
+    failures: BTreeMap<Property, String>,
+}
 
 impl Body<'_, '_> {
     pub(super) fn task_scope(&mut self, body: &ast::Block, span: Span) -> (S, bool) {
@@ -46,14 +52,22 @@ impl Body<'_, '_> {
             return self.add_expr(H::Error, TyId::ERROR, span);
         };
         let child_result = self.ty(child);
-        self.check_task_transfer(&parameter_types, child_result, span);
+        let mode = crate::tasks::TransferMode::for_spawn(
+            &self.context.program,
+            self.definition,
+            self.ty(callee),
+        );
+        self.check_task_transfer(&arguments, &parameter_types, child_result, span, mode);
         let Some((task, error, result)) = self.task_providers(span) else {
             return self.add_expr(H::Error, TyId::ERROR, span);
         };
-        let child_signature = self.context.program.types.intern(Ty::Function {
-            parameters: parameter_types.clone(),
-            result: child_result,
-        });
+        let child_signature = self.task_child_signature(
+            callee,
+            &type_arguments,
+            &parameter_types,
+            child_result,
+            span,
+        );
         let capture_type = self.task_capture(child_signature, &parameter_types, child, span);
         let handle = self.context.program.types.intern(Ty::Named {
             definition: task,
@@ -96,21 +110,97 @@ impl Body<'_, '_> {
         }
     }
 
-    fn check_task_transfer(&mut self, inputs: &[TyId], result: TyId, span: Span) {
-        let properties = Properties::compute(&mut self.context.program);
-        for ty in inputs.iter().copied().chain(std::iter::once(result)) {
-            for property in [Property::Send, Property::TaskTransfer] {
-                if let Err(reason) =
-                    transfer::check(&self.context.program, &properties, ty, property)
-                {
-                    self.context.error(
-                        "E-TASK-TRANSFER",
-                        format!("cannot transfer this value to another task: {reason}"),
-                        span,
+    fn check_task_transfer(
+        &mut self,
+        arguments: &[ExprId],
+        inputs: &[TyId],
+        result: TyId,
+        span: Span,
+        mode: crate::tasks::TransferMode,
+    ) {
+        for finding in self.transfer_findings(inputs, result, mode) {
+            let name = self.context.program.types.display(
+                finding.cause,
+                self.context.symbols,
+                &self.context.program.definitions,
+            );
+            let mut diagnostic = Diagnostic::error(
+                "E-TASK-TRANSFER",
+                format!("cannot transfer `{name}` to another task"),
+                span,
+            )
+            .primary_label(match mode {
+                crate::tasks::TransferMode::Portable => {
+                    "task captures and results require Send and TaskTransfer"
+                }
+                crate::tasks::TransferMode::Local => {
+                    "local captures and results require TaskTransfer on the same native executor"
+                }
+            });
+            for (index, ty) in finding.uses {
+                let name = self.context.program.types.display(
+                    ty,
+                    self.context.symbols,
+                    &self.context.program.definitions,
+                );
+                if let Some(&argument) = arguments.get(index) {
+                    diagnostic = diagnostic.label(
+                        self.expr(argument).span,
+                        format!("argument {} (`{name}`) carries this cause", index + 1),
                     );
+                } else {
+                    diagnostic =
+                        diagnostic.note(format!("the child result `{name}` carries this cause"));
                 }
             }
+            for (property, failure) in finding.failures {
+                diagnostic =
+                    diagnostic.note(format!("{} is not established: {failure}", property.name()));
+            }
+            report(self.context.diagnostics, diagnostic);
         }
+    }
+
+    fn transfer_findings(
+        &mut self,
+        inputs: &[TyId],
+        result: TyId,
+        mode: crate::tasks::TransferMode,
+    ) -> Vec<TransferFinding> {
+        let properties = self.context.properties();
+        let mut obligations = BTreeMap::<u32, Vec<usize>>::new();
+        for (index, ty) in inputs.iter().copied().chain([result]).enumerate() {
+            if !self.type_is_error(ty) {
+                obligations.entry(ty.0).or_default().push(index);
+            }
+        }
+        let mut findings = BTreeMap::new();
+        for (ty, uses) in obligations {
+            let ty = TyId(ty);
+            for &property in mode.requirements() {
+                let Err(reason) = transfer::check(&self.context.program, &properties, ty, property)
+                else {
+                    continue;
+                };
+                // Wrapping a rejected pointer does not create another cause.
+                // Keep distinct leaf types and every use/property in the group.
+                let cause = reason.cause.unwrap_or(ty);
+                let finding =
+                    findings
+                        .entry((reason.kind, cause.0))
+                        .or_insert_with(|| TransferFinding {
+                            cause,
+                            uses: Default::default(),
+                            failures: Default::default(),
+                        });
+                finding.uses.extend(uses.iter().map(|&index| (index, ty)));
+                finding
+                    .failures
+                    .entry(property)
+                    .or_insert_with(|| reason.to_string());
+            }
+        }
+        findings.into_values().collect()
     }
 
     fn task_capture(

@@ -1,0 +1,454 @@
+module std::db;
+
+const usize WAL_QUEUE_LIMIT = 64;
+const usize WAL_GROUP_LIMIT = 16;
+const u64 WAL_GROUP_WINDOW_NS = 2000000;
+
+struct WalTicket { sync::Arc<atomic::Atomic<u64>> state; }
+
+impl Drop for WalTicket {
+    @effects(write_memory) @bounded
+    void drop(&mut self) {
+        auto state = self.state.get();
+        auto cancelled = state.compare_exchange(PENDING, ABORTED, atomic::Ordering::SeqCst, atomic::Ordering::SeqCst);
+    }
+}
+
+struct PreparedWal { WalTicket ticket; Vec<u8> payload; Option<u64> snapshot; }
+enum DurablePlan { ReadOnly(u64), Write(PreparedWal) }
+enum DurableOp { Write(PreparedWal), Checkpoint }
+
+type WalReply = channel::Sender<Result<u64, DbError>>;
+struct WalRequest { DurableOp operation; WalReply reply; }
+struct WalAppend { PreparedWal record; WalReply reply; }
+
+struct WalStatus { atomic::Atomic<u64> syncs; atomic::Atomic<i32> failure; }
+struct WalConnection {
+    channel::Sender<WalRequest> requests;
+    task::Supervisor supervisor;
+    sync::Arc<WalStatus> status;
+}
+
+impl Drop for WalConnection {
+    @effects(write_memory) @bounded
+    void drop(&mut self) { self.requests.close(); }
+}
+
+struct WalWriter {
+    DiskFiles files;
+    sync::Arc<Engine> engine;
+    sync::Arc<WalStatus> status;
+    channel::Receiver<WalRequest> requests;
+    Vec<WalAppend> batch;
+    MaintenancePolicy maintenance;
+}
+
+
+impl Database {
+    @effects(DurableIo)
+    pub Result<PersistentDatabase, DbError> open(&str directory) {
+        return PersistentDatabase::open_with_layout(directory, DEFAULT_SHARDS, DEFAULT_BUCKETS, DEFAULT_READERS);
+    }
+}
+
+impl Transaction {
+    @finishes @effects(StorePark)
+    Result<DurablePlan, DbError> prepare_wal(move self) {
+        auto engine = self.engine.get();
+        defer(error) { engine.counters.aborts.fetch_add(1, atomic::Ordering::Relaxed); }
+        defer(cancel) { engine.counters.aborts.fetch_add(1, atomic::Ordering::Relaxed); }
+        if (self.writes.is_empty()) { return Result::Ok(DurablePlan::ReadOnly(self.view)); }
+        auto ordered = order_writes(&mut self.writes)?;
+        auto payload = encode_wal(ordered.as_slice())?;
+        auto ticket = WalTicket { state: sync::Arc::new(atomic::Atomic::new(PENDING))? };
+        engine.stage_writes(ordered.as_mut_slice(), self.view, &ticket.state, true)?;
+        return Result::Ok(DurablePlan::Write(PreparedWal { ticket: move ticket, payload: move payload,
+            snapshot: self.serialization_snapshot() }));
+    }
+}
+
+impl WalStatus {
+    @effects(write_memory) @bounded
+    Result<void, DbError> check(&self) {
+        i32 code = self.failure.load(atomic::Ordering::Acquire);
+        if (code < 0) { return Result::Err(DbError::Uncertain); }
+        if (code != 0) { return Result::Err(DbError::Io { code }); }
+        return Result::Ok(());
+    }
+}
+
+impl WalConnection {
+    @effects(StoreIo)
+    Result<u64, DbError> submit(&self, DurableOp operation) {
+        self.status.get().check()?;
+        auto pipe = channel::bounded::<Result<u64, DbError>>(1)?;
+        auto request = WalRequest { operation: move operation, reply: move pipe.sender };
+        match (self.requests.send(move request)) {
+            Result::Ok(_) => {},
+            Result::Err(failed) => { return Result::Err(send_failure(failed.kind)); }
+        };
+        return match (pipe.receiver.recv()) {
+            Option::Some(result) => result,
+            Option::None => Result::Err(DbError::Uncertain)
+        };
+    }
+}
+
+enum WalGroupWrite { Buffered(Vec<u8>), Direct }
+
+@effects(StoreAlloc)
+Result<WalGroupWrite, DbError> prepare_group_write(&mut [WalAppend] batch, u64 current) {
+    usize count = slice::len(&*batch);
+    if (count as u64 > MAX_PERSISTENT_VERSION - current) { return Result::Err(DbError::Exhausted); }
+    if (count == 1 && batch[0].record.payload.len() > WAL_SMALL_FRAME_BYTES) {
+        store_le(batch[0].record.payload.as_mut_slice(), current + 1, 8);
+        return Result::Ok(WalGroupWrite::Direct);
+    }
+    usize size = 0;
+    for (usize i = 0; i < count; i += 1) {
+        size += FRAME_HEADER_BYTES + batch[i].record.payload.len();
+    }
+    Vec<u8> output = Vec::<u8>::with_capacity(size)?;
+    for (usize i = 0; i < count; i += 1) {
+        auto payload = &mut batch[i].record.payload;
+        store_le(payload.as_mut_slice(), current + i as u64 + 1, 8);
+        append_frame(&mut output, payload.as_slice())?;
+    }
+    return Result::Ok(WalGroupWrite::Buffered(move output));
+}
+
+@effects(StoreIo)
+void reply_to_group(&Vec<WalAppend> batch, DbError error) {
+    auto items = batch.as_slice();
+    for (usize i = 0; i < slice::len(items); i += 1) {
+        auto sent = send_reply(&items[i].reply, Result::Err(error));
+    }
+}
+
+@effects(StoreIo)
+void publish_group(&WalWriter writer) {
+    auto status = writer.status.get();
+    status.syncs.fetch_add(1, atomic::Ordering::Release);
+    auto engine = writer.engine.get();
+    auto items = writer.batch.as_slice();
+    for (usize i = 0; i < slice::len(items); i += 1) {
+        u64 committed = engine.publish_ticket(items[i].record.ticket.state.get());
+        engine.counters.commits.fetch_add(1, atomic::Ordering::Relaxed);
+        auto sent = send_reply(&items[i].reply, Result::Ok(committed));
+    }
+}
+
+// A failed write that accepted no byte leaves the log unchanged. Any other
+// failure may have left bytes in it.
+@effects(DurableIo)
+Result<void, DbError> write_logged(&mut fs::File log, &[u8] bytes, &mut bool logged) {
+    return match (log.write_all(bytes)) {
+        Result::Ok(_) => { *logged = true; Result::Ok(()) },
+        Result::Err(error) => {
+            if (error.written > 0) { *logged = true; }
+            Result::Err(DbError::Io { code: error.code })
+        }
+    };
+}
+
+// `logged` becomes true once any byte of the group may have reached the log.
+// Recovery replays every complete frame on disk, so from then on a failure
+// leaves the group's outcome unknown, a failed fsync included.
+@effects(DurableIo)
+Result<void, DbError> sync_group(&mut WalWriter writer, WalGroupWrite output, &mut bool logged) {
+    match (move output) {
+        WalGroupWrite::Buffered(bytes) => { write_logged(&mut writer.files.log, bytes.as_slice(), logged)?; },
+        WalGroupWrite::Direct => {
+            auto payload = writer.batch.as_slice()[0].record.payload.as_slice();
+            auto header = wal_frame_header(payload)?;
+            write_logged(&mut writer.files.log, &header, logged)?;
+            write_logged(&mut writer.files.log, payload, logged)?;
+        },
+    };
+    *logged = true;
+    writer.files.log.sync_all()?;
+    return Result::Ok(());
+}
+
+@effects(DurableIo)
+Result<void, DbError> commit_group(&mut WalWriter writer) {
+    auto engine = writer.engine.get();
+    u64 current = engine.version();
+    validate_wal_order(&mut writer.batch, &engine.counters, current);
+    if (writer.batch.is_empty()) { return Result::Ok(()); }
+    auto output = match (prepare_group_write(writer.batch.as_mut_slice(), current)) {
+        Result::Ok(encoded) => move encoded,
+        Result::Err(error) => {
+            reply_to_group(&writer.batch, error);
+            writer.batch.clear();
+            return Result::Ok(());
+        }
+    };
+    bool logged = false;
+    match (sync_group(writer, move output, &mut logged)) {
+        Result::Ok(_) => { publish_group(&*writer); },
+        Result::Err(error) => {
+            // Refuse later requests before any client of this group can
+            // observe its reply. A group that may be in the log is Uncertain:
+            // reopening replays it if its frames reached the disk.
+            i32 code = match (error) { DbError::Io { code } => code, _ => -1 };
+            writer.status.get().failure.store(code, atomic::Ordering::Release);
+            reply_to_group(&writer.batch, if (logged) { DbError::Uncertain } else { error });
+            return Result::Err(error);
+        }
+    };
+    writer.batch.clear();
+    return Result::Ok(());
+}
+
+@effects(StoreIo)
+Result<Option<WalRequest>, DbError> collect_group(&mut Vec<WalAppend> batch,
+                                                 &mut channel::SelectSet<WalRequest> select) {
+    auto deadline = match (time::Deadline::after(time::Duration::from_nanos(WAL_GROUP_WINDOW_NS))) {
+        Option::Some(at) => at,
+        Option::None => { return Result::Ok(Option::None); }
+    };
+    while (batch.len() < WAL_GROUP_LIMIT) {
+        auto request = match (select.wait_until(deadline.as_nanos())) {
+            Result::Ok(channel::Selection::Received(_, request)) => move request,
+            _ => { return Result::Ok(Option::None); }
+        };
+        match (move request.operation) {
+            DurableOp::Write(record) => {
+                // Commit large records directly to avoid buffering them again in a group.
+                if (record.payload.len() > WAL_SMALL_FRAME_BYTES) {
+                    return Result::Ok(Option::Some(WalRequest { operation: DurableOp::Write(move record), reply: move request.reply }));
+                }
+                batch.push(WalAppend { record: move record, reply: move request.reply })?;
+            },
+            DurableOp::Checkpoint => {
+                return Result::Ok(Option::Some(WalRequest { operation: DurableOp::Checkpoint, reply: move request.reply }));
+            }
+        };
+    }
+    return Result::Ok(Option::None);
+}
+
+@effects(DurableIo)
+Result<u64, DbError> checkpoint_and_compact(&mut WalWriter writer) {
+    auto engine = writer.engine.get();
+    u64 version = writer.files.install_checkpoint(engine)?;
+    if (writer.maintenance.compact_after_checkpoint) { auto pass = engine.compact(); }
+    return Result::Ok(version);
+}
+
+@effects() @bounded
+Result<void, DbError> checkpoint_health(Result<u64, DbError> outcome) {
+    return match (outcome) {
+        Result::Err(DbError::Io { code }) => Result::Err(DbError::Io { code }),
+        _ => Result::Ok(())
+    };
+}
+
+@effects(DurableIo)
+Result<void, DbError> run_checkpoint(&mut WalWriter writer, WalReply reply) {
+    auto outcome = checkpoint_and_compact(writer);
+    auto sent = send_reply(&reply, outcome);
+    return checkpoint_health(outcome);
+}
+
+@effects(DurableIo)
+Result<void, DbError> checkpoint_if_due(&mut WalWriter writer) {
+    u64 every = writer.maintenance.checkpoint_every;
+    if (every == 0) { return Result::Ok(()); }
+    u64 current = writer.engine.get().version();
+    u64 previous = writer.files.checkpoint_version;
+    if (current <= previous || current - previous < every) { return Result::Ok(()); }
+    return checkpoint_health(checkpoint_and_compact(writer));
+}
+
+@effects(DurableIo)
+Result<void, DbError> drive_wal(&mut WalWriter writer) {
+    auto select = channel::SelectSet::<WalRequest>::new();
+    bool batching = select.recv(&writer.requests).is_ok();
+    Option<WalRequest> following = Option::None;
+    while (true) {
+        auto retained = mem::replace(&mut following, Option::None);
+        auto next = match (move retained) {
+            Option::Some(request) => Option::Some(move request),
+            Option::None => writer.requests.recv()
+        };
+        auto request = match (move next) {
+            Option::Some(request) => move request,
+            Option::None => { return Result::Ok(()); }
+        };
+        match (move request.operation) {
+            DurableOp::Checkpoint => { run_checkpoint(writer, move request.reply)?; },
+            DurableOp::Write(record) => {
+                bool groupable = record.payload.len() <= WAL_SMALL_FRAME_BYTES;
+                writer.batch.push(WalAppend { record: move record, reply: move request.reply })?;
+                if (batching && groupable) { following = collect_group(&mut writer.batch, &mut select)?; }
+                commit_group(writer)?;
+                checkpoint_if_due(writer)?;
+            }
+        };
+    }
+    return Result::Ok(());
+}
+
+@effects(DurableIo)
+void wal_worker(WalWriter writer) {
+    auto status = writer.status.clone();
+    auto health = status.get();
+    defer(cancel) { health.failure.store(-1, atomic::Ordering::Release); }
+    match (drive_wal(&mut writer)) {
+        Result::Ok(_) => {},
+        Result::Err(DbError::Io { code }) => { health.failure.store(code, atomic::Ordering::Release); },
+        Result::Err(_) => { health.failure.store(-1, atomic::Ordering::Release); }
+    };
+    writer.requests.close();
+    // A closed channel still owns its buffered values. Dropping each
+    // unprocessed request aborts its ticket and releases its reply sender.
+    while (writer.requests.recv().is_some()) {}
+}
+
+impl PersistentDatabase {
+    @effects(DurableIo)
+    pub Result<Self, DbError> open(&str directory) { return Database::open(directory); }
+
+    @effects(DurableIo)
+    pub Result<Self, DbError> open_with_layout(&str directory, usize shards, usize buckets, usize readers) {
+        MaintenancePolicy disabled = MaintenancePolicy { checkpoint_every: 0, compact_after_checkpoint: false };
+        return Self::open_with_layout_and_maintenance(directory, shards, buckets, readers, disabled);
+    }
+
+    @effects(DurableIo)
+    pub Result<Self, DbError> open_with_maintenance(&str directory, MaintenancePolicy policy) {
+        return Self::open_with_layout_and_maintenance(directory, DEFAULT_SHARDS, DEFAULT_BUCKETS, DEFAULT_READERS, policy);
+    }
+
+    @effects(DurableIo)
+    pub Result<Self, DbError> open_with_layout_and_maintenance(&str directory, usize shards, usize buckets, usize readers,
+                                                             MaintenancePolicy policy) {
+        auto memory = Database::with_layout(shards, buckets, readers)?;
+        auto files = open_disk(directory, memory.engine.get())?;
+        auto pipe = channel::bounded::<WalRequest>(WAL_QUEUE_LIMIT)?;
+        auto supervisor = match (task::Supervisor::new()) {
+            Result::Ok(handle) => move handle,
+            Result::Err(_) => { return Result::Err(DbError::Exhausted); }
+        };
+        auto status = sync::Arc::new(WalStatus { syncs: atomic::Atomic::new(0u64), failure: atomic::Atomic::new(0i32) })?;
+        auto writer = WalWriter { files: move files, engine: memory.engine.clone(), status: status.clone(),
+            requests: move pipe.receiver, batch: Vec::<WalAppend>::with_capacity(WAL_GROUP_LIMIT)?, maintenance: policy };
+        auto connection = sync::Arc::new(WalConnection { requests: move pipe.sender, supervisor: move supervisor, status: move status })?;
+        match (connection.get().supervisor.spawn_fn(wal_worker, move writer, NO_DEADLINE)) {
+            Result::Ok(started) => {},
+            Result::Err(_) => { return Result::Err(DbError::Exhausted); }
+        };
+        return Result::Ok(Self { memory: move memory, connection: move connection });
+    }
+
+    @effects(StorePark)
+    pub Result<Option<String>, DbError> get(&self, &str key) { return self.memory.get(key); }
+
+    @effects(ScanFull)
+    pub Result<Vec<Row>, DbError> scan(&self, &str prefix, usize limit) { return self.memory.scan(prefix, limit); }
+
+    @effects(write_memory) @bounded
+    pub u64 version(&self) { return self.memory.version(); }
+
+    @effects(write_memory, free_memory, poll, park, cancel)
+    pub Result<Stats, DbError> stats(&self) { return self.memory.stats(); }
+
+    @effects(StorePark)
+    pub Compaction compact(&self) { return self.memory.compact(); }
+
+    @effects(write_memory) @bounded
+    pub u64 wal_syncs(&self) { return self.connection.get().status.get().syncs.load(atomic::Ordering::Acquire); }
+
+    @effects(StoreIo)
+    pub Result<u64, DbError> checkpoint(&self) { return self.connection.get().submit(DurableOp::Checkpoint); }
+
+    // Stops accepting requests on every clone and waits for the writer.
+    @effects(write_memory, ffi, poll, park, cancel)
+    pub Result<void, DbError> close(&self) {
+        auto connection = self.connection.get();
+        connection.requests.close();
+        if (connection.supervisor.wait().is_err()) { return Result::Err(DbError::Failed); }
+        return connection.status.get().check();
+    }
+
+    @effects(StoreIo)
+    pub Result<u64, DbError> put(&self, &str key, &str value) {
+        return self.transact_version([move key, move value](&mut Transaction tx) -> Result<void, DbError> @effects(StoreAlloc) {
+            return tx.put(key, value);
+        });
+    }
+
+    @effects(StoreIo)
+    pub Result<u64, DbError> delete(&self, &str key) {
+        return self.transact_version([move key](&mut Transaction tx) -> Result<void, DbError> @effects(StoreAlloc) {
+            return tx.delete(key);
+        });
+    }
+
+    @effects(E, StoreIo, drop(T), drop(F))
+    pub Result<T, DbError> transact<T, F, effect E>(&self, F body)
+        where F: FnMut(&mut Transaction) -> Result<T, DbError> @effects(E)
+    {
+        auto committed = self.transact_commit::<T, F, effect(E)>(Isolation::Snapshot, move body)?;
+        return Result::Ok(move committed.value);
+    }
+
+    @effects(E, StoreIo, drop(F))
+    pub Result<u64, DbError> transact_version<F, effect E>(&self, F body)
+        where F: FnMut(&mut Transaction) -> Result<void, DbError> @effects(E)
+    {
+        auto committed = self.transact_commit::<void, F, effect(E)>(Isolation::Snapshot, move body)?;
+        return Result::Ok(committed.version);
+    }
+
+    @effects(StoreIo)
+    Result<u64, DbError> submit_plan(&self, DurablePlan plan) {
+        return match (move plan) {
+            DurablePlan::ReadOnly(version) => {
+                self.memory.engine.get().counters.commits.fetch_add(1, atomic::Ordering::Relaxed);
+                Result::Ok(version)
+            },
+            DurablePlan::Write(record) => self.connection.get().submit(DurableOp::Write(move record)),
+        };
+    }
+
+    @effects(E, StoreIo, drop(T), drop(F))
+    Result<Committed<T>, DbError> transact_commit<T, F, effect E>(&self, Isolation isolation, F body)
+        where F: FnMut(&mut Transaction) -> Result<T, DbError> @effects(E)
+    {
+        auto engine = self.memory.engine.get();
+        auto connection = self.connection.get();
+        connection.status.get().check()?;
+        if (engine.ambient.get().is_some()) { return Result::Err(DbError::Nested); }
+        for (usize attempt = 0; attempt < RETRY_LIMIT; attempt += 1) {
+            auto tx = self.memory.begin_with(isolation)?;
+            if (engine.ambient.set(tx.context()).is_err()) {
+                tx.discard();
+                return Result::Err(DbError::Capacity);
+            }
+            defer { engine.ambient.take(); }
+            auto value = match (body(&mut tx)) {
+                Result::Ok(value) => move value,
+                Result::Err(error) => { tx.abort(); return Result::Err(error); }
+            };
+            match (tx.prepare_wal()) {
+                Result::Ok(plan) => {
+                    match (self.submit_plan(move plan)) {
+                        Result::Ok(version) => { return Result::Ok(Committed { version, value: move value }); },
+                        Result::Err(DbError::Serialization { .. }) => { engine.backoff(attempt); },
+                        Result::Err(error) => { return Result::Err(error); }
+                    };
+                },
+                Result::Err(DbError::Conflict { .. }) => { engine.backoff(attempt); },
+                Result::Err(error) => { return Result::Err(error); }
+            };
+        }
+        return Result::Err(DbError::Conflict { version: self.version() });
+    }
+}
+
+impl Clone for PersistentDatabase {
+    Self clone(&self) { return Self { memory: self.memory.clone(), connection: self.connection.clone() }; }
+}

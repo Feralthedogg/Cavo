@@ -105,6 +105,27 @@ fn invalid(span: Span) -> Error {
     Error::new("E-CONST-EVAL", "invalid typed constant operand", span)
 }
 
+pub(crate) fn cast(
+    types: &TypeContext,
+    mut value: Value,
+    target: TyId,
+    pointer_bits: u16,
+    span: Span,
+) -> Result<Value, Error> {
+    Integer::of(types, value.ty, pointer_bits, span)?.encode(&value, span)?;
+    Integer::of(types, target, pointer_bits, span)?
+        .encode(&value, span)
+        .map_err(|_| {
+            Error::new(
+                "E-CAST-RANGE",
+                "integer value is outside the range of the destination type",
+                span,
+            )
+        })?;
+    value.ty = target;
+    Ok(value)
+}
+
 pub(super) fn validate(
     types: &TypeContext,
     value: &Value,

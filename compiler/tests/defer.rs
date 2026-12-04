@@ -62,7 +62,9 @@ fn calls_on_path(
     let mut calls = Vec::new();
     for _ in 0..512 {
         block = match &body.block(block).terminator {
-            mir::Terminator::Goto(next) | mir::Terminator::Drop { next, .. } => *next,
+            mir::Terminator::Goto(next)
+            | mir::Terminator::Poll { normal: next, .. }
+            | mir::Terminator::Drop { next, .. } => *next,
             mir::Terminator::Call {
                 callee,
                 arguments,
@@ -191,7 +193,7 @@ fn continue_runs_cleanup_on_each_iteration() {
     let mut calls = 0;
     for _ in 0..128 {
         block = match &body.block(block).terminator {
-            mir::Terminator::Goto(next) => *next,
+            mir::Terminator::Goto(next) | mir::Terminator::Poll { normal: next, .. } => *next,
             mir::Terminator::Switch { yes, .. } => *yes,
             mir::Terminator::Call { callee, normal, .. } => {
                 assert_eq!(call_name(&compilation, &hir, callee), "mark");

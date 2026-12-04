@@ -54,11 +54,11 @@ fn copy_qualification_checks_fields_instead_of_selecting_its_own_impl() {
             .any(|d| !d.labels.is_empty())
     );
     rejected(
-        "@lang(drop) trait Drop { void drop(&mut Self self); } struct Owner {} impl Drop for Owner { void drop(&mut Self self) {} } impl Copy for Owner {}",
+        "@lang(drop) trait Drop { void drop(&mut self); } struct Owner {} impl Drop for Owner { void drop(&mut self) {} } impl Copy for Owner {}",
         "E-COPY-IMPL",
     );
     let compilation = rejected(
-        "@lang(drop) trait Drop { void drop(&mut Self self); } struct Owner {} impl Drop for Owner { void drop(&mut Self self) {} } struct Outer { Owner inner; } impl Copy for Outer {}",
+        "@lang(drop) trait Drop { void drop(&mut self); } struct Owner {} impl Drop for Owner { void drop(&mut self) {} } struct Outer { Owner inner; } impl Copy for Outer {}",
         "E-COPY-IMPL",
     );
     assert!(
@@ -106,10 +106,10 @@ fn repetition_requires_copy_even_for_destructor_free_nominals() {
 #[test]
 fn discriminant_and_copy_payload_matches_do_not_consume_the_subject() {
     accepted(
-        "enum Tag { First, Second } i32 f() { Tag tag = Tag::First; i32 a = match tag { Tag::First => 1, Tag::Second => 2 }; i32 b = match tag { Tag::First => 3, Tag::Second => 4 }; return a + b; }",
+        "enum Tag { First, Second } i32 f() { Tag tag = Tag::First; i32 a = match (tag) { Tag::First => 1, Tag::Second => 2 }; i32 b = match (tag) { Tag::First => 3, Tag::Second => 4 }; return a + b; }",
     );
     accepted(
-        "enum Envelope { Some(i32), None } i32 f() { Envelope value = Envelope::Some(4); i32 a = match value { Envelope::Some(n) => n, Envelope::None => 0 }; i32 b = match value { Envelope::Some(n) => n, Envelope::None => 0 }; return a + b; }",
+        "enum Envelope { Some(i32), None } i32 f() { Envelope value = Envelope::Some(4); i32 a = match (value) { Envelope::Some(n) => n, Envelope::None => 0 }; i32 b = match (value) { Envelope::Some(n) => n, Envelope::None => 0 }; return a + b; }",
     );
 }
 
@@ -118,7 +118,7 @@ fn consuming_a_noncopy_payload_requires_explicit_move() {
     let prelude = "struct Owner {} enum Outcome { Ready(Owner), Empty }";
     rejected(
         &format!(
-            "{prelude} void f(Outcome value) {{ match value {{ Outcome::Ready(owner) => {{}}, Outcome::Empty => {{}} }}; }}"
+            "{prelude} void f(Outcome value) {{ match (value) {{ Outcome::Ready(owner) => {{}}, Outcome::Empty => {{}} }}; }}"
         ),
         "E-MATCH-MOVE",
     );
@@ -207,7 +207,7 @@ fn copy_impls_and_their_bounds_are_explicit_interface_identities() {
     ) -> (cavo_compiler::external::Digest, String) {
         let mut compilation = Compilation::default();
         let text = format!(
-            "{CORE} struct Pair<{parameter}> {{ {parameter} value; }} {implementation} void api(Pair<i32> value);"
+            "{CORE} struct Pair<{parameter}> {{ {parameter} value; }} {implementation} extern \"C\" {{ @effects(*) void api(Pair<i32> value); }}"
         );
         let file = compilation.sources.add("api.cavo", text).unwrap();
         compilation.parse(file);

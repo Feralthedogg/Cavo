@@ -15,14 +15,17 @@ impl Evaluator<'_> {
     ) -> Result<Flow, Error> {
         for statement in block {
             self.charge(1, 0, statement.span)?;
-            let flow = self.statement(statement, frame)?;
+            let flow = match self.statement(statement, frame) {
+                Ok(flow) | Err(Interrupt::Flow(flow)) => flow,
+                Err(Interrupt::Error(error)) => return Err(error),
+            };
             if !matches!(flow, Flow::Next) {
                 return Ok(flow);
             }
         }
         Ok(Flow::Next)
     }
-    fn statement(&mut self, statement: &Statement, frame: &mut Frame<'_>) -> Result<Flow, Error> {
+    fn statement(&mut self, statement: &Statement, frame: &mut Frame<'_>) -> EvalResult<Flow> {
         match &statement.kind {
             StatementKind::Declare { local, value } => {
                 frame.locals[*local as usize] =
@@ -44,17 +47,17 @@ impl Evaluator<'_> {
                     });
                 return Ok(Flow::Return(value));
             }
-            StatementKind::Block(body) => return self.block(body, frame),
+            StatementKind::Block(body) => return Ok(self.block(body, frame)?),
             StatementKind::If { condition, yes, no } => {
                 let branch = if self.condition(*condition, frame)? {
                     yes
                 } else {
                     no
                 };
-                return self.block(branch, frame);
+                return Ok(self.block(branch, frame)?);
             }
             StatementKind::While { condition, body } => {
-                return self.loop_body(Some(*condition), &[], body, frame);
+                return Ok(self.loop_body(Some(*condition), &[], body, frame)?);
             }
             StatementKind::For {
                 initialize,
@@ -62,27 +65,27 @@ impl Evaluator<'_> {
                 update,
                 body,
             } => match self.block(initialize, frame)? {
-                Flow::Next => return self.loop_body(*condition, update, body, frame),
+                Flow::Next => return Ok(self.loop_body(*condition, update, body, frame)?),
                 other => return Ok(other),
             },
             StatementKind::Break => return Ok(Flow::Break),
             StatementKind::Continue => return Ok(Flow::Continue),
             StatementKind::Assert { condition, message } => {
                 if !self.condition(*condition, frame)? {
-                    return Err(Error::new("E-CONST-ASSERT", message, statement.span));
+                    return Err(Error::new("E-CONST-ASSERT", message, statement.span).into());
                 }
             }
         }
         Ok(Flow::Next)
     }
-    fn condition(&mut self, expression: ExprId, frame: &mut Frame<'_>) -> Result<bool, Error> {
-        self.eval(expression, frame)?.boolean().ok_or_else(|| {
+    fn condition(&mut self, expression: ExprId, frame: &mut Frame<'_>) -> EvalResult<bool> {
+        Ok(self.eval(expression, frame)?.boolean().ok_or_else(|| {
             Error::new(
                 "E-CONST-CONTEXT",
                 "constant condition must be bool",
                 frame.expressions[expression].span,
             )
-        })
+        })?)
     }
     fn loop_body(
         &mut self,
@@ -92,10 +95,21 @@ impl Evaluator<'_> {
         frame: &mut Frame<'_>,
     ) -> Result<Flow, Error> {
         loop {
-            if let Some(condition) = condition
-                && !self.condition(condition, frame)?
-            {
-                return Ok(Flow::Next);
+            if let Some(condition) = condition {
+                match self.condition(condition, frame) {
+                    Ok(true) => {}
+                    Ok(false) | Err(Interrupt::Flow(Flow::Break)) => return Ok(Flow::Next),
+                    Err(Interrupt::Flow(Flow::Continue)) => continue,
+                    Err(Interrupt::Flow(Flow::Return(value))) => return Ok(Flow::Return(value)),
+                    Err(Interrupt::Error(error)) => return Err(error),
+                    Err(Interrupt::Flow(Flow::Next)) => {
+                        return Err(Error::new(
+                            "E-CONST-CONTEXT",
+                            "invalid expression control transfer",
+                            frame.expressions[condition].span,
+                        ));
+                    }
+                }
             }
             match self.block(body, frame)? {
                 Flow::Break => return Ok(Flow::Next),
@@ -123,7 +137,7 @@ impl Evaluator<'_> {
         expression: ExprId,
         frame: &mut Frame<'_>,
         span: Span,
-    ) -> Result<(), Error> {
+    ) -> EvalResult<()> {
         let old = frame.locals[local as usize].clone();
         let value = self.eval(expression, frame)?;
         let value = match op {

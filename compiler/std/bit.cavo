@@ -1,0 +1,33 @@
+module std::bit;
+
+pub trait Word: Copy {}
+impl Word for u8 {}
+impl Word for u16 {}
+impl Word for u32 {}
+impl Word for u64 {}
+impl Word for u128 {}
+impl Word for usize {}
+impl Word for i8 {}
+impl Word for i16 {}
+impl Word for i32 {}
+impl Word for i64 {}
+impl Word for i128 {}
+impl Word for isize {}
+
+@intrinsic(bit_leading_zeros) @effects() @bounded
+pub u32 leading_zeros<T: Word>(T value);
+
+@intrinsic(bit_trailing_zeros) @effects() @bounded
+pub u32 trailing_zeros<T: Word>(T value);
+
+@intrinsic(bit_count_ones) @effects() @bounded
+pub u32 count_ones<T: Word>(T value);
+
+@intrinsic(bit_rotate_left) @effects() @bounded
+pub T rotate_left<T: Word>(T value, u32 distance);
+
+@intrinsic(bit_rotate_right) @effects() @bounded
+pub T rotate_right<T: Word>(T value, u32 distance);
+
+@intrinsic(bit_swap_bytes) @effects() @bounded
+pub T swap_bytes<T: Word>(T value);

@@ -1,3 +1,4 @@
+use cavo_compiler::native;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -81,7 +82,8 @@ fn llvm() -> Option<PathBuf> {
         });
     assert!(
         path.is_some() || !required,
-        "native CLI tests require LLVM 23.1.2"
+        "native CLI tests require LLVM {}",
+        native::LLVM_VERSION,
     );
     path
 }
@@ -89,7 +91,9 @@ fn sdk() -> Option<PathBuf> {
     let path = std::env::var_os("CAVO_LLAM_SDK")
         .map(PathBuf::from)
         .or_else(|| {
-            let path = root().join("target/cavo-native-sdk/llam-3.0.0");
+            let path = root()
+                .join("target/cavo-native-sdk")
+                .join(native::LLAM_SDK_DIRECTORY);
             path.join("cavo-sdk.json").is_file().then_some(path)
         });
     assert!(
@@ -97,6 +101,84 @@ fn sdk() -> Option<PathBuf> {
         "required LLAM SDK missing"
     );
     path
+}
+
+#[test]
+fn managed_native_build_qualifies_alternate_instruction_selectors() {
+    if llvm().is_none() || sdk().is_none() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut selectors = vec!["--isel=fast"];
+    if cfg!(target_arch = "aarch64") {
+        selectors.push("--isel=global");
+    }
+    for selector in selectors {
+        let binary = fixture.build(&["build", "--runtime=llam", selector, "app.cavo"]);
+        assert_eq!(Command::new(binary).status().unwrap().code(), Some(42));
+    }
+}
+
+#[test]
+fn managed_link_optimizations_keep_qualified_images() {
+    if std::env::var_os("CAVO_LINK_OPTIMIZATION_REQUIRED").is_none() {
+        return;
+    }
+    assert!(llvm().is_some());
+    let options = native::Options {
+        llam_sdk: Some(sdk().expect("the link optimization test needs the qualified LLAM SDK")),
+        ..native::Options::default()
+    };
+    let fixture = Fixture::new();
+    for flags in [
+        &["-O0", "--lto=full"][..],
+        &["-O2", "--lto=full", "--icf=safe"],
+        &["-O2", "--lto=thin", "--icf=safe"],
+        &["-O2", "--icf=safe"],
+    ] {
+        let args = ["build"]
+            .into_iter()
+            .chain(flags.iter().copied())
+            .chain(["app.cavo"])
+            .collect::<Vec<_>>();
+        let image = fixture.build(&args);
+        assert!(native::verify_image(&image, &options).unwrap() > 0);
+        assert_eq!(Command::new(image).status().unwrap().code(), Some(42));
+    }
+}
+
+#[test]
+fn managed_native_sanitizers_execute_admitted_tasks() {
+    let Some(sdk) = std::env::var_os("CAVO_FIBER_SANITIZER_SDK") else {
+        return;
+    };
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.0.join("app.cavo"),
+        "i32 child(i32 n) { return n + 1; } i32 main() { scope { auto a = spawn child(41); return match (move a) { Result::Ok(t) => match (t.join()) { Result::Ok(n) => n, Result::Err(_) => 81 }, Result::Err(_) => 82 }; } }",
+    )
+    .unwrap();
+    for flags in ["--sanitize=address", "--sanitize=thread"] {
+        for optimization in ["-O0", "-O2"] {
+            let result = fixture
+                .command()
+                .env("CAVO_LLAM_SDK", &sdk)
+                .env(
+                    "ASAN_OPTIONS",
+                    "halt_on_error=1:detect_stack_use_after_return=1",
+                )
+                .env("TSAN_OPTIONS", "halt_on_error=1")
+                .args(["run", flags, optimization, "app.cavo"])
+                .output()
+                .unwrap();
+            assert_eq!(
+                result.status.code(),
+                Some(42),
+                "{flags} {optimization}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
 }
 
 #[test]
@@ -125,6 +207,93 @@ fn native_build_run_and_owned_paths_work_at_debug_and_release() {
             vec!["run", "--runtime=none", "app.cavo"]
         };
         assert_eq!(fixture.run(&args).status.code(), Some(42));
+    }
+}
+
+#[test]
+fn managed_dynamic_frame_errors_suggest_only_the_missing_supertraits() {
+    if llvm().is_none() || sdk().is_none() {
+        return;
+    }
+    let fixture = Fixture::new();
+    for (bounds, missing) in [
+        ("", &["Sync", "SuspendSafe"][..]),
+        (": Sync", &["SuspendSafe"][..]),
+        (": SuspendSafe", &["Sync"][..]),
+    ] {
+        let source = format!(
+            "trait Shape{bounds} {{ i32 area(&self); }} struct Item {{ i32 n; }} impl Shape for Item {{ i32 area(&self) {{ return self.n; }} }} i32 read(&dyn Shape value) {{ return value.area(); }} i32 main() {{ Item value = Item {{ n: 42 }}; return read(&value); }}"
+        );
+        fs::write(fixture.0.join("app.cavo"), source).unwrap();
+        let result = fixture.run(&["build", "app.cavo"]);
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.code(), Some(1), "{error}");
+        assert!(error.contains("error[E-CODEGEN-FRAME]"), "{error}");
+        assert!(
+            error.contains("= note: live value does not satisfy"),
+            "{error}"
+        );
+        for property in ["Sync", "SuspendSafe"] {
+            let help = format!("= help: add `{property}` to the supertraits of `Shape`");
+            assert_eq!(
+                error.contains(&help),
+                missing.contains(&property),
+                "{bounds}: {error}"
+            );
+        }
+        assert!(!error.contains("owning transfer contract"), "{error}");
+    }
+}
+
+#[test]
+fn managed_frames_over_half_a_task_stack_name_the_local_to_move() {
+    if llvm().is_none() || sdk().is_none() {
+        return;
+    }
+    let fixture = Fixture::new();
+    // The strided stores keep the array in the frame at O2 as well.
+    let array = |size: usize| {
+        format!(
+            "import std::env;\nu8 touch(usize n) {{\n    u8[{size}] big = [0; {size}];\n    for (usize i = 0; i < {size}; i += 512) {{ big[i] = n as u8; }}\n    return big[n * 512] + 6;\n}}\ni32 main() {{ return touch(env::args_len()) as i32; }}\n"
+        )
+    };
+    fs::write(fixture.0.join("app.cavo"), array(40000)).unwrap();
+    for profile in [
+        &["build", "app.cavo"][..],
+        &["build", "--release", "app.cavo"],
+    ] {
+        let result = fixture.run(profile);
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.code(), Some(1), "{profile:?}: {error}");
+        for expected in [
+            "error[E-NATIVE-STACK-FRAME]: `touch` needs a ",
+            "-byte stack frame, over the 32768-byte limit for managed frames",
+            "u8[40000] big = [0; 40000];",
+            "= note: `big` occupies 40000 bytes of the frame",
+            "= note: a managed task stack has 65536 usable bytes",
+            "= help: keep large data in heap storage such as `Vec`",
+        ] {
+            assert!(error.contains(expected), "missing {expected}: {error}");
+        }
+    }
+    // A native thread stack is not a managed task stack.
+    for profile in [
+        &["build", "--runtime=none", "app.cavo"][..],
+        &["build", "--runtime=none", "--release", "app.cavo"],
+    ] {
+        let path = fixture.build(profile);
+        assert_eq!(Command::new(path).status().unwrap().code(), Some(7));
+    }
+    let heap = "import std::env;\nu8 touch(usize n) {\n    auto big = match (vec::zeroed_bytes(40000)) { Result::Ok(bytes) => move bytes, Result::Err(_) => { return 9; } };\n    return big.as_slice()[n] + 7;\n}\ni32 main() { return touch(env::args_len()) as i32; }\n";
+    for source in [array(4096), heap.to_owned()] {
+        fs::write(fixture.0.join("app.cavo"), source).unwrap();
+        for profile in [
+            &["build", "app.cavo"][..],
+            &["build", "--release", "app.cavo"],
+        ] {
+            let path = fixture.build(profile);
+            assert_eq!(Command::new(path).status().unwrap().code(), Some(7));
+        }
     }
 }
 
@@ -282,11 +451,11 @@ fn managed_build_run_and_doctor_report_real_admission() {
     let report = String::from_utf8(result.stdout).unwrap();
     for expected in [
         "Rust:",
-        "LLVM: 23.1.2",
+        &format!("LLVM: {}", native::LLVM_VERSION),
         "target:",
         "sysroot:",
-        "LLAM: 3.0.0",
-        "public ABI: 2.4",
+        &format!("LLAM: {}", native::LLAM_RELEASE),
+        "public ABI: 2.7",
         "managed compiler ABI: 1.0",
         "SDK producer: sha256:",
         "image verifier: sha256:",
@@ -316,8 +485,27 @@ fn native_option_validation_does_not_silently_enable_other_profiles() {
         vec!["build", "--offline", "app.cavo"],
         vec!["build", "--runtime=cooperative", "app.cavo"],
         vec!["build", "--lto", "app.cavo"],
+        vec!["build", "--lto=thin", "--emit=obj", "app.cavo"],
+        vec!["build", "--icf=all", "app.cavo"],
         vec!["build", "-fsanitize=address", "app.cavo"],
         vec!["sdk", "--llam-source", ".", "--llam-build", ".", "-O0"],
+        vec!["doctor", "--llam-archive", "llam.tar.xz"],
+        vec![
+            "sdk",
+            "--llam-archive",
+            "llam.tar.xz",
+            "--llam-asan-build",
+            ".",
+        ],
+        vec![
+            "sdk",
+            "--llam-archive",
+            "llam.tar.xz",
+            "--llam-source",
+            ".",
+            "--llam-build",
+            ".",
+        ],
         vec![
             "sdk",
             "--llam-source",
@@ -335,7 +523,8 @@ fn native_option_validation_does_not_silently_enable_other_profiles() {
     }
     let grammar = fixture.run(&["--grammar"]);
     assert!(grammar.status.success());
-    assert!(String::from_utf8_lossy(&grammar.stdout).contains("frozen source grammar"));
+    let grammar = String::from_utf8(grammar.stdout).unwrap();
+    assert!(grammar.contains("Cavo S1") && grammar.contains("source_file ="));
 }
 
 #[test]

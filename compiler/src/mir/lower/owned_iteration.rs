@@ -27,6 +27,7 @@ impl Builder<'_> {
         let exit = self.new_block(span, None)?;
         self.goto(header);
         self.current = Some(header);
+        self.poll(PollReason::Loop, span)?;
         let depth = self.scopes.len();
         self.enter(span)?;
         let destination = self.source_local(binding, LocalKind::Source)?;

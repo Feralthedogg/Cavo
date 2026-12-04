@@ -1,8 +1,13 @@
 pub mod ast;
+pub mod format;
 pub mod lexer;
 pub mod parser;
 pub mod token;
 
-/// Source compatibility baseline. Optional extensions are outside this grammar.
-pub const GRAMMAR_VERSION: &str = "cavo-0.1";
-pub const GRAMMAR: &str = include_str!("../../grammar/cavo-0.1.ebnf");
+/// Independent of compiler package and artifact transport versions.
+pub const REVISION: &str = "S1.1";
+
+/// The normative target grammar; individual semantic features retain their own
+/// implementation and validation status until the S1 conformance gate passes.
+pub const GRAMMAR_VERSION: &str = REVISION;
+pub const GRAMMAR: &str = include_str!("../../grammar/cavo-S1.ebnf");

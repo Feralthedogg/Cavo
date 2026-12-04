@@ -1,0 +1,252 @@
+module std::db;
+
+// -------------------------------------------------------------------- engine
+
+impl Engine {
+    @effects(write_memory) @bounded
+    u64 version(&self) { return self.clock.load(atomic::Ordering::SeqCst); }
+
+    @effects(ReadCore)
+    Place place(&self, &[u8] key) {
+        u64 hash = fingerprint(key);
+        return Place { shard: position(hash, self.shards.len()) };
+    }
+
+    // Claims a free reader slot in O(1) without unbounded clock-chasing:
+    // publishing READER_PINNING before sampling the clock ensures every later
+    // compaction observes the exact pinned snapshot (or skips pruning).
+    @effects(ReadCore)
+    Result<Claim, DbError> claim(&self) {
+        auto slots = self.readers.as_slice();
+        for (usize i = 0; i < slice::len(slots); i += 1) {
+            match (slots[i].compare_exchange(
+                READER_FREE, READER_PINNING,
+                atomic::Ordering::SeqCst, atomic::Ordering::SeqCst))
+            {
+                Result::Ok(_) => {
+                    defer(cancel) { slots[i].store(READER_FREE, atomic::Ordering::SeqCst); }
+                    u64 snapshot = self.clock.load(atomic::Ordering::SeqCst);
+                    slots[i].store(snapshot + READER_OFFSET, atomic::Ordering::SeqCst);
+                    return Result::Ok(Claim { slot: i, snapshot });
+                },
+                Result::Err(_) => {}
+            };
+        }
+        return Result::Err(DbError::Busy);
+    }
+
+    @effects(write_memory) @bounded
+    void release(&self, usize slot) {
+        match (self.readers.get(slot)) {
+            Option::Some(reader) => { reader.store(READER_FREE, atomic::Ordering::SeqCst); },
+            Option::None => {}
+        };
+    }
+
+    @effects(ReadCore)
+    Result<ReadPin<'a>, DbError> pin<'a>(&'a self) {
+        auto claim = self.claim()?;
+        return Result::Ok(ReadPin { engine: self, claim });
+    }
+
+    @effects(ReadCore)
+    u64 open_readers(&self) {
+        u64 count = 0;
+        auto slots = self.readers.as_slice();
+        for (usize i = 0; i < slice::len(slots); i += 1) {
+            if (slots[i].load(atomic::Ordering::SeqCst) != READER_FREE) { count += 1; }
+        }
+        return count;
+    }
+
+    @effects(StorePark)
+    Result<Option<Vec<u8>>, DbError> read(&self, &[u8] key, Option<u64> snapshot) {
+        auto place = self.place(key);
+        return match (self.shards.get(place.shard)) {
+            Option::Some(shard) => read_shard(shard, key, snapshot, &self.clock),
+            Option::None => Result::Err(DbError::Invalid)
+        };
+    }
+
+    @effects(write_memory, poll, park, cancel, ffi)
+    void backoff(&self, usize attempt) {
+        if (attempt == 0) { return; }
+        u64 shift = if (attempt > 10) { 10 } else { attempt as u64 };
+        match (time::Deadline::after(time::Duration::from_nanos(1000u64 << shift))) {
+            Option::Some(deadline) => { time::sleep_until(deadline); },
+            Option::None => {}
+        };
+    }
+
+    @effects(write_memory, poll, park, cancel)
+    u64 wait_for(&self, u64 version) {
+        auto guard = self.publication.lock();
+        self.waiters.fetch_add(1, atomic::Ordering::SeqCst);
+        defer { self.waiters.fetch_sub(1, atomic::Ordering::SeqCst); }
+        while (self.clock.load(atomic::Ordering::SeqCst) < version) {
+            guard = self.published.wait(move guard);
+        }
+        return self.clock.load(atomic::Ordering::SeqCst);
+    }
+
+    @effects(StorePark)
+    Result<void, DbError> stage_writes(&self, &mut [Write] writes, u64 view,
+                                       &sync::Arc<atomic::Atomic<u64>> ticket, bool tombstone_absent) {
+        for (usize i = 0; i < slice::len(&*writes); i += 1) {
+            auto place = self.place(writes[i].key.as_slice());
+            auto shard = match (self.shards.get(place.shard)) {
+                Option::Some(found) => found,
+                Option::None => { return Result::Err(DbError::Invalid); }
+            };
+            match (stage_version(shard, &mut writes[i], view, ticket, tombstone_absent)) {
+                Result::Ok(_) => {},
+                Result::Err(DbError::Conflict { version }) => {
+                    self.counters.conflicts.fetch_add(1, atomic::Ordering::Relaxed);
+                    return Result::Err(DbError::Conflict { version });
+                },
+                Result::Err(error) => { return Result::Err(error); }
+            };
+        }
+        return Result::Ok(());
+    }
+
+    // No checkpoint between the ticket and clock stores.
+    @effects(write_memory, poll, park, cancel)
+    u64 publish_ticket(&self, &atomic::Atomic<u64> state) {
+        auto guard = self.publication.lock();
+        return self.publish_locked(state, guard.get_mut());
+    }
+
+    @effects(write_memory) @bounded
+    u64 publish_locked(&self, &atomic::Atomic<u64> state, &mut u64 published) {
+        u64 stamp = self.clock.load(atomic::Ordering::SeqCst) + 1;
+        state.store(stamp, atomic::Ordering::SeqCst);
+        self.clock.store(stamp, atomic::Ordering::SeqCst);
+        *published += 1;
+        if (self.waiters.load(atomic::Ordering::SeqCst) > 0) {
+            self.published.notify_all();
+        }
+        return stamp;
+    }
+
+    // Fan out one scoped child per shard and collect whichever batch arrives
+    // first. Leaving the scope early cancels and drains every child, so a
+    // deadline bounds the caller's wait. A shard whose child could not start
+    // is scanned inline instead. Rows are returned only when the whole scan,
+    // the final sort included, finished before the deadline; a zero limit
+    // returns at once and starts no child.
+    @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel, panic, async_preempt)
+    Result<Vec<Row>, DbError> scan_at(&self, &[u8] prefix, &dyn Filter filter, u64 snapshot, usize limit,
+                                      Option<time::Deadline> deadline) {
+        ScanQuery query = ScanQuery { bounds: ScanBounds::Prefix(prefix), after: Option::None };
+        return self.scan_query(query, filter, ScanView { snapshot, deadline }, limit);
+    }
+
+    @effects(ScanFull)
+    Result<Vec<Row>, DbError> scan_query(&self, ScanQuery query, &dyn Filter filter, ScanView view, usize limit) {
+        Vec<Row> merged = Vec::new();
+        if (limit == 0) { return Result::Ok(move merged); }
+        u64 wait_until = match (view.deadline) { Option::Some(at) => at.as_nanos(), Option::None => NO_DEADLINE };
+        Vec<channel::Receiver<Result<Vec<Row>, DbError>>> inboxes = Vec::<channel::Receiver<Result<Vec<Row>, DbError>>>::with_capacity(self.shards.len())?;
+        Vec<bool> delivered = Vec::<bool>::with_capacity(self.shards.len())?;
+        auto shards = self.shards.as_slice();
+        scope {
+            for (usize i = 0; i < slice::len(shards); i += 1) {
+                auto pipe = channel::bounded::<Result<Vec<Row>, DbError>>(1)?;
+                match (spawn scan_child(&shards[i], query, filter, view, limit, move pipe.sender)) {
+                    Result::Ok(child) => { child.ignore_result(); },
+                    Result::Err(_) => {}
+                };
+                inboxes.push(move pipe.receiver)?;
+                delivered.push(false)?;
+            }
+            gather(&inboxes, &mut delivered, &mut merged, wait_until)?;
+        }
+        self.scan_missing(&delivered, &mut merged, query, filter, view, limit)?;
+        sort_rows(&mut merged);
+        merged.truncate(limit);
+        if (expired(view.deadline)) { return Result::Err(DbError::Timeout); }
+        return Result::Ok(move merged);
+    }
+
+    // Scans inline every shard whose child never delivered a batch. The
+    // deadline bounds this fallback exactly as it bounds the children.
+    @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel)
+    Result<void, DbError> scan_missing(&self, &Vec<bool> delivered, &mut Vec<Row> merged, ScanQuery query,
+                                       &dyn Filter filter, ScanView view, usize limit) {
+        auto shards = self.shards.as_slice();
+        for (usize i = 0; i < slice::len(shards); i += 1) {
+            bool done = match (delivered.get(i)) { Option::Some(flag) => *flag, Option::None => true };
+            if (done) { continue; }
+            auto kept = scan_shard(&shards[i], query, filter, view, limit)?;
+            append_rows(merged, move kept)?;
+        }
+        return Result::Ok(());
+    }
+
+    // The clock is read once, before the reader slots, and fixed as the
+    // cutoff: a transaction that the scan misses has a snapshot no older
+    // than it, and versions committed after it are never pruned.
+    @effects(StorePark)
+    Compaction compact(&self) {
+        u64 cutoff = self.clock.load(atomic::Ordering::SeqCst);
+        Vec<u64> marks = Vec::new();
+        match (marks.reserve(self.readers.len() + 1)) {
+            Result::Ok(_) => {},
+            Result::Err(_) => { return Compaction { horizon: cutoff, pruned: 0, retired: 0 }; }
+        };
+        insert_mark(&mut marks, cutoff);
+        auto slots = self.readers.as_slice();
+        for (usize i = 0; i < slice::len(slots); i += 1) {
+            u64 held = slots[i].load(atomic::Ordering::SeqCst);
+            for (usize spin = 0; held == READER_PINNING && spin < PIN_SPIN_LIMIT; spin += 1) {
+                held = slots[i].load(atomic::Ordering::SeqCst);
+            }
+            if (held == READER_PINNING) {
+                return Compaction { horizon: cutoff, pruned: 0, retired: 0 };
+            }
+            if (held >= READER_OFFSET) { insert_mark(&mut marks, held - READER_OFFSET); }
+        }
+        u64 horizon = match (marks.get(0)) { Option::Some(low) => *low, Option::None => cutoff };
+        Compaction total = Compaction { horizon, pruned: 0, retired: 0 };
+        for (usize i = 0; i < self.shards.len(); i += 1) {
+            match (self.shards.get(i)) {
+                Option::Some(shard) => {
+                    auto part = compact_shard(shard, cutoff, marks.as_slice());
+                    total.pruned += part.pruned;
+                    total.retired += part.retired;
+                },
+                Option::None => {}
+            };
+        }
+        self.counters.compactions.fetch_add(1, atomic::Ordering::Relaxed);
+        self.counters.pruned.fetch_add(total.pruned, atomic::Ordering::Relaxed);
+        return total;
+    }
+
+    // Counts keys visible at `at` and the physical versions, one batch per
+    // lock acquisition. `excluded` open readers belong to the caller.
+    @effects(write_memory, free_memory, poll, park, cancel)
+    Stats stats_at(&self, u64 at, u64 excluded) {
+        u64 keys = 0;
+        u64 versions = 0;
+        auto shards = self.shards.as_slice();
+        for (usize i = 0; i < slice::len(shards); i += 1) {
+            auto part = count_shard(&shards[i], at);
+            keys += part.keys;
+            versions += part.versions;
+        }
+        u64 open = self.open_readers();
+        return Stats {
+            version: at,
+            keys,
+            versions,
+            commits: self.counters.commits.load(atomic::Ordering::Relaxed),
+            aborts: self.counters.aborts.load(atomic::Ordering::Relaxed),
+            conflicts: self.counters.conflicts.load(atomic::Ordering::Relaxed),
+            compactions: self.counters.compactions.load(atomic::Ordering::Relaxed),
+            pruned: self.counters.pruned.load(atomic::Ordering::Relaxed),
+            readers: if (open > excluded) { open - excluded } else { 0 }
+        };
+    }
+}

@@ -1,0 +1,81 @@
+module std::collections;
+import std::bit;
+
+pub struct BitSet { Vec<u64> words; usize length; }
+
+@effects() @bounded
+usize bit_words(usize length) {
+    return length / 64 + if (length % 64 == 0) { 0 } else { 1 };
+}
+
+impl BitSet {
+    @effects(alloc, free_memory, write_memory, poll, cancel)
+    pub Result<Self, AllocError> new(usize length) {
+        auto value = Self { words: Vec::new(), length: 0 };
+        value.resize(length)?;
+        return Result::Ok(move value);
+    }
+
+    @effects() @bounded
+    pub usize len(&self) { return self.length; }
+
+    @effects() @bounded
+    pub bool is_empty(&self) { return self.length == 0; }
+
+    @effects(alloc, free_memory, write_memory, poll, cancel)
+    pub Result<void, AllocError> resize(&mut self, usize length) {
+        usize count = bit_words(length);
+        if (count > self.words.len()) {
+            usize additional = count - self.words.len();
+            self.words.reserve(additional)?;
+            while (self.words.len() < count) { self.words.push(0)?; }
+        }
+        self.words.truncate(count);
+        usize tail = length % 64;
+        if (tail != 0) {
+            self.words.as_mut_slice()[count - 1] &= (1u64 << (tail as u64)) - 1;
+        }
+        self.length = length;
+        return Result::Ok(());
+    }
+
+    @effects() @bounded
+    pub bool contains(&self, usize index) {
+        return index < self.length && (self.words.as_slice()[index / 64] & (1u64 << ((index % 64) as u64))) != 0;
+    }
+
+    @effects(write_memory) @bounded
+    pub bool set(&mut self, usize index, bool value) {
+        if (index >= self.length) { return false; }
+        u64 mask = 1u64 << ((index % 64) as u64);
+        auto word = &mut self.words.as_mut_slice()[index / 64];
+        *word = if (value) { *word | mask } else { *word & ~mask };
+        return true;
+    }
+
+    @effects(write_memory, poll, cancel)
+    pub usize count_ones(&self) {
+        auto words = self.words.as_slice();
+        usize active = bit_words(self.length);
+        usize total = 0;
+        for (usize index = 0; index < active; index += 1) {
+            total += bit::count_ones(words[index]) as usize;
+        }
+        return total;
+    }
+
+    @effects(write_memory, poll, cancel)
+    pub Option<usize> next_set(&self, usize start) {
+        if (start >= self.length) { return none; }
+        auto words = self.words.as_slice();
+        usize index = start / 64;
+        u64 word = words[index] & (u64::MAX << ((start % 64) as u64));
+        usize active = bit_words(self.length);
+        while (word == 0) {
+            index += 1;
+            if (index == active) { return none; }
+            word = words[index];
+        }
+        return some(index * 64 + bit::trailing_zeros(word) as usize);
+    }
+}

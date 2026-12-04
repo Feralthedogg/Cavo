@@ -13,6 +13,36 @@ struct CaptureInvocation {
 }
 
 impl Body<'_, '_> {
+    pub(super) fn task_child_signature(
+        &mut self,
+        callee: ExprId,
+        arguments: &[GenericArg],
+        parameters: &[TyId],
+        result: TyId,
+        span: Span,
+    ) -> TyId {
+        // The code pointer captures this call's instantiated row, including an
+        // effect parameter supplied by the parent. Indirect calls already carry
+        // their effective bound in the operand type.
+        let signature = if let Some(owner) = direct_target(&self.function, callee) {
+            self.substitute_call_type(self.context.definition(owner).ty, owner, arguments, span)
+        } else {
+            self.ty(callee)
+        };
+        let effects = self
+            .context
+            .program
+            .types
+            .callable_bound(signature)
+            .cloned()
+            .unwrap_or_default();
+        self.context.program.types.intern(Ty::Function {
+            effects,
+            parameters: parameters.to_vec(),
+            result,
+        })
+    }
+
     pub(super) fn task_capture_invoker(&mut self, environment: DefId, child: ExprId, span: Span) {
         let Some(invocation) = self.capture_invocation(environment, child, span) else {
             return;
@@ -118,10 +148,18 @@ impl Body<'_, '_> {
             .map(|&ty| self.closure_substitute(ty, self.definition, &own, span))
             .collect();
         let arguments = self.capture_type_arguments(type_arguments, &own, span)?;
-        let callee_type = self.closure_substitute(self.ty(callee), self.definition, &own, span);
         let target = direct_target(&self.function, callee);
+        let callee_type = if target.is_some() {
+            // Direct operands name the original declaration. The separately
+            // captured generic arguments specialize it at the invocation.
+            self.ty(callee)
+        } else {
+            self.closure_substitute(self.ty(callee), self.definition, &own, span)
+        };
+        let effects = self.capture_effects(function, callee_type, span);
         self.context.program.definitions[function].ty =
             self.context.program.types.intern(Ty::Function {
+                effects,
                 parameters: vec![receiver],
                 result,
             });
@@ -134,6 +172,37 @@ impl Body<'_, '_> {
             callee_type,
             target,
         })
+    }
+
+    fn capture_effects(
+        &mut self,
+        function: DefId,
+        callee: TyId,
+        span: Span,
+    ) -> crate::types::CallableEffects {
+        let execution = self
+            .context
+            .program
+            .types
+            .callable_bound(callee)
+            .map_or(crate::types::ExecutionClass::Managed, |e| {
+                e.execution.clone()
+            });
+        if execution == crate::types::ExecutionClass::ThreadBound {
+            // Retrying a failed local admission must retain the child's affinity;
+            // the private invocation thunk is not a movable escape hatch.
+            let mut contract = crate::modular::Contract::conservative(span);
+            contract.affinity = true;
+            self.context
+                .program
+                .modular
+                .functions
+                .insert(function, contract);
+        }
+        crate::types::CallableEffects {
+            execution,
+            ..Default::default()
+        }
     }
 }
 

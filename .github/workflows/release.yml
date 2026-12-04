@@ -1,0 +1,114 @@
+name: Release candidate packages
+
+on:
+  push:
+    branches: ['codex/release-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: "1.95.0"
+  CARGO_INCREMENTAL: "0"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  package:
+    name: Candidate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26]
+    steps:
+      - name: Checkout compiler
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the compiler's LLAM revision
+        if: runner.os == 'macOS'
+        id: sdk-pin
+        shell: bash
+        run: |
+          revision=$(sed -n 's/^pub const LLAM_REVISION: &str = "\([0-9a-f]\{40\}\)";$/\1/p' compiler/src/native/sdk.rs)
+          [[ $revision =~ ^[0-9a-f]{40}$ ]]
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
+      - name: Checkout pinned LLAM
+        if: runner.os == 'macOS'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Feralthedogg/LLAM
+          ref: ${{ steps.sdk-pin.outputs.revision }}
+          path: target/cavo-ci/llam
+          persist-credentials: false
+      - name: Install Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential ca-certificates curl python3 xz-utils zstd liburing-dev libffi-dev libedit-dev libxml2-dev liblzma-dev zlib1g-dev libzstd-dev
+      - name: Install Rust
+        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Build the release compiler and prepare the pinned SDK
+        shell: bash
+        run: bash .github/scripts/native-check.sh prepare-release
+      - name: Package and verify from a fresh extraction
+        shell: bash
+        env:
+          CAVO_VERIFY_STDLIB_PATH: "1"
+        run: |
+          python3 -B .github/scripts/bounded.py --seconds 900 -- \
+            python3 -B .github/scripts/package-release.py \
+            --compiler target/release/cavoite --sdk "$CAVO_LLAM_SDK" --out target/cavo-candidate
+      - name: Upload verified tarball and SHA256SUMS
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: cavo-candidate-${{ matrix.os }}
+          path: target/cavo-candidate/
+          if-no-files-found: error
+          compression-level: 0
+
+  vscode:
+    name: Candidate (VS Code)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: editors/vscode
+    steps:
+      - name: Checkout extension
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '24.13.0'
+          package-manager-cache: false
+      - name: Package the extension and verify its payload
+        run: |
+          npm ci
+          output=../../target/cavo-candidate
+          mkdir -p "$output"
+          version=$(node -p 'require("./package.json").version')
+          archive="cavo-$version.vsix"
+          npm run package -- --out "$output/$archive"
+          cd "$output"
+          unzip -tq "$archive"
+          unzip -p "$archive" extension/package.json | node -e '
+            const manifest = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            if (manifest.name !== "cavo" || manifest.version !== process.argv[1]) process.exit(1);
+          ' "$version"
+          sha256sum "$archive" > SHA256SUMS
+      - name: Upload verified VSIX and SHA256SUMS
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: cavo-candidate-vscode
+          path: target/cavo-candidate/
+          if-no-files-found: error
+          compression-level: 0

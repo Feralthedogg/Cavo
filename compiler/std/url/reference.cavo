@@ -1,0 +1,95 @@
+module std::url;
+
+@effects(write_memory, free_memory, poll, cancel)
+void pop_segment(&mut String output) {
+    usize prefix = match (std::str::rfind(output.as_str(), "/")) {
+        Option::Some(index) => index, _ => 0,
+    };
+    output.truncate(prefix);
+}
+
+@effects(alloc, write_memory, free_memory, poll, cancel)
+Result<String, Error> remove_dot_segments(&str path) {
+    auto output = String::new();
+    usize length = std::str::len(path);
+    auto data = std::str::as_bytes(path);
+    usize at = 0;
+    while (at < length) {
+        auto tail = part(path, at, length);
+        if (std::str::starts_with(tail, "../")) { at += 3; continue; }
+        if (std::str::starts_with(tail, "./")) { at += 2; continue; }
+        if (std::str::starts_with(tail, "/./")) { at += 2; continue; }
+        if (std::str::starts_with(tail, "/../")) { pop_segment(&mut output); at += 3; continue; }
+        if (std::str::cmp(tail, "/.") == 0 || std::str::cmp(tail, "/..") == 0) {
+            if (std::str::len(tail) == 3) { pop_segment(&mut output); }
+            output.push_str("/")?;
+            break;
+        }
+        if (std::str::cmp(tail, ".") == 0 || std::str::cmp(tail, "..") == 0) { break; }
+        usize stop = if (data[at] == 47) { at + 1 } else { at };
+        while (stop < length && data[stop] != 47) { stop += 1; }
+        output.push_str(part(path, at, stop))?;
+        at = stop;
+    }
+    return Result::Ok(move output);
+}
+
+@effects(alloc, write_memory, free_memory, poll, cancel)
+Result<String, Error> merge_path(&Url base, &str relative) {
+    auto output = String::new();
+    if (base.authority().is_some() && std::str::is_empty(base.path())) {
+        output.push_str("/")?;
+    } else {
+        match (std::str::rfind(base.path(), "/")) {
+            Option::Some(index) => { output.push_str(part(base.path(), 0, index + 1))?; },
+            _ => {},
+        };
+    }
+    output.push_str(relative)?;
+    return Result::Ok(move output);
+}
+
+@effects(alloc, write_memory, free_memory, poll, cancel)
+Result<String, Error> resolution_path(&Url base, &Url reference) {
+    auto path = reference.path();
+    if (reference.scheme().is_some() || reference.authority().is_some() || std::str::starts_with(path, "/")) {
+        return remove_dot_segments(path);
+    }
+    if (std::str::is_empty(path)) { return Result::Ok(String::from_str(base.path())?); }
+    auto merged = merge_path(base, path)?;
+    return remove_dot_segments(merged.as_str());
+}
+
+@effects(alloc, write_memory, free_memory, poll, cancel)
+Result<void, Error> append_authority(&mut String output, Option<Authority> authority) {
+    match (authority) { Option::Some(value) => {
+        output.push_str("//")?;
+        output.push_str(value.as_str())?;
+    }, _ => {} };
+    return Result::Ok(());
+}
+
+@effects(alloc, write_memory, free_memory, poll, cancel)
+pub Result<String, Error> resolve(&str base, &str reference) {
+    auto source = parse(base)?;
+    auto target = parse(reference)?;
+    auto base_scheme = match (source.scheme()) {
+        Option::Some(value) => value, _ => { return Result::Err(Error::RelativeBase); },
+    };
+    auto output = String::new();
+    auto scheme = match (target.scheme()) { Option::Some(value) => value, _ => base_scheme };
+    output.push_str(scheme)?;
+    output.push_str(":")?;
+    bool own_authority = target.scheme().is_some() || target.authority().is_some();
+    if (own_authority) { append_authority(&mut output, target.authority())?; }
+    else { append_authority(&mut output, source.authority())?; }
+    auto path = resolution_path(&source, &target)?;
+    output.push_str(path.as_str())?;
+    if (!own_authority && std::str::is_empty(target.path()) && target.query().is_none()) {
+        append_optional(&mut output, "?", source.query())?;
+    } else {
+        append_optional(&mut output, "?", target.query())?;
+    }
+    append_optional(&mut output, "#", target.fragment())?;
+    return Result::Ok(move output);
+}

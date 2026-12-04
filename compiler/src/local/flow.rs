@@ -18,6 +18,7 @@ use crate::{
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 mod memory;
+mod regions;
 mod report;
 use report::{AvailabilityFailure, Check, Problem, Reporter};
 
@@ -512,9 +513,7 @@ fn solve(context: Analysis<'_>) -> Option<Converged> {
         context.properties,
     )?;
     let mut input_positions = vec![None; places.len()];
-    let contract = context.calls.regions[function.definition.0 as usize]
-        .as_ref()
-        .expect("function region contract");
+    let contract = context.calls.regions[function.definition.0 as usize].as_ref()?;
     for (index, input) in contract.inputs.iter().enumerate() {
         if let Some(&local) = function.parameters.get(input.parameter as usize)
             && let Some(place) = places.region_path(Places::root(local), &input.path)
@@ -549,7 +548,9 @@ fn solve(context: Analysis<'_>) -> Option<Converged> {
             limited = true;
             break;
         }
-        let mut state = incoming[block.0 as usize].as_ref().unwrap().clone();
+        let Some(mut state) = incoming[block.0 as usize].clone() else {
+            continue;
+        };
         let cost = (graph.blocks[block.0 as usize].operations.len() + 1).saturating_mul(width);
         let Some(next) = remaining.checked_sub(cost) else {
             limited = true;
@@ -567,17 +568,16 @@ fn solve(context: Analysis<'_>) -> Option<Converged> {
         );
         let successors = evaluator.block(block, &mut state);
         remaining = remaining.saturating_sub(evaluator.visits.saturating_mul(width));
-        let return_cost = state.returned_cost();
-        if evaluator.exhausted || !state.bounded() || return_cost.is_none() {
+        let Some(return_cost) = state.returned_cost() else {
+            limited = true;
+            break;
+        };
+        if evaluator.exhausted || !state.bounded() {
             limited = true;
             break;
         }
         for successor in successors {
-            if !returns.charge(
-                successor,
-                return_cost.expect("bounded prepared return"),
-                &mut remaining,
-            ) {
+            if !returns.charge(successor, return_cost, &mut remaining) {
                 limited = true;
                 break;
             }
@@ -667,9 +667,7 @@ fn finish_memory(
     if trace.limited || failed {
         return None;
     }
-    let contract = context.calls.regions[context.function.definition.0 as usize]
-        .as_ref()
-        .unwrap();
+    let contract = context.calls.regions[context.function.definition.0 as usize].as_ref()?;
     memory::capture(
         trace.exit.as_ref(),
         &converged.prepared.places,
@@ -758,8 +756,7 @@ pub(super) fn analyze(
         && !reporter.status.unsupported
         && calls.regions[function.definition.0 as usize]
             .as_ref()
-            .unwrap()
-            .valid;
+            .is_some_and(|contract| contract.valid);
     if traced.limited {
         report(
             diagnostics,
@@ -817,309 +814,6 @@ pub(super) fn analyze(
 }
 
 impl<R: Reporter> Evaluator<'_, R> {
-    fn lineage(
-        &mut self,
-        set: LoanSetId,
-        add: Option<LoanId>,
-        remove: Option<LoanId>,
-    ) -> LoanSetId {
-        let cost = self.loans.values[set.0 as usize].len() + 1;
-        let Some(budget) = self.budget.checked_sub(cost) else {
-            self.exhausted = true;
-            return LoanSetId(0);
-        };
-        self.budget = budget;
-        self.visits += cost;
-        self.loans.derive(set, add, remove).unwrap_or_else(|| {
-            self.exhausted = true;
-            LoanSetId(0)
-        })
-    }
-
-    fn argument_path(
-        &mut self,
-        argument: &Value,
-        path: &[RegionStep],
-        state: &State,
-        span: Span,
-    ) -> (Value, bool) {
-        let mut value = argument.clone();
-        let mut exact = true;
-        for step in path {
-            match *step {
-                RegionStep::Field(field) => {
-                    if let Some(child) = value.fields.as_ref().and_then(|v| v.get(field as usize)) {
-                        value = child.clone();
-                    } else {
-                        exact = false;
-                    }
-                }
-                RegionStep::Deref => {
-                    let mut next = Value::scalar();
-                    let mut first = true;
-                    for origin in &value.origins {
-                        if let Origin::Borrow { place, precise, .. } = origin {
-                            let data = self.value(*place, state);
-                            if first {
-                                next = data;
-                                first = false;
-                            } else {
-                                next.combine(&data);
-                            }
-                            exact &= *precise;
-                        } else {
-                            self.unsupported("an opaque nested call input", span);
-                            next.valid = false;
-                        }
-                    }
-                    if first {
-                        next.valid = false;
-                    }
-                    value = next;
-                }
-            }
-        }
-        (value, exact)
-    }
-
-    fn origin_region(&self, origin: &Origin) -> Option<RegionTerm> {
-        match origin {
-            Origin::Static => Some(RegionTerm::Declared(Region::Static)),
-            Origin::Borrow { place, .. } => {
-                let source = self.places.input_source(*place)?;
-                let index = self.input_positions[source.0 as usize]?;
-                self.contracts[self.function.definition.0 as usize]
-                    .as_ref()?
-                    .inputs[index]
-                    .term
-                    .into()
-            }
-            Origin::OpaqueInput(_) => None,
-        }
-    }
-
-    fn typed_regions(
-        &mut self,
-        ty: crate::types::TyId,
-        value: &Value,
-        state: &State,
-        span: Span,
-        code: &'static str,
-        depth: usize,
-    ) -> bool {
-        if !value.valid {
-            return false;
-        }
-        if let Ty::Reference {
-            mutable: true,
-            inner,
-            ..
-        } = *self.program.types.get(ty)
-            && self.contains_callable(inner)
-        {
-            for origin in &value.origins {
-                if let Origin::Borrow { place, .. } = origin
-                    && !self
-                        .program
-                        .types
-                        .region_invariant(self.places.ty(*place), inner)
-                {
-                    self.reporter.problem(Problem::CallableInvariant(span));
-                    return false;
-                }
-            }
-        }
-        if !self.constrained(ty) {
-            return !self.exhausted;
-        }
-        if depth >= 128 || self.budget == 0 {
-            self.exhausted = true;
-            return false;
-        }
-        self.budget -= 1;
-        self.visits += 1;
-        match *self.program.types.get(ty) {
-            Ty::Reference {
-                region,
-                inner,
-                mutable,
-            } => {
-                let required = !matches!(region, Region::Infer(_));
-                let mut valid = !required
-                    || value.origins.iter().all(|origin| {
-                        let actual = self.origin_region(origin);
-                        actual.is_some_and(|actual| {
-                            self.contracts[self.function.definition.0 as usize]
-                                .as_ref()
-                                .unwrap()
-                                .outlives(actual, RegionTerm::Declared(region))
-                        })
-                    });
-                if !valid {
-                    self.reporter.problem(Problem::Region { code, span });
-                }
-                // An inner named/static region is a separate obligation. Never
-                // validate it by the outer pointer's type alone.
-                if self.constrained(inner) {
-                    for origin in &value.origins {
-                        if let Origin::Borrow { place, .. } = origin {
-                            if mutable
-                                && !self
-                                    .program
-                                    .types
-                                    .region_invariant(self.places.ty(*place), inner)
-                            {
-                                valid = false;
-                                self.reporter.problem(Problem::ReferenceInvariant(span));
-                                continue;
-                            }
-                            let data = self.value(*place, state);
-                            valid &= self.typed_regions(inner, &data, state, span, code, depth + 1);
-                        } else {
-                            self.unsupported("this nested reference region", span);
-                            valid = false;
-                        }
-                    }
-                }
-                valid
-            }
-            Ty::Array { inner, .. } | Ty::Slice(inner) => {
-                self.typed_regions(inner, value, state, span, code, depth + 1)
-            }
-            _ => {
-                let mut valid = true;
-                if let Some(fields) = self.properties.fields(ty) {
-                    let count = fields.len();
-                    for index in 0..count {
-                        let field_ty = self.properties.fields(ty).unwrap()[index];
-                        let data = value
-                            .fields
-                            .as_ref()
-                            .and_then(|v| v.get(index))
-                            .unwrap_or(value);
-                        valid &= self.typed_regions(field_ty, data, state, span, code, depth + 1);
-                    }
-                }
-                valid
-            }
-        }
-    }
-
-    fn constrained(&mut self, ty: crate::types::TyId) -> bool {
-        if !self.properties.get(ty).references {
-            return false;
-        }
-        let mut pending = vec![ty];
-        let mut seen = HashSet::new();
-        while let Some(ty) = pending.pop() {
-            if !seen.insert(ty) {
-                continue;
-            }
-            if self.budget == 0 || seen.len() > 4096 {
-                self.exhausted = true;
-                return true;
-            }
-            self.budget -= 1;
-            self.visits += 1;
-            match *self.program.types.get(ty) {
-                Ty::Reference { region, inner, .. } => {
-                    if !matches!(region, Region::Infer(_)) {
-                        return true;
-                    }
-                    pending.push(inner);
-                }
-                Ty::Array { inner, .. } | Ty::Slice(inner) => pending.push(inner),
-                _ => {
-                    if let Some(fields) = self.properties.fields(ty) {
-                        pending.extend(fields.iter().copied());
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    fn check_return(&mut self, value: &Value, state: &State, span: Span) {
-        let contracts = self.contracts;
-        let contract = contracts[self.function.definition.0 as usize]
-            .as_ref()
-            .expect("function contract");
-        if !contract.valid {
-            return;
-        }
-        let mut valid = value.valid;
-        if contract.reference_result {
-            for origin in &value.origins {
-                let allowed = match origin {
-                    Origin::Static => true,
-                    Origin::Borrow { place, .. } => self
-                        .places
-                        .input_source(*place)
-                        .and_then(|source| self.input_positions[source.0 as usize])
-                        .is_some_and(|input| contract.return_inputs.contains(&input)),
-                    Origin::OpaqueInput(_) => {
-                        self.unsupported("the returned reference's opaque input region", span);
-                        false
-                    }
-                };
-                valid &= allowed;
-            }
-            let diagnostic = (!valid && value.valid).then(|| Problem::RegionReturn {
-                span,
-                signature: self.program.definitions[self.function.definition].span,
-            });
-            self.finding(
-                Predicate::ReturnRegion,
-                span,
-                valid,
-                value.causes.clone(),
-                diagnostic,
-            );
-        }
-        self.typed_regions(
-            self.function.result,
-            value,
-            state,
-            span,
-            "E-REGION-RETURN",
-            0,
-        );
-    }
-
-    fn returned_locals(&self, value: &Value) -> Vec<(hir::LocalId, EventId)> {
-        let mut locals: Vec<_> = value
-            .origins
-            .iter()
-            .filter_map(|origin| match origin {
-                Origin::Borrow { place, event, .. }
-                    if self.places.input_source(*place).is_none() =>
-                {
-                    Some((self.places.owner(*place), *event))
-                }
-                _ => None,
-            })
-            .collect();
-        locals.sort_by_key(|&(owner, event)| (owner.0, event.0));
-        locals.dedup_by_key(|entry| entry.0);
-        locals
-    }
-
-    fn report_local_returns(&mut self, locals: &[(hir::LocalId, EventId)], span: Span) {
-        for &(owner, event) in locals {
-            self.reporter.problem(Problem::LocalReturn {
-                span,
-                storage: self
-                    .function
-                    .locals
-                    .get_id(owner)
-                    .expect("local borrow owner")
-                    .span,
-                borrow: self.graph.event(event).span,
-                owner,
-            });
-        }
-    }
-
     fn live(&self) -> &Live {
         if let Some(id) = self.live_expression {
             self.liveness.expression(id)
@@ -1617,7 +1311,10 @@ impl<R: Reporter> Evaluator<'_, R> {
         match &node.kind {
             H::Constant(value) => {
                 let mut result = Value::scalar();
-                if matches!(value, hir::Constant::String(_)) {
+                if matches!(
+                    value,
+                    hir::Constant::String(_) | hir::Constant::LinkedText(_)
+                ) {
                     result.origins.insert(Origin::Static);
                 }
                 result
@@ -1643,7 +1340,13 @@ impl<R: Reporter> Evaluator<'_, R> {
                     value
                 }
             }
-            H::Group(inner) | H::CoerceArrayToSlice(inner) => self.eval(*inner, mode, state),
+            H::IntegerCast(inner) => {
+                self.eval(*inner, Mode::Value, state);
+                Value::scalar()
+            }
+            H::Group(inner) | H::CoerceArrayToSlice(inner) | H::CoercePointerConst(inner) => {
+                self.eval(*inner, mode, state)
+            }
             H::Unary {
                 op: UnaryOp::Move,
                 operand,
@@ -1866,6 +1569,7 @@ impl<R: Reporter> Evaluator<'_, R> {
             | H::RepeatConst { .. }
             | H::Match { .. }
             | H::BlockValue { .. }
+            | H::TryScope { .. }
             | H::IsVariant { .. }
             | H::VariantField { .. }
             | H::DynCoerce { .. }

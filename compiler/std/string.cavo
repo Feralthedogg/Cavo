@@ -1,0 +1,162 @@
+module std::string;
+
+// No mutable byte view escapes. Every completed mutation preserves UTF-8.
+@lang(owned_string) pub struct String { Vec<u8> bytes; }
+pub struct FromUtf8Error { pub Vec<u8> bytes; pub std::str::Utf8Error error; }
+pub enum FormatError { Allocation(AllocError), Formatting(fmt::Error), InvalidUtf8(std::str::Utf8Error) }
+
+impl FromUtf8Error {
+    @effects() @bounded
+    pub std::str::Utf8Error utf8_error(&self) { return self.error; }
+
+    @effects(free_memory, poll, cancel) @bounded
+    pub Vec<u8> into_bytes(move self) { return move self.bytes; }
+}
+
+impl From<AllocError> for FormatError {
+    @effects() @bounded Self from(AllocError error) { return FormatError::Allocation(error); }
+}
+impl From<fmt::Error> for FormatError {
+    @effects() @bounded Self from(fmt::Error error) { return FormatError::Formatting(error); }
+}
+
+impl String {
+    @effects(free_memory, poll, cancel) @bounded
+    pub Self new() { return Self { bytes: Vec::new() }; }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    pub Result<Self, AllocError> with_capacity(usize capacity) {
+        return Result::Ok(Self { bytes: Vec::<u8>::with_capacity(capacity)? });
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    pub Result<Self, AllocError> from_str(&str text) {
+        Self output = Self::new();
+        output.push_str(text)?;
+        return Result::Ok(move output);
+    }
+
+    @effects(write_memory, free_memory, poll, cancel)
+    pub Result<Self, FromUtf8Error> from_utf8(Vec<u8> bytes) {
+        match (std::str::from_utf8(bytes.as_slice())) {
+            Result::Ok(_) => {},
+            Result::Err(error) => {
+                return Result::Err(FromUtf8Error { bytes: move bytes, error: error });
+            }
+        };
+        return Result::Ok(Self { bytes: move bytes });
+    }
+
+    @effects() @bounded pub usize len(&self) { return self.bytes.len(); }
+    @effects() @bounded pub usize capacity(&self) { return self.bytes.capacity(); }
+    @effects() @bounded pub bool is_empty(&self) { return self.bytes.len() == 0; }
+    @effects() @bounded pub &'a [u8] as_bytes<'a>(&'a self) { return self.bytes.as_slice(); }
+
+    // Sealed @lang(owned_string) invariant: String::bytes is private and every
+    // mutator preserves valid UTF-8, so borrowing &str is O(1) and pure.
+    @intrinsic(string_as_str) @effects() @bounded
+    pub &'a str as_str<'a>(&'a self);
+
+    @effects(alloc, write_memory, free_memory, poll, cancel) @bounded
+    pub Result<void, AllocError> reserve(&mut self, usize additional) {
+        return self.bytes.reserve(additional);
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel) @bounded
+    pub Result<void, AllocError> push_str(&mut self, &str text) {
+        auto bytes = std::str::as_bytes(text);
+        return std::vec::extend_bytes(&mut self.bytes, bytes, 0, slice::len(bytes));
+    }
+
+    @effects(alloc, write_memory, free_memory, poll, cancel) @bounded
+    pub Result<void, AllocError> push(&mut self, char value) {
+        u8[4] encoded = [0; 4];
+        usize length = encode(value, &mut encoded);
+        return std::vec::extend_bytes(&mut self.bytes, &encoded, 0, length);
+    }
+
+    @effects(write_memory, free_memory) @bounded
+    pub void clear(&mut self) { self.bytes.clear(); }
+
+    // Byte index, not a scalar/grapheme index. Refuse a split scalar unchanged.
+    @effects(write_memory, free_memory) @bounded
+    pub bool truncate(&mut self, usize length) {
+        if (length >= self.len()) { return true; }
+        auto bytes = self.bytes.as_slice();
+        if ((bytes[length] & 192) == 128) { return false; }
+        self.bytes.truncate(length);
+        return true;
+    }
+
+    @effects(free_memory, poll, cancel) @bounded
+    pub Vec<u8> into_bytes(move self) { return move self.bytes; }
+}
+
+@effects(write_memory) @bounded
+usize encode(char value, &mut u8[4] bytes) {
+    u32 code = char_codepoint(value);
+    if (code < 128) { bytes[0] = code as u8; return 1; }
+    if (code < 2048) {
+        bytes[0] = (192u32 | (code >> 6)) as u8;
+        bytes[1] = (128u32 | (code & 63)) as u8;
+        return 2;
+    }
+    if (code < 65536) {
+        bytes[0] = (224u32 | (code >> 12)) as u8;
+        bytes[1] = (128u32 | ((code >> 6) & 63)) as u8;
+        bytes[2] = (128u32 | (code & 63)) as u8;
+        return 3;
+    }
+    bytes[0] = (240u32 | (code >> 18)) as u8;
+    bytes[1] = (128u32 | ((code >> 12) & 63)) as u8;
+    bytes[2] = (128u32 | ((code >> 6) & 63)) as u8;
+    bytes[3] = (128u32 | (code & 63)) as u8;
+    return 4;
+}
+
+impl TryClone for String {
+    @effects(alloc, write_memory, free_memory, poll, cancel)
+    Result<Self, AllocError> try_clone(&self) {
+        Vec<u8> bytes = Vec::new();
+        std::vec::extend_bytes(&mut bytes, self.as_bytes(), 0, self.len())?;
+        return Result::Ok(Self { bytes: move bytes });
+    }
+}
+
+impl PartialEq for String {
+    @effects(write_memory, poll, cancel)
+    bool eq(&self, &Self other) {
+        if (self.len() != other.len()) { return false; }
+        auto left = self.as_bytes();
+        auto right = other.as_bytes();
+        for (usize index = 0; index < self.len(); index += 1) {
+            if (left[index] != right[index]) { return false; }
+        }
+        return true;
+    }
+}
+impl Eq for String {}
+
+impl Hash for String {
+    @effects(*)
+    void hash<H: Hasher>(&self, &mut H state) {
+        state.write_u64(self.len() as u64);
+        auto bytes = self.as_bytes();
+        for (usize index = 0; index < self.len(); index += 1) {
+            state.write_u64(bytes[index] as u64);
+        }
+    }
+}
+
+impl<'a> io::Output for &'a String {
+    @effects(poll, park, cancel, write_memory)
+    Result<usize, io::Error> emit(&self, i32 stream, bool newline) {
+        // Byte output preserves one-call serialization and avoids revalidation.
+        if (stream == 1) {
+            return if (newline) { io::println_bytes((*self).as_bytes(), (*self).len()) }
+                else { io::print_bytes((*self).as_bytes(), (*self).len()) };
+        }
+        return if (newline) { io::eprintln_bytes((*self).as_bytes(), (*self).len()) }
+            else { io::eprint_bytes((*self).as_bytes(), (*self).len()) };
+    }
+}

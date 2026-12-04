@@ -2,14 +2,40 @@
 //! Byte-addressed storage uses the layout table; no alias or pointer-validity
 //! attributes are inferred merely from a source type.
 mod arithmetic;
+mod atomic;
 mod body;
+mod callables;
+mod casts;
+mod cell;
+mod channel;
 mod cleanup;
 mod control;
+mod core;
+mod foreign_blocking;
+mod format;
 mod intrinsics;
+mod io;
 mod ir;
+mod locks;
 mod module;
+mod owned;
+pub(crate) mod partitions;
 mod place;
+mod polls;
+mod preempt;
+mod select;
+mod shared;
+mod simd;
+mod std_scalar;
+mod supervised;
+mod sys_io;
+mod task_local;
+mod tasks;
+mod time;
+mod utf8;
 mod value;
+mod vector;
+mod wide;
 
 use crate::{
     hir, layout, mir, mono,
@@ -38,7 +64,36 @@ impl std::error::Error for Error {}
 
 pub struct Artifact {
     pub llvm_ir: String,
-    pub entry: hir::DefId,
+    pub entry: Option<hir::DefId>,
+    pub c_abi: crate::c_abi::Interface,
+    pub c_bridge: String,
+    pub external: Vec<crate::external::SummaryReport>,
+    pub io: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Runtime {
+    Llam,
+    None,
+}
+
+/// Closed set of checked Cavo status-ABI edges for one native unit.
+#[derive(Default)]
+pub(crate) struct UnitBindings {
+    pub exports: BTreeMap<hir::DefId, String>,
+    pub imports: BTreeMap<hir::DefId, String>,
+    pub shared_task_context: bool,
+    /// The executable driver selected this checked, separately emitted top-level entry.
+    pub imported_entry: Option<hir::DefId>,
+    pub import_reclaim: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Emission<'a> {
+    executable: bool,
+    shared: bool,
+    bindings: Option<&'a UnitBindings>,
+    managed_artifacts: &'a [crate::external::Digest],
 }
 
 /// This boundary consumes no optimization certificate. The concrete MIR,
@@ -48,11 +103,186 @@ pub fn emit(
     symbols: &Interner,
     triple: &str,
 ) -> Result<Artifact, Error> {
+    emit_with_runtime(program, symbols, triple, Runtime::Llam)
+}
+
+pub fn emit_with_runtime(
+    program: &mut mono::Program,
+    symbols: &Interner,
+    triple: &str,
+    runtime: Runtime,
+) -> Result<Artifact, Error> {
+    emit_linked_executable(program, symbols, triple, runtime, &[])
+}
+
+pub(crate) fn emit_linked_executable(
+    program: &mut mono::Program,
+    symbols: &Interner,
+    triple: &str,
+    runtime: Runtime,
+    managed_artifacts: &[crate::external::Digest],
+) -> Result<Artifact, Error> {
+    emit_inner(
+        program,
+        symbols,
+        triple,
+        runtime,
+        Emission {
+            executable: true,
+            shared: false,
+            bindings: None,
+            managed_artifacts,
+        },
+    )
+}
+
+pub fn emit_object(
+    program: &mut mono::Program,
+    symbols: &Interner,
+    triple: &str,
+) -> Result<Artifact, Error> {
+    emit_object_with_runtime(program, symbols, triple, Runtime::Llam)
+}
+
+pub fn emit_object_with_runtime(
+    program: &mut mono::Program,
+    symbols: &Interner,
+    triple: &str,
+    runtime: Runtime,
+) -> Result<Artifact, Error> {
+    emit_inner(
+        program,
+        symbols,
+        triple,
+        runtime,
+        Emission {
+            executable: false,
+            shared: false,
+            bindings: None,
+            managed_artifacts: &[],
+        },
+    )
+}
+
+pub(crate) fn emit_shared(
+    program: &mut mono::Program,
+    symbols: &Interner,
+    triple: &str,
+) -> Result<Artifact, Error> {
+    emit_inner(
+        program,
+        symbols,
+        triple,
+        Runtime::Llam,
+        Emission {
+            executable: false,
+            shared: true,
+            bindings: None,
+            managed_artifacts: &[],
+        },
+    )
+}
+
+pub(crate) fn emit_unit(
+    program: &mut mono::Program,
+    symbols: &Interner,
+    triple: &str,
+    runtime: Runtime,
+    executable: bool,
+    bindings: &UnitBindings,
+) -> Result<Artifact, Error> {
+    emit_inner(
+        program,
+        symbols,
+        triple,
+        runtime,
+        Emission {
+            executable,
+            shared: false,
+            bindings: Some(bindings),
+            managed_artifacts: &[],
+        },
+    )
+}
+
+fn emit_inner(
+    program: &mut mono::Program,
+    symbols: &Interner,
+    triple: &str,
+    runtime: Runtime,
+    emission: Emission<'_>,
+) -> Result<Artifact, Error> {
     let span = program
         .hir
         .definitions
         .first()
         .map_or(Span::new(crate::source::FileId(0), 0, 0), |d| d.span);
+    validate_input(program, span)?;
+    coverage(program, symbols)?;
+    let entry = if emission.executable {
+        Some(entry(
+            program,
+            symbols,
+            span,
+            emission.bindings.and_then(|b| b.imported_entry),
+        )?)
+    } else {
+        None
+    };
+    let mut module = Module::new(program, symbols, triple, span, runtime, emission)?;
+    if module.is_separate_library()
+        && (module.has_supervised || (module.has_task_locals && !module.shared_task_context()))
+    {
+        return Err(problem(
+            span,
+            "task-local or supervisor context in a library package requires a whole native image",
+        ));
+    }
+    module.blocking_imports()?;
+    module.functions()?;
+    module.glue()?;
+    module.task_local_cleanup()?;
+    module.supervised_cleanup()?;
+    if let Some(entry) = entry {
+        module.entry(entry)?;
+    }
+    let c_abi = module.c_abi.clone();
+    if emission.shared
+        && c_abi
+            .functions
+            .iter()
+            .all(|function| function.implementation.is_none())
+    {
+        return Err(problem(
+            span,
+            "a managed shared library needs an extern \"C\" definition",
+        ));
+    }
+    let io = module.io;
+    let c_bridge = c_abi
+        .bridge_source(
+            &module.program.hir,
+            &module.program.external,
+            runtime == Runtime::Llam,
+            emission.shared,
+            emission.managed_artifacts,
+        )
+        .map_err(|error| Error {
+            code: "E-C-ABI",
+            span: error.span,
+            message: error.message,
+        })?;
+    Ok(Artifact {
+        llvm_ir: module.finish()?,
+        entry,
+        c_abi,
+        c_bridge,
+        external: program.external.clone(),
+        io,
+    })
+}
+
+fn validate_input(program: &mut mono::Program, span: Span) -> Result<(), Error> {
     let validate = |message: String| Error {
         code: "E-CODEGEN-INPUT",
         span,
@@ -76,19 +306,10 @@ pub fn emit(
         .contracts
         .validate_for(&program.mir, &program.hir)
         .map_err(validate)?;
-    coverage(program)?;
-    let entry = entry(program, symbols, span)?;
-    let mut module = Module::new(program, symbols, triple, span)?;
-    module.functions()?;
-    module.glue()?;
-    module.entry(entry)?;
-    Ok(Artifact {
-        llvm_ir: module.finish()?,
-        entry,
-    })
+    Ok(())
 }
 
-fn coverage(program: &mono::Program) -> Result<(), Error> {
+fn coverage(program: &mono::Program, symbols: &Interner) -> Result<(), Error> {
     let mut diagnostics = Vec::new();
     program.analysis.diagnostics(&mut diagnostics);
     if let Some(diagnostic) = diagnostics.into_iter().next() {
@@ -98,15 +319,31 @@ fn coverage(program: &mono::Program) -> Result<(), Error> {
             message: diagnostic.message,
         });
     }
-    for body in &program.mir.functions {
-        if body
-            .locals
-            .iter()
-            .any(|local| local.kind == mir::LocalKind::TaskRegistry)
-        {
-            return Err(Error {code:"E-RUNTIME-SCOPE-DRAIN",span:body.blocks[0].span,
-                message:"scoped tasks require a cancellation-immune managed group drain, unavailable in pinned LLAM 3.0.0; the host-only drain cannot release borrowed parent storage".into()});
-        }
+    if let Some(finding) =
+        crate::external::native::untrusted_calls(&program.mir, &program.external).first()
+    {
+        return Err(Error {
+            code: "E-SUMMARY-UNTRUSTED",
+            span: finding.span,
+            message: finding.message(&program.hir, symbols),
+        });
+    }
+    analysis_coverage(program, symbols)
+}
+
+fn analysis_coverage(program: &mono::Program, symbols: &Interner) -> Result<(), Error> {
+    // A caller's missing summary is a consequence, not the budget's origin.
+    // Report a concrete limiting body before any propagated coverage gap.
+    if let Some(diagnostic) = program
+        .analysis
+        .borrows
+        .limit_diagnostic(&program.hir, symbols)
+    {
+        return Err(Error {
+            code: diagnostic.code,
+            span: diagnostic.primary,
+            message: diagnostic.message,
+        });
     }
     for function in &program.analysis.borrows.functions {
         if let Some(gap) = function
@@ -139,19 +376,28 @@ fn coverage(program: &mono::Program) -> Result<(), Error> {
     Ok(())
 }
 
-fn entry(program: &mono::Program, symbols: &Interner, span: Span) -> Result<hir::DefId, Error> {
+fn entry(
+    program: &mono::Program,
+    symbols: &Interner,
+    span: Span,
+    imported: Option<hir::DefId>,
+) -> Result<hir::DefId, Error> {
     let internal = program.hir.internal_definitions();
-    let mut entries = program.mir.functions.iter().filter(|body| {
-        let definition = &program.hir.definitions[body.definition];
-        symbols.get(definition.name) == "main" && !internal.contains(&body.definition)
-    });
-    let body = entries.next().ok_or_else(|| Error {
+    let mut entries = program
+        .roots
+        .iter()
+        .map(|root| program.instances[root.0 as usize].definition)
+        .filter(|&id| {
+            symbols.get(program.hir.definitions[id].name) == "main"
+                && (!internal.contains(&id) || imported == Some(id))
+        });
+    let entry = entries.next().ok_or_else(|| Error {
         code: "E-ENTRY",
         span,
         message: "an executable requires one `void main()` or `i32 main()` function".into(),
     })?;
-    let declaration = &program.hir.definitions[body.definition];
-    let valid = matches!(program.hir.types.get(declaration.ty), Ty::Function { parameters, result }
+    let declaration = &program.hir.definitions[entry];
+    let valid = matches!(program.hir.types.get(declaration.ty), Ty::Function { parameters, result, .. }
         if parameters.is_empty() && (*result == TyId::VOID || matches!(program.hir.types.get(*result), Ty::Integer { signed:true, bits:32 })));
     if entries.next().is_some() || !valid {
         return Err(Error {
@@ -162,7 +408,7 @@ fn entry(program: &mono::Program, symbols: &Interner, span: Span) -> Result<hir:
                     .into(),
         });
     }
-    Ok(body.definition)
+    Ok(entry)
 }
 
 fn problem(span: Span, message: impl Into<String>) -> Error {
@@ -197,14 +443,14 @@ mod native_status_tests {
     };
 
     const SOURCE: &str = r#"
-@lang(drop) trait Drop { void drop(&mut Self self); }
+@lang(drop) trait Drop { void drop(&mut self); }
 struct Child<'a> { &'a mut i32 counter; }
 impl<'a> Drop for Child<'a> {
-    void drop(&mut Self self) { *self.counter += 1; }
+    void drop(&mut self) { *self.counter += 1; }
 }
 struct Parent<'a, 'b> { &'a mut i32 observed; Child<'b> child; }
 impl<'a, 'b> Drop for Parent<'a, 'b> {
-    void drop(&mut Self self) { *self.observed = *self.child.counter; }
+    void drop(&mut self) { *self.observed = *self.child.counter; }
 }
 i32 failure() { return 0; }
 i32 inspect(&mut i32 observed, &mut i32 counter) {
@@ -377,24 +623,57 @@ i32 main() { return 0; }
         );
     }
 
-    fn harness(path: &Path, definition: hir::DefId, status: i32) {
+    fn harness(path: &Path, status: i32) {
         let text = format!(
             r#"
-extern int __cavo_f_{}(void *, void *, void *, void *);
+extern int __cavo_status_test(void *, void *, void *, void *);
 _Noreturn void cavo_rt_abort(void) {{ __builtin_trap(); }}
+int cavo_rt_task_poll(void *context) {{ if (context != 0) __builtin_trap(); return 0; }}
 int main(void) {{
     int observed = 0, counter = 5, result = -1;
     void *first = &observed, *second = &counter;
-    int status = __cavo_f_{}(0, &result, &first, &second);
+    int status = __cavo_status_test(0, &result, &first, &second);
     return status == {} && observed == 5 && counter == 6 && result == {} ? 0 : 91;
 }}
 "#,
-            definition.0,
-            definition.0,
             status,
             if status == 0 { 0 } else { -1 }
         );
         std::fs::write(path, text).unwrap();
+    }
+
+    fn object(llvm: &Path, input: &Path, output: &Path, optimization: native::Optimization) {
+        let optimized = output.with_extension("ll");
+        let level = match optimization {
+            native::Optimization::O0 => "O0",
+            native::Optimization::O2 => "O2",
+        };
+        let result = Command::new(llvm.join("opt"))
+            .arg(format!("-passes=verify,globaldce,default<{level}>,verify"))
+            .arg("-S")
+            .arg(input)
+            .arg("-o")
+            .arg(&optimized)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let result = Command::new(llvm.join("llc"))
+            .arg(format!("-{level}"))
+            .arg("-filetype=obj")
+            .arg(&optimized)
+            .arg("-o")
+            .arg(output)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 
     fn link(llvm: &Path, source: &Path, object: &Path, output: &Path) {
@@ -438,29 +717,32 @@ int main(void) {{
             ] {
                 let scratch = Scratch::new();
                 let (compilation, mut program, definition) = program(reason);
-                let object = scratch.0.join("program.o");
+                let output_object = scratch.0.join("program.o");
                 let options = native::Options {
                     llvm_bin: Some(llvm.clone()),
                     runtime: native::Runtime::None,
                     optimization,
                     ..native::Options::default()
                 };
-                native::build(
-                    &mut program,
-                    &compilation.symbols,
-                    &options,
-                    native::OutputKind::Object,
-                    &object,
-                )
-                .unwrap();
+                let mut ir = native::llvm_ir(&mut program, &compilation.symbols, &options).unwrap();
+                // Expose this internal ABI only inside the test artifact. The
+                // aliased real body still owns result storage and all cleanup.
+                let _ = writeln!(
+                    ir,
+                    "@__cavo_status_test = alias i32 (ptr, ptr, ptr, ptr), ptr @__cavo_f_{}",
+                    definition.0
+                );
+                let input = scratch.0.join("input.ll");
+                std::fs::write(&input, ir).unwrap();
+                object(&llvm, &input, &output_object, optimization);
                 let source = scratch.0.join("harness.c");
                 let output = scratch.0.join(if cfg!(windows) {
                     "harness.exe"
                 } else {
                     "harness"
                 });
-                harness(&source, definition, status);
-                link(&llvm, &source, &object, &output);
+                harness(&source, status);
+                link(&llvm, &source, &output_object, &output);
                 let result = Command::new(output).output().unwrap();
                 assert!(
                     result.status.success(),

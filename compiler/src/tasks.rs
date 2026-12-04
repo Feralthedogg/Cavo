@@ -2,7 +2,7 @@
 //! protocol; type checking never substitutes the pinned LLAM host drain.
 
 mod analysis;
-mod availability;
+pub(crate) mod availability;
 mod verify;
 pub(crate) use verify::intrinsic_shape;
 pub(crate) use verify::validate_hir;
@@ -15,6 +15,7 @@ use crate::{
 pub use analysis::Report;
 pub(crate) use analysis::analyze;
 pub(crate) use analysis::independent_frames;
+pub(crate) use analysis::{AnalysisError, FramePermissions, editor};
 
 #[derive(Clone, Debug, Default)]
 pub struct Declarations {
@@ -82,4 +83,32 @@ pub(crate) fn admission_result(
     child == result
         && matches!(program.types.get(*error), Ty::Named { definition, arguments }
         if Some(*definition) == program.tasks.spawn_error && arguments == &[G::Type(captures)])
+}
+
+/// A local admission needs both an affinity-preserving callable and parent.
+/// Runtime admission additionally requires an actual shared executor handle.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransferMode {
+    Portable,
+    Local,
+}
+impl TransferMode {
+    pub fn for_spawn(p: &hir::Program, parent: hir::DefId, callee: TyId) -> Self {
+        if p.modular.functions.get(&parent).is_some_and(|c| c.affinity)
+            && p.types
+                .callable_bound(callee)
+                .is_some_and(|e| e.execution == crate::types::ExecutionClass::ThreadBound)
+        {
+            Self::Local
+        } else {
+            Self::Portable
+        }
+    }
+    pub fn requirements(self) -> &'static [transfer::Property] {
+        use transfer::Property as P;
+        match self {
+            Self::Portable => &[P::Send, P::TaskTransfer],
+            Self::Local => &[P::TaskTransfer],
+        }
+    }
 }

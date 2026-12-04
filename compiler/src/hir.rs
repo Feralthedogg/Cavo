@@ -1,7 +1,10 @@
 //! Resolved, typed high-level IR. Expression/local IDs are scoped to their function.
 //! Type checking does not authorize alias, ownership, contract, or LLVM assumptions.
 
+pub(crate) mod callables;
 mod closures;
+pub(crate) mod function_values;
+pub(crate) mod patterns;
 pub mod traits;
 mod verify;
 pub use closures::{Closure, ClosureKind};
@@ -27,6 +30,27 @@ pub struct StmtId(pub u32);
 
 #[derive(Clone, Debug)]
 pub struct Program {
+    pub cell: Option<DefId>,
+    pub thread_executor: Option<DefId>,
+    pub local_spawner: Option<DefId>,
+    pub supervisor: Option<DefId>,
+    pub observation: Option<DefId>,
+    pub local_key: Option<DefId>,
+    pub select_op: Option<DefId>,
+    pub select_result: Option<DefId>,
+    pub sender: Option<DefId>,
+    pub receiver: Option<DefId>,
+    pub mutex: Option<DefId>,
+    pub mutex_guard: Option<DefId>,
+    pub condvar: Option<DefId>,
+    pub arc: Option<DefId>,
+    pub weak: Option<DefId>,
+    pub atomic: Option<DefId>,
+    pub atomic_ordering: Option<DefId>,
+    pub owned: Option<DefId>,
+    pub vector: Option<DefId>,
+    pub owned_string: Option<DefId>,
+    pub option: Option<DefId>,
     pub modular: crate::modular::Declarations,
     pub tasks: crate::tasks::Declarations,
     pub contracts: crate::contracts::Declarations,
@@ -40,7 +64,10 @@ pub struct Program {
     pub functions: Vec<Function>,
     pub closures: Vec<Closure>,
     pub traits: Vec<traits::Trait>,
-    pub implementations: Vec<traits::Impl>,
+    pub associated: traits::AssociatedTypes,
+    pub(crate) specialized_drops: std::collections::BTreeMap<TyId, traits::MethodSelection>,
+    pub(crate) obligations: crate::obligations::Resources,
+    pub implementations: traits::Implementations,
     pub vtables: Vec<traits::Vtable>,
 }
 
@@ -65,6 +92,7 @@ pub struct Definition {
     pub span: Span,
     pub attributes: Vec<Attribute>,
     pub foreign_abi: Option<String>,
+    pub c_variadic: bool,
     pub lifetime_parameters: Vec<Symbol>,
     pub type_parameter_count: u32,
     /// All parameter kinds in declaration order, including explicit lifetimes.
@@ -84,6 +112,7 @@ pub struct Attribute {
 pub enum DefinitionKind {
     Function,
     TypeAlias,
+    EffectAlias,
     Record,
     Union,
     Enum,
@@ -106,13 +135,32 @@ pub struct Field {
     pub visibility: Visibility,
     pub span: Span,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Enum {
     pub definition: DefId,
     pub variants: Vec<DefId>,
+    /// None is a unit/positional variant; Some preserves even an empty named
+    /// payload. Types remain the canonical constructor parameter types.
+    pub named_fields: Vec<Option<Vec<Symbol>>>,
     pub discriminants: Vec<crate::types::ConstId>,
 }
-#[derive(Clone, Debug)]
+
+impl Program {
+    pub fn named_variant_fields(&self, variant: DefId) -> Option<&[Symbol]> {
+        let DefinitionKind::Variant { parent, index } =
+            self.definitions.get(variant.0 as usize)?.kind
+        else {
+            return None;
+        };
+        self.enums
+            .iter()
+            .find(|e| e.definition == parent)?
+            .named_fields
+            .get(index as usize)?
+            .as_deref()
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Function {
     pub definition: DefId,
     pub type_parameters: Vec<Symbol>,
@@ -120,35 +168,37 @@ pub struct Function {
     pub result: TyId,
     pub locals: Vec<Local>,
     pub clauses: Vec<Clause>,
+    /// Runtime operations written inside a lexical contract boundary.
+    pub contract_calls: Vec<ExprId>,
     pub body: Block,
     pub expressions: Vec<Expr>,
     pub statements: Vec<Stmt>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Local {
     pub name: Symbol,
     pub ty: TyId,
     pub mutable: bool,
     pub span: Span,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Clause {
     pub kind: ClauseKind,
     pub predicate: ExprId,
     pub result_local: Option<LocalId>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
     pub statements: Vec<StmtId>,
     pub span: Span,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Expr {
     pub kind: ExprKind,
     pub ty: TyId,
     pub span: Span,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExprKind {
     Spawn {
         scope: u32,
@@ -200,6 +250,8 @@ pub enum ExprKind {
         fields: Vec<(u32, ExprId)>,
     },
     CoerceArrayToSlice(ExprId),
+    CoercePointerConst(ExprId),
+    IntegerCast(ExprId),
     DynCoerce {
         value: ExprId,
         vtable: u32,
@@ -229,20 +281,59 @@ pub enum ExprKind {
         value: Option<ExprId>,
     },
     Group(ExprId),
+    TryScope {
+        body: ExprId,
+        boundary: u32,
+    },
     Old(ExprId),
     Error,
 }
 #[derive(Clone, Debug)]
 pub enum Constant {
-    Integer { magnitude: u128, negative: bool },
+    Integer {
+        magnitude: u128,
+        negative: bool,
+    },
     Float(f64),
     Bool(bool),
     Char(char),
     String(String),
+    /// A compiler-owned, immutable native string descriptor, filled at link time.
+    LinkedText(u32),
     Null,
 }
 
-#[derive(Clone, Debug)]
+impl PartialEq for Constant {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Integer {
+                    magnitude: a,
+                    negative: an,
+                },
+                Self::Integer {
+                    magnitude: b,
+                    negative: bn,
+                },
+            ) => a == b && an == bn,
+            (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Char(a), Self::Char(b)) => a == b,
+            (Self::String(a), Self::String(b)) => a == b,
+            (Self::LinkedText(a), Self::LinkedText(b)) => a == b,
+            (Self::Null, Self::Null) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Constant {}
+
+pub(crate) fn linked_text_symbol(slot: u32) -> String {
+    format!("__cavo_linked_text_{slot}")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MatchArm {
     pub pattern: Pattern,
     pub guard: Option<ExprId>,
@@ -257,15 +348,22 @@ pub enum BindingMode {
     Mutable,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pattern {
     pub kind: PatternKind,
     pub ty: TyId,
     pub span: Span,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PatternKind {
+    Or(Vec<Pattern>),
+    Record(Vec<Pattern>),
+    Range {
+        start: Constant,
+        end: Constant,
+        inclusive: bool,
+    },
     Wildcard,
     Binding {
         local: LocalId,
@@ -277,13 +375,17 @@ pub enum PatternKind {
         fields: Vec<Pattern>,
     },
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stmt {
     pub kind: StmtKind,
     pub span: Span,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StmtKind {
+    TryExit {
+        value: ExprId,
+        boundary: u32,
+    },
     TaskScope {
         scope: u32,
         body: Block,
@@ -302,6 +404,7 @@ pub enum StmtKind {
     Return(Option<ExprId>),
     Block(Block),
     Defer {
+        when: crate::syntax::ast::DeferWhen,
         /// Hidden reference bindings initialized when the cleanup is registered.
         captures: Vec<(LocalId, ExprId)>,
         body: Block,

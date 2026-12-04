@@ -1,0 +1,114 @@
+module std::task;
+
+@lang(task) pub struct Task<'scope, T> {}
+@lang(spawn_error) pub struct SpawnError<F> { pub F capture; }
+@lang(task_error) pub enum TaskError { Cancelled, Panicked }
+
+pub enum TaskResultError<E> { Task(TaskError), Work(E) }
+
+@must_use @effects(park, poll, cancel, drop(T), drop(E))
+pub Result<T, TaskResultError<E>> join_result<'scope, T, E>(Task<'scope, Result<T, E>> task) {
+    return match (task.join()) {
+        Result::Ok(Result::Ok(value)) => Result::Ok(move value),
+        Result::Ok(Result::Err(error)) => Result::Err(TaskResultError::Work(move error)),
+        Result::Err(fault) => Result::Err(TaskResultError::Task(move fault)),
+    };
+}
+
+impl<'scope, T> Task<'scope, T> {
+    @intrinsic(task_join) @effects(park, cancel)
+    pub Result<T, TaskError> join(move self);
+
+    @intrinsic(task_cancel) @effects(write_memory)
+    pub void cancel(&self);
+
+    @intrinsic(task_ignore) @effects()
+    pub void ignore_result(move self);
+}
+
+// Root registry owns execution and result storage. Dropping either source
+// handle never parks and never detaches a lexical Task.
+pub enum SupervisorError { SelfJoin, Runtime }
+@lang(supervisor) pub struct Supervisor {}
+@lang(observation) pub struct Observation<T:Send+TaskTransfer> {}
+impl Supervisor {
+    @intrinsic(supervisor_new) @effects(alloc,write_memory,free_memory,ffi) @bounded
+    pub Result<Self,AllocError> new();
+    @intrinsic(supervisor_spawn) @effects(alloc,write_memory,free_memory,ffi,poll,cancel)
+    pub Result<Observation<T>,AllocFailed<A>> spawn_fn<A:Send+TaskTransfer,T:Send+TaskTransfer>(&self,fn(A)->T job,A input,u64 deadline);
+    @intrinsic(supervisor_cancel) @effects(write_memory) @bounded
+    pub void cancel(&self);
+    // Err(false) is self-join; Err(true) is a runtime join failure.
+    @intrinsic(supervisor_wait) @effects(write_memory,park,cancel)
+    Result<void,bool> wait_raw(&self);
+    @effects(write_memory,poll,park,cancel)
+    pub Result<void,SupervisorError> wait(&self){
+        return match(self.wait_raw()){
+            Result::Ok(_)=>Result::Ok(()),
+            Result::Err(false)=>Result::Err(SupervisorError::SelfJoin),
+            Result::Err(true)=>Result::Err(SupervisorError::Runtime),
+        };
+    }
+    @effects(alloc,write_memory,free_memory,ffi,poll,cancel,drop(F))
+    pub Result<Observation<T>,AllocFailed<F>> spawn<F:Send+TaskTransfer,T:Send+TaskTransfer>(&self,F job)
+        where F:FnOnce()->T {
+        return self.spawn_fn(invoke::<T,F>,move job,18446744073709551615);
+    }
+    @effects(alloc,write_memory,free_memory,ffi,poll,cancel,drop(F))
+    pub Result<Observation<T>,AllocFailed<F>> spawn_until<F:Send+TaskTransfer,T:Send+TaskTransfer>(&self,F job,std::time::Deadline deadline)
+        where F:FnOnce()->T {
+        return self.spawn_fn(invoke::<T,F>,move job,deadline.as_nanos());
+    }
+    @effects(write_memory,poll,park,cancel)
+    pub Result<void,SupervisorError> shutdown(&self){self.cancel();return self.wait();}
+}
+impl<T:Send+TaskTransfer> Observation<T>{
+    @intrinsic(observation_join) @effects(write_memory,free_memory,ffi,park,cancel)
+    pub Result<T,TaskError> join(move self);
+    @intrinsic(observation_cancel) @effects(write_memory) @bounded
+    pub void cancel(&self);
+}
+
+T invoke<T,F:FnOnce()->T>(F job){return (move job)();}
+
+@lang(thread_executor) pub struct ThreadExecutor {}
+@lang(local_spawner) pub struct LocalSpawner {}
+impl Copy for LocalSpawner {}
+impl !Send for LocalSpawner {}
+impl !Sync for LocalSpawner {}
+impl ThreadExecutor {
+    @effects(alloc,write_memory,free_memory,ffi,poll,cancel,drop(F))
+    pub Result<Observation<T>,AllocFailed<F>> spawn<F:Send+TaskTransfer,T:Send+TaskTransfer>(&self,F job)
+        where F:FnOnce()->T @thread_bound {
+        return self.spawn_fn(invoke_local::<T,F>,move job,18446744073709551615);
+    }
+    @intrinsic(executor_new) @effects(alloc,write_memory,free_memory,ffi,park,cancel)
+    pub Result<Self,AllocError> new();
+    @intrinsic(executor_spawn) @effects(alloc,write_memory,free_memory,ffi,poll,cancel)
+    pub Result<Observation<T>,AllocFailed<A>> spawn_fn<A:Send+TaskTransfer,T:Send+TaskTransfer>(&self,fn(A)->T @thread_bound job,A input,u64 deadline);
+    @intrinsic(supervisor_cancel) @effects(write_memory) @bounded
+    pub void cancel(&self);
+    @intrinsic(supervisor_wait) @effects(write_memory,park,cancel)
+    Result<void,bool> wait_raw(&self);
+    @effects(write_memory,poll,park,cancel)
+    pub Result<void,SupervisorError> wait(&self){
+        return match(self.wait_raw()){
+            Result::Ok(_)=>Result::Ok(()),Result::Err(false)=>Result::Err(SupervisorError::SelfJoin),Result::Err(true)=>Result::Err(SupervisorError::Runtime),
+        };
+    }
+    @effects(write_memory,poll,park,cancel)
+    pub Result<void,SupervisorError> shutdown(&self){self.cancel();return self.wait();}
+}
+impl LocalSpawner {
+    @thread_bound @effects(alloc,write_memory,free_memory,ffi,poll,cancel,drop(F))
+    pub Result<Observation<T>,AllocFailed<F>> spawn_local<F:TaskTransfer,T:Send+TaskTransfer>(&self,F job)
+        where F:FnOnce()->T @thread_bound {
+        return self.spawn_local_fn(invoke_local::<T,F>,move job,18446744073709551615);
+    }
+    @thread_bound @intrinsic(local_spawner_current) @effects(write_memory,ffi) @bounded
+    pub Option<Self> current();
+    @thread_bound @intrinsic(local_spawn) @effects(alloc,write_memory,free_memory,ffi,poll,cancel)
+    pub Result<Observation<T>,AllocFailed<A>> spawn_local_fn<A:TaskTransfer,T:Send+TaskTransfer>(&self,fn(A)->T @thread_bound job,A input,u64 deadline);
+}
+
+@thread_bound T invoke_local<T,F:FnOnce()->T @thread_bound>(F job){return (move job)();}

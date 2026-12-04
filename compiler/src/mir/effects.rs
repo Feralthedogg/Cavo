@@ -1,9 +1,15 @@
-//! Effects of the current MIR, before runtime/checkpoint insertion. Source body
-//! inference and trusted external assumptions retain distinct provenance.
+//! Effects of current MIR, including explicit cancellation and cleanup edges.
+//! Native preemption and runtime internals require independent qualification.
 
+mod conflicts;
+mod contracts;
 mod dispatch;
+pub(super) mod memo;
 mod source;
 
+pub(crate) use contracts::validate_contract_calls;
+
+pub(super) use source::defer_errors;
 pub(crate) use source::validate_defers;
 pub use source::{CleanupCandidates, CleanupError, cleanup_candidates, validate_cleanup_body};
 
@@ -32,6 +38,41 @@ pub enum Effect {
     Thread,
 }
 
+impl Effect {
+    const ALL: [Self; 11] = [
+        Self::MemoryWrite,
+        Self::MemoryFree,
+        Self::Poll,
+        Self::AsyncPreempt,
+        Self::Park,
+        Self::Cancel,
+        Self::Panic,
+        Self::Allocate,
+        Self::Ffi,
+        Self::Block,
+        Self::Thread,
+    ];
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::MemoryWrite => "write_memory",
+            Self::MemoryFree => "free_memory",
+            Self::Poll => "poll",
+            Self::AsyncPreempt => "async_preempt",
+            Self::Park => "park",
+            Self::Cancel => "cancel",
+            Self::Panic => "panic",
+            Self::Allocate => "alloc",
+            Self::Ffi => "ffi",
+            Self::Block => "block",
+            Self::Thread => "thread",
+        }
+    }
+
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|effect| effect.name() == name)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Unknown {
     ExternalCall,
@@ -45,11 +86,13 @@ pub enum Boundedness {
     Unknown,
     MayDiverge,
 }
+mod values;
+pub use values::Effects;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FunctionEffects {
     pub definition: hir::DefId,
-    pub effects: BTreeSet<Effect>,
+    pub effects: Effects,
     pub unknown: BTreeSet<Unknown>,
     pub assumptions: BTreeSet<AssumptionId>,
     pub bounded: Boundedness,
@@ -61,7 +104,7 @@ impl FunctionEffects {
     fn empty(definition: hir::DefId) -> Self {
         Self {
             definition,
-            effects: BTreeSet::new(),
+            effects: Effects::default(),
             unknown: BTreeSet::new(),
             assumptions: BTreeSet::new(),
             bounded: Boundedness::Established,
@@ -70,7 +113,7 @@ impl FunctionEffects {
     }
 
     fn include(&mut self, other: &Self) {
-        self.effects.extend(&other.effects);
+        self.effects.include(&other.effects);
         self.unknown.extend(&other.unknown);
         self.assumptions.extend(&other.assumptions);
         self.bounded = self.bounded.max(other.bounded);
@@ -89,6 +132,13 @@ pub struct EffectViolation {
     pub definition: hir::DefId,
     pub span: Span,
     pub message: String,
+    kind: ViolationKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViolationKind {
+    Declaration,
+    Operation,
 }
 
 #[derive(Debug)]
@@ -96,6 +146,8 @@ pub struct Report {
     pub functions: Vec<FunctionEffects>,
     pub violations: Vec<EffectViolation>,
     indices: Vec<Option<usize>>,
+    pub(crate) alias_conflicts:
+        std::collections::BTreeMap<hir::DefId, crate::diagnostic::Diagnostic>,
     /// These later transformations must invalidate/recompute this report.
     pub not_analyzed: Vec<&'static str>,
 }
@@ -104,6 +156,15 @@ impl Report {
     pub fn get(&self, definition: hir::DefId) -> Option<&FunctionEffects> {
         let index = self.indices.get(definition.0 as usize).copied().flatten()?;
         self.functions.get(index)
+    }
+
+    pub(crate) fn violations_without_alias_detail(&self) -> impl Iterator<Item = &EffectViolation> {
+        // Keep the standalone analysis complete. The aggregate diagnostic
+        // report already renders the detailed modular declaration finding.
+        self.violations.iter().filter(|violation| {
+            violation.kind != ViolationKind::Declaration
+                || !self.alias_conflicts.contains_key(&violation.definition)
+        })
     }
 }
 
@@ -116,7 +177,7 @@ pub fn analyze(
     symbols: &Interner,
     external: &[SummaryReport],
 ) -> Result<Report, InvariantError> {
-    analyze_inner(mir, hir, symbols, external, None)
+    analyze_inner(mir, hir, symbols, external, None, None)
 }
 
 /// The caller owns the canonical elaborated plan for this exact MIR snapshot.
@@ -128,18 +189,20 @@ pub(crate) fn analyze_with_cleanup(
     external: &[SummaryReport],
     cleanup: &super::drop::Program,
 ) -> Result<Report, InvariantError> {
-    analyze_inner(mir, hir, symbols, external, Some(cleanup))
+    analyze_inner(mir, hir, symbols, external, Some(cleanup), None)
 }
 
-fn analyze_inner(
+pub(super) fn analyze_inner(
     mir: &Program,
     hir: &hir::Program,
     symbols: &Interner,
     external: &[SummaryReport],
     cleanup: Option<&super::drop::Program>,
+    mut memo: Option<&mut memo::Memo<'_>>,
 ) -> Result<Report, InvariantError> {
     let targets = Targets {
         hir,
+        cleanup,
         declared: hir
             .modular
             .functions
@@ -156,25 +219,23 @@ fn analyze_inner(
             .map(|definition| definition.foreign_abi.is_some())
             .collect(),
     };
-    let mut summaries = Vec::with_capacity(mir.functions.len());
-    let mut calls = Vec::with_capacity(mir.functions.len());
-    for body in &mir.functions {
-        let (mut summary, mut dependencies) = scan_body(body, hir, &targets, cleanup.is_some())?;
-        if let Some(cleanup) = cleanup {
-            scan_cleanup(
-                body.definition,
-                cleanup,
-                &targets,
-                &mut summary,
-                &mut dependencies,
-            )?;
-        }
-        summaries.push(summary);
-        calls.push(dependencies.into_iter().collect());
+    let direct = direct_effects(mir, &targets, memo.as_deref_mut())?;
+    let mut summaries = direct
+        .iter()
+        .map(|local| local.effects.clone())
+        .collect::<Vec<_>>();
+    let calls = direct
+        .iter()
+        .map(|local| local.calls.clone())
+        .collect::<Vec<_>>();
+    mark_recursive_bodies(&direct, &mut summaries);
+    if let Some(memo) = memo {
+        memo.finish(direct, &calls, &mut summaries)?;
+    } else {
+        propagate(&calls, &mut summaries)?;
     }
-    mark_recursive_bodies(mir, &targets, &calls, &mut summaries);
-    propagate(&calls, &mut summaries)?;
-    let mut violations = check_bounds(hir, symbols, &summaries);
+    let alias_conflicts = conflicts::collect(mir, &targets, &summaries)?;
+    let mut violations = check_bounds(hir, symbols, &summaries, &alias_conflicts);
     violations.extend(check_cleanup_calls(mir, hir, &targets, &summaries));
     if let Some(cleanup) = cleanup {
         violations.extend(check_drop_bodies(cleanup, &targets, &summaries));
@@ -183,12 +244,52 @@ fn analyze_inner(
         functions: summaries,
         violations,
         indices: targets.bodies,
+        alias_conflicts,
         not_analyzed: vec![
-            "runtime/checkpoint insertion and machine-PC asynchronous preemption",
-            "external boundedness and cancellation contracts absent from summary schema",
+            "native machine-PC asynchronous preemption and runtime scheduler internals",
+            "external boundedness and cancellation absent from legacy summary schemas 1/2",
             "heap/alias validity and unresolved generic or opaque Drop effects",
         ],
     })
+}
+
+fn direct_effects(
+    mir: &Program,
+    targets: &Targets<'_>,
+    mut memo: Option<&mut memo::Memo<'_>>,
+) -> Result<Vec<memo::Direct>, InvariantError> {
+    if let Some(memo) = memo.as_deref_mut()
+        && let Some(drops) = targets.cleanup
+    {
+        memo.matching_drops(drops);
+    }
+    mir.functions
+        .iter()
+        .enumerate()
+        .map(|(index, body)| {
+            if let Some(memo) = memo.as_deref_mut() {
+                if let Some(old) = targets.cleanup.and_then(|drops| memo.direct(index, drops)) {
+                    return Ok(old);
+                }
+                memo.scanned += 1;
+            }
+            let (mut effects, mut calls) = scan_body(body, targets, targets.cleanup.is_some())?;
+            if let Some(cleanup) = targets.cleanup {
+                scan_cleanup(body, cleanup, targets, &mut effects, &mut calls)?;
+            }
+            let mut recursion = calls.clone();
+            recursion.extend(
+                dispatch::recursion_targets(body, targets.hir)
+                    .into_iter()
+                    .filter_map(|id| targets.bodies.get(id.0 as usize).copied().flatten()),
+            );
+            Ok(memo::Direct {
+                effects,
+                calls: calls.into_iter().collect(),
+                recursion: recursion.into_iter().collect(),
+            })
+        })
+        .collect()
 }
 
 fn body_indices(mir: &Program, hir: &hir::Program) -> Result<Vec<Option<usize>>, InvariantError> {
@@ -204,38 +305,10 @@ fn body_indices(mir: &Program, hir: &hir::Program) -> Result<Vec<Option<usize>>,
     Ok(indices)
 }
 
-fn mark_recursive_bodies(
-    mir: &Program,
-    targets: &Targets<'_>,
-    calls: &[Vec<usize>],
-    summaries: &mut [FunctionEffects],
-) {
+fn mark_recursive_bodies(direct: &[memo::Direct], summaries: &mut [FunctionEffects]) {
     // A bounded declaration is a call-site promise, never evidence that its own
     // recursive implementation terminates. Keep recursion independent of it.
-    let edges: Vec<Vec<usize>> = mir
-        .functions
-        .iter()
-        .enumerate()
-        .map(|(index, body)| {
-            // Destructor and finite dynamic-call dependencies participate too;
-            // a local drop can recurse without a direct Core Call terminator.
-            let mut edges = calls[index].clone();
-            edges.extend(
-                body.blocks
-                    .iter()
-                    .filter_map(|block| match &block.terminator {
-                        Terminator::Call {
-                            callee: Operand::Function { definition, .. },
-                            ..
-                        } => targets.bodies.get(definition.0 as usize).copied().flatten(),
-                        _ => None,
-                    }),
-            );
-            edges.sort_unstable();
-            edges.dedup();
-            edges
-        })
-        .collect();
+    let edges: Vec<_> = direct.iter().map(|local| local.recursion.clone()).collect();
     for component in graph::components(&edges) {
         if component.len() > 1 || edges[component[0]].contains(&component[0]) {
             for node in component {
@@ -266,6 +339,7 @@ fn external_index(
 
 struct Targets<'a> {
     hir: &'a hir::Program,
+    cleanup: Option<&'a super::drop::Program>,
     declared: std::collections::BTreeMap<hir::DefId, &'a crate::modular::Contract>,
     intrinsics: &'a std::collections::BTreeMap<hir::DefId, crate::contracts::Intrinsic>,
     bodies: Vec<Option<usize>>,
@@ -275,7 +349,6 @@ struct Targets<'a> {
 
 fn scan_body(
     body: &Body,
-    hir: &hir::Program,
     targets: &Targets<'_>,
     has_cleanup: bool,
 ) -> Result<(FunctionEffects, BTreeSet<usize>), InvariantError> {
@@ -283,41 +356,38 @@ fn scan_body(
     let reachable = reachable_blocks(body.entry, &edges)?;
     let mut summary = FunctionEffects::empty(body.definition);
     let mut dependencies = BTreeSet::new();
-    let witnesses = body
-        .blocks
-        .iter()
-        .any(|block| matches!(block.terminator, Terminator::DynCall { .. }))
-        .then(|| dispatch::Witnesses::compute(body));
+    let witnesses = dispatch::Witnesses::compute(body);
     for (index, block) in body.blocks.iter().enumerate() {
         if !reachable[index] {
             continue;
         }
-        if block.statements.iter().any(|statement| matches!(&statement.kind,
-            super::StatementKind::Assign { destination, .. } if destination.projection.contains(&super::Projection::Deref))) {
-            summary.effects.insert(Effect::MemoryWrite);
-        }
+        scan_statements(block, &mut summary);
         match &block.terminator {
             Terminator::Spawn { .. } => {
-                summary
-                    .effects
-                    .extend([Effect::Allocate, Effect::AsyncPreempt, Effect::Cancel]);
+                summary.effects.extend([
+                    Effect::Allocate,
+                    Effect::AsyncPreempt,
+                    Effect::Cancel,
+                    Effect::Poll,
+                ]);
+            }
+            Terminator::Poll { reason, .. } => {
+                summary.effects.insert(Effect::Cancel);
+                if !matches!(
+                    reason,
+                    super::PollReason::BeforeSpawn | super::PollReason::AfterSpawn
+                ) {
+                    summary.effects.insert(Effect::Poll);
+                }
             }
             Terminator::TaskDrain { .. } => {
                 summary.effects.insert(Effect::Park);
             }
-            Terminator::Call { callee, .. } => {
-                scan_call(callee, targets, &mut summary, &mut dependencies)?;
-            }
-            Terminator::DynCall {
-                receiver,
-                trait_method,
-                ..
-            } => {
-                scan_dynamic(
-                    receiver,
-                    *trait_method,
-                    witnesses.as_ref(),
-                    hir,
+            Terminator::Call { .. } | Terminator::DynCall { .. } => {
+                scan_invocation(
+                    body,
+                    &block.terminator,
+                    &witnesses,
                     targets,
                     &mut summary,
                     &mut dependencies,
@@ -340,8 +410,65 @@ fn scan_body(
     Ok((summary, dependencies))
 }
 
+fn scan_invocation(
+    body: &Body,
+    terminator: &Terminator,
+    witnesses: &dispatch::Witnesses,
+    targets: &Targets<'_>,
+    summary: &mut FunctionEffects,
+    dependencies: &mut BTreeSet<usize>,
+) -> Result<(), InvariantError> {
+    match terminator {
+        Terminator::Call {
+            callee,
+            type_arguments,
+            ..
+        } => {
+            if matches!(callee, Operand::Function { .. }) {
+                scan_instantiated_call(callee, type_arguments, targets, summary, dependencies)
+            } else {
+                dispatch::scan_indirect(callee, body, witnesses, targets, summary, dependencies)
+            }
+        }
+        Terminator::DynCall {
+            receiver,
+            trait_method,
+            ..
+        } => scan_dynamic(
+            receiver,
+            *trait_method,
+            Some(witnesses),
+            targets.hir,
+            targets,
+            summary,
+            dependencies,
+        ),
+        _ => Ok(()),
+    }
+}
+
+fn scan_statements(block: &super::Block, summary: &mut FunctionEffects) {
+    use super::{Projection, StatementKind};
+    for statement in &block.statements {
+        match &statement.kind {
+            StatementKind::RegistryStart(_) => {
+                // Even an empty scope allocates a runtime group. Failure is
+                // fatal because scope entry has no admission-error value.
+                summary.effects.insert(Effect::Allocate);
+                summary.may_abort = true;
+            }
+            StatementKind::Assign { destination, .. }
+                if destination.projection.contains(&Projection::Deref) =>
+            {
+                summary.effects.insert(Effect::MemoryWrite);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn scan_cleanup(
-    definition: hir::DefId,
+    core: &Body,
     cleanup: &super::drop::Program,
     targets: &Targets<'_>,
     summary: &mut FunctionEffects,
@@ -351,7 +478,7 @@ fn scan_cleanup(
     let body = cleanup
         .functions
         .iter()
-        .find(|body| body.definition == definition)
+        .find(|body| body.definition == core.definition)
         .ok_or_else(|| error("effect analysis has no matching cleanup body"))?;
     let mut pending: Vec<_> = body
         .blocks
@@ -361,6 +488,26 @@ fn scan_cleanup(
             _ => None,
         })
         .collect();
+    // The registry, not the observation handle, owns every pending result.
+    // Include possible unobserved-result destructors in this scope's effects.
+    for block in &core.blocks {
+        if let Terminator::Spawn { child_result, .. } = block.terminator {
+            let value = cleanup
+                .value_glue(child_result)
+                .ok_or_else(|| error("scope result has no verified drop glue"))?;
+            pending.push(value);
+        }
+    }
+    scan_glue_worklist(pending, cleanup, targets, summary, dependencies)
+}
+
+fn scan_glue_worklist(
+    mut pending: Vec<super::drop::GlueId>,
+    cleanup: &super::drop::Program,
+    targets: &Targets<'_>,
+    summary: &mut FunctionEffects,
+    dependencies: &mut BTreeSet<usize>,
+) -> Result<(), InvariantError> {
     let mut seen = HashSet::new();
     while let Some(id) = pending.pop() {
         if !seen.insert(id) {
@@ -388,6 +535,45 @@ fn scan_cleanup_glue(
     use super::drop::GlueKind as G;
     match kind {
         G::Trivial => {}
+        G::Channel { element, .. } => {
+            summary
+                .effects
+                .extend([Effect::MemoryWrite, Effect::MemoryFree]);
+            pending.push(*element);
+        }
+        G::Mutex { element } => {
+            summary
+                .effects
+                .extend([Effect::MemoryWrite, Effect::MemoryFree]);
+            pending.push(*element);
+        }
+        G::MutexGuard => {
+            summary.effects.insert(Effect::MemoryWrite);
+        }
+        G::Condvar => {
+            summary.effects.insert(Effect::MemoryFree);
+        }
+        G::Shared { element } => {
+            summary
+                .effects
+                .extend([Effect::MemoryWrite, Effect::MemoryFree]);
+            pending.push(*element);
+        }
+        G::Weak => {
+            summary
+                .effects
+                .extend([Effect::MemoryWrite, Effect::MemoryFree]);
+        }
+        G::Owned { element } | G::Vector { element } => {
+            summary.effects.insert(Effect::MemoryFree);
+            pending.push(*element);
+        }
+        G::ErasedOwned => {
+            summary
+                .effects
+                .extend([Effect::MemoryWrite, Effect::MemoryFree, Effect::Ffi]);
+            summary.bounded = summary.bounded.max(Boundedness::Unknown);
+        }
         G::Record(fields) => pending.extend(fields.iter().map(|field| field.glue)),
         G::Enum(variants) => pending.extend(
             variants
@@ -406,7 +592,30 @@ fn scan_cleanup_glue(
         G::Destructor { destructor, .. } => {
             scan_destructor(destructor.definition, targets, summary, dependencies)?
         }
-        G::TaskHandle | G::Parameter { .. } | G::Manual => {
+        G::Parameter { owner, index } => {
+            // A type parameter can run any valid user Drop, whose language
+            // contract is bounded, nosuspend/nocancel/nopanic/noalloc. Concrete
+            // specialization still checks its actual glue; opaque/manual and
+            // runtime handle cleanup do not acquire this guarantee.
+            let row = targets
+                .hir
+                .types
+                .parameter_drop_row(*owner, *index)
+                .ok_or_else(|| error("generic drop has no typed effect descriptor"))?;
+            summary.effects.include_bound(
+                Some(row),
+                &BTreeSet::from([Effect::MemoryWrite, Effect::MemoryFree, Effect::Ffi]),
+                &targets.hir.types,
+            );
+        }
+        // The handle drop is a no-op; result cleanup runs in the scope drain.
+        G::TaskHandle => {}
+        G::Supervisor | G::Observation => {
+            summary
+                .effects
+                .extend([Effect::MemoryWrite, Effect::MemoryFree, Effect::Ffi]);
+        }
+        G::Manual => {
             summary.unknown.insert(Unknown::DropGlue);
             summary.bounded = summary.bounded.max(Boundedness::Unknown);
         }
@@ -420,6 +629,12 @@ fn scan_destructor(
     summary: &mut FunctionEffects,
     dependencies: &mut BTreeSet<usize>,
 ) -> Result<(), InvariantError> {
+    // Drop's fixed declaration bound is a caller promise, not a termination
+    // proof of its implementation. Keep actual cleanup edges in the SCC graph
+    // even when ordinary effect dispatch can use the published upper bound.
+    if let Some(index) = targets.bodies.get(definition.0 as usize).copied().flatten() {
+        dependencies.insert(index);
+    }
     scan_call(
         &Operand::Function {
             definition,
@@ -455,11 +670,25 @@ fn check_drop_bodies(
             .copied()
             .flatten()
             .and_then(|index| summaries.get(index));
-        if summary.is_none_or(|summary| !summary.cleanup_safe()) {
+        let safe = if let Some(summary) = summary {
+            summary.cleanup_safe()
+        } else {
+            targets.hir.modular.imported.contains_key(&definition)
+                && targets
+                    .hir
+                    .modular
+                    .functions
+                    .get(&definition)
+                    .is_some_and(|contract| {
+                        contract.explicit && contract.row.is_none() && contract.cleanup_safe()
+                    })
+        };
+        if !safe {
             failures.push(EffectViolation {
                 definition,
                 span: targets.hir.definitions[definition].span,
                 message: "transformed destructor must retain bounded nosuspend, nocancel, nopanic and noalloc effects".into(),
+                kind: ViolationKind::Operation,
             });
         }
     }
@@ -472,6 +701,16 @@ fn scan_call(
     summary: &mut FunctionEffects,
     dependencies: &mut BTreeSet<usize>,
 ) -> Result<(), InvariantError> {
+    scan_instantiated_call(callee, &[], targets, summary, dependencies)
+}
+
+fn scan_instantiated_call(
+    callee: &Operand,
+    arguments: &[crate::types::GenericArg],
+    targets: &Targets<'_>,
+    summary: &mut FunctionEffects,
+    dependencies: &mut BTreeSet<usize>,
+) -> Result<(), InvariantError> {
     let Operand::Function { definition, .. } = callee else {
         summary.unknown.insert(Unknown::IndirectCall);
         summary.bounded = summary.bounded.max(Boundedness::Unknown);
@@ -480,10 +719,27 @@ fn scan_call(
     let index = definition.0 as usize;
     if let Some(&role) = targets.intrinsics.get(definition) {
         intrinsic_effects(role, summary);
+        if crate::vector::drops_elements(role) {
+            scan_vector_drop(*definition, arguments, targets, summary, dependencies)?;
+        }
         return Ok(());
     }
     if let Some(contract) = targets.declared.get(definition) {
-        summary.effects.extend(&contract.upper);
+        let row = match contract.row {
+            Some(row) => Some(
+                targets
+                    .hir
+                    .types
+                    .effect_row_instance(row, *definition, arguments)
+                    .ok_or_else(|| {
+                        error("call effect row has no validated generic substitution")
+                    })?,
+            ),
+            None => None,
+        };
+        summary
+            .effects
+            .include_bound(row, &contract.upper, &targets.hir.types);
         if !contract.bounded {
             summary.bounded = summary.bounded.max(Boundedness::Unknown);
         }
@@ -499,31 +755,268 @@ fn scan_call(
         if targets.foreign[index] {
             summary.effects.insert(Effect::Ffi);
         }
-        summary.unknown.insert(Unknown::ExternalCall);
-        summary.bounded = summary.bounded.max(Boundedness::Unknown);
         if let Some(report) = targets.external[index] {
             summary.assumptions.insert(report.assumption);
             external_effects(report, summary);
+            if crate::external::native::blocking_c_import(targets.hir, report) {
+                summary.effects.extend([Effect::Park, Effect::Cancel]);
+                summary.bounded = Boundedness::MayDiverge;
+            }
+            if !complete_external_effects(report) {
+                summary.unknown.insert(Unknown::ExternalCall);
+            }
+            if report.effects.bounded != Some(true) {
+                summary.bounded = summary.bounded.max(Boundedness::Unknown);
+            }
+        } else {
+            summary.unknown.insert(Unknown::ExternalCall);
+            summary.bounded = summary.bounded.max(Boundedness::Unknown);
         }
     }
     Ok(())
 }
 
+fn scan_vector_drop(
+    definition: hir::DefId,
+    arguments: &[crate::types::GenericArg],
+    targets: &Targets<'_>,
+    summary: &mut FunctionEffects,
+    dependencies: &mut BTreeSet<usize>,
+) -> Result<(), InvariantError> {
+    let Some(element) = crate::vector::call_element(targets.hir, definition, arguments) else {
+        summary.effects.insert(Effect::Ffi);
+        return Ok(());
+    };
+    if let crate::types::Ty::Parameter { owner, index } = targets.hir.types.get(element) {
+        let row = targets
+            .hir
+            .types
+            .parameter_drop_row(*owner, *index)
+            .ok_or_else(|| error("generic vector drop has no typed effect descriptor"))?;
+        summary.effects.include_bound(
+            Some(row),
+            &BTreeSet::from([Effect::MemoryWrite, Effect::MemoryFree, Effect::Ffi]),
+            &targets.hir.types,
+        );
+        return Ok(());
+    }
+    if let Some(cleanup) = targets.cleanup
+        && let Some(glue) = cleanup.value_glue(element)
+    {
+        return scan_glue_worklist(vec![glue], cleanup, targets, summary, dependencies);
+    }
+    summary.effects.insert(Effect::Ffi);
+    Ok(())
+}
+
 fn intrinsic_effects(role: crate::contracts::Intrinsic, summary: &mut FunctionEffects) {
     use crate::contracts::Intrinsic as I;
+    if role.parks() {
+        summary.effects.extend([Effect::Park, Effect::Cancel]);
+    }
+    if let Some(effects) = crate::vector::effects(role) {
+        summary.effects.extend(effects);
+        summary.may_abort |= crate::vector::drops_elements(role);
+        return;
+    }
+    if crate::task_local::intrinsic(role) {
+        match role {
+            I::LocalKeyNew => {
+                summary
+                    .effects
+                    .extend([Effect::MemoryWrite, Effect::Poll, Effect::Cancel]);
+                summary.bounded = Boundedness::MayDiverge;
+            }
+            I::LocalSet => {
+                summary.effects.extend([
+                    Effect::Allocate,
+                    Effect::MemoryWrite,
+                    Effect::MemoryFree,
+                    Effect::Ffi,
+                ]);
+            }
+            I::LocalTake => {
+                summary
+                    .effects
+                    .extend([Effect::MemoryWrite, Effect::MemoryFree]);
+            }
+            _ => {
+                summary.effects.insert(Effect::Ffi);
+            }
+        }
+        return;
+    }
+    if crate::supervised::intrinsic(role) {
+        summary.effects.insert(Effect::MemoryWrite);
+        if matches!(
+            role,
+            I::SupervisorNew
+                | I::ExecutorNew
+                | I::SupervisorSpawn
+                | I::ExecutorSpawn
+                | I::LocalSpawn
+        ) {
+            summary
+                .effects
+                .extend([Effect::Allocate, Effect::MemoryFree, Effect::Ffi]);
+        }
+        if matches!(role, I::SupervisorSpawn | I::ExecutorSpawn | I::LocalSpawn) {
+            summary.effects.extend([Effect::Poll, Effect::Cancel]);
+            summary.bounded = Boundedness::MayDiverge;
+        }
+        if matches!(
+            role,
+            I::ExecutorNew | I::SupervisorWait | I::ObservationJoin
+        ) {
+            summary.bounded = Boundedness::MayDiverge;
+        }
+        if role == I::ObservationJoin {
+            summary.effects.extend([Effect::MemoryFree, Effect::Ffi]);
+        }
+        return;
+    }
+    if matches!(role, I::TimeNow | I::TimeSleep | I::RwPause) {
+        if role != I::TimeNow {
+            summary.bounded = Boundedness::MayDiverge;
+        } else {
+            // An external clock read is not a pure, stable fact. Preserve an
+            // observable environment effect even though it writes no Cavo T.
+            summary.effects.insert(Effect::Ffi);
+        }
+        return;
+    }
+    if role == I::SelectWait {
+        summary
+            .effects
+            .extend([Effect::Allocate, Effect::MemoryWrite, Effect::MemoryFree]);
+        summary.bounded = Boundedness::MayDiverge;
+        return;
+    }
+    if crate::channel::intrinsic(role) {
+        summary.effects.insert(Effect::MemoryWrite);
+        match role {
+            I::ChannelNew => {
+                summary.effects.insert(Effect::Allocate);
+            }
+            I::ChannelSend => {
+                summary
+                    .effects
+                    .extend([Effect::Allocate, Effect::MemoryFree, Effect::Ffi]);
+                summary.bounded = Boundedness::MayDiverge;
+            }
+            I::ChannelRecv => {
+                summary.effects.insert(Effect::MemoryFree);
+                summary.bounded = Boundedness::MayDiverge;
+            }
+            I::ChannelClone => {
+                summary
+                    .effects
+                    .extend([Effect::MemoryWrite, Effect::Poll, Effect::Cancel]);
+                summary.bounded = Boundedness::MayDiverge;
+            }
+            _ => {
+                summary.effects.insert(Effect::MemoryWrite);
+            }
+        }
+        return;
+    }
+    if crate::locks::intrinsic(role) {
+        match role {
+            I::MutexNew | I::CondvarNew => {
+                summary.effects.insert(Effect::Allocate);
+            }
+            I::MutexLock | I::CondvarWait => {
+                summary.bounded = Boundedness::MayDiverge;
+            }
+            I::MutexLockUntil => {
+                summary.effects.extend([Effect::MemoryWrite, Effect::Ffi]);
+                summary.bounded = Boundedness::MayDiverge;
+            }
+            I::CondvarNotifyOne | I::CondvarNotifyAll => {
+                summary.effects.insert(Effect::MemoryWrite);
+            }
+            _ => {}
+        }
+        return;
+    }
+    if crate::shared::intrinsic(role) {
+        match role {
+            I::SharedNew => {
+                summary.effects.insert(Effect::Allocate);
+            }
+            I::SharedGet | I::SharedPtrEq => {}
+            _ => {
+                summary
+                    .effects
+                    .extend([Effect::MemoryWrite, Effect::Poll, Effect::Cancel]);
+                summary.bounded = Boundedness::MayDiverge;
+            }
+        }
+        return;
+    }
+    if crate::cell::intrinsic(role) {
+        if !matches!(role, I::CellNew | I::CellIntoInner) {
+            summary.effects.insert(Effect::MemoryWrite);
+        }
+        return;
+    }
+    if crate::sys_io::intrinsic(role) {
+        crate::sys_io::effects(role, summary);
+        return;
+    }
+    if crate::atomic::intrinsic(role) {
+        if role != I::AtomicNew {
+            summary.effects.insert(Effect::MemoryWrite);
+        }
+        return;
+    }
     match role {
+        I::Simd(operation) => summary.may_abort |= operation.checked(),
+        I::Scalar(crate::std_scalar::ScalarOp::ParseFloat) => {
+            summary.effects.extend([Effect::Ffi, Effect::MemoryWrite]);
+        }
+        I::Scalar(crate::std_scalar::ScalarOp::Float(operation)) if operation.may_use_libm() => {
+            summary.effects.insert(Effect::Ffi);
+        }
+        I::Panic | I::Assert => {
+            summary.effects.insert(Effect::Panic);
+        }
+        I::OwnedNew => {
+            summary.effects.insert(Effect::Allocate);
+        }
+        I::OwnedTake => {
+            summary.effects.insert(Effect::MemoryFree);
+        }
         I::Allocate => {
             summary.effects.insert(Effect::Allocate);
             summary.may_abort = true;
         }
-        I::TaskJoin => {
-            summary.effects.extend([Effect::Park, Effect::Cancel]);
+        I::StrFromUtf8 => {
+            summary.effects.extend([Effect::Poll, Effect::Cancel]);
+        }
+        I::StringAsStr => {}
+        I::TaskJoin => {}
+        I::IoWrite | I::IoWriteInteger | I::IoWriteBytes | I::IoWriteFormat | I::IoWriteStyled => {
+            summary.effects.insert(Effect::MemoryWrite);
+            summary.may_abort = true;
+        }
+        I::TaskCancel => {
+            summary.effects.insert(Effect::MemoryWrite);
         }
         I::Deallocate => {
             summary.effects.insert(Effect::MemoryFree);
             summary.may_abort = true;
         }
-        I::Take | I::Initialize | I::Replace | I::WriteUnaligned => {
+        I::Take
+        | I::FormatInteger
+        | I::FormatPrepare
+        | I::Initialize
+        | I::Replace
+        | I::Exchange
+        | I::MemReplace
+        | I::MemSwap
+        | I::SliceSwap
+        | I::WriteUnaligned => {
             summary.effects.insert(Effect::MemoryWrite);
             summary.may_abort = true;
         }
@@ -553,8 +1046,7 @@ fn scan_dynamic(
     let Some(implementations) =
         witnesses.and_then(|witnesses| witnesses.targets(receiver, method, hir))
     else {
-        summary.unknown.insert(Unknown::IndirectCall);
-        summary.bounded = summary.bounded.max(Boundedness::Unknown);
+        dispatch::open_effects(summary);
         return Ok(());
     };
     for definition in implementations {
@@ -580,28 +1072,45 @@ fn external_effects(report: &SummaryReport, summary: &mut FunctionEffects) {
             summary.effects.insert(effect);
         }
     }
+    if report.effects.no_cancel != Some(true) {
+        summary.effects.insert(Effect::Cancel);
+    }
+}
+
+fn complete_external_effects(report: &SummaryReport) -> bool {
+    report.schema >= 3
+        && [
+            report.effects.no_unwind,
+            report.effects.no_suspend,
+            report.effects.no_block,
+            report.effects.no_allocate,
+            report.effects.no_cancel,
+            report.effects.bounded,
+        ]
+        .iter()
+        .all(Option::is_some)
 }
 
 pub(super) fn propagate(
     edges: &[Vec<usize>],
     summaries: &mut [FunctionEffects],
 ) -> Result<(), InvariantError> {
+    propagate_cached(edges, summaries, None)
+}
+
+fn propagate_cached(
+    edges: &[Vec<usize>],
+    summaries: &mut [FunctionEffects],
+    cached: Option<(&[FunctionEffects], &[bool])>,
+) -> Result<(), InvariantError> {
     let mut retained_assumptions = 0usize;
     for component in graph::components(edges) {
-        let mut combined = FunctionEffects::empty(summaries[component[0]].definition);
-        let members: HashSet<_> = component.iter().copied().collect();
-        let recursive = component.len() > 1 || edges[component[0]].contains(&component[0]);
-        for &node in &component {
-            combined.include(&summaries[node]);
-            for &dependency in &edges[node] {
-                if !members.contains(&dependency) {
-                    combined.include(&summaries[dependency]);
-                }
-            }
-        }
-        if recursive {
-            combined.bounded = Boundedness::MayDiverge;
-        }
+        let mut combined = cached
+            .filter(|(_, dirty)| component.iter().all(|&id| !dirty[id]))
+            .map_or_else(
+                || combine_component(&component, edges, summaries),
+                |(previous, _)| previous[component[0]].clone(),
+            );
         retained_assumptions = retained_assumptions
             .checked_add(combined.assumptions.len().saturating_mul(component.len()))
             .ok_or_else(|| error("effect assumption closure exceeds its resource limit"))?;
@@ -620,6 +1129,26 @@ pub(super) fn propagate(
     Ok(())
 }
 
+fn combine_component(
+    component: &[usize],
+    edges: &[Vec<usize>],
+    summaries: &[FunctionEffects],
+) -> FunctionEffects {
+    let mut result = FunctionEffects::empty(summaries[component[0]].definition);
+    let members: HashSet<_> = component.iter().copied().collect();
+    for &node in component {
+        result.include(&summaries[node]);
+        for &callee in &edges[node] {
+            if !members.contains(&callee) {
+                result.include(&summaries[callee]);
+            }
+        }
+    }
+    if component.len() > 1 || edges[component[0]].contains(&component[0]) {
+        result.bounded = Boundedness::MayDiverge;
+    }
+    result
+}
 fn cfg_edges(body: &Body) -> Result<Vec<Vec<usize>>, InvariantError> {
     if body.blocks.len() > 200_000 {
         return Err(error("effect CFG exceeds its resource limit"));
@@ -645,6 +1174,7 @@ fn cfg_edges(body: &Body) -> Result<Vec<Vec<usize>>, InvariantError> {
 
 fn successors(terminator: &Terminator) -> Vec<BlockId> {
     match terminator {
+        Terminator::Poll { normal, cancel, .. } => vec![*normal, *cancel],
         Terminator::Spawn {
             normal,
             panic,
@@ -744,8 +1274,11 @@ fn reachable_without_call_failure(
         if std::mem::replace(&mut seen[block], true) {
             continue;
         }
-        if let Terminator::Call { normal, .. } | Terminator::DynCall { normal, .. } =
-            body.blocks[block].terminator
+        // Call effects are accounted for by the callee. Spawn admission
+        // returns its failure on the normal edge, and child panic is joined.
+        if let Terminator::Call { normal, .. }
+        | Terminator::DynCall { normal, .. }
+        | Terminator::Spawn { normal, .. } = body.blocks[block].terminator
         {
             pending.push(normal.0 as usize);
         } else {
@@ -759,23 +1292,28 @@ fn check_bounds(
     hir: &hir::Program,
     symbols: &Interner,
     summaries: &[FunctionEffects],
+    alias_conflicts: &std::collections::BTreeMap<hir::DefId, crate::diagnostic::Diagnostic>,
 ) -> Vec<EffectViolation> {
     let mut violations = Vec::new();
     for summary in summaries {
         let definition = &hir.definitions[summary.definition];
         if let Some(contract) = hir.modular.functions.get(&summary.definition) {
-            if !summary.effects.is_subset(&contract.upper)
+            let detail = alias_conflicts.get(&summary.definition);
+            if detail.is_some()
+                || !summary.effects.is_subset(&contract.upper)
                 || contract.bounded && summary.bounded != Boundedness::Established
                 || !summary.unknown.is_empty() && contract.upper != all_effects()
             {
-                violations.push(violation(
-                    summary.definition,
-                    definition.span,
-                    "implementation effects do not refine the declaration contract".into(),
-                ));
+                violations.push(EffectViolation {
+                    definition: summary.definition,
+                    span: detail.map_or(definition.span, |diagnostic| diagnostic.primary),
+                    message: "implementation effects do not refine the declaration contract".into(),
+                    kind: ViolationKind::Declaration,
+                });
             }
             continue;
         }
+        violations.extend(check_callable_signature(hir, summary));
         for attribute in &definition.attributes {
             let name = symbols.get(attribute.name);
             let forbidden = match attribute_bound(name, attribute, symbols) {
@@ -801,6 +1339,28 @@ fn check_bounds(
     violations
 }
 
+fn check_callable_signature(
+    hir: &hir::Program,
+    summary: &FunctionEffects,
+) -> Option<EffectViolation> {
+    let definition = &hir.definitions[summary.definition];
+    let ty = hir.types.callable(definition.ty)?;
+    let crate::types::Ty::Function { effects, .. } = hir.types.get(ty) else {
+        return None;
+    };
+    let exceeds = !summary.effects.is_subset(&effects.upper)
+        || effects.bounded && summary.bounded != Boundedness::Established
+        || !summary.unknown.is_empty() && effects.upper != all_effects();
+    exceeds.then(|| {
+        violation(
+            summary.definition,
+            definition.span,
+            "generated callable implementation exceeds its typed effect or termination bound"
+                .into(),
+        )
+    })
+}
+
 fn check_cleanup_calls(
     mir: &Program,
     hir: &hir::Program,
@@ -823,7 +1383,14 @@ fn check_cleanup_calls(
                     callee: Operand::Function { definition, .. },
                     ..
                 } => Some(BTreeSet::from([*definition])),
-                Terminator::Call { .. } => None,
+                Terminator::Call { callee, .. } => {
+                    let mut bound = FunctionEffects::empty(body.definition);
+                    dispatch::callable_effects(callee, body, hir, &mut bound);
+                    if bound.cleanup_safe() {
+                        continue;
+                    }
+                    None
+                }
                 Terminator::DynCall {
                     receiver,
                     trait_method,
@@ -834,17 +1401,9 @@ fn check_cleanup_calls(
                 _ => continue,
             };
             let established = methods.is_some_and(|methods| {
-                methods.into_iter().all(|definition| {
-                    if let Some(contract) = targets.declared.get(&definition) {
-                        return contract.cleanup_safe();
-                    }
-                    targets
-                        .bodies
-                        .get(definition.0 as usize)
-                        .copied()
-                        .flatten()
-                        .is_some_and(|index| summaries[index].cleanup_safe())
-                })
+                methods
+                    .into_iter()
+                    .all(|definition| cleanup_target(definition, targets, summaries))
             });
             // Redirecting failures to Abort enforces fatal cleanup failure, but
             // does not prove boundedness or the absence of forbidden effects.
@@ -858,6 +1417,33 @@ fn check_cleanup_calls(
         }
     }
     violations
+}
+
+fn cleanup_target(
+    definition: hir::DefId,
+    targets: &Targets<'_>,
+    summaries: &[FunctionEffects],
+) -> bool {
+    if let Some(&role) = targets.intrinsics.get(&definition) {
+        return intrinsic_cleanup_safe(definition, role);
+    }
+    if let Some(contract) = targets.declared.get(&definition) {
+        return contract.cleanup_safe();
+    }
+    targets
+        .bodies
+        .get(definition.0 as usize)
+        .copied()
+        .flatten()
+        .is_some_and(|index| summaries[index].cleanup_safe())
+}
+
+fn intrinsic_cleanup_safe(definition: hir::DefId, role: crate::contracts::Intrinsic) -> bool {
+    // A validated compiler role owns its effect summary. A declaration alone
+    // cannot make a parking, allocating or unbounded intrinsic cleanup-safe.
+    let mut effects = FunctionEffects::empty(definition);
+    intrinsic_effects(role, &mut effects);
+    effects.cleanup_safe()
 }
 
 fn attribute_bound(
@@ -884,7 +1470,7 @@ fn attribute_bound(
             TokenKind::Ident(symbol) => {
                 let name = symbols.get(symbol);
                 permitted
-                    .insert(effect_named(name).ok_or_else(|| format!("unknown effect `{name}`"))?);
+                    .insert(Effect::named(name).ok_or_else(|| format!("unknown effect `{name}`"))?);
             }
             TokenKind::Comma | TokenKind::Pipe => {}
             _ => return Err("effect bounds contain only effect names and separators".into()),
@@ -895,35 +1481,8 @@ fn attribute_bound(
     ))
 }
 
-fn effect_named(name: &str) -> Option<Effect> {
-    Some(match name {
-        "poll" => Effect::Poll,
-        "async_preempt" => Effect::AsyncPreempt,
-        "park" => Effect::Park,
-        "cancel" => Effect::Cancel,
-        "panic" => Effect::Panic,
-        "alloc" => Effect::Allocate,
-        "ffi" => Effect::Ffi,
-        "block" => Effect::Block,
-        "thread" => Effect::Thread,
-        _ => return None,
-    })
-}
-
 pub(crate) fn all_effects() -> BTreeSet<Effect> {
-    BTreeSet::from([
-        Effect::MemoryWrite,
-        Effect::MemoryFree,
-        Effect::Poll,
-        Effect::AsyncPreempt,
-        Effect::Park,
-        Effect::Cancel,
-        Effect::Panic,
-        Effect::Allocate,
-        Effect::Ffi,
-        Effect::Block,
-        Effect::Thread,
-    ])
+    Effect::ALL.into_iter().collect()
 }
 
 fn cleanup_forbidden() -> BTreeSet<Effect> {
@@ -944,6 +1503,7 @@ fn violation(definition: hir::DefId, span: Span, message: String) -> EffectViola
         definition,
         span,
         message,
+        kind: ViolationKind::Operation,
     }
 }
 fn error(message: &str) -> InvariantError {

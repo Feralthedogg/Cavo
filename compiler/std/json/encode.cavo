@@ -1,0 +1,120 @@
+module std::json;
+
+struct EncodingFrame { usize end; bool object; bool has_child; }
+impl Copy for EncodingFrame {}
+
+struct Encoder { Vec<u8> output; usize limit; }
+
+impl Encoder {
+    @effects(*)
+    Result<void, Error> bytes(&mut self, &[u8] data, usize start, usize count) {
+        if (count > self.limit - self.output.len()) { return Result::Err(Error::Limit(Limit::Output, self.limit)); }
+        std::vec::extend_bytes(&mut self.output, data, start, count)?;
+        return Result::Ok(());
+    }
+
+    @effects(*)
+    Result<void, Error> text(&mut self, &str data) {
+        auto bytes = std::str::as_bytes(data);
+        return self.bytes(bytes, 0, slice::len(bytes));
+    }
+
+    @effects(*)
+    Result<void, Error> escape(&mut self, u8 value) {
+        u8 short = match (value) {
+            8 => 98, 9 => 116, 10 => 110, 12 => 102, 13 => 114,
+            34 | 92 => value, _ => 0,
+        };
+        if (short != 0) {
+            u8[2] escaped = [92, short];
+            return self.bytes(&escaped, 0, 2);
+        }
+        auto digits = std::str::as_bytes("0123456789abcdef");
+        u8[6] escaped = [92, 117, 48, 48, digits[(value >> 4) as usize], digits[(value & 15) as usize]];
+        return self.bytes(&escaped, 0, 6);
+    }
+
+    @effects(*)
+    Result<void, Error> string(&mut self, &str text) {
+        auto bytes = std::str::as_bytes(text);
+        self.text("\"")?;
+        usize first = 0;
+        for (usize index = 0; index < slice::len(bytes); index += 1) {
+            u8 value = bytes[index];
+            if (value >= 32 && value != 34 && value != 92) { continue; }
+            self.bytes(bytes, first, index - first)?;
+            self.escape(value)?;
+            first = index + 1;
+        }
+        self.bytes(bytes, first, slice::len(bytes) - first)?;
+        return self.text("\"");
+    }
+
+    @effects(*)
+    Result<Option<EncodingFrame>, Error> node(&mut self, &Document document, Node node) {
+        match (node.data) {
+            Data::Null => { self.text("null")?; },
+            Data::Bool(value) => { self.text(if (value) { "true" } else { "false" })?; },
+            Data::Number(span) => { self.text(document.text_at(span))?; },
+            Data::String(span) => { self.string(document.text_at(span))?; },
+            Data::Array(_) | Data::Object(_) => {
+                bool object = match (node.data) { Data::Object(_) => true, _ => false };
+                self.text(if (object) { "{" } else { "[" })?;
+                return Result::Ok(some(EncodingFrame { end: node.next, object, has_child: false }));
+            },
+        };
+        return Result::Ok(none);
+    }
+}
+
+@effects(*)
+Result<void, Error> emit_node(&mut Encoder output, &mut Vec<EncodingFrame> frames, &Document document, Node node) {
+    if (!frames.is_empty()) {
+        usize top = frames.len() - 1;
+        if (frames.as_slice()[top].has_child) { output.text(",")?; }
+        frames.as_mut_slice()[top].has_child = true;
+        match (node.key) {
+            Option::Some(span) => { output.string(document.text_at(span))?; output.text(":")?; }, _ => {},
+        };
+    }
+    match (output.node(document, node)?) {
+        Option::Some(frame) => { if (frames.push(frame).is_err()) { return Result::Err(Error::Allocation); } }, _ => {},
+    };
+    return Result::Ok(());
+}
+
+@effects(*)
+Result<void, Error> close_frames(&mut Encoder output, &mut Vec<EncodingFrame> frames, usize end) {
+    while (!frames.is_empty()) {
+        auto top = frames.as_slice()[frames.len() - 1];
+        if (top.end != end) { break; }
+        auto removed = frames.pop();
+        output.text(if (top.object) { "}" } else { "]" })?;
+    }
+    return Result::Ok(());
+}
+
+@effects(*)
+pub Result<Vec<u8>, Error> encode(&Document document) {
+    return encode_with_limit(document, Limits::defaults().output_bytes);
+}
+
+@effects(*)
+pub Result<Vec<u8>, Error> encode_with_limit(&Document document, usize output_bytes) {
+    auto output = Encoder { output: Vec::new(), limit: output_bytes };
+    auto frames = Vec::<EncodingFrame>::new();
+    auto nodes = document.nodes.as_slice();
+    for (usize index = 0; index < slice::len(nodes); index += 1) {
+        emit_node(&mut output, &mut frames, document, nodes[index])?;
+        close_frames(&mut output, &mut frames, index + 1)?;
+    }
+    return Result::Ok(move output.output);
+}
+
+@effects(*)
+pub Result<void, Error> write_to<effect W, S>(&mut S destination, &Document document, usize output_bytes, Option<time::Deadline> deadline)
+where S: io::Writer<effect(W)> {
+    auto bytes = encode_with_limit(document, output_bytes)?;
+    destination.write_fully(bytes.as_slice(), deadline)?;
+    return Result::Ok(());
+}

@@ -1,0 +1,195 @@
+// cavodb bench: throughput, scan latency and version reclamation.
+//
+// Throughput and latency depend on the machine and the build; run a release
+// build for meaningful numbers. The reclamation section checks exact version
+// counts and its failures become the exit code.
+
+import std::db;
+import std::sync::atomic;
+import std::time;
+
+const usize KEYS = 1000;
+const usize ROUNDS = 20;
+
+u64 now() { return time::Instant::now().as_nanos(); }
+
+u64 rate(usize operations, u64 nanos) {
+    if (nanos == 0) { return 0; }
+    return (operations as u64) * 1000000000 / nanos;
+}
+
+void sort_samples(&mut Vec<u64> samples) {
+    auto items = samples.as_mut_slice();
+    usize length = slice::len(&*items);
+    for (usize i = 1; i < length; i += 1) {
+        u64 value = items[i];
+        usize j = i;
+        while (j > 0 && items[j - 1] > value) {
+            items[j] = items[j - 1];
+            j -= 1;
+        }
+        items[j] = value;
+    }
+}
+
+// The sample at `per_mille` thousandths of a sorted list, in microseconds.
+u64 percentile_us(&Vec<u64> sorted, usize per_mille) {
+    usize count = sorted.len();
+    if (count == 0) { return 0; }
+    return match (sorted.get((count - 1) * per_mille / 1000)) { Option::Some(value) => *value / 1000, Option::None => 0 };
+}
+
+Result<Vec<String>, db::DbError> make_keys(usize count) {
+    Vec<String> keys = Vec::new();
+    for (usize n = 0; n < count; n += 1) {
+        auto text = f"key:{n}".format::<32>();
+        match (text.to_string()) {
+            Result::Ok(owned) => { keys.push(move owned)?; },
+            Result::Err(_) => { return Result::Err(db::DbError::Capacity); }
+        };
+    }
+    return Result::Ok(move keys);
+}
+
+void report(&str what, usize operations, u64 nanos) {
+    u64 per_second = rate(operations, nanos);
+    io::println(f"  {what}: {operations} ops, {per_second} ops/s");
+}
+
+// Writer `first` commits `rounds` transactions on keys first, first + stride,
+// and so on.
+void writer(&db::Database store, &[String] keys, usize first, usize stride, usize rounds,
+            &atomic::Atomic<u64> committed) {
+    usize count = slice::len(keys);
+    for (usize r = 0; r < rounds; r += 1) {
+        auto key = keys[(first + r * stride) % count].as_str();
+        auto outcome = store.transact([move key](&mut db::Transaction tx) -> Result<void, db::DbError> {
+            auto seen = tx.get(key)?;
+            tx.put(key, "v")?;
+            return Result::Ok(());
+        });
+        match (outcome) { Result::Ok(_) => { committed.fetch_add(1, atomic::Ordering::Relaxed); }, Result::Err(_) => {} };
+    }
+}
+
+// Four writers start at 0, spread, 2 * spread and 3 * spread. Spread 1 with
+// stride 4 keeps their keys disjoint; spread 0 with stride 0 makes all four
+// rewrite the first key.
+Result<void, db::DbError> contended(&db::Database store, &[String] keys, usize spread, usize stride, &str what) {
+    auto committed = atomic::Atomic::new(0u64);
+    auto before = store.stats()?;
+    u64 started = now();
+    scope {
+        auto w0 = spawn writer(store, keys, spread * 0, stride, 500, &committed);
+        auto w1 = spawn writer(store, keys, spread * 1, stride, 500, &committed);
+        auto w2 = spawn writer(store, keys, spread * 2, stride, 500, &committed);
+        auto w3 = spawn writer(store, keys, spread * 3, stride, 500, &committed);
+    }
+    u64 elapsed = now() - started;
+    auto after = store.stats()?;
+    u64 commits = committed.load(atomic::Ordering::Relaxed);
+    u64 per_second = rate(commits as usize, elapsed);
+    u64 conflicts = after.conflicts - before.conflicts;
+    io::println(f"  {what}: {commits} of 2000 committed, {per_second} commits/s, {conflicts} conflicts");
+    return Result::Ok(());
+}
+
+Result<void, db::DbError> throughput(&Vec<String> keys) {
+    auto store = db::Database::new()?;
+    auto items = keys.as_slice();
+    usize count = slice::len(items);
+    u64 started = now();
+    for (usize round = 0; round < 10; round += 1) {
+        for (usize i = 0; i < count; i += 1) { store.put(items[i].as_str(), "value")?; }
+    }
+    report("autocommit put", 10 * count, now() - started);
+    auto pass = store.compact();
+    started = now();
+    for (usize round = 0; round < 10; round += 1) {
+        for (usize i = 0; i < count; i += 1) { auto value = store.get(items[i].as_str())?; }
+    }
+    report("latest get", 10 * count, now() - started);
+    started = now();
+    for (usize i = 0; i < count; i += 1) {
+        auto tx = store.begin()?;
+        auto read = tx.get(items[i].as_str());
+        tx.abort();
+        auto value = (move read)?;
+    }
+    report("snapshot begin+get", count, now() - started);
+    contended(&store, items, 1, 4, "4 writers, disjoint keys")?;
+    contended(&store, items, 0, 0, "4 writers, one hot key")?;
+
+    Vec<u64> samples = Vec::new();
+    for (i32 n = 0; n < 200; n += 1) {
+        started = now();
+        auto rows = store.scan("key:", 10)?;
+        samples.push(now() - started)?;
+    }
+    sort_samples(&mut samples);
+    u64 median = percentile_us(&samples, 500);
+    u64 tail = percentile_us(&samples, 990);
+    io::println(f"  scan limit 10 over {count} keys: p50 {median} us, p99 {tail} us");
+    return Result::Ok(());
+}
+
+void check(&mut i32 failures, bool ok, &str what) {
+    if (ok) {
+        io::println(f"  [ok]   {what}");
+    } else {
+        *failures += 1;
+        io::println(f"  [FAIL] {what}");
+    }
+}
+
+Result<i32, db::DbError> reclamation(&Vec<String> keys) {
+    i32 failures = 0;
+    auto store = db::Database::new()?;
+    auto items = keys.as_slice();
+    usize count = slice::len(items);
+    for (usize round = 0; round < ROUNDS; round += 1) {
+        for (usize i = 0; i < count; i += 1) { store.put(items[i].as_str(), "v")?; }
+    }
+    auto churned = store.stats()?;
+    u64 started = now();
+    auto pass = store.compact();
+    u64 compact_us = (now() - started) / 1000;
+    auto kept = store.stats()?;
+    u64 before = churned.versions;
+    u64 after = kept.versions;
+    io::println(f"  {ROUNDS} rewrites of {count} keys: {before} versions, {after} after compaction ({compact_us} us)");
+    check(&mut failures, before == (ROUNDS * count) as u64 && after == count as u64 && pass.pruned == ((ROUNDS - 1) * count) as u64,
+          "compaction keeps exactly one version per live key");
+
+    auto held = store.begin()?;
+    Result<db::Stats, db::DbError> pinned = try {
+        for (usize i = 0; i < count; i += 1) { store.put(items[i].as_str(), "w")?; }
+        auto pass = store.compact();
+        store.stats()?
+    };
+    held.abort();
+    auto while_held = pinned?;
+    auto released = store.compact();
+    auto after_release = store.stats()?;
+    check(&mut failures, while_held.versions == (count * 2) as u64 && after_release.versions == count as u64,
+          "an open snapshot keeps the versions it reads until it ends");
+
+    for (usize i = 0; i < count / 2; i += 1) { store.delete(items[i].as_str())?; }
+    auto retired = store.compact();
+    auto after_delete = store.stats()?;
+    check(&mut failures, after_delete.versions == (count - count / 2) as u64 && after_delete.keys == (count - count / 2) as u64
+          && retired.retired == (count / 2) as u64,
+          "deleted keys are retired with their tombstones");
+    return Result::Ok(failures);
+}
+
+i32 main() {
+    io::println("cavodb bench");
+    auto keys = match (make_keys(KEYS)) { Result::Ok(value) => move value, Result::Err(_) => { return 90; } };
+    io::println("throughput and latency (machine dependent):");
+    match (throughput(&keys)) { Result::Ok(_) => {}, Result::Err(_) => { return 91; } };
+    io::println("reclamation:");
+    i32 failures = match (reclamation(&keys)) { Result::Ok(count) => count, Result::Err(_) => { return 92; } };
+    if (failures == 0) { io::println("all reclamation checks passed"); }
+    return failures;
+}

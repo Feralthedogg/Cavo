@@ -53,13 +53,29 @@ pub struct Evidence {
     pub detail: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct EvidenceGraph {
     pub nodes: Vec<Evidence>,
     origins: std::collections::BTreeMap<(EventId, u32, u32, BTreeSet<Trust>), EvidenceId>,
+    limit: usize,
+}
+
+impl Default for EvidenceGraph {
+    fn default() -> Self {
+        Self::with_budget(Self::LIMIT)
+    }
 }
 
 impl EvidenceGraph {
+    pub(super) const LIMIT: usize = 200_000;
+
+    pub(super) fn with_budget(limit: usize) -> Self {
+        Self {
+            nodes: Vec::new(),
+            origins: Default::default(),
+            limit,
+        }
+    }
     pub(crate) fn origin(
         &mut self,
         event: EventId,
@@ -87,7 +103,7 @@ impl EvidenceGraph {
         Ok(id)
     }
     pub fn insert(&mut self, mut node: Evidence) -> Result<EvidenceId, String> {
-        if self.nodes.len() >= 200_000 || node.parents.len() > 128 {
+        if self.nodes.len() >= self.limit || node.parents.len() > 128 {
             return Err("contract evidence budget exceeded".into());
         }
         for &parent in &node.parents {

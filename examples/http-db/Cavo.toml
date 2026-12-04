@@ -1,0 +1,5 @@
+[package]
+name = "http_db"
+version = "0.1.0"
+edition = "0.1"
+sources = ["main.cavo"]

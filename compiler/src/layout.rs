@@ -144,6 +144,27 @@ pub fn compute(
     Ok(query.table)
 }
 
+/// Best-effort storage evidence for contract analysis, not native admission.
+/// An unsupported root stays absent; it must not discard other valid layouts.
+pub(crate) fn available(
+    program: &mut hir::Program,
+    symbols: &Interner,
+    sources: &SourceMap,
+    roots: &[TyId],
+) -> Result<Table, Error> {
+    program
+        .validate()
+        .map_err(|error| Error::new(TyId::ERROR, &format!("invalid layout input: {error}")))?;
+    let mut query = Query::new(program, TargetLayout::LP64, symbols, sources);
+    for &root in roots {
+        // Retain the old per-root work allowance, independent of root order.
+        // Cached entries represent only completed, checked layouts.
+        query.remaining = 200_000;
+        let _ = query.resolve(root, 0);
+    }
+    Ok(query.table)
+}
+
 struct Query<'a> {
     program: &'a mut hir::Program,
     symbols: &'a Interner,
@@ -228,7 +249,92 @@ impl<'a> Query<'a> {
                 definition,
                 arguments,
             } => {
-                if Some(definition) == self.program.tasks.task {
+                if let Some(element) = crate::atomic::element(self.program, ty) {
+                    if !crate::atomic::scalar(&self.program.types, element) {
+                        return Err(Error::new(
+                            ty,
+                            "atomic storage requires bool or an integer up to 64 bits",
+                        ));
+                    }
+                    let index = self.resolve(element, depth + 1)?;
+                    let inner = &self.table.entries[index];
+                    Ok(Layout {
+                        ty,
+                        size: inner.size,
+                        alignment: inner.alignment,
+                        c_compatible: false,
+                        kind: Kind::Record {
+                            fields: Vec::new(),
+                            packed: false,
+                        },
+                    })
+                } else if crate::supervised::storage(self.program, ty) {
+                    Ok(Layout {
+                        ty,
+                        size: 8,
+                        alignment: 8,
+                        c_compatible: false,
+                        kind: Kind::Pointer { words: 1 },
+                    })
+                } else if crate::task_local::element(self.program, ty).is_some() {
+                    Ok(Layout {
+                        ty,
+                        size: 8,
+                        alignment: 8,
+                        c_compatible: false,
+                        kind: Kind::Scalar,
+                    })
+                } else if let Some(element) = crate::channel::element(self.program, ty) {
+                    self.resolve(element, depth + 1)?;
+                    Ok(Layout {
+                        ty,
+                        size: 8,
+                        alignment: 8,
+                        c_compatible: false,
+                        kind: Kind::Pointer { words: 1 },
+                    })
+                } else if crate::locks::condvar(self.program, ty) {
+                    Ok(Layout {
+                        ty,
+                        size: 8,
+                        alignment: 8,
+                        c_compatible: false,
+                        kind: Kind::Pointer { words: 1 },
+                    })
+                } else if Some(definition) == self.program.vector {
+                    let element = crate::vector::element(self.program, ty)
+                        .ok_or_else(|| Error::new(ty, "vector has no element type"))?;
+                    self.resolve(element, depth + 1)?;
+                    Ok(Layout {
+                        ty,
+                        size: 24,
+                        alignment: 8,
+                        c_compatible: false,
+                        kind: Kind::Pointer { words: 3 },
+                    })
+                } else if Some(definition) == self.program.owned
+                    || Some(definition) == self.program.mutex
+                    || Some(definition) == self.program.arc
+                    || Some(definition) == self.program.weak
+                {
+                    let element = crate::shared::logical_element(self.program, ty)
+                        .ok_or_else(|| Error::new(ty, "owned storage has no payload type"))?;
+                    // An erased Box stores its data address and vtable. A thin
+                    // owner still needs the concrete layout for access and drop.
+                    let words = if crate::owned::dynamic_element(self.program, ty).is_some() {
+                        2
+                    } else {
+                        self.resolve(element, depth + 1)?;
+                        1
+                    };
+                    Ok(Layout {
+                        ty,
+                        size: u64::from(words) * 8,
+                        alignment: 8,
+                        c_compatible: false,
+                        kind: Kind::Pointer { words },
+                    })
+                } else if Some(definition) == self.program.tasks.task {
                     Ok(Layout {
                         ty,
                         size: 16,
@@ -621,4 +727,43 @@ fn tag_bytes(maximum: Option<u64>, c: bool) -> Result<u8, Error> {
     } else {
         8
     })
+}
+
+#[cfg(test)]
+mod available_tests {
+    use super::*;
+
+    #[test]
+    fn failed_roots_do_not_erase_valid_storage_or_change_strict_admission() {
+        let mut c = crate::Compilation::default();
+        let f = c
+            .sources
+            .add(
+                "layouts.cavo",
+                "struct Pair { i32 x; i64 y; } void f(&str s, Pair[3] p) {}".into(),
+            )
+            .unwrap();
+        c.parse(f);
+        let mut hir = c.check_types().unwrap();
+        let roots: Vec<_> = (0..hir.types.values().len())
+            .map(|id| TyId(id as u32))
+            .collect();
+        let expected: Vec<_> = roots
+            .iter()
+            .map(|&ty| {
+                compute(&mut hir, TargetLayout::LP64, &c.symbols, &c.sources, &[ty])
+                    .ok()
+                    .and_then(|table| table.get(ty).cloned())
+            })
+            .collect();
+        assert!(expected.iter().any(Option::is_none));
+        assert!(expected.iter().any(Option::is_some));
+        for order in [roots.clone(), roots.iter().copied().rev().collect()] {
+            let actual = available(&mut hir, &c.symbols, &c.sources, &order).unwrap();
+            for (&ty, layout) in roots.iter().zip(&expected) {
+                assert_eq!(actual.get(ty), layout.as_ref(), "{ty:?}");
+            }
+            assert!(compute(&mut hir, TargetLayout::LP64, &c.symbols, &c.sources, &order).is_err());
+        }
+    }
 }

@@ -5,7 +5,10 @@ mod operations;
 mod task_scopes;
 use crate::diagnostic::MoveCertainty;
 use crate::{local::properties::Properties, types::Ty};
-use std::{collections::HashSet, fmt};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    fmt,
+};
 
 const LIMIT: usize = 200_000;
 const STATE_LIMIT: usize = 4_000_000;
@@ -22,6 +25,8 @@ pub struct InvariantError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FailureKind {
     Invariant,
+    ResourceLimit(&'static str),
+    UnfinishedResource,
     ValueUnavailable { moved_at: Option<MoveCause> },
 }
 
@@ -32,6 +37,13 @@ struct MoveCause {
 }
 
 impl InvariantError {
+    fn resource_limit(resource: &'static str) -> Self {
+        Self {
+            message: format!("MIR verifier {resource} budget exceeded"),
+            span: None,
+            kind: FailureKind::ResourceLimit(resource),
+        }
+    }
     pub fn new(message: String) -> Self {
         Self {
             message,
@@ -59,6 +71,8 @@ impl InvariantError {
     pub fn user_code(&self) -> Option<&'static str> {
         match self.kind {
             FailureKind::Invariant => None,
+            FailureKind::ResourceLimit(_) => Some("E-FRONTEND-LIMIT"),
+            FailureKind::UnfinishedResource => Some("E-RESOURCE-FINISH"),
             FailureKind::ValueUnavailable { moved_at: Some(_) } => Some("E-MOVE-USE"),
             FailureKind::ValueUnavailable { moved_at: None } => Some("E-INIT-READ"),
         }
@@ -69,6 +83,14 @@ impl InvariantError {
         let code = self.user_code()?;
         let span = self.span.unwrap_or(fallback);
         let diagnostic = match self.kind {
+            FailureKind::ResourceLimit(resource) => Diagnostic::error(
+                code,
+                format!("this function exceeds the verifier's {resource} budget"),
+                span,
+            )
+            .primary_label("analysis stopped before safety could be established")
+            .note("resource exhaustion does not indicate that this program is unsafe")
+            .help("split this function into smaller functions to reduce analysis work"),
             FailureKind::ValueUnavailable {
                 moved_at: Some(moved),
             } => moved
@@ -81,6 +103,13 @@ impl InvariantError {
                     .help("initialize this place on every path before using it")
             }
             FailureKind::Invariant => return None,
+            FailureKind::UnfinishedResource => Diagnostic::error(
+                code,
+                "resource leaves this path without an explicit finish",
+                span,
+            )
+            .primary_label("this owner may still need to be finished")
+            .help("call its finish or abort method, or move the owner into the returned value"),
         };
         Some(diagnostic)
     }
@@ -93,63 +122,150 @@ impl fmt::Display for InvariantError {
 }
 impl std::error::Error for InvariantError {}
 
+pub(super) struct Validated {
+    types: crate::types::TypeContext,
+    callables: Vec<Option<TyId>>,
+    signatures: calls::Signatures,
+    dropped: Vec<BTreeSet<u32>>,
+}
+
 impl Program {
     /// Checks executable structure, storage lifetimes and direct owned move paths.
     /// Indirect pointee initialization, loans, effects and Drop glue remain separate
     /// obligations; passing this verifier is not authorization for native codegen.
     pub fn validate(&self, program: &mut hir::Program) -> Result<(), InvariantError> {
+        self.validate_bodies(program, None, false).map(|_| ())
+    }
+
+    pub(super) fn validate_editor(
+        &self,
+        program: &mut hir::Program,
+        previous: Option<(&Validated, &[bool])>,
+    ) -> Result<(Validated, usize), InvariantError> {
+        let (snapshot, checked) = self.validate_bodies(program, previous, true)?;
+        Ok((snapshot.expect("editor validation snapshot"), checked))
+    }
+
+    fn validate_bodies(
+        &self,
+        program: &mut hir::Program,
+        previous: Option<(&Validated, &[bool])>,
+        retain: bool,
+    ) -> Result<(Option<Validated>, usize), InvariantError> {
         program
             .validate()
             .map_err(|error| InvariantError::new(format!("invalid HIR: {error}")))?;
         let callable_types = callable_types(program)?;
         let signatures = calls::Signatures::prepare(self, program)?;
         let properties = Properties::compute(program);
-        let mut sources = vec![None; program.definitions.len()];
-        for function in &program.functions {
-            require(
-                sources[function.definition.0 as usize]
-                    .replace(function)
-                    .is_none(),
-                "duplicate HIR function body",
-            )?;
-        }
+        let sources = body_sources(program)?;
+        let previous = previous.filter(|(old, _)| {
+            old.types == program.types
+                && old.callables == callable_types
+                && old.signatures.same_dynamic(&signatures)
+        });
+        let context = ValidationContext {
+            program,
+            properties: &properties,
+            callable_types: &callable_types,
+            signatures: &signatures,
+            sources: &sources,
+        };
         let mut definitions = HashSet::new();
-        for body in &self.functions {
+        let mut dropped = HashMap::new();
+        let mut local_drops = Vec::new();
+        let mut checked = 0;
+        for (index, body) in self.functions.iter().enumerate() {
             require(
                 definitions.insert(body.definition),
                 "duplicate MIR function",
             )?;
-            let verifier = Verifier {
-                body,
-                program,
-                properties: &properties,
-                callable_types: &callable_types,
-                signatures: &signatures,
-                source: sources
-                    .get(body.definition.0 as usize)
-                    .copied()
-                    .flatten()
-                    .ok_or_else(|| {
-                        InvariantError::new("MIR body has no matching HIR function".into())
-                    })?,
+            let cached = previous
+                .filter(|(old, same)| same[index] && old.signatures.same_direct(&signatures, body));
+            let params = if let Some((old, _)) = cached {
+                old.dropped[index].clone()
+            } else {
+                checked += 1;
+                context.check(body)?
             };
-            verifier
-                .structure()
-                .and_then(|()| verifier.flow())
-                .map_err(|error| error.context(format!("function #{}", body.definition.0)))?;
+            if retain {
+                local_drops.push(params.clone());
+            }
+            if !params.is_empty() {
+                dropped.insert(body.definition, params);
+            }
         }
+        flow::check_generic_drops(self, program, &properties, &mut dropped)?;
         require(
             definitions.len() == program.functions.len(),
             "MIR program is missing a HIR function body",
         )?;
-        Ok(())
+        let snapshot = retain.then(|| Validated {
+            types: program.types.clone(),
+            callables: callable_types,
+            signatures,
+            dropped: local_drops,
+        });
+        Ok((snapshot, checked))
     }
+}
+
+struct ValidationContext<'a> {
+    program: &'a hir::Program,
+    properties: &'a Properties,
+    callable_types: &'a [Option<TyId>],
+    signatures: &'a calls::Signatures,
+    sources: &'a [Option<&'a hir::Function>],
+}
+
+impl ValidationContext<'_> {
+    fn check(&self, body: &Body) -> Result<BTreeSet<u32>, InvariantError> {
+        let source = self
+            .sources
+            .get(body.definition.0 as usize)
+            .copied()
+            .flatten()
+            .ok_or_else(|| InvariantError::new("MIR body has no matching HIR function".into()))?;
+        let verifier = Verifier {
+            body,
+            source,
+            program: self.program,
+            properties: self.properties,
+            callable_types: self.callable_types,
+            signatures: self.signatures,
+        };
+        verifier
+            .structure()
+            .and_then(|()| verifier.flow())
+            .map_err(|error| error.context(format!("function #{}", body.definition.0)))
+    }
+}
+
+fn body_sources(program: &hir::Program) -> Result<Vec<Option<&hir::Function>>, InvariantError> {
+    let mut sources = vec![None; program.definitions.len()];
+    for function in &program.functions {
+        require(
+            sources[function.definition.0 as usize]
+                .replace(function)
+                .is_none(),
+            "duplicate HIR function body",
+        )?;
+    }
+    Ok(sources)
 }
 
 fn callable_types(program: &mut hir::Program) -> Result<Vec<Option<TyId>>, InvariantError> {
     let mut values = Vec::with_capacity(program.definitions.len());
     for (index, definition) in program.definitions.iter().enumerate() {
         let ty = match definition.kind {
+            hir::DefinitionKind::Function
+                if program
+                    .modular
+                    .function_values
+                    .contains_key(&hir::DefId(index as u32)) =>
+            {
+                Some(definition.ty)
+            }
             hir::DefinitionKind::Function => {
                 // A function value closes declaration lifetimes and applies
                 // result elision. Comparing it with the unclosed declaration
@@ -258,6 +374,11 @@ impl Verifier<'_> {
                     ty
                 }
                 Projection::Field(field) => {
+                    require(
+                        crate::cell::element(self.program, ty).is_none()
+                            && crate::locks::guard(self.program, ty).is_none(),
+                        "Cell payload cannot be accessed by an ordinary field projection",
+                    )?;
                     let fields = match variant.take() {
                         Some(selected) => self.variant_fields(ty, selected)?,
                         None => self.properties.fields(ty).ok_or_else(|| {
@@ -355,7 +476,7 @@ impl Verifier<'_> {
                     hir::Constant::Bool(_) => matches!(kind, Ty::Bool),
                     hir::Constant::Char(_) => matches!(kind, Ty::Char),
                     hir::Constant::Null => matches!(kind, Ty::Pointer { .. }),
-                    hir::Constant::String(_) => {
+                    hir::Constant::String(_) | hir::Constant::LinkedText(_) => {
                         matches!(kind, Ty::Reference { mutable: false, inner, .. } if *inner == TyId::STR)
                     }
                 };
@@ -373,7 +494,20 @@ impl Verifier<'_> {
             .ok_or_else(|| {
                 InvariantError::new("function operand does not name a callable definition".into())
             })?;
-        self.compatible(ty, expected)?;
+        // The address must satisfy its exposed type. A wider row/view is safe;
+        // a source operand cannot claim purer effects than the actual function.
+        self.compatible(expected, ty)?;
+        let binders = |ty| match self.program.types.get(ty) {
+            Ty::ForAll { parameters, .. } => *parameters,
+            _ => 0,
+        };
+        // The address retains its declaration's binder universe. Narrowing a
+        // universal value belongs to the destination conversion, not a rewrite
+        // of a direct-call operand whose resolved signature is checked separately.
+        require(
+            binders(expected) == binders(ty),
+            "function operand does not retain its universal region binders",
+        )?;
         require(
             matches!(self.ty(ty)?, Ty::Function { .. } | Ty::ForAll { .. }),
             "function operand has non-callable type",
@@ -382,6 +516,14 @@ impl Verifier<'_> {
     }
     fn rvalue(&self, value: &Rvalue, expected: TyId) -> Result<(), InvariantError> {
         match value {
+            Rvalue::IntegerCast { operand, target } => {
+                require(
+                    matches!(self.ty(self.operand(operand)?)?, Ty::Integer { .. })
+                        && matches!(self.ty(*target)?, Ty::Integer { .. }),
+                    "integer conversion has noninteger types",
+                )?;
+                self.compatible(*target, expected)
+            }
             Rvalue::IsVariant { .. } | Rvalue::RepeatConst { .. } | Rvalue::DynCoerce { .. } => {
                 self.extended_value(value, expected)
             }
@@ -412,7 +554,8 @@ impl Verifier<'_> {
                     | BinaryOp::LessEqual
                     | BinaryOp::Greater
                     | BinaryOp::GreaterEqual => {
-                        expected == TyId::BOOL && self.program.types.numeric(left)
+                        expected == TyId::BOOL
+                            && (self.program.types.numeric(left) || left == TyId::CHAR)
                     }
                     BinaryOp::BitAnd
                     | BinaryOp::BitOr
@@ -457,6 +600,25 @@ impl Verifier<'_> {
                 _ => fail("repeat aggregate has an incompatible type or length"),
             },
             Rvalue::Record { definition, fields } => {
+                require(
+                    Some(*definition) != self.program.thread_executor
+                        && Some(*definition) != self.program.local_spawner
+                        && Some(*definition) != self.program.supervisor
+                        && Some(*definition) != self.program.observation
+                        && Some(*definition) != self.program.local_key
+                        && Some(*definition) != self.program.sender
+                        && Some(*definition) != self.program.receiver
+                        && Some(*definition) != self.program.mutex
+                        && Some(*definition) != self.program.mutex_guard
+                        && Some(*definition) != self.program.condvar
+                        && Some(*definition) != self.program.arc
+                        && Some(*definition) != self.program.weak
+                        && Some(*definition) != self.program.cell
+                        && Some(*definition) != self.program.atomic
+                        && Some(*definition) != self.program.owned
+                        && Some(*definition) != self.program.vector,
+                    "opaque owned storage cannot be constructed as a record",
+                )?;
                 require(
                     matches!(self.ty(expected)?, Ty::Named { definition: actual, .. } if actual == definition),
                     "record aggregate has a different nominal type",
@@ -525,6 +687,12 @@ impl Verifier<'_> {
                     _ => fail("array-to-slice conversion requires matching reference types"),
                 }
             }
+            Rvalue::PointerToConst(value) => require(
+                self.program
+                    .types
+                    .pointer_const_coercion(self.operand(value)?, expected),
+                "pointer const conversion must preserve the exact pointee type",
+            ),
             Rvalue::Length(place) => {
                 let ty = self.value_place(place)?;
                 require(
@@ -561,6 +729,7 @@ impl Verifier<'_> {
     }
     fn needs_checked(&self, value: &Rvalue) -> Result<bool, InvariantError> {
         let operand = match value {
+            Rvalue::IntegerCast { .. } => return Ok(true),
             Rvalue::Unary {
                 op: UnaryOp::Negate,
                 operand,
@@ -659,6 +828,13 @@ impl Verifier<'_> {
     fn block_structure(&self, block: &Block) -> Result<(), InvariantError> {
         for statement in &block.statements {
             match &statement.kind {
+                StatementKind::EndDeferCapture(local) => {
+                    require(
+                        matches!(self.ty(self.local(*local)?.ty)?, Ty::Reference { .. })
+                            && block.cleanup.is_some(),
+                        "defer capture endpoint requires reference storage in cleanup",
+                    )?;
+                }
                 StatementKind::RegistryStart(local) => {
                     require(
                         self.local(*local)?.kind == LocalKind::TaskRegistry,
@@ -693,13 +869,24 @@ impl Verifier<'_> {
                 StatementKind::Assign { destination, value } => {
                     require(
                         !self.needs_checked(value)?,
-                        "integer arithmetic is missing its explicit trap edge",
+                        "checked integer operation is missing its explicit trap edge",
                     )?;
                     self.assignment(destination, value)?
                 }
             }
         }
         match &block.terminator {
+            Terminator::Poll { normal, cancel, .. } => {
+                require(
+                    block.cleanup.is_none(),
+                    "cancellation checkpoint inside cleanup",
+                )?;
+                self.block(*normal)?;
+                require(
+                    self.block(*cancel)?.cleanup == Some(ExitKind::Cancel),
+                    "checkpoint requires cancellation cleanup",
+                )?;
+            }
             Terminator::Spawn { .. } => self.spawn_structure(&block.terminator)?,
             Terminator::TaskDrain {
                 scope,

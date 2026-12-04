@@ -1,12 +1,40 @@
 use super::*;
+#[path = "callable.rs"]
+mod callable;
+#[path = "call_outlives.rs"]
+mod outlives;
+
+fn inactive_input(input: &summary::Input, snapshot: &Snapshot) -> bool {
+    if !snapshot.conditional_inputs {
+        return false;
+    }
+    match &input.storage {
+        summary::Storage::Parameter { parameter, path } => {
+            let value = &snapshot.parameters[*parameter as usize];
+            value.excludes_variant(path) || value.excludes_empty_element(path)
+        }
+        summary::Storage::Pointee {
+            input: parent,
+            path,
+        } => {
+            snapshot.inactive[*parent as usize]
+                || snapshot.pointees[*parent as usize].excludes_variant(path)
+                || snapshot.pointees[*parent as usize].excludes_empty_element(path)
+        }
+    }
+}
 
 struct Snapshot {
+    conditional_inputs: bool,
+    erased_receiver: bool,
+    inactive: Vec<bool>,
     parameters: Vec<Value>,
     pointees: Vec<Value>,
     paths: Vec<(u32, Vec<Key>)>,
     values: Vec<Value>,
     targets: Vec<Resolved>,
     fallback: Loans,
+    short_callback_parameters: BTreeSet<usize>,
 }
 
 struct Invocation<'a> {
@@ -15,6 +43,7 @@ struct Invocation<'a> {
     targets: BTreeSet<hir::DefId>,
     arguments: Vec<Value>,
     unknown: bool,
+    erased_receiver: bool,
 }
 
 impl<R: Reporter> Evaluator<'_, '_, R> {
@@ -32,6 +61,79 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
                 .and_then(|definition| self.context.hir.contracts.intrinsics.get(definition))
         {
             return match role {
+                role if crate::supervised::intrinsic(role) => self.supervised_operation(
+                    role,
+                    &call.arguments,
+                    call.destination,
+                    call.exits,
+                    state,
+                ),
+                role if crate::task_local::intrinsic(role) => {
+                    self.local_operation(role, &call.arguments, call.destination, call.exits, state)
+                }
+                crate::contracts::Intrinsic::TimeNow
+                | crate::contracts::Intrinsic::TimeSleep
+                | crate::contracts::Intrinsic::RwPause => {
+                    let target = self.resolve(call.destination, &state);
+                    self.store(&target, Value::default(), &mut state);
+                    let mut next = vec![(call.exits[0], state.clone())];
+                    if role != crate::contracts::Intrinsic::TimeNow {
+                        next.push((call.exits[2], state));
+                    }
+                    next
+                }
+                crate::contracts::Intrinsic::SelectWait => {
+                    self.select_operation(&call.arguments, call.destination, call.exits, state)
+                }
+                role if crate::channel::intrinsic(role) => self.channel_operation(
+                    role,
+                    &call.arguments,
+                    call.destination,
+                    call.exits,
+                    state,
+                ),
+                role if crate::locks::intrinsic(role) => {
+                    self.lock_operation(role, &call.arguments, call.destination, call.exits, state)
+                }
+                role if crate::shared::intrinsic(role) => self.shared_operation(
+                    role,
+                    &call.arguments,
+                    call.destination,
+                    call.exits,
+                    state,
+                ),
+                crate::contracts::Intrinsic::StrFromUtf8 => {
+                    self.utf8_operation(&call.arguments, call.destination, call.exits, state)
+                }
+                crate::contracts::Intrinsic::SliceSplitMut
+                | crate::contracts::Intrinsic::SliceDisjointMut => self.split_operation(
+                    &call.arguments[0],
+                    call.destination,
+                    call.exits[0],
+                    role == crate::contracts::Intrinsic::SliceDisjointMut,
+                    state,
+                ),
+                crate::contracts::Intrinsic::SliceRange => {
+                    self.range_operation(&call.arguments[0], call.destination, call.exits[0], state)
+                }
+                crate::contracts::Intrinsic::Panic => vec![(call.exits[1], state)],
+                crate::contracts::Intrinsic::Assert => {
+                    vec![(call.exits[0], state.clone()), (call.exits[1], state)]
+                }
+                crate::contracts::Intrinsic::IoWrite
+                | crate::contracts::Intrinsic::IoWriteInteger
+                | crate::contracts::Intrinsic::IoWriteBytes
+                | crate::contracts::Intrinsic::IoWriteFormat
+                | crate::contracts::Intrinsic::IoWriteStyled => {
+                    self.io_operation(role, &call.arguments, call.destination, call.exits, state)
+                }
+                role if crate::sys_io::intrinsic(role) => self.sys_io_operation(
+                    role,
+                    &call.arguments,
+                    call.destination,
+                    call.exits,
+                    state,
+                ),
                 crate::contracts::Intrinsic::TaskJoin
                 | crate::contracts::Intrinsic::TaskIgnore
                 | crate::contracts::Intrinsic::TaskCancel => {
@@ -47,6 +149,9 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
             };
         }
         if call.targets.is_empty() || call.unknown {
+            if self.context.sites.signatures[self.point.block.0 as usize].is_some() {
+                return self.signature_call(&call, state);
+            }
             return self.unknown_call(&call, state);
         }
         self.known_call(&call, state)
@@ -55,14 +160,13 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
     fn known_call(&mut self, call: &Invocation<'_>, state: State) -> Vec<(BlockId, State)> {
         let mut edges = Vec::new();
         for &definition in &call.targets {
-            let declared = self.context.hir.modular.functions.contains_key(&definition)
-                && crate::modular::usable(self.context.hir, definition);
-            let summary = if declared {
-                &self.context.summaries.declared[definition.0 as usize]
+            let summaries = self.context.summaries;
+            let summary = if call.erased_receiver {
+                summaries.inferred(definition)
             } else {
-                &self.context.summaries.functions[definition.0 as usize]
+                summaries.for_call(definition, self.context.hir)
             };
-            let Some(summary) = summary.as_ref() else {
+            let Some(summary) = summary else {
                 edges.extend(self.unknown_call(call, state.clone()));
                 continue;
             };
@@ -83,7 +187,21 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
             let frame = self.context.summaries.frames[definition.0 as usize]
                 .as_ref()
                 .unwrap();
-            let snapshot = self.snapshot(definition, frame, &call.arguments, &state);
+            let mut snapshot = self.snapshot(definition, frame, &call.arguments, &state);
+            if call.erased_receiver {
+                if !frame
+                    .inputs
+                    .first()
+                    .is_some_and(|first| first.parameter == 0 && first.path.is_empty())
+                {
+                    edges.extend(self.unknown_call(call, state.clone()));
+                    continue;
+                }
+                snapshot.erased_receiver = true;
+                // The concrete fields of an erased owner carry no storage origins.
+                // Replay the method against its whole receiver, using no field values.
+                snapshot.pointees[0] = Value::default();
+            }
             self.static_inputs(frame, &snapshot, &state);
             self.call_accesses(summary, &snapshot, &state);
             for (index, outcome) in [&summary.normal, &summary.panic, &summary.cancel]
@@ -126,6 +244,7 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
                     targets: function.functions,
                     arguments,
                     unknown: function.unknown,
+                    erased_receiver: false,
                 }
             }
             Terminator::DynCall {
@@ -139,8 +258,9 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
                 cancel,
                 ..
             } => {
-                let (receiver, targets) = self.dynamic_receiver(receiver, *trait_method, state);
-                let unknown = receiver.unknown || receiver.vtables.is_empty();
+                let (receiver, targets, erased_receiver) =
+                    self.dynamic_receiver(receiver, *trait_method, state);
+                let unknown = receiver.unknown || !erased_receiver && receiver.vtables.is_empty();
                 let mut values = vec![receiver];
                 values.extend(self.consume_arguments(arguments, parameter_types, state));
                 Invocation {
@@ -149,6 +269,7 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
                     targets,
                     arguments: values,
                     unknown,
+                    erased_receiver,
                 }
             }
             _ => unreachable!("call terminator"),
@@ -160,8 +281,28 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
         receiver: &Operand,
         method: hir::DefId,
         state: &mut State,
-    ) -> (Value, BTreeSet<hir::DefId>) {
+    ) -> (Value, BTreeSet<hir::DefId>, bool) {
         let receiver = self.consume(receiver, state);
+        if let Some(principal) = self.owned_receiver(&receiver, state) {
+            let targets = self
+                .context
+                .hir
+                .vtables
+                .iter()
+                .filter(|table| table.owned && table.trait_ref.definition == principal)
+                .flat_map(|table| &table.slots)
+                .filter(|slot| {
+                    slot.declaration == method
+                        && self
+                            .context
+                            .summaries
+                            .inferred(slot.implementation)
+                            .is_some()
+                })
+                .map(|slot| slot.implementation)
+                .collect();
+            return (receiver, targets, true);
+        }
         let targets = if self.context.hir.modular.functions.contains_key(&method) {
             BTreeSet::from([method])
         } else {
@@ -182,7 +323,33 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
         {
             self.static_constraints(&receiver, ty, state, 0);
         }
-        (receiver, targets)
+        (receiver, targets, false)
+    }
+
+    fn owned_receiver(&self, receiver: &Value, state: &State) -> Option<hir::DefId> {
+        let target = self.value_target(receiver, state);
+        if target.unknown {
+            return None;
+        }
+        let mut principal = None;
+        for mut location in target.locations {
+            if location.path.pop() != Some(Key::Owned) {
+                return None;
+            }
+            let program = self.context.hir;
+            let inner = crate::owned::dynamic_element(program, self.location_type(&location))?;
+            let Ty::Dynamic {
+                trait_definition, ..
+            } = program.types.get(inner)
+            else {
+                return None;
+            };
+            if principal.is_some_and(|previous| previous != *trait_definition) {
+                return None;
+            }
+            principal = Some(*trait_definition);
+        }
+        principal
     }
 
     fn consume_arguments(
@@ -238,6 +405,7 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
     }
 
     fn static_inputs(&mut self, frame: &summary::Frame, snapshot: &Snapshot, state: &State) {
+        self.check_lifetime_preconditions(frame, snapshot, state);
         for (index, input) in frame.inputs.iter().enumerate() {
             if input.region == crate::types::Region::Static {
                 self.check_region(&snapshot.values[index], crate::types::Region::Static, state);
@@ -252,58 +420,213 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
         arguments: &[Value],
         state: &State,
     ) -> Snapshot {
+        // Certified modular imports were verified by the same Cavo MIR checker
+        // before their bodies were stripped, unlike foreign/external summaries.
+        let conditional = self.context.hir.definitions[definition]
+            .foreign_abi
+            .is_none()
+            && (self
+                .context
+                .hir
+                .functions
+                .iter()
+                .any(|body| body.definition == definition)
+                || self.context.hir.modular.imported.contains_key(&definition));
+        let fallback = self.return_fallback(definition, arguments, state);
+        let mut snapshot = self.snapshot_frame(frame, arguments, state, fallback, conditional);
+        snapshot.short_callback_parameters =
+            self.short_callback_parameters(definition, conditional);
+        snapshot
+    }
+
+    fn short_callback_parameters(
+        &self,
+        definition: hir::DefId,
+        checked_body: bool,
+    ) -> BTreeSet<usize> {
+        let hir = self.context.hir;
+        if let Some(bound) = hir.modular.callables.get(&definition) {
+            let Ty::Function { parameters, .. } = hir.types.get(bound.open_signature) else {
+                return BTreeSet::new();
+            };
+            return if bound.kind == hir::ClosureKind::FnMut {
+                self.short_inputs(parameters, &BTreeSet::new(), &[])
+            } else {
+                BTreeSet::new()
+            };
+        }
+        self.short_signature_inputs(definition, checked_body)
+    }
+
+    fn short_signature_inputs(
+        &self,
+        definition: hir::DefId,
+        checked_body: bool,
+    ) -> BTreeSet<usize> {
+        let hir = self.context.hir;
+        let ty = hir.definitions[definition].ty;
+        let Ty::Function {
+            parameters,
+            effects,
+            ..
+        } = hir.types.get(ty)
+        else {
+            return BTreeSet::new();
+        };
+        let Some((&first, rest)) = parameters.split_first() else {
+            return BTreeSet::new();
+        };
+        let Ty::Reference {
+            inner,
+            mutable: true,
+            ..
+        } = hir.types.get(first)
+        else {
+            return BTreeSet::new();
+        };
+        let trait_signature = matches!(hir.types.get(*inner), Ty::Parameter { owner, index: 0 } if *owner == definition)
+            && hir.traits.iter().any(|item| {
+                item.methods
+                    .iter()
+                    .any(|method| method.definition == definition)
+            });
+        let Some(regions) = (checked_body || trait_signature)
+            .then(|| hir.types.regions_in(first))
+            .flatten()
+        else {
+            return BTreeSet::new();
+        };
+        // Each independently elided input is universally callable with a
+        // lifetime shorter than the fixed Self type. No part of an origin-free
+        // referent can provide a longer-lived reference to store in Self.
+        self.short_inputs(rest, &regions, &effects.requires_outlives)
+    }
+
+    fn short_inputs(
+        &self,
+        parameters: &[TyId],
+        receiver_regions: &BTreeSet<crate::types::Region>,
+        relations: &[(crate::types::Region, crate::types::Region)],
+    ) -> BTreeSet<usize> {
+        let hir = self.context.hir;
+        parameters
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &ty)| match hir.types.get(ty) {
+                Ty::Reference {
+                    region: region @ crate::types::Region::Infer(_),
+                    inner,
+                    ..
+                } if !self.context.properties.carries_origins(*inner)
+                    && !receiver_regions.contains(region)
+                    && relations
+                        .iter()
+                        .all(|(longer, shorter)| longer != region && shorter != region) =>
+                {
+                    Some(index + 1)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn snapshot_frame(
+        &mut self,
+        frame: &summary::Frame,
+        arguments: &[Value],
+        state: &State,
+        fallback: Loans,
+        conditional_inputs: bool,
+    ) -> Snapshot {
         let mut snapshot = Snapshot {
+            conditional_inputs,
+            erased_receiver: false,
+            inactive: Vec::with_capacity(frame.inputs.len()),
             parameters: arguments.to_vec(),
             pointees: Vec::with_capacity(frame.inputs.len()),
-            paths: frame
-                .inputs
-                .iter()
-                .map(|input| {
-                    (
-                        input.parameter,
-                        input.path.iter().copied().chain([Key::Deref]).collect(),
-                    )
-                })
-                .collect(),
+            paths: Vec::with_capacity(frame.inputs.len()),
             values: Vec::with_capacity(frame.inputs.len()),
             targets: Vec::with_capacity(frame.inputs.len()),
-            fallback: self.return_fallback(definition, arguments, state),
+            fallback,
+            short_callback_parameters: BTreeSet::new(),
         };
         for input in &frame.inputs {
-            let mut inherited = Resolved::default();
-            let value = match &input.storage {
-                summary::Storage::Parameter { parameter, path } => {
-                    arguments[*parameter as usize].project(path)
-                }
-                summary::Storage::Pointee {
-                    input: parent,
-                    path,
-                } => {
-                    let mut target = snapshot.targets[*parent as usize].clone();
-                    for &step in path {
-                        target.project(step);
-                    }
-                    let value = self.read_value(&target, input.ty, state);
-                    inherited = target;
-                    value
-                }
-            };
-            let mut target = self.value_target(&value, state);
-            // Access to a nested capability is delegated through its outer
-            // reference as well. A shared outer reference stays read-only.
-            target.via.extend(inherited.via);
-            target.permissions.extend(inherited.permissions);
-            let inner = match self.context.hir.types.get(input.ty) {
-                Ty::Reference { inner, .. } => *inner,
-                _ => TyId::ERROR,
-            };
-            snapshot
-                .pointees
-                .push(self.read_value(&target, inner, state));
-            snapshot.values.push(value);
-            snapshot.targets.push(target);
+            self.snapshot_input(input, &mut snapshot, state);
         }
         snapshot
+    }
+
+    fn snapshot_input(&mut self, input: &summary::Input, snapshot: &mut Snapshot, state: &State) {
+        let task_scope = crate::tasks::task_arguments(self.context.hir, input.ty).is_some();
+        let mut path = input.path.clone();
+        if !task_scope {
+            path.push(Key::Deref);
+        }
+        snapshot.paths.push((input.parameter, path));
+        let inactive = inactive_input(input, snapshot);
+        snapshot.inactive.push(inactive);
+        if inactive {
+            // A verified callee can reach this payload only after its variant
+            // check. An absent payload has no reference capability to demand.
+            snapshot.pointees.push(Value::default());
+            snapshot.values.push(Value::default());
+            snapshot.targets.push(Resolved::default());
+            return;
+        }
+        let (value, inherited) = self.input_value(input, snapshot, state);
+        let component = if task_scope {
+            Value {
+                fields: value
+                    .fields
+                    .get(&Vec::new())
+                    .map(|loans| BTreeMap::from([(Vec::new(), loans.clone())]))
+                    .unwrap_or_default(),
+                unknown: value.unknown,
+                ..Value::default()
+            }
+        } else {
+            value.clone()
+        };
+        let mut target = self.value_target(&component, state);
+        // Access to a nested capability is delegated through its outer
+        // reference as well. A shared outer reference stays read-only.
+        target.via.extend(inherited.via);
+        target.permissions.extend(inherited.permissions);
+        let inner = match self.context.hir.types.get(input.ty) {
+            Ty::Reference { inner, .. } => *inner,
+            _ => TyId::ERROR,
+        };
+        snapshot.pointees.push(if task_scope {
+            value
+        } else {
+            self.read_value(&target, inner, state)
+        });
+        snapshot.values.push(component);
+        snapshot.targets.push(target);
+    }
+
+    fn input_value(
+        &mut self,
+        input: &summary::Input,
+        snapshot: &Snapshot,
+        state: &State,
+    ) -> (Value, Resolved) {
+        match &input.storage {
+            summary::Storage::Parameter { parameter, path } => (
+                snapshot.parameters[*parameter as usize].project(path),
+                Resolved::default(),
+            ),
+            summary::Storage::Pointee {
+                input: parent,
+                path,
+            } => {
+                let mut target = snapshot.targets[*parent as usize].clone();
+                for &step in path {
+                    target.project(step);
+                }
+                (self.read_value(&target, input.ty, state), target)
+            }
+        }
     }
 
     fn return_fallback(
@@ -312,7 +635,9 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
         arguments: &[Value],
         state: &State,
     ) -> Loans {
-        let Ty::Function { parameters, result } = self
+        let Ty::Function {
+            parameters, result, ..
+        } = self
             .context
             .hir
             .types
@@ -328,6 +653,64 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
             loans.extend(self.opaque_argument_loans(ty, value, &opaque, state, 0));
         }
         loans
+    }
+
+    pub(super) fn spawned_result(
+        &mut self,
+        terminator: &Terminator,
+        arguments: &[Value],
+        state: &mut State,
+    ) -> Value {
+        let Terminator::Spawn {
+            child_result,
+            callee,
+            ..
+        } = terminator
+        else {
+            unreachable!("spawn result transfer");
+        };
+        if !self.context.properties.carries_origins(*child_result) {
+            return Value::default();
+        }
+        let Operand::Function { definition, .. } = callee else {
+            return Value::unknown();
+        };
+        let Some(summary) = self
+            .context
+            .summaries
+            .for_call(*definition, self.context.hir)
+        else {
+            return Value::unknown();
+        };
+        let Some(outcome) = &summary.normal else {
+            return Value::default();
+        };
+        let Some(frame) = &self.context.summaries.frames[definition.0 as usize] else {
+            return Value::unknown();
+        };
+        let snapshot = self.snapshot(*definition, frame, arguments, state);
+        let slots = self.context.sites.calls[self.point.block.0 as usize]
+            .get(definition)
+            .map(|exits| exits[0].as_slice())
+            .unwrap_or(&[]);
+        if slots.len() < outcome.loans.len() {
+            self.gap(GapKind::CallReferenceEffects);
+            return Value::unknown();
+        }
+        self.fresh_loans(&outcome.loans, slots, &snapshot, state);
+        let mut returned = instantiate(
+            &outcome.returned,
+            &snapshot,
+            slots,
+            self.context.sites.static_loan,
+        );
+        returned.unknown |= !summary.complete || outcome.unmodeled;
+        returned
+    }
+
+    pub(super) fn invalidate_captures(&self, captures: &Value, state: &mut State) {
+        let values: Vec<_> = captures.loans().into_iter().map(Value::loan).collect();
+        self.clobber_inputs(&values, state);
     }
 
     fn opaque_result_parameters(&mut self, result: TyId) -> Option<HashSet<TyId>> {
@@ -444,18 +827,35 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
         outcome: &summary::Outcome,
         snapshot: &Snapshot,
         destination: &Place,
+        state: State,
+    ) -> State {
+        let slots = self.context.sites.calls[self.point.block.0 as usize]
+            .get(&definition)
+            .map(|sites| sites[index].as_slice())
+            .unwrap_or(&[]);
+        self.apply_exit(
+            outcome,
+            snapshot,
+            slots,
+            (index == 0).then_some(destination),
+            state,
+        )
+    }
+
+    fn apply_exit(
+        &mut self,
+        outcome: &summary::Outcome,
+        snapshot: &Snapshot,
+        slots: &[LoanId],
+        destination: Option<&Place>,
         mut state: State,
     ) -> State {
         if outcome.unmodeled {
             self.gap(GapKind::CallReferenceEffects);
         }
-        let slots = self.context.sites.calls[self.point.block.0 as usize]
-            .get(&definition)
-            .map(|sites| sites[index].as_slice())
-            .unwrap_or(&[]);
         if slots.len() < outcome.loans.len() {
             self.gap(GapKind::CallReferenceEffects);
-            return if index == 0 {
+            return if let Some(destination) = destination {
                 self.clobber_return(destination, state)
             } else {
                 state
@@ -463,7 +863,10 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
         }
         self.fresh_loans(&outcome.loans, slots, snapshot, &mut state);
         self.apply_writes(&outcome.writes, snapshot, slots, &mut state);
-        if index == 0 {
+        for origin in &outcome.observed_tasks {
+            self.observe_task(&parameter_value(origin, snapshot), &mut state);
+        }
+        if let Some(destination) = destination {
             let mut value = instantiate(
                 &outcome.returned,
                 snapshot,
@@ -501,6 +904,7 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
         // This is required for swaps and aliases among reference-valued cells.
         let writes: Vec<_> = writes
             .iter()
+            .filter(|write| !(snapshot.erased_receiver && write.target.input == 0))
             .map(|write| {
                 let target = footprint(&write.target, snapshot);
                 let mut value = instantiate(
@@ -517,8 +921,20 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
                             .references
                     })
                 {
-                    let fallback = self.storable_loans(&snapshot.parameters, &target, state);
-                    value.fields.entry(Vec::new()).or_default().extend(fallback);
+                    let receiver = write.target.input == 0 && write.target.path.is_empty();
+                    let arguments =
+                        snapshot
+                            .parameters
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(index, value)| {
+                                (!receiver || !snapshot.short_callback_parameters.contains(&index))
+                                    .then_some(value)
+                            });
+                    let fallback = self.storable_loans(arguments, &target, state);
+                    if !fallback.is_empty() {
+                        value.fields.entry(Vec::new()).or_default().extend(fallback);
+                    }
                 }
                 (target, write.definite, value)
             })
@@ -541,38 +957,30 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
         state: &mut State,
     ) {
         for (index, loan) in loans.iter().enumerate() {
-            let mut targets = Locations::new();
-            let mut parents = Loans::new();
+            let mut origin = LoanState {
+                unknown: loan.unknown,
+                ..LoanState::default()
+            };
             for target in &loan.targets {
                 let target = footprint(target, snapshot);
                 for location in &target.locations {
-                    match location.root {
-                        Root::Local(local) => parents
-                            .extend(state.values[local as usize].project(&location.path).loans()),
-                        Root::External(input) => parents
-                            .extend(state.memory[input as usize].project(&location.path).loans()),
-                        Root::Static => {}
+                    if let Some(value) = location.stored(state) {
+                        origin.parents.extend(value.loans());
                     }
                 }
-                targets.extend(target.locations);
-                parents.extend(target.via);
+                origin.unknown |= target.unknown;
+                origin.targets.extend(target.locations);
+                origin.parents.extend(target.via);
             }
-            for origin in &loan.parents {
-                parents.extend(origin_loans(
-                    *origin,
+            for parent in &loan.parents {
+                origin.parents.extend(origin_loans(
+                    *parent,
                     snapshot,
                     slots,
                     self.context.sites.static_loan,
                 ));
             }
-            if self.active.contains(&slots[index]) {
-                self.gap(GapKind::BorrowGeneration);
-            }
-            state.loans[slots[index].0 as usize] = LoanState {
-                targets,
-                parents,
-                unknown: loan.unknown,
-            };
+            self.install_loan(slots[index], origin, state);
         }
     }
 
@@ -605,7 +1013,15 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
     fn clobber_inputs(&self, arguments: &[Value], state: &mut State) {
         for value in arguments {
             let target = self.value_target(value, state);
+            let interior = target.locations.iter().any(|location| {
+                summary::signature::contains_origin_cell(
+                    self.location_type(location),
+                    self.context.hir,
+                    self.context.properties,
+                )
+            });
             if !target.unknown
+                && !interior
                 && target
                     .permissions
                     .iter()
@@ -620,7 +1036,7 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
                     .get(self.location_type(&location))
                     .references;
                 let stored = self.storable_loans(
-                    arguments,
+                    arguments.iter(),
                     &Resolved {
                         locations: Locations::from([location.clone()]),
                         ..Resolved::default()
@@ -643,7 +1059,7 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
         }
     }
 
-    fn location_type(&self, location: &Location) -> TyId {
+    pub(super) fn location_type(&self, location: &Location) -> TyId {
         let mut ty = match location.root {
             Root::Local(local) => self.context.body.locals[local as usize].ty,
             Root::External(input) => {
@@ -652,6 +1068,14 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
                     .expect("body frame");
                 match self.context.hir.types.get(frame.inputs[input as usize].ty) {
                     Ty::Reference { inner, .. } => *inner,
+                    _ if crate::tasks::task_arguments(
+                        self.context.hir,
+                        frame.inputs[input as usize].ty,
+                    )
+                    .is_some() =>
+                    {
+                        frame.inputs[input as usize].ty
+                    }
                     _ => TyId::ERROR,
                 }
             }
@@ -660,6 +1084,12 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
         let mut variant = None;
         for step in &location.path {
             ty = match step {
+                Key::Split { .. } | Key::Window => continue,
+                Key::Owned => {
+                    crate::shared::logical_element(self.context.hir, ty).unwrap_or(TyId::ERROR)
+                }
+                Key::TaskResult => crate::tasks::task_arguments(self.context.hir, ty)
+                    .map_or(TyId::ERROR, |(_, result)| result),
                 Key::Variant(id) => {
                     variant = Some(*id);
                     ty
@@ -668,12 +1098,9 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
                     Ty::Reference { inner, .. } | Ty::Pointer { inner, .. } => *inner,
                     _ => TyId::ERROR,
                 },
-                Key::Element => match self.context.hir.types.get(ty) {
-                    Ty::Array { inner, .. }
-                    | Ty::SymbolicArray { inner, .. }
-                    | Ty::Slice(inner) => *inner,
-                    _ => TyId::ERROR,
-                },
+                Key::Element | Key::Index(_) => {
+                    crate::vector::sequence_element(self.context.hir, ty).unwrap_or(TyId::ERROR)
+                }
                 Key::Field(field) => {
                     let fields = if let Some(id) = variant.take() {
                         self.context.properties.variant_fields(ty, id)
@@ -690,9 +1117,13 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
         ty
     }
 
-    fn storable_loans(&self, arguments: &[Value], target: &Resolved, state: &State) -> Loans {
+    fn storable_loans<'a>(
+        &self,
+        arguments: impl Iterator<Item = &'a Value>,
+        target: &Resolved,
+        state: &State,
+    ) -> Loans {
         arguments
-            .iter()
             .flat_map(Value::loans)
             .filter(|loan| {
                 // Safe code cannot store the exclusive receiver loan into its own
@@ -701,7 +1132,7 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
                     target
                         .locations
                         .iter()
-                        .any(|destination| overlap(source, destination))
+                        .any(|destination| self.overlap(source, destination, state))
                 })
             })
             .collect()
@@ -727,8 +1158,10 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
 
 fn footprint(footprint: &summary::Footprint, snapshot: &Snapshot) -> Resolved {
     let mut target = snapshot.targets[footprint.input as usize].clone();
-    for &step in &footprint.path {
-        target.project(step);
+    if !(snapshot.erased_receiver && footprint.input == 0) {
+        for &step in &footprint.path {
+            target.project(step);
+        }
     }
     target
 }
@@ -753,6 +1186,7 @@ fn instantiate(
     static_loan: Option<LoanId>,
 ) -> Value {
     let mut value = Value {
+        empty_sequences: template.empty_sequences.clone(),
         unknown: template.unknown,
         functions: template.functions.clone(),
         vtables: template.vtables.clone(),
@@ -801,4 +1235,42 @@ fn parameter_value(source: &summary::ParameterOrigin, snapshot: &Snapshot) -> Va
         .get(source.parameter as usize)
         .map(|value| value.project(&source.path))
         .unwrap_or_else(Value::unknown)
+}
+
+#[cfg(test)]
+mod variant_tests {
+    use super::*;
+
+    #[test]
+    fn an_external_summary_does_not_inherit_source_variant_control_proofs() {
+        let input = summary::Input {
+            parameter: 0,
+            path: vec![Key::Variant(hir::DefId(2))],
+            storage: summary::Storage::Parameter {
+                parameter: 0,
+                path: vec![Key::Variant(hir::DefId(2))],
+            },
+            ty: TyId::BOOL,
+            region: crate::types::Region::Static,
+            mutable: false,
+        };
+        let mut snapshot = Snapshot {
+            conditional_inputs: false,
+            erased_receiver: false,
+            inactive: Vec::new(),
+            parameters: vec![Value {
+                variants: BTreeMap::from([(Vec::new(), hir::DefId(1))]),
+                ..Value::default()
+            }],
+            pointees: Vec::new(),
+            paths: Vec::new(),
+            values: Vec::new(),
+            targets: Vec::new(),
+            fallback: Loans::new(),
+            short_callback_parameters: BTreeSet::new(),
+        };
+        assert!(!inactive_input(&input, &snapshot));
+        snapshot.conditional_inputs = true;
+        assert!(inactive_input(&input, &snapshot));
+    }
 }

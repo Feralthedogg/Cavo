@@ -1,0 +1,495 @@
+module std::db;
+
+import std::fs;
+
+const usize FILE_MAGIC_BYTES = 8;
+const usize FRAME_HEADER_BYTES = 8;
+const usize WAL_SMALL_FRAME_BYTES = 1048576;
+const usize MAX_STORED_ROW_BYTES = 64 * WAL_SMALL_FRAME_BYTES;
+const usize WAL_RECORD_PREFIX_BYTES = 12;
+const usize WAL_ENTRY_PREFIX_BYTES = 8;
+const usize MAX_WAL_RECORD_BYTES = MAX_STORED_ROW_BYTES + WAL_RECORD_PREFIX_BYTES + WAL_ENTRY_PREFIX_BYTES;
+// Extended records use the high bit of the length word. Ordinary records
+// keep their original length encoding and checksum.
+const u32 WAL_EXTENDED_LENGTH = 0x80000000u32;
+const u32 DELETED_VALUE = u32::MAX;
+const u64 MAX_PERSISTENT_VERSION = u64::MAX - READER_OFFSET - 1;
+const &str WAL_MAGIC = "CAVOWAL1";
+const &str CHECKPOINT_MAGIC = "CAVOCKP1";
+// Four reflected Castagnoli polynomial steps for each possible nibble.
+const u32[16] CRC32C_NIBBLES = [
+    0x00000000u32, 0x105ec76fu32, 0x20bd8edeu32, 0x30e349b1u32,
+    0x417b1dbcu32, 0x5125dad3u32, 0x61c69362u32, 0x7198540du32,
+    0x82f63b78u32, 0x92a8fc17u32, 0xa24bb5a6u32, 0xb21572c9u32,
+    0xc38d26c4u32, 0xd3d3e1abu32, 0xe330a81au32, 0xf36e6f75u32,
+];
+
+
+@effects(ReadCore)
+u32 crc32c(&[u8] bytes) {
+    u32 checksum = u32::MAX;
+    for (usize i = 0; i < slice::len(bytes); i += 1) {
+        checksum ^= bytes[i] as u32;
+        checksum = (checksum >> 4) ^ CRC32C_NIBBLES[(checksum & 15) as usize];
+        checksum = (checksum >> 4) ^ CRC32C_NIBBLES[(checksum & 15) as usize];
+    }
+    return checksum ^ u32::MAX;
+}
+
+@effects(ReadCore)
+void store_le(&mut [u8] bytes, u64 value, usize width) {
+    for (usize i = 0; i < width; i += 1) {
+        bytes[i] = ((value >> (8 * (i as u64))) & 255) as u8;
+    }
+}
+
+@effects(StoreAlloc)
+Result<void, DbError> append_le(&mut Vec<u8> output, u64 value, usize width) {
+    u8[8] word = [0; 8];
+    store_le(&mut word, value, width);
+    std::vec::extend_bytes(output, &word, 0, width)?;
+    return Result::Ok(());
+}
+
+@effects(ReadCore)
+Result<&'a [u8], DbError> take_bytes<'a>(&'a [u8] input, &mut usize used, usize count) {
+    usize total = slice::len(input);
+    if (*used > total || count > total - *used) { return Result::Err(DbError::Corrupt); }
+    usize end = *used + count;
+    auto range = match (slice::range(input, *used, end)) {
+        Option::Some(found) => found,
+        Option::None => { return Result::Err(DbError::Corrupt); }
+    };
+    *used = end;
+    return Result::Ok(range);
+}
+
+@effects(ReadCore)
+Result<u64, DbError> take_le(&[u8] input, &mut usize used, usize width) {
+    auto word = take_bytes(input, used, width)?;
+    u64 value = 0;
+    for (usize i = 0; i < width; i += 1) {
+        value |= (word[i] as u64) << (8 * (i as u64));
+    }
+    return Result::Ok(value);
+}
+
+// An entry contains little-endian key/value lengths followed by raw bytes.
+// The value length 0xffffffff denotes a delete. A length of 0 is a live value.
+@effects(StoreAlloc)
+Result<void, DbError> append_entry(&mut Vec<u8> output, &[u8] key, Option<&Vec<u8>> value) {
+    usize key_len = slice::len(key);
+    usize value_len = match (value) { Option::Some(text) => text.len(), Option::None => 0 };
+    usize room = MAX_WAL_RECORD_BYTES - output.len();
+    if (room < WAL_ENTRY_PREFIX_BYTES || key_len > room - WAL_ENTRY_PREFIX_BYTES
+        || value_len > room - WAL_ENTRY_PREFIX_BYTES - key_len) {
+        return Result::Err(DbError::TooLarge);
+    }
+    u32 encoded_len = if (value.is_none()) { DELETED_VALUE } else { value_len as u32 };
+    append_le(output, key_len as u64, 4)?;
+    append_le(output, encoded_len as u64, 4)?;
+    std::vec::extend_bytes(output, key, 0, key_len)?;
+    match (value) {
+        Option::Some(text) => { std::vec::extend_bytes(output, text.as_slice(), 0, value_len)?; },
+        Option::None => {}
+    };
+    return Result::Ok(());
+}
+
+@effects(StoreAlloc)
+Result<Write, DbError> decode_entry(&[u8] input, &mut usize used) {
+    usize key_len = take_le(input, used, 4)? as usize;
+    u32 value_len = take_le(input, used, 4)? as u32;
+    auto key = owned_bytes(take_bytes(input, used, key_len)?)?;
+    Option<Vec<u8>> value = if (value_len == DELETED_VALUE) { Option::None } else {
+        Option::Some(owned_bytes(take_bytes(input, used, value_len as usize)?)?)
+    };
+    return Result::Ok(collections::OwnedEntry { key: move key, value: move value });
+}
+
+@effects(StoreAlloc)
+Result<Vec<u8>, DbError> encode_wal(&[Write] ordered) {
+    if (slice::len(ordered) > (MAX_WAL_RECORD_BYTES - WAL_RECORD_PREFIX_BYTES) / WAL_ENTRY_PREFIX_BYTES) {
+        return Result::Err(DbError::TooLarge);
+    }
+    Vec<u8> payload = Vec::new();
+    append_le(&mut payload, 0, 8)?;
+    append_le(&mut payload, slice::len(ordered) as u64, 4)?;
+    for (usize i = 0; i < slice::len(ordered); i += 1) {
+        Option<&Vec<u8>> value = match (ordered[i].value) {
+            Option::Some(ref text) => Option::Some(text),
+            Option::None => Option::None
+        };
+        append_entry(&mut payload, ordered[i].key.as_slice(), value)?;
+    }
+    return Result::Ok(move payload);
+}
+
+@effects(ReadCore)
+Result<u8[8], DbError> wal_frame_header(&[u8] payload) {
+    usize size = slice::len(payload);
+    if (size == 0 || size > MAX_WAL_RECORD_BYTES) { return Result::Err(DbError::TooLarge); }
+    u32 marked = size as u32;
+    if (size > WAL_SMALL_FRAME_BYTES) { marked |= WAL_EXTENDED_LENGTH; }
+    u8[4] length = [0; 4];
+    u8[4] checksum = [0; 4];
+    store_le(&mut length, marked as u64, 4);
+    store_le(&mut checksum, crc32c(payload) as u64, 4);
+    return Result::Ok([length[0], length[1], length[2], length[3],
+        checksum[0], checksum[1], checksum[2], checksum[3]]);
+}
+
+@effects(StoreAlloc)
+Result<void, DbError> append_frame(&mut Vec<u8> output, &[u8] payload) {
+    auto header = wal_frame_header(payload)?;
+    std::vec::extend_bytes(output, &header, 0, FRAME_HEADER_BYTES)?;
+    std::vec::extend_bytes(output, payload, 0, slice::len(payload))?;
+    return Result::Ok(());
+}
+
+@effects(DurableIo)
+Result<void, DbError> write_frame(&mut fs::File file, &[u8] payload) {
+    if (slice::len(payload) > WAL_SMALL_FRAME_BYTES) {
+        auto header = wal_frame_header(payload)?;
+        file.write_all(&header)?;
+        file.write_all(payload)?;
+        return Result::Ok(());
+    }
+    Vec<u8> frame = Vec::<u8>::with_capacity(slice::len(payload) + FRAME_HEADER_BYTES)?;
+    append_frame(&mut frame, payload)?;
+    file.write_all(frame.as_slice())?;
+    return Result::Ok(());
+}
+
+@effects(DurableIo)
+Result<void, DbError> read_exact_at(&mut fs::File file, &mut [u8] buffer, u64 offset) {
+    usize filled = 0;
+    usize total = slice::len(&*buffer);
+    while (filled < total) {
+        auto parts = match (slice::split_at_mut(&mut *buffer, filled)) {
+            Option::Some(found) => move found,
+            Option::None => { return Result::Err(DbError::Corrupt); }
+        };
+        usize count = file.read_at(move parts.right, offset + filled as u64)?;
+        if (count == 0) { return Result::Err(DbError::Corrupt); }
+        filled += count;
+    }
+    return Result::Ok(());
+}
+
+@effects(DurableIo)
+Result<Vec<u8>, DbError> read_frame_payload(&mut fs::File file, u64 start, usize size) {
+    Vec<u8> payload = Vec::<u8>::with_capacity(size)?;
+    u8[4096] chunk = [0; 4096];
+    while (payload.len() < size) {
+        usize remaining = size - payload.len();
+        usize take = if (remaining < 4096) { remaining } else { 4096 };
+        auto window = match (slice::split_at_mut(&mut chunk, take)) {
+            Option::Some(found) => move found,
+            Option::None => { return Result::Err(DbError::Corrupt); }
+        };
+        read_exact_at(file, move window.left, start + payload.len() as u64)?;
+        std::vec::extend_bytes(&mut payload, &chunk, 0, take)?;
+    }
+    return Result::Ok(move payload);
+}
+
+struct FrameCursor { u64 offset; u64 end; }
+
+// Only a short header or payload is a torn tail. A complete frame with a
+// bad length or checksum is corruption, even when it is the last frame.
+@effects(DurableIo)
+Result<Option<Vec<u8>>, DbError> read_frame(&mut fs::File file, &mut FrameCursor cursor) {
+    u64 remaining = cursor.end - cursor.offset;
+    if (remaining < FRAME_HEADER_BYTES as u64) { return Result::Ok(Option::None); }
+    u8[8] header = [0; 8];
+    read_exact_at(file, &mut header, cursor.offset)?;
+    usize next = 0;
+    u32 marked = take_le(&header, &mut next, 4)? as u32;
+    usize length = (marked & (WAL_EXTENDED_LENGTH - 1u32)) as usize;
+    u32 checksum = take_le(&header, &mut next, 4)? as u32;
+    bool extended = (marked & WAL_EXTENDED_LENGTH) != 0;
+    if (length == 0 || length > MAX_WAL_RECORD_BYTES || extended != (length > WAL_SMALL_FRAME_BYTES)) {
+        return Result::Err(DbError::Corrupt);
+    }
+    if (length as u64 > remaining - FRAME_HEADER_BYTES as u64) { return Result::Ok(Option::None); }
+    u64 start = cursor.offset + FRAME_HEADER_BYTES as u64;
+    auto payload = read_frame_payload(file, start, length)?;
+    if (crc32c(payload.as_slice()) != checksum) { return Result::Err(DbError::Corrupt); }
+    cursor.offset = start + length as u64;
+    return Result::Ok(Option::Some(move payload));
+}
+
+@effects(DurableIo)
+Result<Vec<u8>, DbError> require_frame(&mut fs::File file, &mut FrameCursor cursor) {
+    return match (read_frame(file, cursor)?) {
+        Option::Some(payload) => Result::Ok(move payload),
+        Option::None => Result::Err(DbError::Corrupt)
+    };
+}
+
+@effects(DurableIo)
+Result<void, DbError> magic_matches(&mut fs::File file, &str magic, usize length) {
+    u8[8] buffer = [0; 8];
+    auto actual = match (slice::split_at_mut(&mut buffer, length)) {
+        Option::Some(found) => move found,
+        Option::None => { return Result::Err(DbError::Corrupt); }
+    };
+    read_exact_at(file, move actual.left, 0)?;
+    auto prefix = match (slice::range(&buffer, 0, length)) {
+        Option::Some(bytes) => bytes,
+        Option::None => { return Result::Err(DbError::Corrupt); }
+    };
+    if (!slice::starts_with_bytes(std::str::as_bytes(magic), prefix)) { return Result::Err(DbError::Corrupt); }
+    return Result::Ok(());
+}
+
+// Recovery builds a fresh engine. Each key needs just its latest version,
+// including a tombstone, since no pre-restart snapshot can be open.
+@effects(StorePark)
+Result<void, DbError> restore_write(&Engine engine, Write write, u64 stamp, bool unique) {
+    auto place = engine.place(write.key.as_slice());
+    auto shard = match (engine.shards.get(place.shard)) {
+        Option::Some(found) => found,
+        Option::None => { return Result::Err(DbError::Corrupt); }
+    };
+    auto guard = shard.table.write();
+    auto table = guard.get_mut();
+    usize node = table.find(write.key.as_slice());
+    auto version = Version { stamp, ticket: Option::None, value: move write.value };
+    if (node != NO_NODE) {
+        auto versions = &mut table.nodes.as_mut_slice()[node].chain.versions;
+        if (unique || versions.as_slice()[0].stamp >= stamp) { return Result::Err(DbError::Corrupt); }
+        auto old = mem::replace(&mut versions.as_mut_slice()[0], move version);
+        return Result::Ok(());
+    }
+    Vec<Version> versions = Vec::<Version>::with_capacity(1)?;
+    versions.push(move version)?;
+    return table.insert(Chain { key: move write.key, versions: move versions });
+}
+
+@effects(StorePark)
+Result<u64, DbError> restore_wal_frame(&Engine engine, &[u8] frame, u64 previous) {
+    usize used = 0;
+    u64 stamp = take_le(frame, &mut used, 8)?;
+    usize count = take_le(frame, &mut used, 4)? as usize;
+    u64 current = engine.version();
+    if (stamp == 0 || stamp > MAX_PERSISTENT_VERSION || (previous != 0 && stamp != previous + 1)
+        || count == 0 || count > (slice::len(frame) - used) / 8) {
+        return Result::Err(DbError::Corrupt);
+    }
+    // Checkpoints may still be accompanied by the older WAL if a crash
+    // happened after the checkpoint's directory sync but before truncation.
+    if (stamp <= current) { return Result::Ok(stamp); }
+    if (stamp != current + 1) { return Result::Err(DbError::Corrupt); }
+    for (usize i = 0; i < count; i += 1) {
+        auto write = decode_entry(frame, &mut used)?;
+        restore_write(engine, move write, stamp, false)?;
+    }
+    if (used != slice::len(frame)) { return Result::Err(DbError::Corrupt); }
+    engine.clock.store(stamp, atomic::Ordering::SeqCst);
+    return Result::Ok(stamp);
+}
+
+@effects(DurableIo)
+Result<void, DbError> recover_wal(&mut fs::File log, &Engine engine, bool checkpoint_exists) {
+    u64 size = log.len()?;
+    if (size < FILE_MAGIC_BYTES as u64) {
+        if (checkpoint_exists) { return Result::Err(DbError::Corrupt); }
+        magic_matches(log, WAL_MAGIC, size as usize)?;
+        log.seek(0)?;
+        log.write_all(std::str::as_bytes(WAL_MAGIC))?;
+        log.sync_all()?;
+        return Result::Ok(());
+    }
+    magic_matches(log, WAL_MAGIC, FILE_MAGIC_BYTES)?;
+    FrameCursor cursor = FrameCursor { offset: FILE_MAGIC_BYTES as u64, end: size };
+    u64 previous = 0;
+    while (cursor.offset < cursor.end) {
+        match (read_frame(log, &mut cursor)?) {
+            Option::Some(frame) => { previous = restore_wal_frame(engine, frame.as_slice(), previous)?; },
+            Option::None => { break; }
+        };
+    }
+    if (cursor.offset != size) {
+        log.truncate(cursor.offset)?;
+        log.sync_all()?;
+    }
+    log.seek(cursor.offset)?;
+    return Result::Ok(());
+}
+
+@effects(StorePark)
+Result<void, DbError> restore_checkpoint_row(&Engine engine, &[u8] payload, u64 checkpoint) {
+    usize used = 0;
+    u64 stamp = take_le(payload, &mut used, 8)?;
+    auto write = decode_entry(payload, &mut used)?;
+    if (stamp == 0 || stamp > checkpoint || write.value.is_none() || used != slice::len(payload)) {
+        return Result::Err(DbError::Corrupt);
+    }
+    return restore_write(engine, move write, stamp, true);
+}
+
+@effects(DurableIo)
+Result<u64, DbError> restore_checkpoint(&mut fs::File input, &Engine engine) {
+    u64 length = input.len()?;
+    if (length < FILE_MAGIC_BYTES as u64) { return Result::Err(DbError::Corrupt); }
+    magic_matches(input, CHECKPOINT_MAGIC, FILE_MAGIC_BYTES)?;
+    FrameCursor cursor = FrameCursor { offset: FILE_MAGIC_BYTES as u64, end: length };
+    auto header = require_frame(input, &mut cursor)?;
+    usize used = 0;
+    u64 version = take_le(header.as_slice(), &mut used, 8)?;
+    if (header.len() != used || version > MAX_PERSISTENT_VERSION) { return Result::Err(DbError::Corrupt); }
+    u64 count = 0;
+    while (true) {
+        auto payload = require_frame(input, &mut cursor)?;
+        if (payload.len() == 8) {
+            usize marker = 0;
+            u64 expected = take_le(payload.as_slice(), &mut marker, 8)?;
+            if (expected != count || cursor.offset != length) { return Result::Err(DbError::Corrupt); }
+            engine.clock.store(version, atomic::Ordering::SeqCst);
+            return Result::Ok(version);
+        }
+        restore_checkpoint_row(engine, payload.as_slice(), version)?;
+        count += 1;
+    }
+    return Result::Err(DbError::Corrupt);
+}
+
+@effects(DurableIo)
+Result<bool, DbError> load_checkpoint(&str path, &Engine engine) {
+    auto input = match (fs::File::open(path)) {
+        Result::Ok(opened) => move opened,
+        Result::Err(error) => {
+            if (error.code == 2) { return Result::Ok(false); }
+            return Result::Err(DbError::Io { code: error.code });
+        }
+    };
+    restore_checkpoint(&mut input, engine)?;
+    return Result::Ok(true);
+}
+
+@effects(DurableIo)
+Result<fs::File, DbError> open_wal(&str path, bool checkpoint_exists) {
+    if (!checkpoint_exists) {
+        auto file = fs::File::open_rw_or_create(path)?;
+        return Result::Ok(move file);
+    }
+    return match (fs::File::open_rw(path)) {
+        Result::Ok(file) => Result::Ok(move file),
+        Result::Err(error) => if (error.code == 2) { Result::Err(DbError::Corrupt) }
+                              else { Result::Err(DbError::Io { code: error.code }) }
+    };
+}
+
+struct DiskFiles {
+    fs::File directory_lock;
+    fs::File log;
+    String directory;
+    String checkpoint;
+    String pending;
+    u64 checkpoint_version;
+}
+
+@effects(StoreAlloc)
+Result<String, DbError> storage_path(&str directory, &str name) {
+    auto path = String::from_str(directory)?;
+    auto bytes = std::str::as_bytes(directory);
+    usize length = slice::len(bytes);
+    if (length > 0 && bytes[length - 1] != 47) { path.push_str("/")?; }
+    path.push_str(name)?;
+    return Result::Ok(move path);
+}
+
+@effects(DurableIo)
+Result<DiskFiles, DbError> open_disk(&str path, &Engine engine) {
+    if (!fs::metadata(path)?.is_dir) { return Result::Err(DbError::Invalid); }
+    auto lock_path = storage_path(path, "cavodb.lock")?;
+    auto lock = fs::File::open_rw_or_create(lock_path.as_str())?;
+    lock.len()?;
+    if (!lock.try_lock_exclusive()?) { return Result::Err(DbError::Locked); }
+    auto checkpoint = storage_path(path, "cavodb.checkpoint")?;
+    bool exists = load_checkpoint(checkpoint.as_str(), engine)?;
+    u64 checkpoint_version = engine.version();
+    auto log_path = storage_path(path, "cavodb.wal")?;
+    auto log = open_wal(log_path.as_str(), exists)?;
+    recover_wal(&mut log, engine, exists)?;
+    fs::sync_dir(path)?;
+    return Result::Ok(DiskFiles { directory_lock: move lock, log: move log,
+        directory: String::from_str(path)?, checkpoint: move checkpoint,
+        pending: storage_path(path, "cavodb.checkpoint.tmp")?, checkpoint_version });
+}
+
+@effects(DurableIo)
+Result<void, DbError> write_marker(&mut fs::File file, u64 value) {
+    u8[8] bytes = [0; 8];
+    store_le(&mut bytes, value, 8);
+    return write_frame(file, &bytes);
+}
+
+@effects(DurableIo)
+Result<void, DbError> write_checkpoint_row(&mut fs::File file, &ByteRow row) {
+    Vec<u8> body = Vec::new();
+    append_le(&mut body, row.version, 8)?;
+    append_entry(&mut body, row.key.as_slice(), Option::Some(&row.value))?;
+    return write_frame(file, body.as_slice());
+}
+
+@effects(DurableIo)
+Result<u64, DbError> write_checkpoint_shard(&mut fs::File file, &Shard shard, u64 version) {
+    ScanQuery query = ScanQuery { bounds: ScanBounds::Prefix(std::str::as_bytes("")), after: Option::None };
+    ScanView view = ScanView { snapshot: version, deadline: Option::None };
+    Option<IndexResume> resume = Option::None;
+    u64 count = 0;
+    while (true) {
+        auto batch = collect_index(shard, query, &resume, view, INDEX_BATCH)?;
+        auto rows = batch.rows.as_slice();
+        for (usize i = 0; i < slice::len(rows); i += 1) {
+            write_checkpoint_row(file, &rows[i])?;
+            count += 1;
+        }
+        if (batch.next.is_none()) { break; }
+        auto old = mem::replace(&mut resume, move batch.next);
+    }
+    return Result::Ok(count);
+}
+
+@effects(DurableIo)
+Result<void, DbError> write_checkpoint(&str temporary, &Engine engine, u64 version) {
+    // A prior interrupted checkpoint can leave a staging file. Unlink it
+    // before opening the new file so existing links are never truncated.
+    match (fs::remove_file(temporary)) {
+        Result::Ok(_) => {},
+        Result::Err(error) => {
+            if (error.code != 2) { return Result::Err(DbError::Io { code: error.code }); }
+        }
+    };
+    auto file = fs::File::create(temporary)?;
+    file.write_all(std::str::as_bytes(CHECKPOINT_MAGIC))?;
+    write_marker(&mut file, version)?;
+    u64 count = 0;
+    auto shards = engine.shards.as_slice();
+    for (usize i = 0; i < slice::len(shards); i += 1) {
+        count += write_checkpoint_shard(&mut file, &shards[i], version)?;
+    }
+    write_marker(&mut file, count)?;
+    file.sync_all()?;
+    return Result::Ok(file.close()?);
+}
+
+impl DiskFiles {
+    @effects(DurableIo)
+    Result<u64, DbError> install_checkpoint(&mut self, &Engine engine) {
+        // This function and WAL publication run on the same writer. The
+        // latest committed snapshot stays fixed while index batches are copied.
+        u64 version = engine.version();
+        write_checkpoint(self.pending.as_str(), engine, version)?;
+        fs::rename(self.pending.as_str(), self.checkpoint.as_str())?;
+        fs::sync_dir(self.directory.as_str())?;
+        self.log.truncate(FILE_MAGIC_BYTES as u64)?;
+        self.log.sync_all()?;
+        self.log.seek(FILE_MAGIC_BYTES as u64)?;
+        self.checkpoint_version = version;
+        return Result::Ok(version);
+    }
+}

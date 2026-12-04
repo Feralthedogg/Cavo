@@ -65,7 +65,10 @@ pub(crate) fn intrinsic_shape(
     role: crate::contracts::Intrinsic,
 ) -> bool {
     use crate::{contracts::Intrinsic, types::GenericArg};
-    let Ty::Function { parameters, result } = program.types.get(ty) else {
+    let Ty::Function {
+        parameters, result, ..
+    } = program.types.get(ty)
+    else {
         return false;
     };
     let [input] = parameters.as_slice() else {
@@ -144,6 +147,7 @@ fn spawn(
 ) -> Result<(), InvariantError> {
     let hir::ExprKind::Spawn {
         scope,
+        callee,
         arguments,
         parameter_types,
         child_result,
@@ -153,6 +157,17 @@ fn spawn(
     else {
         return Ok(());
     };
+    let callable = function.expressions[*callee].ty;
+    let class = program
+        .types
+        .callable_bound(callable)
+        .ok_or_else(|| InvariantError("scoped child has no execution class".into()))?;
+    require(
+        class.execution == crate::types::ExecutionClass::Managed
+            || super::TransferMode::for_spawn(program, function.definition, callable)
+                == super::TransferMode::Local,
+        "local child loses its affinity-preserving scope",
+    )?;
     let scope = program
         .tasks
         .scopes

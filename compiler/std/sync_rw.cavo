@@ -1,0 +1,150 @@
+module std::sync;
+
+import std::sync::atomic;
+
+const u64 RW_WRITER = u64::MAX;
+const u64 RW_RETRY_NS = 50000;
+
+pub effect RwWait = effect(write_memory, free_memory, ffi, poll, park, cancel);
+
+@intrinsic(rw_pause) @effects(park, cancel)
+void rw_pause(u64 nanos);
+
+pub struct RwLock<T: Send + Sync> {
+    Mutex<T> payload;
+    atomic::Atomic<u64> active;
+    atomic::Atomic<u64> writers;
+}
+
+pub struct RwLockReadGuard<'a, T: Send + Sync> {
+    &'a Mutex<T> owner;
+    RwPermit<'a> permit;
+}
+
+pub struct RwLockWriteGuard<'a, T: Send + Sync> {
+    MutexGuard<'a, T> guard;
+    RwPermit<'a> permit;
+}
+
+impl<'a, T: Send + Sync> !TaskTransfer for RwLockReadGuard<'a, T> {}
+impl<'a, T: Send + Sync> !SuspendSafe for RwLockReadGuard<'a, T> {}
+impl<'a, T: Send + Sync> !TaskTransfer for RwLockWriteGuard<'a, T> {}
+impl<'a, T: Send + Sync> !SuspendSafe for RwLockWriteGuard<'a, T> {}
+
+struct RwPermit<'a> { &'a atomic::Atomic<u64> active; bool exclusive; bool held; }
+struct RwQueuedWriter<'a> { &'a atomic::Atomic<u64> writers; }
+
+impl<'a> Drop for RwPermit<'a> {
+    @effects(write_memory) @bounded
+    void drop(&mut self) {
+        if (!self.held) { return; }
+        if (self.exclusive) { self.active.store(0, atomic::Ordering::Release); }
+        else { self.active.fetch_sub(1, atomic::Ordering::Release); }
+    }
+}
+
+impl<'a> Drop for RwQueuedWriter<'a> {
+    @effects(write_memory) @bounded
+    void drop(&mut self) { self.writers.fetch_sub(1, atomic::Ordering::Release); }
+}
+
+impl<'a, T: Send + Sync> RwLockReadGuard<'a, T> {
+    // This view is tied to the guard's borrow, so the reader count cannot be
+    // released while a returned reference is in use.
+    @intrinsic(rw_read_view) @effects() @bounded
+    pub &'b T get<'b>(&'b self);
+}
+
+impl<'a, T: Send + Sync> RwLockWriteGuard<'a, T> {
+    @intrinsic(guard_get) @effects() @bounded
+    pub &'b T get<'b>(&'b self);
+
+    @intrinsic(guard_get_mut) @effects() @bounded
+    pub &'b mut T get_mut<'b>(&'b mut self);
+}
+
+@effects(ffi, poll, park, cancel)
+void rw_pause_until(time::Deadline deadline) {
+    auto next = time::Deadline::after(time::Duration::from_nanos(RW_RETRY_NS));
+    match (next) {
+        Option::Some(wake) => {
+            time::sleep_until(if (deadline.as_nanos() < wake.as_nanos()) { deadline } else { wake });
+        },
+        Option::None => { time::sleep_until(deadline); }
+    };
+}
+
+impl<T: Send + Sync> RwLock<T> {
+    @effects(alloc, write_memory, free_memory, poll, cancel, drop(T))
+    pub Result<Self, AllocFailed<T>> new(T value) {
+        auto payload = Mutex::new(move value)?;
+        return Result::Ok(Self { payload: move payload, active: atomic::Atomic::new(0u64),
+            writers: atomic::Atomic::new(0u64) });
+    }
+
+    @effects(write_memory) @bounded
+    bool acquire_read(&self, &mut bool held) {
+        if (self.writers.load(atomic::Ordering::Acquire) != 0) { return false; }
+        u64 active = self.active.load(atomic::Ordering::Acquire);
+        if (active >= RW_WRITER - 1) { return false; }
+        *held = self.active.compare_exchange(active, active + 1, atomic::Ordering::AcqRel, atomic::Ordering::Acquire).is_ok();
+        return *held;
+    }
+
+    @effects(write_memory, free_memory, poll, cancel) @bounded
+    RwQueuedWriter<'a> queue_writer<'a>(&'a self) {
+        self.writers.fetch_add(1, atomic::Ordering::AcqRel);
+        return RwQueuedWriter { writers: &self.writers };
+    }
+
+    @effects(write_memory) @bounded
+    bool acquire_write(&self, &mut bool held) {
+        *held = self.active.compare_exchange(0, RW_WRITER, atomic::Ordering::AcqRel, atomic::Ordering::Acquire).is_ok();
+        return *held;
+    }
+
+    @effects(write_memory, free_memory, poll, park, cancel)
+    pub RwLockReadGuard<'a, T> read<'a>(&'a self) {
+        auto permit = RwPermit { active: &self.active, exclusive: false, held: false };
+        while (!self.acquire_read(&mut permit.held)) { rw_pause(RW_RETRY_NS); }
+        return RwLockReadGuard { owner: &self.payload, permit: move permit };
+    }
+
+    @effects(RwWait)
+    pub Option<RwLockReadGuard<'a, T>> read_until<'a>(&'a self, time::Deadline deadline) {
+        auto permit = RwPermit { active: &self.active, exclusive: false, held: false };
+        while (!deadline.elapsed()) {
+            if (self.acquire_read(&mut permit.held)) {
+                if (deadline.elapsed()) { return Option::None; }
+                return Option::Some(RwLockReadGuard { owner: &self.payload, permit: move permit });
+            }
+            rw_pause_until(deadline);
+        }
+        return Option::None;
+    }
+
+    @effects(write_memory, free_memory, poll, park, cancel)
+    pub RwLockWriteGuard<'a, T> write<'a>(&'a self) {
+        auto queued = self.queue_writer();
+        auto permit = RwPermit { active: &self.active, exclusive: true, held: false };
+        while (!self.acquire_write(&mut permit.held)) { rw_pause(RW_RETRY_NS); }
+        auto guard = self.payload.lock();
+        return RwLockWriteGuard { guard: move guard, permit: move permit };
+    }
+
+    @effects(RwWait)
+    pub Option<RwLockWriteGuard<'a, T>> write_until<'a>(&'a self, time::Deadline deadline) {
+        auto queued = self.queue_writer();
+        auto permit = RwPermit { active: &self.active, exclusive: true, held: false };
+        while (!deadline.elapsed()) {
+            if (self.acquire_write(&mut permit.held)) {
+                return match (self.payload.lock_until(deadline)) {
+                    Option::Some(guard) => Option::Some(RwLockWriteGuard { guard: move guard, permit: move permit }),
+                    Option::None => Option::None
+                };
+            }
+            rw_pause_until(deadline);
+        }
+        return Option::None;
+    }
+}

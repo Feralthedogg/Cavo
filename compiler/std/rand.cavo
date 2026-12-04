@@ -1,0 +1,85 @@
+module std::rand;
+import std::bit;
+import std::num;
+
+@intrinsic(sys_hash_seed) @effects(write_memory, ffi) @bounded
+i32 system_seed(&mut u64 first, &mut u64 second);
+
+// Xoshiro256++ for simulation, sampling and shuffling.
+pub struct Rng { u64[4] state; }
+
+@effects(write_memory) @bounded
+u64 splitmix(&mut u64 seed) {
+    *seed = num::wrapping_add(*seed, 0x9e3779b97f4a7c15u64);
+    u64 mixed = *seed;
+    mixed = num::wrapping_mul(mixed ^ (mixed >> 30), 0xbf58476d1ce4e5b9u64);
+    mixed = num::wrapping_mul(mixed ^ (mixed >> 27), 0x94d049bb133111ebu64);
+    return mixed ^ (mixed >> 31);
+}
+
+impl Rng {
+    @effects(write_memory) @bounded
+    pub Self seed(u64 seed) {
+        u64 first = splitmix(&mut seed);
+        u64 second = splitmix(&mut seed);
+        u64 third = splitmix(&mut seed);
+        u64 fourth = splitmix(&mut seed);
+        return Self { state: [first, second, third, fourth] };
+    }
+
+    @effects() @bounded
+    pub Option<Self> from_seed(u64[4] words) {
+        if ((words[0] | words[1] | words[2] | words[3]) == 0) { return none; }
+        return some(Self { state: words });
+    }
+
+    @effects(write_memory, ffi) @bounded
+    pub Result<Self, IoError> from_os() {
+        u64[4] words = [0; 4];
+        i32 code = system_seed(&mut words[0], &mut words[1]);
+        if (code == 0) { code = system_seed(&mut words[2], &mut words[3]); }
+        if (code != 0) { return Result::Err(IoError { code }); }
+        return match (Self::from_seed(words)) {
+            Option::Some(state) => Result::Ok(move state),
+            Option::None => Result::Ok(Self::seed(0)),
+        };
+    }
+
+    @effects(write_memory) @bounded
+    pub u64 next_u64(&mut self) {
+        u64 sum = num::wrapping_add(self.state[0], self.state[3]);
+        u64 result = num::wrapping_add(bit::rotate_left(sum, 23), self.state[0]);
+        u64 mix = self.state[1] << 17;
+        self.state[2] ^= self.state[0];
+        self.state[3] ^= self.state[1];
+        self.state[1] ^= self.state[2];
+        self.state[0] ^= self.state[3];
+        self.state[2] ^= mix;
+        self.state[3] = bit::rotate_left(self.state[3], 45);
+        return result;
+    }
+
+    // Half-open interval. Reject the low tail that would bias a remainder.
+    @effects(write_memory, poll, cancel)
+    pub Option<u64> range(&mut self, u64 lower, u64 upper) {
+        if (lower >= upper) { return none; }
+        u64 span = upper - lower;
+        u64 threshold = num::wrapping_sub(0u64, span) % span;
+        u64 sample = self.next_u64();
+        while (sample < threshold) { sample = self.next_u64(); }
+        return some(lower + sample % span);
+    }
+
+    @effects(write_memory, poll, cancel)
+    pub void shuffle<T>(&mut self, &mut [T] values) {
+        usize end = slice::len(&*values);
+        while (end > 1) {
+            auto selected = match (self.range(0, end as u64)) {
+                Option::Some(index) => index as usize,
+                Option::None => { return; },
+            };
+            end -= 1;
+            slice::swap(values, end, selected);
+        }
+    }
+}

@@ -1,0 +1,77 @@
+module std::char;
+
+@effects() @bounded
+pub bool is_ascii(char value) { return char_codepoint(value) < 128; }
+
+@effects() @bounded
+pub bool is_ascii_digit(char value) {
+    u32 code = char_codepoint(value);
+    return code >= 48 && code <= 57;
+}
+
+@effects() @bounded
+pub bool is_ascii_uppercase(char value) {
+    u32 code = char_codepoint(value);
+    return code >= 65 && code <= 90;
+}
+
+@effects() @bounded
+pub bool is_ascii_lowercase(char value) {
+    u32 code = char_codepoint(value);
+    return code >= 97 && code <= 122;
+}
+
+@effects() @bounded
+pub bool is_ascii_alphabetic(char value) {
+    return is_ascii_uppercase(value) || is_ascii_lowercase(value);
+}
+
+@effects() @bounded
+pub bool is_ascii_alphanumeric(char value) {
+    return is_ascii_alphabetic(value) || is_ascii_digit(value);
+}
+
+@effects() @bounded
+pub bool is_ascii_hexdigit(char value) {
+    u32 code = char_codepoint(value) | 32;
+    return is_ascii_digit(value) || (code >= 97 && code <= 102);
+}
+
+@effects() @bounded
+pub bool is_ascii_whitespace(char value) {
+    u32 code = char_codepoint(value);
+    return code == 32 || (code >= 9 && code <= 13);
+}
+
+@effects() @bounded
+pub bool is_whitespace(char value) {
+    u32 code = char_codepoint(value);
+    return is_ascii_whitespace(value) || code == 0x85 || code == 0xa0 ||
+           code == 0x1680 || (code >= 0x2000 && code <= 0x200a) ||
+           code == 0x2028 || code == 0x2029 || code == 0x202f ||
+           code == 0x205f || code == 0x3000;
+}
+
+@effects() @bounded
+pub bool is_ascii_control(char value) {
+    u32 code = char_codepoint(value);
+    return code < 32 || code == 127;
+}
+
+@effects() @bounded
+pub char to_ascii_lowercase(char value) {
+    if (!is_ascii_uppercase(value)) { return value; }
+    return match (std::str::from_codepoint(char_codepoint(value) + 32)) {
+        Option::Some(lower) => lower,
+        Option::None => value,
+    };
+}
+
+@effects() @bounded
+pub char to_ascii_uppercase(char value) {
+    if (!is_ascii_lowercase(value)) { return value; }
+    return match (std::str::from_codepoint(char_codepoint(value) - 32)) {
+        Option::Some(upper) => upper,
+        Option::None => value,
+    };
+}

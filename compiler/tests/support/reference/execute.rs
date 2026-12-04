@@ -178,6 +178,7 @@ impl Machine<'_> {
             hir::Constant::Bool(value) => Ok(Value::boolean(*value)),
             hir::Constant::Char(value) => Ok(Value::bits(ty, (*value as u32).into())),
             hir::Constant::Float(value) => Ok(self.float_value(ty, *value)),
+            hir::Constant::LinkedText(_) => Err(Error::Unsupported("native linked text")),
             hir::Constant::Null => Ok(Value {
                 ty,
                 kind: ValueKind::Pointer {
@@ -377,6 +378,34 @@ impl Machine<'_> {
         }
     }
 
+    fn integer_cast(&self, value: Value, target: TyId) -> Result<Value> {
+        let (width, signed) = self.integer_type(value.ty)?;
+        let raw = value.unsigned()? & (u128::MAX >> (128 - width));
+        let signed_value = arithmetic::signed_value(raw, width);
+        let negative = signed && signed_value < 0;
+        let magnitude = if negative {
+            signed_value.unsigned_abs()
+        } else {
+            raw
+        };
+        let (bits, target_signed) = self.integer_type(target)?;
+        let mask = u128::MAX >> (128 - bits);
+        let limit = if target_signed {
+            (1u128 << (bits - 1)) - u128::from(!negative)
+        } else {
+            mask
+        };
+        if negative && !target_signed || magnitude > limit {
+            return Err(Error::Trap("integer conversion is out of range"));
+        }
+        let raw = if negative {
+            magnitude.wrapping_neg() & mask
+        } else {
+            magnitude
+        };
+        Ok(Value::bits(target, raw))
+    }
+
     pub(super) fn value(
         &mut self,
         value: &mir::Rvalue,
@@ -386,6 +415,15 @@ impl Machine<'_> {
         use mir::Rvalue as R;
         match value {
             R::Use(operand) => self.operand(operand, frame),
+            R::IntegerCast { operand, target } => {
+                let value = self.operand(operand, frame)?;
+                self.integer_cast(value, *target)
+            }
+            R::PointerToConst(operand) => {
+                let mut value = self.operand(operand, frame)?;
+                value.ty = ty;
+                Ok(value)
+            }
             R::Unary { op, operand } => {
                 let value = self.operand(operand, frame)?;
                 self.unary(*op, value)

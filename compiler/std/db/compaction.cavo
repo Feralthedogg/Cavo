@@ -1,0 +1,226 @@
+module std::db;
+
+// --------------------------------------------------------------- compaction
+
+@effects(StoreMut)
+void squeeze_versions(&mut Vec<Version> versions) {
+    auto items = versions.as_mut_slice();
+    usize length = slice::len(&*items);
+    usize kept = 0;
+    for (usize read = 0; read < length; read += 1) {
+        if (items[read].stamp == ABORTED && items[read].ticket.is_none()) { continue; }
+        if (kept != read) { slice::swap(items, kept, read); }
+        kept += 1;
+    }
+    versions.truncate(kept);
+}
+
+// True when some open snapshot in `marks` falls in [low, high).
+@effects(write_memory, poll, cancel)
+bool covered(&[u64] marks, u64 low, u64 high) {
+    for (usize i = 0; i < slice::len(marks); i += 1) {
+        if (marks[i] >= low && marks[i] < high) { return true; }
+    }
+    return false;
+}
+
+// Settle published tickets, drop aborted versions, and drop every committed
+// version that is the newest visible one for no open snapshot. `cutoff` is
+// the clock read before the reader slots were scanned and `marks` holds it
+// with every snapshot the scan saw, ascending. A reader the scan missed pins
+// a snapshot no older than `cutoff`, so only versions at or below `cutoff`
+// may go; newer ones are kept even when a later mark seems to cover them.
+// Each step is a single replace or field write, so the chain stays valid at
+// every cancellation checkpoint.
+@effects(StoreMut)
+u64 prune_chain(&mut Chain chain, u64 cutoff, &[u64] marks) {
+    usize count = slice::len(marks);
+    if (count == 0) { return 0; }
+    u64 oldest = marks[0];
+    u64 pruned = 0;
+    auto items = chain.versions.as_mut_slice();
+    usize length = slice::len(&*items);
+    for (usize i = 0; i < length; i += 1) {
+        u64 stamp = commit_of(&items[i]);
+        if (stamp == ABORTED) {
+            if (items[i].stamp != ABORTED || items[i].ticket.is_some()) {
+                Version hole = Version { stamp: ABORTED, ticket: Option::None, value: Option::None };
+                Version dropped = mem::replace(&mut items[i], move hole);
+                pruned += 1;
+            }
+            continue;
+        }
+        if (stamp == PENDING) { continue; }
+        items[i].stamp = stamp;
+        auto settled = mem::replace(&mut items[i].ticket, Option::None);
+    }
+    // Walk newest to oldest: a committed version serves the snapshots in
+    // [its stamp, the next committed stamp).
+    u64 next = ABORTED;
+    usize index = length;
+    while (index > 0) {
+        index -= 1;
+        u64 stamp = commit_of(&items[index]);
+        if (stamp == ABORTED || stamp == PENDING) { continue; }
+        if (stamp <= cutoff && !covered(marks, stamp, next)) {
+            Version hole = Version { stamp: ABORTED, ticket: Option::None, value: Option::None };
+            Version dropped = mem::replace(&mut items[index], move hole);
+            pruned += 1;
+        }
+        next = stamp;
+    }
+    squeeze_versions(&mut chain.versions);
+    // A lone tombstone older than every open snapshot retires the key: no
+    // open writer can still conflict with it.
+    auto rest = chain.versions.as_slice();
+    if (slice::len(rest) == 1 && rest[0].stamp <= oldest && rest[0].ticket.is_none() && rest[0].value.is_none()) {
+        chain.versions.clear();
+        pruned += 1;
+    }
+    return pruned;
+}
+
+@effects(StoreMut)
+Compaction compact_nodes(&mut Table table, usize start, usize end, u64 cutoff, &[u64] marks) {
+    Compaction part = Compaction { horizon: 0, pruned: 0, retired: 0 };
+    table.rebalance();
+    for (usize node = start; node < end; node += 1) {
+        if (!table.nodes.as_slice()[node].links.linked) { continue; }
+        auto chain = &mut table.nodes.as_mut_slice()[node].chain;
+        part.pruned += prune_chain(chain, cutoff, marks);
+        if (chain.versions.is_empty()) {
+            part.retired += 1;
+            table.retire(node);
+        }
+    }
+    return part;
+}
+
+@effects(write_memory, free_memory, poll, park, cancel)
+Compaction compact_shard(&Shard shard, u64 cutoff, &[u64] marks) {
+    Compaction total = Compaction { horizon: 0, pruned: 0, retired: 0 };
+    usize start = 0;
+    usize length = arena_len(shard);
+    while (start < length) {
+        auto guard = shard.table.write();
+        usize end = batch_end(start, length);
+        auto part = compact_nodes(guard.get_mut(), start, end, cutoff, marks);
+        total.pruned += part.pruned;
+        total.retired += part.retired;
+        start = end;
+    }
+    return total;
+}
+
+@effects() @bounded
+usize batch_end(usize start, usize length) {
+    return if (length - start < INDEX_BATCH) { length } else { start + INDEX_BATCH };
+}
+
+// Keeps `marks` ascending and free of duplicates.
+@effects(StoreAlloc)
+void insert_mark(&mut Vec<u64> marks, u64 value) {
+    auto items = marks.as_slice();
+    for (usize i = 0; i < slice::len(items); i += 1) {
+        if (items[i] == value) { return; }
+    }
+    match (marks.push(value)) { Result::Ok(_) => {}, Result::Err(_) => { return; } };
+    auto sorted = marks.as_mut_slice();
+    usize index = slice::len(&*sorted) - 1;
+    while (index > 0 && sorted[index - 1] > sorted[index]) {
+        u64 swap = sorted[index - 1];
+        sorted[index - 1] = sorted[index];
+        sorted[index] = swap;
+        index -= 1;
+    }
+}
+
+// -------------------------------------------------------------- maintenance
+
+struct Maintenance { sync::Weak<Engine> engine; u64 period; }
+
+// Sleeps, then compacts while the store is alive. Holding only a Weak handle,
+// the loop never keeps a dropped database alive; it exits instead.
+@effects(alloc, write_memory, free_memory, ffi, poll, park, cancel)
+u64 maintain(Maintenance job) {
+    u64 rounds = 0;
+    while (true) {
+        auto deadline = match (time::Deadline::after(time::Duration::from_nanos(job.period))) {
+            Option::Some(at) => at,
+            Option::None => { return rounds; }
+        };
+        time::sleep_until(deadline);
+        match (job.engine.upgrade()) {
+            Option::Some(strong) => {
+                auto pass = strong.get().compact();
+                rounds += 1;
+            },
+            Option::None => { return rounds; }
+        };
+    }
+    return rounds;
+}
+
+impl Drop for Compactor {
+    @effects(write_memory) @bounded
+    void drop(&mut self) {
+        match (self.worker) {
+            Option::Some(ref worker) => { worker.cancel(); },
+            Option::None => {}
+        };
+        match (self.owned) {
+            Option::Some(ref supervisor) => { supervisor.cancel(); },
+            Option::None => {}
+        };
+    }
+}
+
+impl Compactor {
+    @effects(alloc, write_memory, free_memory, ffi, poll, cancel)
+    pub Result<Self, DbError> start(&Database db, time::Duration period) {
+        if (period.as_nanos() == 0) { return Result::Err(DbError::Invalid); }
+        auto supervisor = match (task::Supervisor::new()) {
+            Result::Ok(created) => move created,
+            Result::Err(_) => { return Result::Err(DbError::Exhausted); }
+        };
+        auto worker = Self::admit(&supervisor, db, period)?;
+        return Result::Ok(Self { owned: Option::Some(move supervisor), worker: Option::Some(move worker) });
+    }
+
+    @effects(alloc, write_memory, free_memory, ffi, poll, cancel)
+    pub Result<Self, DbError> start_on(&task::Supervisor supervisor, &Database db, time::Duration period) {
+        if (period.as_nanos() == 0) { return Result::Err(DbError::Invalid); }
+        auto worker = Self::admit(supervisor, db, period)?;
+        return Result::Ok(Self { owned: Option::None, worker: Option::Some(move worker) });
+    }
+
+    @effects(alloc, write_memory, free_memory, ffi, poll, cancel)
+    Result<task::Observation<u64>, DbError> admit(&task::Supervisor supervisor, &Database db, time::Duration period) {
+        auto job = Maintenance { engine: db.engine.downgrade(), period: period.as_nanos() };
+        return match (supervisor.spawn_fn(maintain, move job, NO_DEADLINE)) {
+            Result::Ok(worker) => Result::Ok(move worker),
+            Result::Err(_) => Result::Err(DbError::Exhausted)
+        };
+    }
+
+    // Cancels the loop and waits for it; an owned Supervisor is also shut
+    // down. Returns the completed rounds when the loop ended on its own, 0
+    // when cancelled.
+    @finishes @effects(write_memory, free_memory, ffi, poll, park, cancel)
+    pub Result<u64, DbError> stop(move self) {
+        auto outcome = match (mem::replace(&mut self.worker, Option::None)) {
+            Option::Some(worker) => { worker.cancel(); worker.join() },
+            Option::None => { return Result::Err(DbError::Failed); }
+        };
+        bool quiet = match (self.owned) {
+            Option::Some(ref supervisor) => supervisor.shutdown().is_ok(),
+            Option::None => true
+        };
+        if (!quiet) { return Result::Err(DbError::Failed); }
+        return match (outcome) {
+            Result::Ok(rounds) => Result::Ok(rounds),
+            Result::Err(task::TaskError::Cancelled) => Result::Ok(0),
+            Result::Err(task::TaskError::Panicked) => Result::Err(DbError::Failed)
+        };
+    }
+}

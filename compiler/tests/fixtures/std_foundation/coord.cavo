@@ -1,0 +1,211 @@
+import std::sync;
+import std::alloc;
+import std::task;
+import std::time;
+
+@effects() @bounded
+void noop() {}
+
+@effects(*)
+void fail() { panic("retryable initializer"); }
+
+@effects() @bounded
+i32 forty_two() { return 42; }
+
+i32 initialize(&sync::Once once) {
+    once.call_once(fail);
+    return 0;
+}
+
+i32 barrier_worker(&sync::Barrier barrier) {
+    bool leader = barrier.wait();
+    bool next = barrier.wait();
+    return if (leader || next) { 1 } else { 0 };
+}
+
+i32 coordination() {
+    auto once = sync::Once::new();
+    scope {
+        auto worker = match (spawn initialize(&once)) {
+            Result::Ok(handle) => move handle, _ => { return 10; },
+        };
+        if (worker.join().is_ok()) { return 11; }
+    }
+    if (once.is_completed() || !once.call_once(noop) || once.call_once(noop)) { return 12; }
+
+    auto barrier = match (sync::Barrier::new(2)) {
+        Option::Some(barrier) => move barrier, _ => { return 13; },
+    };
+    scope {
+        auto worker = match (spawn barrier_worker(&barrier)) {
+            Result::Ok(handle) => move handle, _ => { return 14; },
+        };
+        barrier.wait();
+        barrier.wait();
+        if (worker.join().is_err()) { return 15; }
+    }
+    auto latch = sync::Latch::new(2);
+    if (latch.is_ready() || latch.count_down(3) || !latch.count_down(2)) { return 16; }
+    latch.wait();
+
+    auto gate = sync::Semaphore::new(2);
+    {
+        auto permit = gate.acquire(2);
+        if (permit.is_none() || gate.available() != 0 || gate.try_acquire(1).is_some()) { return 17; }
+    }
+    if (gate.available() != 2 || gate.acquire(3).is_some()) { return 18; }
+    return 0;
+}
+
+void briefly_yield() {
+    auto delay = match (time::Duration::from_millis(3)) {
+        Option::Some(delay) => delay, _ => { return; },
+    };
+    match (time::Deadline::after(delay)) {
+        Option::Some(deadline) => { time::sleep_until(deadline); },
+        Option::None => {},
+    };
+}
+
+i32 compete_for_once(&sync::Once once, &sync::Latch ready) {
+    ready.count_down(1);
+    ready.wait();
+    return if (once.call_once(briefly_yield)) { 1 } else { 0 };
+}
+
+i32 concurrent_once() {
+    auto once = sync::Once::new();
+    auto ready = sync::Latch::new(2);
+    scope {
+        auto worker = match (spawn compete_for_once(&once, &ready)) {
+            Result::Ok(task) => move task, _ => { return 62; },
+        };
+        i32 local = compete_for_once(&once, &ready);
+        i32 remote = match (worker.join()) {
+            Result::Ok(value) => value, _ => { return 63; },
+        };
+        if (local + remote != 1) { return 64; }
+    }
+    return if (once.is_completed()) { 0 } else { 65 };
+}
+
+i32 wait_for_permit(&sync::Semaphore gate, &sync::Latch started) {
+    started.count_down(1);
+    auto permit = gate.acquire(1);
+    return if (permit.is_some()) { 0 } else { 1 };
+}
+
+i32 cancelled_waiter() {
+    auto gate = sync::Semaphore::new(1);
+    auto started = sync::Latch::new(2);
+    auto held = gate.acquire(1);
+    scope {
+        auto leaving = match (spawn wait_for_permit(&gate, &started)) {
+            Result::Ok(task) => move task, _ => { return 50; },
+        };
+        auto staying = match (spawn wait_for_permit(&gate, &started)) {
+            Result::Ok(task) => move task, _ => { return 51; },
+        };
+        started.wait();
+        briefly_yield();
+        leaving.cancel();
+        if (!match (leaving.join()) { Result::Err(task::TaskError::Cancelled) => true, _ => false }) { return 52; }
+        mem::drop(move held);
+        if (!match (staying.join()) { Result::Ok(0) => true, _ => false }) { return 53; }
+    }
+    return if (gate.available() == 1) { 0 } else { 54 };
+}
+
+i32 try_in_parallel(&sync::Semaphore gate, &sync::Barrier start) {
+    bool acquired = true;
+    for (usize round = 0; round < 300; round += 1) {
+        start.wait();
+        auto permit = gate.try_acquire(1);
+        acquired = acquired && permit.is_some();
+        start.wait();
+    }
+    return if (acquired) { 0 } else { 1 };
+}
+
+i32 semaphore_contention() {
+    auto gate = sync::Semaphore::new(3);
+    auto start = match (sync::Barrier::new(3)) {
+        Option::Some(start) => move start, _ => { return 55; },
+    };
+    scope {
+        auto first = match (spawn try_in_parallel(&gate, &start)) {
+            Result::Ok(task) => move task, _ => { return 56; },
+        };
+        auto second = match (spawn try_in_parallel(&gate, &start)) {
+            Result::Ok(task) => move task, _ => { return 57; },
+        };
+        if (try_in_parallel(&gate, &start) != 0) { return 58; }
+        if (!match (first.join()) { Result::Ok(0) => true, _ => false }) { return 59; }
+        if (!match (second.join()) { Result::Ok(0) => true, _ => false }) { return 60; }
+    }
+    return if (gate.available() == 3) { 0 } else { 61 };
+}
+
+i32 once_storage() {
+    auto cell = match (sync::OnceLock::<i32>::new()) {
+        Result::Ok(value) => move value, _ => { return 20; },
+    };
+    if (cell.get().is_some()) { return 21; }
+    {
+        auto value = cell.get_or_init(forty_two);
+        if (!match (value.get()) { Option::Some(number) => *number == 42, _ => false }) { return 22; }
+    }
+    if (!match (cell.set(11)) { Result::Err(11) => true, _ => false }) { return 23; }
+    return 0;
+}
+
+i32 inline_storage() {
+    auto inline = alloc::ArrayVec::<Box<i32>, 1>::new();
+    auto value = match (Box::new(19)) { Result::Ok(data) => move data, _ => { return 31; } };
+    if (inline.push(move value).is_err()) { return 32; }
+    auto extra = match (Box::new(31)) { Result::Ok(data) => move data, _ => { return 33; } };
+    if (inline.push(move extra).is_ok() || inline.len() != 1) { return 34; }
+    if (!match (inline.pop()) { Option::Some(value) => *value.get() == 19, _ => false }) { return 35; }
+    auto small = alloc::SmallVec::<i32, 2>::new();
+    if (small.push(1).is_err() || small.push(2).is_err() || small.spilled()) { return 36; }
+    if (small.push(3).is_err() || !small.spilled() || small.len() != 3) { return 37; }
+    if (!match (small.pop()) { Option::Some(3) => true, _ => false }) { return 38; }
+    return 0;
+}
+
+i32 pool_storage() {
+    auto bump = match (alloc::BumpAllocator::with_capacity(48)) {
+        Result::Ok(value) => move value, _ => { return 40; },
+    };
+    auto first = bump.allocate(7, 1);
+    auto second = match (bump.allocate(9, 16)) {
+        Option::Some(block) => move block, _ => { return 41; },
+    };
+    if (first.is_none() || second.offset() != 16 || bump.used() != 25) { return 42; }
+    if (bump.allocate(100, 8).is_some() || bump.allocate(1, 3).is_some()) { return 43; }
+    if (!bump.reset() || bump.get(&second).is_some()) { return 44; }
+
+    auto pool = match (alloc::FixedPool::<i32>::new(1)) {
+        Result::Ok(value) => move value, _ => { return 45; },
+    };
+    auto handle = match (pool.insert(32)) { Result::Ok(handle) => move handle, _ => { return 46; } };
+    if (pool.insert(1).is_ok() || pool.remove(&handle).is_none() || pool.get(&handle).is_some()) { return 47; }
+    if (pool.insert(14).is_err() || pool.len() != 1) { return 48; }
+    return 0;
+}
+
+i32 main() {
+    i32 ready = coordination();
+    if (ready != 0) { return ready; }
+    i32 cancelled = cancelled_waiter();
+    if (cancelled != 0) { return cancelled; }
+    i32 concurrent = semaphore_contention();
+    if (concurrent != 0) { return concurrent; }
+    i32 initialized = concurrent_once();
+    if (initialized != 0) { return initialized; }
+    i32 once = once_storage();
+    if (once != 0) { return once; }
+    i32 storage = inline_storage();
+    if (storage != 0) { return storage; }
+    return pool_storage();
+}
