@@ -2,7 +2,7 @@ name: Compiler CI
 
 on:
   push:
-    branches: [main, 'codex/release-*']
+    branches: [main, 'release-*']
   pull_request:
   workflow_dispatch:
 

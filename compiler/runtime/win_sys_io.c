@@ -84,7 +84,7 @@ int32_t cavo_rt_sys_write_sync(int64_t fd, const void *buffer, uint64_t length, 
 int32_t cavo_rt_sys_close_sync(int64_t fd)
 {
     if (fd < 0) return 0;
-    if (fd >= WIN_FILE_TAG) return win_close_file(fd);
+    if (fd >= WIN_FILE_TAG) return cavo_rt_sys_close_file_sync(fd);
     if (fd == 0) return EBADF;
 #if defined(CAVO_WITH_LLAM)
     return llam_close((llam_fd_t)fd) == 0 ? 0 : cavo_rt_sys_errno();

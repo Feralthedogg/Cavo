@@ -865,10 +865,10 @@ fn object_file(
         let mut args = managed_machine_arguments(tools, input, &machine, optimization);
         args.push("-stop-after=unpack-mi-bundles".into());
         tools.invoke("llc", args, true)?;
+        super::frames::check(&machine)?;
         if tools.target.starts_with("x86_64") {
             super::machine::legalize_managed_x86(&machine, tools.target.contains("windows"))?;
         }
-        super::frames::check(&machine)?;
         let mut args = managed_machine_arguments(tools, &machine, &labelled, optimization);
         args.extend([
             format!("-load={}", sdk.plugin().display()).into(),

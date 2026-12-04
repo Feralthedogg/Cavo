@@ -29,8 +29,9 @@ static WinFile *win_file(int64_t fd)
     return (WinFile *)(uintptr_t)(fd & ~WIN_FILE_TAG);
 }
 
-static int win_close_file(int64_t fd)
+int32_t cavo_rt_sys_close_file_sync(int64_t fd)
 {
+    if (fd < 0) return 0;
     WinFile *file = win_file(fd);
     if (file == NULL) return EBADF;
     int error = CloseHandle(file->handle) ? 0 : win_error(GetLastError());

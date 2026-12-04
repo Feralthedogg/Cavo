@@ -1,17 +1,80 @@
 use super::{Error, failure};
+use std::fmt::Write as _;
 use std::{fs, path::Path};
 
 pub(super) fn legalize_managed_x86(path: &Path, windows: bool) -> Result<(), Error> {
     let original =
         fs::read_to_string(path).map_err(|error| failure("E-LLVM-TOOL", error.to_string()))?;
     let stores = lower_low_lane_stores(&original);
-    let padding = windows
-        .then(|| windows_abort_padding(stores.as_deref().unwrap_or(&original)))
-        .flatten();
-    if let Some(qualified) = padding.or(stores) {
+    let windows = if windows {
+        let input = stores.as_deref().unwrap_or(&original);
+        let probes = inline_windows_stack_probes(input)?;
+        windows_abort_padding(probes.as_deref().unwrap_or(input)).or(probes)
+    } else {
+        None
+    };
+    if let Some(qualified) = windows.or(stores) {
         fs::write(path, qualified).map_err(|error| failure("E-LLVM-TOOL", error.to_string()))?;
     }
     Ok(())
+}
+
+const WINDOWS_PROBE: &str = "frame-setup CALL64pcrel32 &___chkstk_ms,";
+const STACK_PAGE: u32 = 4096;
+
+fn inline_windows_stack_probes(input: &str) -> Result<Option<String>, Error> {
+    if !input.contains(WINDOWS_PROBE) {
+        return Ok(None);
+    }
+    let mut lines = input.split_inclusive('\n');
+    let mut output = String::with_capacity(input.len());
+    let mut previous = "";
+    while let Some(line) = lines.next() {
+        if line.trim_start().starts_with(WINDOWS_PROBE) {
+            let mut prologue = lines.clone();
+            let size = windows_stack_allocation(previous, prologue.next(), prologue.next())
+                .ok_or_else(|| {
+                    failure("E-LLVM-MACHINE", "unsupported Win64 stack probe prologue")
+                })?;
+            // Touch every intervening guard page and the final stack address.
+            // RAX, the succeeding stack allocation and its unwind record stay intact.
+            for offset in (STACK_PAGE..size)
+                .step_by(STACK_PAGE as usize)
+                .chain([size])
+            {
+                let _ = writeln!(
+                    output,
+                    "    frame-setup TEST8mi $rsp, 1, $noreg, -{offset}, $noreg, 0, implicit-def dead $eflags :: (volatile load (s8))"
+                );
+            }
+        } else {
+            output.push_str(line);
+        }
+        previous = line;
+    }
+    Ok(Some(output))
+}
+
+fn windows_stack_allocation(
+    load: &str,
+    subtract: Option<&str>,
+    unwind: Option<&str>,
+) -> Option<u32> {
+    let (bytes, _) = load
+        .trim_start()
+        .strip_prefix("$eax = frame-setup MOV32ri ")?
+        .split_once(',')?;
+    let size = bytes.parse().ok()?;
+    if !subtract?
+        .trim_start()
+        .starts_with("$rsp = frame-setup SUB64rr $rsp, $rax,")
+        || unwind?.trim().strip_prefix("frame-setup SEH_StackAlloc ")? != bytes
+    {
+        return None;
+    }
+    (STACK_PAGE..=super::sdk::LLAM_DEFAULT_STACK_BYTES as u32)
+        .contains(&size)
+        .then_some(size)
 }
 
 fn windows_abort_padding(input: &str) -> Option<String> {
@@ -71,7 +134,7 @@ fn lower_low_lane_stores(input: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{lower_low_lane_stores, windows_abort_padding};
+    use super::{inline_windows_stack_probes, lower_low_lane_stores, windows_abort_padding};
 
     #[test]
     fn managed_x86_only_reencodes_low_lane_stores() {
@@ -106,5 +169,25 @@ mod tests {
         let rewritten = windows_abort_padding(mir).unwrap();
         assert_eq!(rewritten, mir.replace("...\n", "    INT3\n...\n"));
         assert!(windows_abort_padding(&rewritten).is_none());
+    }
+
+    #[test]
+    fn win64_stack_probe_preserves_unwind_and_touches_every_page() {
+        let prologue = concat!(
+            "    $eax = frame-setup MOV32ri 8248, implicit-def $rax\n",
+            "    frame-setup CALL64pcrel32 &___chkstk_ms, implicit $rax\n",
+            "    $rsp = frame-setup SUB64rr $rsp, $rax, implicit-def $eflags\n",
+            "    frame-setup SEH_StackAlloc 8248\n",
+        );
+        let inline = inline_windows_stack_probes(prologue).unwrap().unwrap();
+        for address in [4096, 8192, 8248] {
+            assert!(inline.contains(&format!("TEST8mi $rsp, 1, $noreg, -{address},")));
+        }
+        assert!(inline.ends_with("    frame-setup SEH_StackAlloc 8248\n"));
+        assert!(inline_windows_stack_probes(&inline).unwrap().is_none());
+        assert!(
+            inline_windows_stack_probes(&prologue.replace("StackAlloc 8248", "StackAlloc 8240"))
+                .is_err()
+        );
     }
 }

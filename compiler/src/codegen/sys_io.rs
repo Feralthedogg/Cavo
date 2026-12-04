@@ -526,7 +526,7 @@ impl Emitter<'_, '_> {
         normal: &str,
     ) -> Result<(), Error> {
         let (_, fd) = self.scalar(argument)?;
-        if self.module.runtime == Runtime::None || self.module.windows {
+        if self.module.runtime == Runtime::None {
             self.module.declare(
                 "cavo_rt_sys_close_sync",
                 "declare i32 @cavo_rt_sys_close_sync(i64)".into(),
@@ -538,8 +538,6 @@ impl Emitter<'_, '_> {
         }
         self.module
             .runtime_import("cavo_rt_sys_errno", "declare i32 @cavo_rt_sys_errno()")?;
-        self.module
-            .declare("llam_close", "declare i32 @llam_close(i32)".into())?;
         let neg = self.ir.temp(format!("icmp slt i64 {fd}, 0"));
         let noop_lbl = self.ir.fresh("sys_close_noop");
         let run_lbl = self.ir.fresh("sys_close_run");
@@ -548,8 +546,15 @@ impl Emitter<'_, '_> {
         self.ir.start(&noop_lbl);
         self.sys_return("0", destination, normal)?;
         self.ir.start(&run_lbl);
-        let fd32 = self.check_posix_fd(&fd, destination, normal)?;
-        let status = self.ir.temp(format!("call i32 @llam_close(i32 {fd32})"));
+        let (width, fd) = if self.module.windows {
+            self.windows_socket_close(&fd, destination, normal)?;
+            ("i64", fd)
+        } else {
+            ("i32", self.check_posix_fd(&fd, destination, normal)?)
+        };
+        self.module
+            .declare("llam_close", format!("declare i32 @llam_close({width})"))?;
+        let status = self.ir.temp(format!("call i32 @llam_close({width} {fd})"));
         let ok = self.ir.temp(format!("icmp eq i32 {status}, 0"));
         let ok_lbl = self.ir.fresh("sys_close_ok");
         let err_lbl = self.ir.fresh("sys_close_err");
@@ -560,6 +565,44 @@ impl Emitter<'_, '_> {
         self.ir.start(&err_lbl);
         let err = self.ir.temp("call i32 @cavo_rt_sys_errno()".into());
         self.sys_return(&err, destination, normal)
+    }
+
+    fn windows_socket_close(
+        &mut self,
+        fd: &str,
+        destination: &mir::Place,
+        normal: &str,
+    ) -> Result<(), Error> {
+        let tagged = self.ir.temp(format!("icmp sge i64 {fd}, {WIN_FILE_TAG}"));
+        let file = self.ir.fresh("sys_close_file");
+        let socket = self.ir.fresh("sys_close_socket");
+        self.ir
+            .line(format!("br i1 {tagged}, label %{file}, label %{socket}"));
+        self.ir.start(&file);
+        let code = self.call_windows_file_close(fd)?;
+        self.sys_return(&code, destination, normal)?;
+        self.ir.start(&socket);
+        let stdin = self.ir.temp(format!("icmp eq i64 {fd}, 0"));
+        let bad = self.ir.fresh("sys_close_stdin");
+        let valid = self.ir.fresh("sys_close_valid");
+        self.ir
+            .line(format!("br i1 {stdin}, label %{bad}, label %{valid}"));
+        self.ir.start(&bad);
+        self.sys_return("9", destination, normal)?;
+        self.ir.start(&valid);
+        Ok(())
+    }
+
+    fn call_windows_file_close(&mut self, fd: &str) -> Result<String, Error> {
+        // This helper only releases the Windows file handle and its storage.
+        // Sockets use the SDK's runtime-critical close with the Win64 ABI.
+        self.module.runtime_import(
+            "cavo_rt_sys_close_file_sync",
+            "declare i32 @cavo_rt_sys_close_file_sync(i64)",
+        )?;
+        Ok(self
+            .ir
+            .temp(format!("call i32 @cavo_rt_sys_close_file_sync(i64 {fd})")))
     }
 
     fn prepare_cpath(
@@ -793,13 +836,8 @@ impl Emitter<'_, '_> {
     fn rollback_windows_open(&mut self, output: &str) -> Result<(), Error> {
         // Cancellation waits for an active worker and can still win after
         // CreateFile succeeded. The caller has not received the descriptor.
-        self.module.declare(
-            "cavo_rt_sys_close_sync",
-            "declare i32 @cavo_rt_sys_close_sync(i64)".into(),
-        )?;
         let fd = self.ir.temp(format!("load i64, ptr {output}, align 1"));
-        self.ir
-            .line(format!("call i32 @cavo_rt_sys_close_sync(i64 {fd})"));
+        self.call_windows_file_close(&fd)?;
         self.ir.line(format!("store i64 -1, ptr {output}, align 1"));
         Ok(())
     }

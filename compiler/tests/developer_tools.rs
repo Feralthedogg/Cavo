@@ -1,4 +1,5 @@
 use std::{
+    fmt::Write as _,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -37,6 +38,31 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
     }
+}
+
+fn fixture_uri(path: &Path) -> String {
+    let canonical = path.canonicalize().unwrap();
+    let path = canonical.to_str().unwrap();
+    #[cfg(windows)]
+    let windows_path = path
+        .strip_prefix(r"\\?\")
+        .unwrap_or(path)
+        .replace('\\', "/");
+    #[cfg(windows)]
+    let path = windows_path.as_str();
+    let mut uri = String::from(if path.starts_with('/') {
+        "file://"
+    } else {
+        "file:///"
+    });
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~:".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            write!(uri, "%{byte:02X}").unwrap();
+        }
+    }
+    uri
 }
 
 #[test]
@@ -227,13 +253,8 @@ fn lsp_navigates_package_aliases_and_unsaved_dependencies() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, source).unwrap();
     }
-    let absolute = fixture.0.join(root).canonicalize().unwrap();
-    let file = |path: &str| {
-        format!(
-            "file://{}/{path}",
-            absolute.display().to_string().replace(' ', "%20")
-        )
-    };
+    let root = fixture.0.join(root);
+    let file = |path: &str| fixture_uri(&root.join(path));
     let app_uri = file("app/src/main.cavo");
     let dep_uri = file("lib/src/math.cavo");
     let open = |uri: &str, source: &str| {

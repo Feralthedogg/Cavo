@@ -138,6 +138,7 @@ int32_t cavo_rt_sys_read_sync(int64_t fd, void *buf, uint64_t len, int32_t has_d
 int32_t cavo_rt_sys_write_sync(int64_t fd, const void *buf, uint64_t len, int32_t has_deadline,
                                uint64_t deadline_ns, uint64_t *out_n);
 int32_t cavo_rt_sys_close_sync(int64_t fd);
+int32_t cavo_rt_sys_close_file_sync(int64_t fd);
 int32_t cavo_rt_sys_fs_open_sync(const char *cpath, int32_t mode, int64_t *out_handle);
 int32_t cavo_rt_sys_fs_stat_sync(const char *cpath, uint64_t *out_size, uint32_t *out_kind);
 int32_t cavo_rt_sys_fs_remove(const char *cpath);

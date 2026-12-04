@@ -35,18 +35,23 @@ static void write_fixture_file(const wchar_t *name)
 static void verify_directory_identity(void)
 {
     HANDLE expected = open_path(L"keep", FILE_READ_ATTRIBUTES, share_path, OPEN_EXISTING, inspect_path);
-    HANDLE actual = open_path(L"tree", FILE_READ_ATTRIBUTES, share_path & ~FILE_SHARE_DELETE,
-                              OPEN_EXISTING, inspect_path);
-    REQUIRE(expected != INVALID_HANDLE_VALUE && actual != INVALID_HANDLE_VALUE);
+    HANDLE parent = open_path(L".", FILE_LIST_DIRECTORY, share_path, OPEN_EXISTING, inspect_path);
+    REQUIRE(expected != INVALID_HANDLE_VALUE && parent != INVALID_HANDLE_VALUE);
     BY_HANDLE_FILE_INFORMATION info;
     REQUIRE(GetFileInformationByHandle(expected, &info));
     uint64_t expected_id = ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow;
     REQUIRE(check_windows_child(expected, expected_id) == 0);
-    REQUIRE(check_windows_child(actual, expected_id) == EBUSY);
-    REQUIRE(!MoveFileW(L"tree", L"moved"));
-    DWORD error = GetLastError();
-    REQUIRE(error == ERROR_SHARING_VIOLATION || error == ERROR_ACCESS_DENIED);
-    REQUIRE(CloseHandle(actual) && CloseHandle(expected));
+    const wchar_t current[] = L"tree";
+    _Alignas(FILE_ID_BOTH_DIR_INFO) unsigned char record[
+        sizeof(FILE_ID_BOTH_DIR_INFO) + sizeof current] = {0};
+    FILE_ID_BOTH_DIR_INFO *entry = (FILE_ID_BOTH_DIR_INFO *)record;
+    entry->FileAttributes = FILE_ATTRIBUTE_DIRECTORY;
+    entry->FileId.QuadPart = (LONGLONG)expected_id;
+    entry->FileNameLength = sizeof current - sizeof(wchar_t);
+    memcpy(entry->FileName, current, sizeof current);
+    REQUIRE(remove_windows_child(parent, entry, 0) == EBUSY);
+    REQUIRE(GetFileAttributesW(L"tree\\sub") != INVALID_FILE_ATTRIBUTES);
+    REQUIRE(CloseHandle(parent) && CloseHandle(expected));
 }
 
 static void path_actions(void)

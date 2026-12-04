@@ -42,6 +42,5 @@ static int win_path(const char *input, wchar_t output[WIN_PATH_LIMIT]);
 static int win_wait_socket(SOCKET socket, short events, uint64_t deadline);
 static int win_socket_error(int error);
 static int win_file_transfer(int64_t fd, void *buffer, uint64_t length, uint64_t *used, bool write);
-static int win_close_file(int64_t fd);
 
 #endif

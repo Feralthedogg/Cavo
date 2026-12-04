@@ -674,7 +674,8 @@ static void record_signal(int signal)
     if (epoch != 0 && epoch != signal_busy) {
         uint8_t packet[5];
         signal_packet(packet, epoch, signal == SIGINT ? 1 : 2);
-        (void)write(signal_pipe[1], packet, sizeof packet);
+        ssize_t written = write(signal_pipe[1], packet, sizeof packet);
+        (void)written;
     }
     errno = saved;
 }

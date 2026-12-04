@@ -1,4 +1,4 @@
-use super::{Fixture, LspFixture};
+use super::{Fixture, LspFixture, fixture_uri};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -242,21 +242,7 @@ fn project() -> (Fixture, String) {
     fs::write(fixture.0.join("Cavo.toml"),
         format!("[package]\nname = \"idle\"\nversion = \"0.1.0\"\nedition = \"0.1\"\nsources = {sources:?}\n")
     ).unwrap();
-    let absolute = fixture.0.canonicalize().unwrap();
-    let text = absolute.to_string_lossy();
-    let path = text
-        .strip_prefix(r"\\?\")
-        .unwrap_or(&text)
-        .replace('\\', "/")
-        .replace(' ', "%20");
-    let uri = format!(
-        "file://{}/main.cavo",
-        if path.starts_with('/') {
-            path
-        } else {
-            format!("/{path}")
-        }
-    );
+    let uri = fixture_uri(&fixture.0.join("main.cavo"));
     (fixture, uri)
 }
 
