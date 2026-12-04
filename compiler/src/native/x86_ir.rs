@@ -1,3 +1,5 @@
+mod bit_tests;
+mod comparisons;
 mod floating;
 mod shuffles;
 
@@ -8,6 +10,7 @@ pub(super) fn legalize(ir: &str) -> Option<String> {
         || ir.contains(" = ashr ")
         || ir.contains(" = lshr ")
         || ir.contains(" = fcmp ")
+        || ir.contains("<2 x i32> ")
         || ir.contains(shuffles::BYTE_SHUFFLE)
         || ir.contains("@llvm.vector.reduce.")
         || ir.contains(" = bitcast <") && ir.contains(" x i1> "))
@@ -21,7 +24,10 @@ pub(super) fn legalize(ir: &str) -> Option<String> {
     let mut output = String::with_capacity(ir.len());
     let mut changed = false;
     let mut fp_intrinsics = BTreeSet::new();
+    let mut preceding = ["", ""];
     for (index, line) in ir.split_inclusive('\n').enumerate() {
+        let previous = preceding;
+        preceding = [previous[1], line];
         if let Some(mask) = Mask::parse(line) {
             mask.write(&mut output, &format!("%{prefix}.{index}"));
             changed = true;
@@ -31,8 +37,14 @@ pub(super) fn legalize(ir: &str) -> Option<String> {
         } else if let Some(operation) = LaneOperation::parse(line) {
             operation.write(&mut output, &format!("%{prefix}.{index}"));
             changed = true;
-        } else if let Some(shuffle) = shuffles::BytePrefix::parse(line) {
+        } else if let Some(shuffle) = shuffles::ByteShuffle::parse(line) {
             shuffle.write(&mut output, &format!("%{prefix}.{index}"));
+            changed = true;
+        } else if let Some(test) = bit_tests::Test::parse(previous, line) {
+            test.write(&mut output, &format!("%{prefix}.{index}"));
+            changed = true;
+        } else if let Some(comparison) = comparisons::IntegerPair::parse(line) {
+            comparison.write(&mut output, &format!("%{prefix}.{index}"));
             changed = true;
         } else if let Some(comparison) = floating::Comparison::parse(line) {
             comparison.write(

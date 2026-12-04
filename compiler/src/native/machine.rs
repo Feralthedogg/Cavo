@@ -5,15 +5,15 @@ use std::{fs, path::Path};
 pub(super) fn legalize_managed_x86(path: &Path, windows: bool) -> Result<(), Error> {
     let original =
         fs::read_to_string(path).map_err(|error| failure("E-LLVM-TOOL", error.to_string()))?;
-    let lanes = reencode_low_lanes(&original);
+    let encodings = reencode_x86(&original);
     let windows = if windows {
-        let input = lanes.as_deref().unwrap_or(&original);
+        let input = encodings.as_deref().unwrap_or(&original);
         let probes = inline_windows_stack_probes(input)?;
         windows_abort_padding(probes.as_deref().unwrap_or(input)).or(probes)
     } else {
         None
     };
-    if let Some(qualified) = windows.or(lanes) {
+    if let Some(qualified) = windows.or(encodings) {
         fs::write(path, qualified).map_err(|error| failure("E-LLVM-TOOL", error.to_string()))?;
     }
     Ok(())
@@ -105,8 +105,11 @@ fn windows_abort_padding(input: &str) -> Option<String> {
     changed.then_some(output)
 }
 
-fn reencode_low_lanes(input: &str) -> Option<String> {
-    if !input.contains("MOVLPSmr ") && !input.contains(" = MOVLHPSrr ") {
+fn reencode_x86(input: &str) -> Option<String> {
+    if !["MOVLPSmr ", " = MOVLHPSrr ", " = MOVSX32rr16 "]
+        .iter()
+        .any(|opcode| input.contains(opcode))
+    {
         return None;
     }
     let mut output = String::with_capacity(input.len());
@@ -134,15 +137,40 @@ fn reencode_low_lanes(input: &str) -> Option<String> {
                 changed = true;
                 continue;
             }
+            if expand_accumulator_sign_extension(line, &mut output) {
+                changed = true;
+                continue;
+            }
         }
         output.push_str(line);
     }
     changed.then_some(output)
 }
 
+fn expand_accumulator_sign_extension(line: &str, output: &mut String) -> bool {
+    let Some((result, source)) = line.split_once(" = MOVSX32rr16 ") else {
+        return false;
+    };
+    if result.split_whitespace().last() != Some("$eax")
+        || source.split_whitespace().last() != Some("$ax")
+    {
+        return false;
+    }
+    // LLVM's encoder shortens MOVSX from AX to EAX to the cwtl opcode.
+    // The 64-bit sign extension followed by a 32-bit write preserves the
+    // value, cleared upper bits and flags using qualified encodings.
+    let indent = &line[..line.len() - line.trim_start().len()];
+    let _ = writeln!(output, "{indent}$rax = MOVSX64rr16 {}", source.trim_end());
+    let _ = writeln!(
+        output,
+        "{result} = MOV32rr killed $eax, implicit killed $rax"
+    );
+    true
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{inline_windows_stack_probes, reencode_low_lanes, windows_abort_padding};
+    use super::{inline_windows_stack_probes, reencode_x86, windows_abort_padding};
 
     #[test]
     fn managed_x86_reencodes_low_lane_stores_and_packs() {
@@ -162,13 +190,31 @@ mod tests {
             "    MOVHPSmr %stack.3, 1, $noreg, 0, $noreg, $xmm1\n",
             "...\n",
         );
-        let rewritten = reencode_low_lanes(mir).unwrap();
+        let rewritten = reencode_x86(mir).unwrap();
         let expected = mir.replace("    MOVLPSmr ", "    MOVSDmr ").replace(
             "renamable $xmm0 = MOVLHPSrr ",
             "renamable $xmm0 = PUNPCKLQDQrr ",
         );
         assert_eq!(rewritten, expected);
-        assert!(reencode_low_lanes(&rewritten).is_none());
+        assert!(reencode_x86(&rewritten).is_none());
+    }
+
+    #[test]
+    fn accumulator_sign_extension_retains_the_32_bit_write() {
+        let mir = concat!(
+            "body: |\n",
+            "  bb.0:\n",
+            "    renamable $eax = MOVSX32rr16 killed renamable $ax\n",
+            "    $edx = MOVSX32rr16 $ax\n",
+        );
+        let expected = concat!(
+            "body: |\n",
+            "  bb.0:\n",
+            "    $rax = MOVSX64rr16 killed renamable $ax\n",
+            "    renamable $eax = MOV32rr killed $eax, implicit killed $rax\n",
+            "    $edx = MOVSX32rr16 $ax\n",
+        );
+        assert_eq!(reencode_x86(mir).as_deref(), Some(expected));
     }
 
     #[test]
