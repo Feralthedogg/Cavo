@@ -85,16 +85,36 @@ Option<String> argument(usize index) {
     return match (env::arg(index)) { Result::Ok(value) => move value, _ => none };
 }
 
+i32 report_failure(http::Error error, i32 status) {
+    &str message = match (move error) {
+        http::Error::Tls(tls::Error::Unavailable) => "TLS provider unavailable",
+        http::Error::Tls(tls::Error::Configuration) => "TLS configuration rejected",
+        http::Error::Tls(tls::Error::Certificate) => "TLS certificate rejected",
+        http::Error::Tls(tls::Error::Protocol) => "TLS protocol error",
+        http::Error::Deadline => "HTTPS deadline expired",
+        http::Error::Io(value) => {
+            auto printed = io::eprintln_i32(value.code);
+            "HTTPS transport error"
+        },
+        _ => "HTTPS fixture failed",
+    };
+    auto printed = io::eprintln(message);
+    return status;
+}
+
 i32 main() {
     auto mode = match (argument(1)) { Option::Some(v) => move v, _ => { return 1; } };
     auto first = match (argument(2)) { Option::Some(v) => move v, _ => { return 1; } };
     auto second = match (argument(3)) { Option::Some(v) => move v, _ => { return 1; } };
     bool with_signals = std::str::cmp(mode.as_str(), "serve") == 0;
     if (with_signals || std::str::cmp(mode.as_str(), "serve-loopback") == 0) {
-        return if (serve(first.as_str(), second.as_str(), with_signals).is_ok()) { 0 } else { 2 };
+        return match (serve(first.as_str(), second.as_str(), with_signals)) {
+            Result::Ok(_) => 0, Result::Err(error) => report_failure(move error, 2),
+        };
     }
     auto expected = match (argument(4)) { Option::Some(v) => move v, _ => { return 1; } };
-    return if (match (request(first.as_str(), second.as_str(), expected.as_str())) {
-        Result::Ok(true) => true, _ => false,
-    }) { 0 } else { 3 };
+    return match (request(first.as_str(), second.as_str(), expected.as_str())) {
+        Result::Ok(true) => 0, Result::Ok(false) => 3,
+        Result::Err(error) => report_failure(move error, 3),
+    };
 }

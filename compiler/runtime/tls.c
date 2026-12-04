@@ -186,7 +186,7 @@ static bool load_ssl(const wchar_t *path, DWORD search)
 static bool rooted_path(const wchar_t *path, DWORD length)
 {
     return length >= 3 &&
-        ((path[1] == L':' && (path[2] == L'\\' || path[2] == L'/')) ||
+        ((path[1] == L':' && path[2] == L'\\') ||
          (path[0] == L'\\' && path[1] == L'\\'));
 }
 
@@ -195,8 +195,13 @@ static BOOL CALLBACK init_ssl(PINIT_ONCE once, void *param, void **context)
     (void)once; (void)param; (void)context;
     wchar_t path[TLS_PATH_LIMIT];
     DWORD count = GetEnvironmentVariableW(L"CAVO_OPENSSL_LIBRARY", path, TLS_PATH_LIMIT);
+    if (count >= TLS_PATH_LIMIT) return TRUE;
     if (count != 0) {
-        tls_available = count < TLS_PATH_LIMIT && rooted_path(path, count) &&
+        // LoadLibraryExW expects Win32 separators in absolute paths.
+        for (DWORD i = 0; i < count; ++i) {
+            if (path[i] == L'/') path[i] = L'\\';
+        }
+        tls_available = rooted_path(path, count) &&
             load_ssl(path, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     } else {
         tls_available = load_ssl(L"libssl-3-x64.dll",

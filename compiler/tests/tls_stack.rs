@@ -42,12 +42,15 @@ impl Process {
             BufReader::new(pipe).read_line(&mut line).unwrap();
             let _ = send.send(line);
         });
-        receive
+        let line = receive
             .recv_timeout(Duration::from_secs(8))
-            .unwrap()
-            .trim()
-            .parse()
-            .expect("TLS fixture did not announce a listening port")
+            .expect("TLS fixture did not answer on startup");
+        assert!(
+            !line.is_empty(),
+            "TLS fixture exited before announcing a listening port: {}",
+            self.wait()
+        );
+        line.trim().parse().expect("invalid TLS fixture port")
     }
 }
 

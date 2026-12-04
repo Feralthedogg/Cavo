@@ -4,9 +4,12 @@ use std::{
     io::{BufRead, BufReader, Write},
     process::{Child, Stdio},
     sync::mpsc::{self, Receiver},
+    sync::{Mutex, MutexGuard},
     thread,
     time::Duration,
 };
+
+static IDLE_FIXTURE: Mutex<()> = Mutex::new(());
 
 const SOURCE: &str = "
 import std::time;
@@ -57,7 +60,7 @@ i32 guarded(&sync::Mutex<i32> gate) {
 
 #[test]
 fn lsp_idle_matches_full_borrow_and_effect_diagnostics_after_edits() {
-    let (fixture, uri) = project();
+    let (_exclusive, fixture, uri) = project();
     let mut editor = Editor::new(&fixture);
     editor.open(&uri, SOURCE);
     assert_eq!(editor.diagnostics(1), "[]");
@@ -129,7 +132,7 @@ fn cold_diagnostics(fixture: &Fixture, uri: &str, text: &str) -> String {
 
 #[test]
 fn lsp_idle_rechecks_contract_callers_and_projects_retained_diagnostics() {
-    let (fixture, uri) = project();
+    let (_exclusive, fixture, uri) = project();
     let mut editor = Editor::new(&fixture);
     editor.open(&uri, MEMORY_SOURCE);
     assert_eq!(editor.diagnostics(1), "[]");
@@ -152,7 +155,7 @@ fn lsp_idle_rechecks_contract_callers_and_projects_retained_diagnostics() {
 
 #[test]
 fn lsp_idle_rechecks_task_frames_when_a_callee_starts_parking() {
-    let (fixture, uri) = project();
+    let (_exclusive, fixture, uri) = project();
     let mut editor = Editor::new(&fixture);
     editor.open(&uri, TASK_SOURCE);
     assert_eq!(editor.diagnostics(1), "[]");
@@ -204,7 +207,7 @@ fn count(trace: &str, key: &str) -> usize {
 
 #[test]
 fn lsp_idle_job_cannot_publish_over_a_newer_revision() {
-    let (fixture, uri) = project();
+    let (_exclusive, fixture, uri) = project();
     let mut editor = Editor::new(&fixture);
     let old = MEMORY_SOURCE.replace("while (false) {} quiet();", "while (false) {} impure();");
     editor.open(&uri, &old);
@@ -228,7 +231,12 @@ fn lsp_idle_job_cannot_publish_over_a_newer_revision() {
     assert!(editor.trace("mir-cache", "state=").contains("state=hit"));
 }
 
-fn project() -> (Fixture, String) {
+fn project() -> (MutexGuard<'static, ()>, Fixture, String) {
+    // Each oracle launches a full compiler beside the incremental server.
+    // Keep these fixtures from competing for the diagnostic timeout on CI.
+    let exclusive = IDLE_FIXTURE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let fixture = Fixture::new();
     let mut sources = vec!["main.cavo".to_owned()];
     fs::write(fixture.0.join("main.cavo"), SOURCE).unwrap();
@@ -243,7 +251,7 @@ fn project() -> (Fixture, String) {
         format!("[package]\nname = \"idle\"\nversion = \"0.1.0\"\nedition = \"0.1\"\nsources = {sources:?}\n")
     ).unwrap();
     let uri = fixture_uri(&fixture.0.join("main.cavo"));
-    (fixture, uri)
+    (exclusive, fixture, uri)
 }
 
 struct Editor {
