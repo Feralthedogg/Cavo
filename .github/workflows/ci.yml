@@ -137,7 +137,7 @@ jobs:
             mingw-w64-ucrt-x86_64-clang
             mingw-w64-ucrt-x86_64-lld
             mingw-w64-ucrt-x86_64-llvm
-            mingw-w64-ucrt-x86_64-openssl
+            zstd
       - name: Prepare Windows LLVM and the pinned LLAM SDK
         id: windows-sdk
         if: runner.os == 'Windows'

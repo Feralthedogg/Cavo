@@ -338,15 +338,28 @@ check_windows_io() {
     check_windows_adapters
 }
 
-check_windows_https() {
+check_windows_https() (
     : "${CAVO_LLAM_SDK:?Prepare the Windows LLAM SDK first}"
-    local openssl_bin ssl_library
-    openssl_bin=$(cygpath -am /ucrt64/bin/openssl.exe)
-    ssl_library=$(cygpath -am /ucrt64/bin/libssl-3-x64.dll)
-    [[ -f $openssl_bin && -f $ssl_library ]]
-    CAVO_OPENSSL_BIN="$openssl_bin" CAVO_OPENSSL_LIBRARY="$ssl_library" \
+    local scratch archive
+    scratch=$(mktemp -d "$root/target/cavo-ci/openssl3.XXXXXX")
+    trap 'rm -rf -- "$scratch"' EXIT
+    # MSYS2's rolling OpenSSL package is on ABI 4. Use the published ABI 3
+    # package in isolation from the toolchain's own TLS libraries.
+    archive=mingw-w64-ucrt-x86_64-openssl-3.6.5-1-any.pkg.tar.zst
+    curl --fail --location --retry 3 --silent --show-error \
+        "https://repo.msys2.org/mingw/ucrt64/$archive" --output "$scratch/$archive"
+    (
+        cd "$scratch"
+        printf '%s  %s\n' 773e021ebad83f14b5c103db467411e8ff064663e1c7e7f730e2be72f4117064 "$archive" \
+            | sha256sum --check
+        zstd -dc "$archive" | tar -xf - ucrt64/bin/openssl.exe ucrt64/bin/libssl-3-x64.dll \
+            ucrt64/bin/libcrypto-3-x64.dll ucrt64/etc/ssl/openssl.cnf
+    )
+    CAVO_OPENSSL_BIN="$(cygpath -am "$scratch/ucrt64/bin/openssl.exe")" \
+        CAVO_OPENSSL_LIBRARY="$(cygpath -am "$scratch/ucrt64/bin/libssl-3-x64.dll")" \
+        OPENSSL_CONF="$(cygpath -am "$scratch/ucrt64/etc/ssl/openssl.cnf")" \
         cargo test --workspace --locked --offline --test tls_stack https_loopback_with_managed_io -- --exact --nocapture
-}
+)
 
 check_windows_adapters() (
     local scratch

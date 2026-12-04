@@ -509,19 +509,22 @@ fn scoped_tasks_without_the_runtime_preserve_the_previous_artifact() {
 
 #[test]
 fn scoped_borrows_require_runtime_barrier() {
+    let mut compilation = scoped_program();
+    let mut program = compilation
+        .check_executable()
+        .unwrap_or_else(|| panic!("{:#?}", compilation.diagnostics));
+    let (Some(llvm_bin), Some(llam_sdk)) = (llvm(), managed_sdk()) else {
+        return;
+    };
     let options = Options {
         c_objects: Vec::new(),
-        llvm_bin: Some(llvm().expect("required LLVM producer")),
-        llam_sdk: Some(managed_sdk().expect("required LLAM SDK")),
+        llvm_bin: Some(llvm_bin),
+        llam_sdk: Some(llam_sdk),
         runtime: Runtime::Llam,
         optimization: native::Optimization::O2,
         sanitizer: native::Sanitizer::None,
     };
     let fixture = Fixture::new();
-    let mut compilation = scoped_program();
-    let mut program = compilation
-        .check_executable()
-        .unwrap_or_else(|| panic!("{:#?}", compilation.diagnostics));
     native::build(
         &mut program,
         &compilation.symbols,

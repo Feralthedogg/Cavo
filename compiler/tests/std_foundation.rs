@@ -8,11 +8,12 @@ mod support;
 
 use std::{
     fs,
-    io::Write,
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Command},
     time::{Duration, Instant},
 };
+#[cfg(unix)]
+use std::{io::Write, process::Stdio};
 use support::Image;
 
 fn assert_exit(child: &mut Child) {

@@ -1,6 +1,11 @@
 #define WIN32_LEAN_AND_MEAN
 #include "../../../runtime/std_system.c"
 #include "../../../runtime/cavo.h"
+#include "../../../runtime/win_sys_io.h"
+#include "../../../runtime/win_sys_net.c"
+#include "../../../runtime/win_sys_fs.c"
+#include "../../../runtime/win_sys_process.c"
+#include "../../../runtime/win_sys_io.c"
 #include <stdio.h>
 
 #define REQUIRE(condition) do { \
