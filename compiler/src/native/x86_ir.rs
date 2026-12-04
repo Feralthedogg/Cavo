@@ -1,4 +1,5 @@
 mod floating;
+mod shuffles;
 
 use std::{collections::BTreeSet, fmt::Write as _};
 
@@ -7,6 +8,7 @@ pub(super) fn legalize(ir: &str) -> Option<String> {
         || ir.contains(" = ashr ")
         || ir.contains(" = lshr ")
         || ir.contains(" = fcmp ")
+        || ir.contains(shuffles::BYTE_SHUFFLE)
         || ir.contains("@llvm.vector.reduce.")
         || ir.contains(" = bitcast <") && ir.contains(" x i1> "))
     {
@@ -28,6 +30,9 @@ pub(super) fn legalize(ir: &str) -> Option<String> {
             changed = true;
         } else if let Some(operation) = LaneOperation::parse(line) {
             operation.write(&mut output, &format!("%{prefix}.{index}"));
+            changed = true;
+        } else if let Some(shuffle) = shuffles::BytePrefix::parse(line) {
+            shuffle.write(&mut output, &format!("%{prefix}.{index}"));
             changed = true;
         } else if let Some(comparison) = floating::Comparison::parse(line) {
             comparison.write(

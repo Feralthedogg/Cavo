@@ -5,15 +5,15 @@ use std::{fs, path::Path};
 pub(super) fn legalize_managed_x86(path: &Path, windows: bool) -> Result<(), Error> {
     let original =
         fs::read_to_string(path).map_err(|error| failure("E-LLVM-TOOL", error.to_string()))?;
-    let stores = lower_low_lane_stores(&original);
+    let lanes = reencode_low_lanes(&original);
     let windows = if windows {
-        let input = stores.as_deref().unwrap_or(&original);
+        let input = lanes.as_deref().unwrap_or(&original);
         let probes = inline_windows_stack_probes(input)?;
         windows_abort_padding(probes.as_deref().unwrap_or(input)).or(probes)
     } else {
         None
     };
-    if let Some(qualified) = windows.or(stores) {
+    if let Some(qualified) = windows.or(lanes) {
         fs::write(path, qualified).map_err(|error| failure("E-LLVM-TOOL", error.to_string()))?;
     }
     Ok(())
@@ -105,8 +105,8 @@ fn windows_abort_padding(input: &str) -> Option<String> {
     changed.then_some(output)
 }
 
-fn lower_low_lane_stores(input: &str) -> Option<String> {
-    if !input.contains("MOVLPSmr ") {
+fn reencode_low_lanes(input: &str) -> Option<String> {
+    if !input.contains("MOVLPSmr ") && !input.contains(" = MOVLHPSrr ") {
         return None;
     }
     let mut output = String::with_capacity(input.len());
@@ -117,30 +117,39 @@ fn lower_low_lane_stores(input: &str) -> Option<String> {
         if line.len() == trimmed.len() && !line.trim().is_empty() {
             body = line.starts_with("body:");
         }
-        // MOVSDmr is the admitted SSE2 encoding for the same unaligned
-        // 64-bit store from the low lane. Preserve the register and memory
-        // operands. Loads and high-lane stores have different semantics.
-        if body && let Some(rest) = trimmed.strip_prefix("MOVLPSmr ") {
-            output.push_str(&line[..line.len() - trimmed.len()]);
-            output.push_str("MOVSDmr ");
-            output.push_str(rest);
-            changed = true;
-        } else {
-            output.push_str(line);
+        if body {
+            // MOVSDmr stores the same low 64 bits without an alignment requirement.
+            if let Some(rest) = trimmed.strip_prefix("MOVLPSmr ") {
+                output.push_str(&line[..line.len() - trimmed.len()]);
+                output.push_str("MOVSDmr ");
+                output.push_str(rest);
+                changed = true;
+                continue;
+            }
+            // Both encodings return [first.low, second.low] without reading MXCSR.
+            if let Some((result, operands)) = line.split_once(" = MOVLHPSrr ") {
+                output.push_str(result);
+                output.push_str(" = PUNPCKLQDQrr ");
+                output.push_str(operands);
+                changed = true;
+                continue;
+            }
         }
+        output.push_str(line);
     }
     changed.then_some(output)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{inline_windows_stack_probes, lower_low_lane_stores, windows_abort_padding};
+    use super::{inline_windows_stack_probes, reencode_low_lanes, windows_abort_padding};
 
     #[test]
-    fn managed_x86_only_reencodes_low_lane_stores() {
+    fn managed_x86_reencodes_low_lane_stores_and_packs() {
         let mir = concat!(
             "--- |\n",
             "  ; MOVLPSmr inside embedded IR\n",
+            "  ; $xmm0 = MOVLHPSrr inside embedded IR\n",
             "...\n",
             "---\n",
             "name: test\n",
@@ -148,12 +157,18 @@ mod tests {
             "  bb.0:\n",
             "    MOVLPSmr %stack.1, 1, $noreg, 0, $noreg, killed $xmm0 :: (store (s64))\n",
             "    $xmm1 = MOVLPSrm %stack.2, 1, $noreg, 0, $noreg\n",
+            "    renamable $xmm0 = MOVLHPSrr killed $xmm0, killed $xmm1\n",
+            "    $xmm2 = MOVHLPSrr $xmm2, $xmm1\n",
             "    MOVHPSmr %stack.3, 1, $noreg, 0, $noreg, $xmm1\n",
             "...\n",
         );
-        let rewritten = lower_low_lane_stores(mir).unwrap();
-        assert_eq!(rewritten, mir.replace("    MOVLPSmr ", "    MOVSDmr "));
-        assert!(lower_low_lane_stores(&rewritten).is_none());
+        let rewritten = reencode_low_lanes(mir).unwrap();
+        let expected = mir.replace("    MOVLPSmr ", "    MOVSDmr ").replace(
+            "renamable $xmm0 = MOVLHPSrr ",
+            "renamable $xmm0 = PUNPCKLQDQrr ",
+        );
+        assert_eq!(rewritten, expected);
+        assert!(reencode_low_lanes(&rewritten).is_none());
     }
 
     #[test]
