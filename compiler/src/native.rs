@@ -23,6 +23,7 @@ mod task_tests;
 mod tools;
 #[cfg(test)]
 mod wide_tests;
+mod x86_ir;
 pub(crate) use doctor::diagnose_with_selector;
 pub use doctor::{Doctor, diagnose};
 

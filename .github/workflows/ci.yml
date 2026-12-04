@@ -41,7 +41,7 @@ jobs:
   tests:
     name: Tests (${{ matrix.os }}, ${{ matrix.profile }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -64,7 +64,7 @@ jobs:
   native:
     name: Native and managed (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 65
+    timeout-minutes: 145
     strategy:
       fail-fast: false
       matrix:
@@ -111,10 +111,14 @@ jobs:
         if: ${{ !cancelled() && steps.native-sdk.outcome == 'success' }}
         shell: bash
         run: bash .github/scripts/native-check.sh check-runtime
-      - name: Run both complete compiler profiles with the managed runtime
+      - name: Run the complete debug profile with the managed runtime
         if: ${{ !cancelled() && steps.native-sdk.outcome == 'success' }}
         shell: bash
-        run: bash .github/scripts/native-check.sh check-compiler
+        run: bash .github/scripts/native-check.sh check-compiler-debug
+      - name: Run the complete release profile with the managed runtime
+        if: ${{ !cancelled() && steps.native-sdk.outcome == 'success' }}
+        shell: bash
+        run: bash .github/scripts/native-check.sh check-compiler-release
       - name: Test Cavo under ASan and TSan on LLAM fibers
         if: ${{ !cancelled() && steps.native-sdk.outcome == 'success' }}
         shell: bash

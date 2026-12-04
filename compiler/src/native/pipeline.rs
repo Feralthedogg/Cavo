@@ -289,16 +289,18 @@ fn compile_input(
     )?;
     // Default MIR roots include checked std bodies. Only surviving helper
     // calls require I/O linkage, host state or a SIGPIPE policy change.
+    let x86_64 = tools.target.starts_with("x86_64-");
     let support = retained_support(&read_optimized_ir(
         &optimized,
         sdk.is_some() && !instrument,
+        x86_64,
     )?);
     let input = instrument_ir(tools, sdk, scratch, optimized)?;
     let qualified;
     let input = if let Some(sdk) = sdk.filter(|_| instrument) {
         qualified = scratch.file("instrumented-qualified.ll");
         qualify_optimized(tools, sdk, &input, &qualified)?;
-        drop(read_optimized_ir(&qualified, true)?);
+        drop(read_optimized_ir(&qualified, true, x86_64)?);
         &qualified
     } else {
         &input
@@ -757,11 +759,20 @@ fn qualify_optimized(
     Ok(())
 }
 
-fn read_optimized_ir(path: &Path, qualified: bool) -> Result<String, Error> {
+fn read_optimized_ir(path: &Path, qualified: bool, x86_64: bool) -> Result<String, Error> {
     let text = std::fs::read_to_string(path).map_err(|e| failure("E-LLVM-TOOL", e.to_string()))?;
+    if !qualified {
+        return Ok(text);
+    }
     // Preserve distinct target sites through IR optimization and qualification.
     // LLVM 23's MIR reader rejects the call flags it emits for nomerge.
-    if qualified && let Some(rewritten) = strip_nomerge_ir(&text) {
+    let without_nomerge = strip_nomerge_ir(&text);
+    // SimplifyCFG in LLAM's IR pipeline can introduce packed predicate
+    // bitcasts. Legalize the final x86 IR before instruction selection.
+    let x86 = x86_64
+        .then(|| super::x86_ir::legalize(without_nomerge.as_deref().unwrap_or(&text)))
+        .flatten();
+    if let Some(rewritten) = x86.or(without_nomerge) {
         std::fs::write(path, &rewritten).map_err(|e| failure("E-LLVM-TOOL", e.to_string()))?;
         return Ok(rewritten);
     }

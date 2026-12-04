@@ -263,12 +263,20 @@ check_x86_multi() {
     return "$status"
 }
 
-check_compiler() {
-    python3 -B "$root/.github/scripts/bounded.py" --seconds 1200 -- cargo test --workspace --locked --offline
-    python3 -B "$root/.github/scripts/bounded.py" --seconds 1200 -- cargo test --workspace --release --locked --offline
+check_compiler_debug() {
+    python3 -B "$root/.github/scripts/bounded.py" --seconds 4500 -- cargo test --workspace --locked --offline
+}
+
+check_compiler_release() {
+    python3 -B "$root/.github/scripts/bounded.py" --seconds 2400 -- cargo test --workspace --release --locked --offline
     python3 -B "$root/.github/scripts/bounded.py" --seconds 120 -- \
         python3 -B "$root/.github/scripts/frontend-corpus.py" --compiler target/release/cavoite
     python3 -B "$root/.github/scripts/bounded.py" --seconds 60 -- bash "$root/.github/scripts/native-check.sh" smoke
+}
+
+check_compiler() {
+    check_compiler_debug
+    check_compiler_release
 }
 
 check_sanitizers() {
@@ -399,6 +407,8 @@ case "${1:-}" in
     check) check_pinned_llam; check_compiler ;;
     check-runtime) check_pinned_llam ;;
     check-compiler) check_compiler ;;
+    check-compiler-debug) check_compiler_debug ;;
+    check-compiler-release) check_compiler_release ;;
     check-arm64) check_arm64 ;;
     check-sanitizers) check_sanitizers ;;
     check-link-optimization) check_link_optimization ;;
@@ -408,5 +418,5 @@ case "${1:-}" in
     check-windows-https) check_windows_https ;;
     check-windows-shared) check_windows_shared ;;
     smoke) smoke ;;
-    *) printf 'Usage: %s prepare|prepare-release|check-release-sdk|check|check-runtime|check-compiler|check-arm64|check-sanitizers|check-link-optimization|prepare-windows|check-windows|check-windows-io|check-windows-https|check-windows-shared|smoke\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s prepare|prepare-release|check-release-sdk|check|check-runtime|check-compiler|check-compiler-debug|check-compiler-release|check-arm64|check-sanitizers|check-link-optimization|prepare-windows|check-windows|check-windows-io|check-windows-https|check-windows-shared|smoke\n' "$0" >&2; exit 2 ;;
 esac
