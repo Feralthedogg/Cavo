@@ -1,0 +1,69 @@
+import std::env;
+import std::iter;
+
+@effects() @bounded
+u64 mix(u64 state, u64 word, u64 salt) {
+    u64 value = state ^ ((word << 7) | salt);
+    return (value << 13) | (value >> 51);
+}
+
+trait Mix {
+    @effects() u64 step(&self, u64 state, u64 word);
+}
+
+struct Mixer { u64 salt; }
+impl Mix for Mixer {
+    @effects() @bounded u64 step(&self, u64 state, u64 word) {
+        return mix(state, word, self.salt);
+    }
+}
+
+struct Counter { u64 index; u64 end; }
+impl iter::Iterator for Counter {
+    type Item = u64;
+    @effects(write_memory) @bounded Option<u64> next(&mut self) {
+        if (self.index == self.end) { return none; }
+        u64 current = self.index;
+        self.index += 1;
+        return some(current);
+    }
+}
+
+u64 direct(u64 count, u64 seed) {
+    u64 state = seed;
+    for (u64 word = 0; word < count; word += 1) { state = mix(state, word, seed); }
+    return state;
+}
+
+u64 with_generic<T: Mix>(u64 count, u64 seed, T op) {
+    u64 state = seed;
+    for (u64 word = 0; word < count; word += 1) { state = op.step(state, word); }
+    return state;
+}
+
+u64 with_iterator(u64 count, u64 seed) {
+    u64 state = seed;
+    for (auto word in Counter { index: 0, end: count }) { state = mix(state, word, seed); }
+    return state;
+}
+
+u64 with_closure<F: Fn(u64, u64) -> u64>(u64 count, u64 seed, F op) {
+    u64 state = seed;
+    for (u64 word = 0; word < count; word += 1) { state = op(state, word); }
+    return state;
+}
+
+u64 kernel(usize mode, u64 count, u64 seed) {
+    if (mode == 1) { return direct(count, seed); }
+    if (mode == 2) { return with_generic(count, seed, Mixer { salt: seed }); }
+    if (mode == 3) { return with_iterator(count, seed); }
+    auto operation = [move seed](u64 state, u64 word) -> u64 { return mix(state, word, seed); };
+    return with_closure(count, seed, move operation);
+}
+
+i32 main() {
+    usize mode = env::args_len();
+    u64 seed = 0x6a09e667f3bcc909u64;
+    io::println(f"{kernel(mode, 80000003, seed)}");
+    return 0;
+}

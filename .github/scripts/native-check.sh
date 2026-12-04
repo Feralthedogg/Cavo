@@ -306,7 +306,7 @@ check_link_optimization() {
         cargo test --workspace --locked --offline --test native_cli managed_link_optimizations_keep_qualified_images
 }
 
-check_windows() {
+prepare_windows() {
     local source="$root/target/cavo-ci/llam" build="$root/target/cavo-ci/llam-build"
     [[ $(git -C "$source" rev-parse HEAD) == 15aa2f73aa4f737dfbd177d781a47a35b7ea934b ]]
     local sdk
@@ -323,16 +323,23 @@ check_windows() {
     sdk=$(cygpath -am "$root/target/cavo-native-sdk/llam-3.0.1-15aa2f73")
     target/debug/cavoite.exe sdk --llam-source "$source" --llam-build "$build" -o "$sdk"
     use_sdk "$sdk"
+}
+
+check_windows_shared() {
+    : "${CAVO_SHARED_LIBRARY_SDK:?Prepare the Windows LLAM SDK first}"
+    cargo test --workspace --locked --offline --test c_abi managed_shared_library_exports_qualified_c_functions
+}
+
+check_windows_io() {
+    : "${CAVO_LLAM_SDK:?Prepare the Windows LLAM SDK first}"
     cargo test --workspace --locked --offline --test native_cli managed_build_run_and_doctor_report_real_admission
-    CAVO_SHARED_LIBRARY_SDK="$CAVO_LLAM_SDK" \
-        cargo test --workspace --locked --offline --test c_abi managed_shared_library_exports_qualified_c_functions
     CAVO_WINDOWS_TEST_CC="$CAVO_LLVM_BIN/gcc.exe" CAVO_WINDOWS_REQUIRE_REPARSE=1 \
         cargo test --workspace --locked --offline --test std_foundation windows_system_services
     check_windows_adapters
 }
 
 check_windows_https() {
-    : "${CAVO_LLAM_SDK:?Prepare the Windows LLAM SDK with check-windows first}"
+    : "${CAVO_LLAM_SDK:?Prepare the Windows LLAM SDK first}"
     local openssl_bin ssl_library
     openssl_bin=$(cygpath -am /ucrt64/bin/openssl.exe)
     ssl_library=$(cygpath -am /ucrt64/bin/libssl-3-x64.dll)
@@ -365,8 +372,11 @@ case "${1:-}" in
     check-arm64) check_arm64 ;;
     check-sanitizers) check_sanitizers ;;
     check-link-optimization) check_link_optimization ;;
-    check-windows) check_windows ;;
+    prepare-windows) prepare_windows ;;
+    check-windows) prepare_windows; check_windows_io; check_windows_https; check_windows_shared ;;
+    check-windows-io) check_windows_io ;;
     check-windows-https) check_windows_https ;;
+    check-windows-shared) check_windows_shared ;;
     smoke) smoke ;;
-    *) printf 'Usage: %s prepare|prepare-release|check-release-sdk|check|check-runtime|check-compiler|check-arm64|check-sanitizers|check-link-optimization|check-windows|check-windows-https|smoke\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s prepare|prepare-release|check-release-sdk|check|check-runtime|check-compiler|check-arm64|check-sanitizers|check-link-optimization|prepare-windows|check-windows|check-windows-io|check-windows-https|check-windows-shared|smoke\n' "$0" >&2; exit 2 ;;
 esac

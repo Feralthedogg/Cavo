@@ -36,12 +36,30 @@ static void remove_links_by_anchored_name(int parent)
     REQUIRE(fstatat(parent, "selected/keep", &info, AT_SYMLINK_NOFOLLOW) == 0);
 }
 
+static void verify_parent_anchor(int sandbox)
+{
+    REQUIRE(mkdirat(sandbox, "parent", 0700) == 0);
+    int parent = openat(sandbox, "parent", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    REQUIRE(parent >= 0);
+    REQUIRE(mkdirat(parent, "child", 0700) == 0);
+    REQUIRE(renameat(sandbox, "parent", sandbox, "moved") == 0);
+    REQUIRE(mkdirat(sandbox, "parent", 0700) == 0);
+    REQUIRE(mkdirat(sandbox, "parent/child", 0700) == 0);
+
+    REQUIRE(remove_at(parent, "child", 0) == 0);
+    struct stat info;
+    REQUIRE(fstatat(sandbox, "moved/child", &info, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT);
+    REQUIRE(fstatat(sandbox, "parent/child", &info, AT_SYMLINK_NOFOLLOW) == 0);
+    REQUIRE(close(parent) == 0);
+}
+
 int main(void)
 {
     int parent = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     REQUIRE(parent >= 0);
     verify_selected_directory(parent);
     remove_links_by_anchored_name(parent);
+    verify_parent_anchor(parent);
     REQUIRE(close(parent) == 0);
     return 0;
 }

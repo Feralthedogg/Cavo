@@ -39,9 +39,8 @@ pub(super) fn roots(
             }
             continue;
         }
-        let exported = (is_free && def.visibility == Visibility::Public)
-            || (inherent_methods.contains(&root.definition)
-                && def.visibility == Visibility::Public)
+        let exported = (is_free || inherent_methods.contains(&root.definition))
+            && def.visibility == Visibility::Public
             || trait_methods.contains(&root.definition);
         if exported {
             roots.push(root);

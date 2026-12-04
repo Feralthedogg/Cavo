@@ -1,0 +1,85 @@
+import std::env;
+import std::iter;
+import std::time;
+
+@effects() @bounded
+u64 step(u64 state, u64 word) {
+    return ((state << 11) | (state >> 53)) ^ word;
+}
+
+@effects() @bounded
+u64 word_after(u64 value) {
+    u64 first = value ^ (value << 13);
+    u64 second = first ^ (first >> 7);
+    return second ^ (second << 17);
+}
+
+u64 index_fold(&[u64] values, u64 state) {
+    usize end = slice::len(values);
+    for (usize index = 0; index < end; index += 1) {
+        state = step(state, values[index]);
+    }
+    return state;
+}
+
+u64 slice_fold(&[u64] values, u64 state) {
+    for (auto value in values) {
+        state = step(state, value);
+    }
+    return state;
+}
+
+u64 borrowed_vec_fold(&Vec<u64> values, u64 state) {
+    for (auto value in values) {
+        state = step(state, *value);
+    }
+    return state;
+}
+
+u64 owned_vec_fold(Vec<u64> values, u64 state) {
+    for (auto value in move values) {
+        state = step(state, value);
+    }
+    return state;
+}
+
+u64 borrowed_repetitions(usize mode, &Vec<u64> values, u64 state) {
+    auto view = values.as_slice();
+    for (usize pass = 0; pass < 64; pass += 1) {
+        if (mode == 1) { state = index_fold(view, state); }
+        else if (mode == 2) { state = slice_fold(view, state); }
+        else { state = borrowed_vec_fold(values, state); }
+    }
+    return state;
+}
+
+u64 owned_index_fold(Vec<u64> values, u64 state) {
+    return index_fold(values.as_slice(), state);
+}
+
+Result<Vec<u64>, AllocError> input(usize length, u64 seed) {
+    auto items = Vec::<u64>::with_capacity(length)?;
+    u64 value = seed;
+    for (usize index = 0; index < length; index += 1) {
+        value = word_after(value);
+        items.push(value)?;
+    }
+    return Result::Ok(move items);
+}
+
+i32 main() {
+    usize mode = env::args_len();
+    usize length = if (mode <= 3) { 262139 } else { 2097143 };
+    auto values = match (input(length, 0x6a09e667f3bcc909u64)) {
+        Result::Ok(items) => move items,
+        Result::Err(_) => { return 2; }
+    };
+    u64 seed = 0x243f6a8885a308d3u64;
+    auto begin = time::Instant::now();
+    u64 result = if (mode <= 3) { borrowed_repetitions(mode, &values, seed) }
+        else if (mode == 4) { owned_index_fold(move values, seed) }
+        else { owned_vec_fold(move values, seed) };
+    auto elapsed = begin.elapsed().as_nanos();
+    io::println(f"{result} {elapsed}");
+    return 0;
+}

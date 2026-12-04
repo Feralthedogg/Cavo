@@ -138,11 +138,20 @@ jobs:
             mingw-w64-ucrt-x86_64-lld
             mingw-w64-ucrt-x86_64-llvm
             mingw-w64-ucrt-x86_64-openssl
-      - name: Build, admit and run managed PE code
+      - name: Prepare Windows LLVM and the pinned LLAM SDK
+        id: windows-sdk
         if: runner.os == 'Windows'
         shell: msys2 {0}
-        run: bash .github/scripts/native-check.sh check-windows
+        run: bash .github/scripts/native-check.sh prepare-windows
+      - name: Build, admit and run managed PE with Windows file, socket and process I/O
+        if: ${{ !cancelled() && steps.windows-sdk.outcome == 'success' }}
+        shell: msys2 {0}
+        run: bash .github/scripts/native-check.sh check-windows-io
       - name: Run managed HTTPS with Windows OpenSSL
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && steps.windows-sdk.outcome == 'success' }}
         shell: msys2 {0}
         run: bash .github/scripts/native-check.sh check-windows-https
+      - name: Verify and execute separately sealed managed PE images
+        if: ${{ !cancelled() && steps.windows-sdk.outcome == 'success' }}
+        shell: msys2 {0}
+        run: bash .github/scripts/native-check.sh check-windows-shared

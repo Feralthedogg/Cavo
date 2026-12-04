@@ -30,13 +30,17 @@ static void write_fixture_file(const wchar_t *name)
 static void verify_directory_identity(void)
 {
     HANDLE expected = open_path(L"keep", FILE_READ_ATTRIBUTES, share_path, OPEN_EXISTING, inspect_path);
-    HANDLE actual = open_path(L"tree", FILE_READ_ATTRIBUTES, share_path, OPEN_EXISTING, inspect_path);
+    HANDLE actual = open_path(L"tree", FILE_READ_ATTRIBUTES, share_path & ~FILE_SHARE_DELETE,
+                              OPEN_EXISTING, inspect_path);
     REQUIRE(expected != INVALID_HANDLE_VALUE && actual != INVALID_HANDLE_VALUE);
     BY_HANDLE_FILE_INFORMATION info;
     REQUIRE(GetFileInformationByHandle(expected, &info));
     uint64_t expected_id = ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow;
     REQUIRE(check_windows_child(expected, expected_id) == 0);
     REQUIRE(check_windows_child(actual, expected_id) == EBUSY);
+    REQUIRE(!MoveFileW(L"tree", L"moved"));
+    DWORD error = GetLastError();
+    REQUIRE(error == ERROR_SHARING_VIOLATION || error == ERROR_ACCESS_DENIED);
     REQUIRE(CloseHandle(actual) && CloseHandle(expected));
 }
 
