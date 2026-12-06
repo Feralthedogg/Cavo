@@ -1861,10 +1861,11 @@ import std::http;
     let first = trace(&source_only_check(&project), 0);
     assert!(first.contains("package lib requires full check"), "{first}");
     let coverage = coverage_diagnostics(&first);
+    let dependency_path = ["lib", "src", "lib.cavo"].join(std::path::MAIN_SEPARATOR_STR);
     assert!(
         coverage
             .iter()
-            .any(|warning| warning.contains("lib/src/lib.cavo")),
+            .any(|warning| warning.contains(&dependency_path)),
         "{first}"
     );
     let cached = trace(&source_only_check(&project), 0);
