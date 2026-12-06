@@ -46,12 +46,14 @@ impl Emitter<'_, '_> {
                 self.env_intrinsic(role, arguments, destination, &labels[0])
             }
             I::SysRead => self.sys_read(arguments, destination, labels),
-            I::SysWrite => self.sys_write(arguments, destination, labels),
+            I::SysWrite | I::SysNetWrite => self.sys_write(role, arguments, destination, labels),
             I::SysClose => self.sys_close(&arguments[0], destination, &labels[0]),
             I::SysFsOpen => self.sys_fs_open(arguments, destination, labels),
             I::SysFsStat => self.sys_fs_stat(arguments, destination, labels),
             I::SysFsRemove | I::SysFsSync | I::SysFsRename | I::SysFsSyncDir
-                if self.module.runtime == Runtime::Llam && !self.module.windows =>
+                if self.module.runtime == Runtime::Llam
+                    && !self.module.windows
+                    && (role != I::SysFsSync || !self.module.darwin) =>
             {
                 self.sys_fs_managed(role, arguments, destination, &labels[0])
             }
@@ -265,6 +267,7 @@ impl Emitter<'_, '_> {
 
     fn sys_write(
         &mut self,
+        role: I,
         arguments: &[mir::Operand],
         destination: &mir::Place,
         labels: &[String],
@@ -291,12 +294,17 @@ impl Emitter<'_, '_> {
         let has_dl = self.ir.temp(format!("icmp ne i64 {deadline}, -1"));
         let has_dl_i32 = self.ir.temp(format!("zext i1 {has_dl} to i32"));
         if self.module.runtime == Runtime::None {
+            let function = if role == I::SysNetWrite && !self.module.windows {
+                "cavo_rt_sys_net_write_sync"
+            } else {
+                "cavo_rt_sys_write_sync"
+            };
             self.module.declare(
-                "cavo_rt_sys_write_sync",
-                "declare i32 @cavo_rt_sys_write_sync(i64, ptr, i64, i32, i64, ptr)".into(),
+                function,
+                format!("declare i32 @{function}(i64, ptr, i64, i32, i64, ptr)"),
             )?;
             let code = self.ir.temp(format!(
-                "call i32 @cavo_rt_sys_write_sync(i64 {fd}, ptr {data}, i64 {len}, i32 {has_dl_i32}, i64 {deadline}, ptr {out_n})"
+                "call i32 @{function}(i64 {fd}, ptr {data}, i64 {len}, i32 {has_dl_i32}, i64 {deadline}, ptr {out_n})"
             ));
             return self.sys_return(&code, destination, &labels[0]);
         }

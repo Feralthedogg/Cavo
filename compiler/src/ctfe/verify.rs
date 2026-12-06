@@ -16,8 +16,7 @@ impl Program {
             owner(hir, assertion.owner, assertion.span)?;
             let term = hir
                 .types
-                .constant_terms()
-                .get(assertion.condition.0 as usize)
+                .active_const_term(assertion.condition)
                 .ok_or_else(|| invalid("invalid assertion constant ID", assertion.span))?;
             compatible(hir, term.ty, TyId::BOOL, assertion.span)?;
         }
@@ -343,8 +342,11 @@ impl Body<'_> {
                     "constant index is not usize",
                     span,
                 )?;
-                let Ty::Array { inner, .. } = *self.hir.types.get(self.ty(*base)?) else {
-                    return Err(invalid("constant index base is not an array", span));
+                let Some(inner) = index_element(&self.hir.types, self.ty(*base)?) else {
+                    return Err(invalid(
+                        "constant index base is not an array or byte string",
+                        span,
+                    ));
                 };
                 compatible(self.hir, inner, expression.ty, span)
             }
@@ -652,6 +654,7 @@ pub(super) fn valid_value(hir: &hir::Program, root: &Value, span: Span) -> Resul
                     ..
                 },
             ) => *inner == TyId::STR,
+            (ValueKind::Bytes(_), _) => hir.types.byte_slice_element(value.ty).is_some(),
             (ValueKind::Array(values), Ty::Array { inner, length }) => {
                 for value in values {
                     compatible(hir, value.ty, *inner, span)?;

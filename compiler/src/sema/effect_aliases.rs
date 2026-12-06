@@ -213,11 +213,7 @@ impl Context<'_> {
             self.lookup(module, path)
         } else {
             self.qualified_module(module, &path[..path.len() - 1])
-                .and_then(|target| {
-                    self.names[target.0 as usize]
-                        .get(&path.last()?.symbol)
-                        .copied()
-                })
+                .and_then(|target| self.module_lookup.definition(target, path.last()?.symbol))
         };
         let problem = match target {
             None => "unknown effect name",

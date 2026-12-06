@@ -37,6 +37,7 @@ impl Body<'_, '_> {
     pub(super) fn closure(&mut self, syntax: Syntax<'_>, span: Span) -> ExprId {
         let values = self.capture_values(syntax.captures);
         if values.len() != syntax.captures.len() {
+            self.unchecked_closure_scope(syntax.body.span);
             return self.add_expr(H::Error, TyId::ERROR, span);
         }
         let declaration = self.closure_declaration(&values, span);
@@ -127,7 +128,7 @@ impl Body<'_, '_> {
                 (if mutable { U::BorrowMut } else { U::Borrow }, ty)
             }
         };
-        let operand = self.read_local(local, capture.name.span);
+        let operand = self.local_expression(local, capture.name.span);
         let value = self.add_expr(H::Unary { op, operand }, storage_ty, capture.name.span);
         Capture {
             name: capture.name,

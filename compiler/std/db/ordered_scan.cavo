@@ -14,45 +14,45 @@ struct IndexBatch { Vec<ByteRow> rows; Option<IndexResume> next; }
 Result<Vec<u8>, DbError> owned_bytes(&[u8] bytes) {
     Vec<u8> out = Vec::new();
     std::vec::extend_bytes(&mut out, bytes, 0, slice::len(bytes))?;
-    return Result::Ok(move out);
+    return Ok(move out);
 }
 
 @effects(StoreAlloc)
 Result<Write, DbError> owned_write(&[u8] key, Option<&[u8]> value) {
     auto bytes = match (value) {
-        Option::Some(view) => Option::Some(owned_bytes(view)?),
-        Option::None => Option::None
+        .Some(view) => Some(owned_bytes(view)?),
+        .None => None
     };
-    return Result::Ok(Write { key: owned_bytes(key)?, value: move bytes });
+    return Ok(Write { key: owned_bytes(key)?, value: move bytes });
 }
 
 @effects(StoreMut)
 Result<Option<String>, DbError> text_value(Option<Vec<u8>> value) {
     return match (move value) {
-        Option::Some(bytes) => match (String::from_utf8(move bytes)) {
-            Result::Ok(text) => Result::Ok(Option::Some(move text)),
-            Result::Err(_) => Result::Err(DbError::NotUtf8)
+        .Some(bytes) => match (String::from_utf8(move bytes)) {
+            .Ok(text) => Ok(Some(move text)),
+            .Err(_) => Err(DbError::NotUtf8)
         },
-        Option::None => Result::Ok(Option::None)
+        .None => Ok(None)
     };
 }
 
 @effects(StoreMut)
 Option<Row> text_row(ByteRow row) {
     auto key = match (String::from_utf8(move row.key)) {
-        Result::Ok(text) => move text,
-        Result::Err(_) => { return Option::None; }
+        .Ok(text) => move text,
+        .Err(_) => { return None; }
     };
     auto value = match (String::from_utf8(move row.value)) {
-        Result::Ok(text) => move text,
-        Result::Err(_) => { return Option::None; }
+        .Ok(text) => move text,
+        .Err(_) => { return None; }
     };
-    return Option::Some(Row { key: move key, value: move value, version: row.version });
+    return Some(Row { key: move key, value: move value, version: row.version });
 }
 
 @effects(StoreAlloc)
 Result<ByteRow, DbError> copy_byte_row(&[u8] key, &[u8] value, u64 version) {
-    return Result::Ok(ByteRow { key: owned_bytes(key)?, value: owned_bytes(value)?, version });
+    return Ok(ByteRow { key: owned_bytes(key)?, value: owned_bytes(value)?, version });
 }
 
 @effects(ReadCore)
@@ -67,42 +67,42 @@ bool within(ScanBounds bounds, &[u8] key) {
 bool matches_query(ScanQuery query, &[u8] key) {
     if (!within(query.bounds, key)) { return false; }
     return match (query.after) {
-        Option::Some(after) => order(key, after) > 0,
-        Option::None => true
+        .Some(after) => order(key, after) > 0,
+        .None => true
     };
 }
 
 @effects(ReadCore)
 usize first_in_query(&Table table, ScanQuery query, &Option<IndexResume> next) {
     match (*next) {
-        Option::Some(ref resume) => {
+        .Some(ref resume) => {
             auto links = table.nodes.as_slice()[resume.node].links;
             // New keys between chunks cannot be visible at the pinned snapshot.
             if (links.linked && links.priority == resume.identity) { return resume.node; }
             return table.seek(resume.after.as_slice(), true);
         },
-        Option::None => {}
-    };
+        .None => {}
+    }
     auto low = match (query.bounds) {
         ScanBounds::Prefix(prefix) => prefix,
         ScanBounds::Range(low, _) => low
     };
     match (query.after) {
-        Option::Some(after) => { if (order(after, low) >= 0) { return table.seek(after, true); } },
-        Option::None => {}
-    };
+        .Some(after) => { if (order(after, low) >= 0) { return table.seek(after, true); } },
+        .None => {}
+    }
     return table.seek(low, false);
 }
 
 @effects(StoreAlloc)
 Result<Option<ByteRow>, DbError> read_index_row(&Chain chain, u64 snapshot) {
     auto version = match (visible(chain, snapshot)) {
-        Option::Some(found) => found,
-        Option::None => { return Result::Ok(Option::None); }
+        .Some(found) => found,
+        .None => { return Ok(None); }
     };
     return match (version.value) {
-        Option::Some(ref bytes) => Result::Ok(Option::Some(copy_byte_row(chain.key.as_slice(), bytes.as_slice(), commit_of(version))?)),
-        Option::None => Result::Ok(Option::None)
+        .Some(ref bytes) => Ok(Some(copy_byte_row(chain.key.as_slice(), bytes.as_slice(), commit_of(version))?)),
+        .None => Ok(None)
     };
 }
 
@@ -114,31 +114,31 @@ Result<IndexBatch, DbError> scan_index(&Table table, ScanQuery query, usize firs
     for (usize visited = 0; visited < INDEX_BATCH && node != NO_NODE && result.len() < take; visited += 1) {
         auto chain = &table.nodes.as_slice()[node].chain;
         if (!within(query.bounds, chain.key.as_slice())) {
-            return Result::Ok(IndexBatch { rows: move result, next: Option::None });
+            return Ok(IndexBatch { rows: move result, next: None });
         }
         match (read_index_row(chain, snapshot)?) {
-            Option::Some(row) => { result.push(move row)?; },
-            Option::None => {}
-        };
+            .Some(row) => { result.push(move row)?; },
+            .None => {}
+        }
         last = node;
         node = table.successor(node);
     }
     Option<IndexResume> next = if (last != NO_NODE && node != NO_NODE
         && within(query.bounds, table.nodes.as_slice()[node].chain.key.as_slice())) {
-        Option::Some(IndexResume { node, identity: table.nodes.as_slice()[node].links.priority,
+        Some(IndexResume { node, identity: table.nodes.as_slice()[node].links.priority,
             after: owned_bytes(table.nodes.as_slice()[last].chain.key.as_slice())? })
-    } else { Option::None };
-    return Result::Ok(IndexBatch { rows: move result, next: move next });
+    } else { None };
+    return Ok(IndexBatch { rows: move result, next: move next });
 }
 
 @effects(StoreIo)
 Result<IndexBatch, DbError> collect_index(&Shard shard, ScanQuery query, &Option<IndexResume> resume,
                                          ScanView view, usize take) {
     auto guard = match (view.deadline) {
-        Option::None => shard.table.read(),
-        Option::Some(at) => match (shard.table.read_until(at)) {
-            Option::Some(acquired) => move acquired,
-            Option::None => { return Result::Err(DbError::Timeout); }
+        .None => shard.table.read(),
+        .Some(at) => match (shard.table.read_until(at)) {
+            .Some(acquired) => move acquired,
+            .None => { return Err(DbError::Timeout); }
         }
     };
     auto table = guard.get();
@@ -156,8 +156,8 @@ ByteRow take_byte_row(&mut [ByteRow] source, usize index) {
 Result<Vec<ByteRow>, DbError> merge_bytes(Vec<ByteRow> left, Vec<ByteRow> right, usize limit) {
     usize len_left = left.len();
     usize len_right = right.len();
-    if (len_left == 0) { right.truncate(limit); return Result::Ok(move right); }
-    if (len_right == 0) { left.truncate(limit); return Result::Ok(move left); }
+    if (len_left == 0) { right.truncate(limit); return Ok(move right); }
+    if (len_right == 0) { left.truncate(limit); return Ok(move left); }
     usize count = if (len_left >= limit || len_right >= limit - len_left) { limit } else { len_left + len_right };
     Vec<ByteRow> result = Vec::<ByteRow>::with_capacity(count)?;
     usize a = 0;
@@ -172,20 +172,20 @@ Result<Vec<ByteRow>, DbError> merge_bytes(Vec<ByteRow> left, Vec<ByteRow> right,
             b += 1;
         }
     }
-    return Result::Ok(move result);
+    return Ok(move result);
 }
 
 @effects(ReadCore)
 bool overridden(Option<&StagedWrites> writes, &[u8] key) {
-    return match (writes) { Option::Some(staged) => staged.get_bytes(key).is_some(), Option::None => false };
+    return match (writes) { .Some(staged) => staged.get_bytes(key).is_some(), .None => false };
 }
 
 @effects(StoreIo)
 Result<Vec<ByteRow>, DbError> scan_byte_shard(&Shard shard, ScanQuery query, u64 snapshot,
                                             Option<&StagedWrites> writes, usize limit) {
     Vec<ByteRow> rows = Vec::new();
-    Option<IndexResume> resume = Option::None;
-    ScanView view = ScanView { snapshot, deadline: Option::None };
+    Option<IndexResume> resume = None;
+    ScanView view = ScanView { snapshot, deadline: None };
     while (rows.len() < limit) {
         auto batch = collect_index(shard, query, &resume, view, limit - rows.len())?;
         for (auto row in move batch.rows) {
@@ -194,7 +194,7 @@ Result<Vec<ByteRow>, DbError> scan_byte_shard(&Shard shard, ScanQuery query, u64
         if (batch.next.is_none()) { break; }
         auto previous = mem::replace(&mut resume, move batch.next);
     }
-    return Result::Ok(move rows);
+    return Ok(move rows);
 }
 
 impl Engine {
@@ -202,13 +202,13 @@ impl Engine {
     Result<Vec<ByteRow>, DbError> byte_scan(&self, ScanQuery query, u64 snapshot,
                                           Option<&StagedWrites> writes, usize limit) {
         Vec<ByteRow> merged = Vec::new();
-        if (limit == 0) { return Result::Ok(move merged); }
+        if (limit == 0) { return Ok(move merged); }
         auto shards = self.shards.as_slice();
         for (usize i = 0; i < slice::len(shards); i += 1) {
             auto found = scan_byte_shard(&shards[i], query, snapshot, writes, limit)?;
             merged = merge_bytes(move merged, move found, limit)?;
         }
-        return Result::Ok(move merged);
+        return Ok(move merged);
     }
 }
 
@@ -216,20 +216,20 @@ impl Engine {
 Result<Vec<ByteRow>, DbError> staged_bytes(&StagedWrites writes, ScanQuery query, usize limit) {
     Vec<ByteRow> rows = Vec::new();
     usize used = 0;
-    while (true) {
+    loop {
         auto entry = match (writes.next_entry(&mut used)) {
-            Option::Some(entry) => move entry,
-            Option::None => { break; }
+            .Some(entry) => move entry,
+            .None => { break; }
         };
         if (!matches_query(query, entry.key.as_slice())) { continue; }
         match (*entry.value) {
-            Option::Some(ref value) => { rows.push(copy_byte_row(entry.key.as_slice(), value.as_slice(), 0)?)?; },
-            Option::None => {}
-        };
+            .Some(ref value) => { rows.push(copy_byte_row(entry.key.as_slice(), value.as_slice(), 0)?)?; },
+            .None => {}
+        }
     }
     sort_bytes(rows.as_mut_slice());
     rows.truncate(limit);
-    return Result::Ok(move rows);
+    return Ok(move rows);
 }
 
 @effects(ReadCore)
@@ -262,59 +262,59 @@ void sort_bytes(&mut [ByteRow] rows) {
 impl Database {
     @effects(StorePark)
     pub Result<Option<Vec<u8>>, DbError> get_bytes(&self, &[u8] key) {
-        return self.engine.get().read(key, Option::None);
+        return self.engine.get().read(key, None);
     }
 
     @effects(StoreIo)
     pub Result<u64, DbError> put_bytes(&self, &[u8] key, &[u8] value) {
-        return self.write_one(key, Option::Some(value));
+        return self.write_one(key, Some(value));
     }
 
     @effects(StoreIo)
     pub Result<u64, DbError> delete_bytes(&self, &[u8] key) {
-        return self.write_one(key, Option::None);
+        return self.write_one(key, None);
     }
 
     @effects(StoreIo)
     pub Result<Vec<ByteRow>, DbError> scan_bytes(&self, ScanBounds bounds, usize limit) {
-        return self.pin_bytes(ScanQuery { bounds, after: Option::None }, limit);
+        return self.pin_bytes(ScanQuery { bounds, after: None }, limit);
     }
 
     @effects(StoreIo)
     pub Result<Vec<ByteRow>, DbError> scan_after_bytes(&self, ScanBounds bounds, &[u8] after, usize limit) {
-        return self.pin_bytes(ScanQuery { bounds, after: Option::Some(after) }, limit);
+        return self.pin_bytes(ScanQuery { bounds, after: Some(after) }, limit);
     }
 
     @effects(StoreIo)
     Result<Vec<ByteRow>, DbError> pin_bytes(&self, ScanQuery query, usize limit) {
-        if (limit == 0) { return Result::Ok(Vec::<ByteRow>::new()); }
+        if (limit == 0) { return Ok(Vec::<ByteRow>::new()); }
         auto engine = self.engine.get();
         auto pin = engine.pin()?;
-        return engine.byte_scan(query, pin.claim.snapshot, Option::None, limit);
+        return engine.byte_scan(query, pin.claim.snapshot, None, limit);
     }
 
     @effects(ScanFull)
     pub Result<Vec<Row>, DbError> scan_range(&self, &str low, &str high, usize limit) {
-        return self.query_text(ScanQuery { bounds: ScanBounds::Range(std::str::as_bytes(low), std::str::as_bytes(high)), after: Option::None }, limit);
+        return self.query_text(ScanQuery { bounds: ScanBounds::Range(std::str::as_bytes(low), std::str::as_bytes(high)), after: None }, limit);
     }
 
     @effects(ScanFull)
     pub Result<Vec<Row>, DbError> scan_after(&self, &str prefix, &str after, usize limit) {
-        return self.query_text(ScanQuery { bounds: ScanBounds::Prefix(std::str::as_bytes(prefix)), after: Option::Some(std::str::as_bytes(after)) }, limit);
+        return self.query_text(ScanQuery { bounds: ScanBounds::Prefix(std::str::as_bytes(prefix)), after: Some(std::str::as_bytes(after)) }, limit);
     }
 
     @effects(ScanFull)
     pub Result<Vec<Row>, DbError> scan_range_after(&self, &str low, &str high, &str after, usize limit) {
-        return self.query_text(ScanQuery { bounds: ScanBounds::Range(std::str::as_bytes(low), std::str::as_bytes(high)), after: Option::Some(std::str::as_bytes(after)) }, limit);
+        return self.query_text(ScanQuery { bounds: ScanBounds::Range(std::str::as_bytes(low), std::str::as_bytes(high)), after: Some(std::str::as_bytes(after)) }, limit);
     }
 
     @effects(ScanFull)
     Result<Vec<Row>, DbError> query_text(&self, ScanQuery query, usize limit) {
-        if (limit == 0) { return Result::Ok(Vec::<Row>::new()); }
+        if (limit == 0) { return Ok(Vec::<Row>::new()); }
         auto engine = self.engine.get();
         auto pin = engine.pin()?;
         Everything all = Everything {};
-        return engine.scan_query(query, &all, ScanView { snapshot: pin.claim.snapshot, deadline: Option::None }, limit);
+        return engine.scan_query(query, &all, ScanView { snapshot: pin.claim.snapshot, deadline: None }, limit);
     }
 }
 
@@ -322,78 +322,83 @@ impl Transaction {
     @effects(StorePark)
     pub Result<Option<Vec<u8>>, DbError> get_bytes(&self, &[u8] key) {
         match (self.writes.get_bytes(key)) {
-            Option::Some(staged) => {
+            .Some(staged) => {
                 return match (*staged) {
-                    Option::Some(ref value) => Result::Ok(Option::Some(owned_bytes(value.as_slice())?)),
-                    Option::None => Result::Ok(Option::None)
+                    .Some(ref value) => Ok(Some(owned_bytes(value.as_slice())?)),
+                    .None => Ok(None)
                 };
             },
-            Option::None => {}
-        };
-        return self.engine.get().read(key, Option::Some(self.view));
+            .None => {}
+        }
+        return self.engine.get().read(key, Some(self.view));
     }
 
     @effects(StoreAlloc)
     pub Result<void, DbError> put_bytes(&mut self, &[u8] key, &[u8] value) {
-        return self.stage_bytes(key, Option::Some(value));
+        return self.stage_bytes(key, Some(value));
     }
 
     @effects(StoreAlloc)
     pub Result<void, DbError> delete_bytes(&mut self, &[u8] key) {
-        return self.stage_bytes(key, Option::None);
+        return self.stage_bytes(key, None);
     }
 
     @effects(StoreAlloc)
     Result<void, DbError> stage_bytes(&mut self, &[u8] key, Option<&[u8]> value) {
         auto write = owned_write(key, value)?;
         auto replaced = self.writes.insert_bytes(move write.key, move write.value)?;
-        return Result::Ok(());
+        return Ok(());
     }
 
     @effects(StoreIo)
     pub Result<Vec<ByteRow>, DbError> scan_bytes(&self, ScanBounds bounds, usize limit) {
-        return self.query_bytes(ScanQuery { bounds, after: Option::None }, limit);
+        return self.query_bytes(ScanQuery { bounds, after: None }, limit);
     }
 
     @effects(StoreIo)
     pub Result<Vec<ByteRow>, DbError> scan_after_bytes(&self, ScanBounds bounds, &[u8] after, usize limit) {
-        return self.query_bytes(ScanQuery { bounds, after: Option::Some(after) }, limit);
+        return self.query_bytes(ScanQuery { bounds, after: Some(after) }, limit);
     }
 
     @effects(StoreIo)
     Result<Vec<ByteRow>, DbError> query_bytes(&self, ScanQuery query, usize limit) {
-        if (limit == 0) { return Result::Ok(Vec::<ByteRow>::new()); }
+        if (limit == 0) { return Ok(Vec::<ByteRow>::new()); }
         auto engine = self.engine.get();
-        if (self.writes.is_empty()) { return engine.byte_scan(query, self.view, Option::None, limit); }
-        auto base = engine.byte_scan(query, self.view, Option::Some(&self.writes), limit)?;
+        if (self.writes.is_empty()) { return engine.byte_scan(query, self.view, None, limit); }
+        auto base = engine.byte_scan(query, self.view, Some(&self.writes), limit)?;
         return merge_bytes(move base, staged_bytes(&self.writes, query, limit)?, limit);
     }
 
     @effects(ScanFull)
     pub Result<Vec<Row>, DbError> scan_range(&self, &str low, &str high, usize limit) {
         Everything all = Everything {};
-        return self.select_at(ScanQuery { bounds: ScanBounds::Range(std::str::as_bytes(low), std::str::as_bytes(high)), after: Option::None },
-            &all, limit, Option::None);
+        return self.select_at(ScanQuery { bounds: ScanBounds::Range(std::str::as_bytes(low), std::str::as_bytes(high)), after: None },
+            &all, limit, None);
     }
 
     @effects(ScanFull)
     pub Result<Vec<Row>, DbError> scan_after(&self, &str prefix, &str after, usize limit) {
         Everything all = Everything {};
-        return self.select_at(ScanQuery { bounds: ScanBounds::Prefix(std::str::as_bytes(prefix)), after: Option::Some(std::str::as_bytes(after)) },
-            &all, limit, Option::None);
+        return self.select_at(ScanQuery { bounds: ScanBounds::Prefix(std::str::as_bytes(prefix)), after: Some(std::str::as_bytes(after)) },
+            &all, limit, None);
     }
 
     @effects(ScanFull)
     pub Result<Vec<Row>, DbError> scan_range_after(&self, &str low, &str high, &str after, usize limit) {
         Everything all = Everything {};
-        return self.select_at(ScanQuery { bounds: ScanBounds::Range(std::str::as_bytes(low), std::str::as_bytes(high)), after: Option::Some(std::str::as_bytes(after)) },
-            &all, limit, Option::None);
+        return self.select_at(ScanQuery { bounds: ScanBounds::Range(std::str::as_bytes(low), std::str::as_bytes(high)), after: Some(std::str::as_bytes(after)) },
+            &all, limit, None);
     }
 }
 
 impl PersistentDatabase {
     @effects(StorePark)
-    pub Result<Option<Vec<u8>>, DbError> get_bytes(&self, &[u8] key) { return self.memory.get_bytes(key); }
+    pub Result<Option<Vec<u8>>, DbError> get_bytes(&self, &[u8] key) {
+        self.check_health()?;
+        auto value = self.memory.get_bytes(key)?;
+        self.check_health()?;
+        return Ok(move value);
+    }
 
     @effects(StoreIo)
     pub Result<u64, DbError> put_bytes(&self, &[u8] key, &[u8] value) {
@@ -411,26 +416,41 @@ impl PersistentDatabase {
 
     @effects(StoreIo)
     pub Result<Vec<ByteRow>, DbError> scan_bytes(&self, ScanBounds bounds, usize limit) {
-        return self.memory.scan_bytes(bounds, limit);
+        self.check_health()?;
+        auto rows = self.memory.scan_bytes(bounds, limit)?;
+        self.check_health()?;
+        return Ok(move rows);
     }
 
     @effects(StoreIo)
     pub Result<Vec<ByteRow>, DbError> scan_after_bytes(&self, ScanBounds bounds, &[u8] after, usize limit) {
-        return self.memory.scan_after_bytes(bounds, after, limit);
+        self.check_health()?;
+        auto rows = self.memory.scan_after_bytes(bounds, after, limit)?;
+        self.check_health()?;
+        return Ok(move rows);
     }
 
     @effects(ScanFull)
     pub Result<Vec<Row>, DbError> scan_range(&self, &str low, &str high, usize limit) {
-        return self.memory.scan_range(low, high, limit);
+        self.check_health()?;
+        auto rows = self.memory.scan_range(low, high, limit)?;
+        self.check_health()?;
+        return Ok(move rows);
     }
 
     @effects(ScanFull)
     pub Result<Vec<Row>, DbError> scan_after(&self, &str prefix, &str after, usize limit) {
-        return self.memory.scan_after(prefix, after, limit);
+        self.check_health()?;
+        auto rows = self.memory.scan_after(prefix, after, limit)?;
+        self.check_health()?;
+        return Ok(move rows);
     }
 
     @effects(ScanFull)
     pub Result<Vec<Row>, DbError> scan_range_after(&self, &str low, &str high, &str after, usize limit) {
-        return self.memory.scan_range_after(low, high, after, limit);
+        self.check_health()?;
+        auto rows = self.memory.scan_range_after(low, high, after, limit)?;
+        self.check_health()?;
+        return Ok(move rows);
     }
 }

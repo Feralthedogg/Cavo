@@ -116,10 +116,6 @@ impl Module<'_> {
                 "declare ptr @cavo_rt_local_value(ptr)",
             ),
             ("cavo_rt_free", "declare void @cavo_rt_free(ptr)"),
-            (
-                "cavo_rt_abort",
-                "declare void @cavo_rt_abort() cold noreturn nounwind",
-            ),
         ] {
             self.runtime_import(name, signature)?;
         }
@@ -135,8 +131,7 @@ impl Module<'_> {
         ir.line(format!("call void @cavo_rt_free(ptr {node})"));
         ir.line("br label %next".into());
         ir.start("fatal");
-        ir.line("call void @cavo_rt_abort()".into());
-        ir.line("unreachable".into());
+        self.abort(&mut ir)?;
         ir.start("done");
         ir.line("ret void".into());
         writeln!(

@@ -85,7 +85,7 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
             self.check(&target, access, state);
         }
         self.invalidate_captures(&value, state);
-        state.values[registry.0 as usize] = Value::default();
+        state.values.set(registry.0 as usize, Value::default());
         state.task_slots.retain(|site, _| site.registry != registry);
     }
 
@@ -155,7 +155,12 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
                     state.values[site.registry.0 as usize].project(&[Key::Field(site.spawn.0)]);
                 self.invalidate_captures(&captures, state);
                 state.values[site.registry.0 as usize].clear(&[Key::Field(site.spawn.0)]);
-                for value in state.values.iter_mut().chain(&mut state.memory) {
+                let carries_task = |value: &Value| value.task_fields.contains_key(&site);
+                for value in state
+                    .values
+                    .matching_mut(carries_task)
+                    .chain(state.memory.matching_mut(carries_task))
+                {
                     value.observe(site);
                 }
                 state.task_slots.remove(&site);

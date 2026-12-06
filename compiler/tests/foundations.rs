@@ -263,6 +263,7 @@ fn assert_unfinished(imports: &str, case: &str) {
 #[test]
 fn obligation_rejects_container_and_intrinsic_discards() {
     for (imports, case) in [
+        ("", "void discard_ticket() { _ = Ticket { code: 1 }; }"),
         (
             "import std::vec;",
             "void clear_tickets(&mut vec::Vec<Ticket> items) { items.clear(); }",

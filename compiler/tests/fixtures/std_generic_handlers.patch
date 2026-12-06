@@ -6,7 +6,7 @@
  ) {
 +    if (options.connections == 1) {
 +        assert(stop.requested(), "expected a stopped stream");
-+        return Result::Err(Error::Admission);
++        return Err(Error::Admission);
 +    }
 +    if (options.connections == 2) { panic("unexpected stream probe mode"); }
      return serve_transport(Transport::Plain(move stream), handler, stop, options);

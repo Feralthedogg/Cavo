@@ -1,5 +1,6 @@
 //! Proof checking, specialization, and LLVM emission for one package.
 use super::super::{
+    BuildError, BuildResult,
     cache::{PackageObjects, PackageUnit},
     emission_error, root, source_error,
     symbols::{bindings, link_symbol, roots},
@@ -9,9 +10,8 @@ use crate::{
     Compilation,
     codegen::{Artifact, UnitBindings, partitions},
     driver::incremental::{generics, timing},
-    hir,
-    local::properties::Structural,
-    modular::capsule::{CheckedInterface, NativeView, PackageProof},
+    hir::{self, properties::Structural},
+    modular::capsule::{CheckedInterface, InterfaceCheck, NativeView, PackageProof},
     mono::{self, native::Request},
     native::{Compiler, PackageObject, PackageSession},
     packages::Package,
@@ -362,7 +362,7 @@ impl CheckedUnit {
         self,
         session: &PackageSession<'_>,
         namespace: &str,
-    ) -> Result<PackageUnit, String> {
+    ) -> BuildResult<PackageUnit> {
         let (core, bodies) = self.object_files(session, namespace)?;
         Ok(PackageUnit {
             view: self.view,
@@ -382,16 +382,17 @@ impl CheckedUnit {
         &self,
         session: &PackageSession<'_>,
         namespace: &str,
-    ) -> Result<(PackageObject, Vec<(u8, PackageObject)>), String> {
+    ) -> BuildResult<(PackageObject, Vec<(u8, PackageObject)>)> {
         if let Some(partitions) = &self.partitions {
             match partition_objects(session, namespace, partitions, self.artifact.io) {
                 Ok(objects) => return Ok(objects),
-                Err(problem) => trace_package(namespace, &format!("partition retry ({problem})")),
+                Err(BuildError::Retry(problem)) => {
+                    trace_package(namespace, &format!("partition retry ({problem})"))
+                }
+                Err(error) => return Err(error),
             }
         }
-        let core = session
-            .compile(namespace, &self.artifact)
-            .map_err(|error| error.to_string())?;
+        let core = session.compile(namespace, &self.artifact)?;
         Ok((core, Vec::new()))
     }
 }
@@ -401,10 +402,8 @@ fn partition_objects(
     namespace: &str,
     partitions: &[partitions::Unit],
     io: bool,
-) -> Result<(PackageObject, Vec<(u8, PackageObject)>), String> {
-    let compiled = session
-        .compile_partitions(partitions, io)
-        .map_err(|error| error.to_string())?;
+) -> BuildResult<(PackageObject, Vec<(u8, PackageObject)>)> {
+    let compiled = session.compile_partitions(partitions, io)?;
     let mut core = None;
     let mut bodies = Vec::new();
     for (unit, object) in partitions.iter().zip(compiled) {
@@ -429,7 +428,9 @@ fn checked_view(
     let (interface, hir, image) = CheckedInterface::check_program(
         compilation,
         own,
-        !executable && (root.database.is_some() || root.app.is_some()),
+        InterfaceCheck::Native {
+            keep_image_bodies: !executable && (root.database.is_some() || root.app.is_some()),
+        },
     )
     .map_err(|problem| {
         if (root.plan.is_some() || root.bundled().next().is_some())

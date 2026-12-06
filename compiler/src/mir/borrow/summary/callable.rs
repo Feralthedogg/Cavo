@@ -13,10 +13,10 @@ impl Callable {
         body: &Body,
         exit: &Terminator,
         hir: &hir::Program,
-        properties: &Properties,
+        properties: &Structural,
     ) -> Option<Self> {
         let (parameters, destination) = signature(body, exit)?;
-        let raw = |ty| std::ops::Deref::deref(properties).get(ty).raw_pointers;
+        let raw = |ty| properties.raw_pointers(ty);
         if parameters.iter().any(|ty| raw(*ty)) {
             return None;
         }
@@ -61,7 +61,7 @@ fn call_frame(
     body: &Body,
     exit: &Terminator,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
     parameters: &[TyId],
     mut result: TyId,
 ) -> (Frame, TyId) {

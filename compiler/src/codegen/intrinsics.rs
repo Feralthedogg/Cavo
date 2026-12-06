@@ -100,6 +100,7 @@ impl Emitter<'_, '_> {
             | I::VectorCapacity
             | I::VectorExtendBytes
             | I::VectorReserve
+            | I::VectorReserveExactBytes
             | I::VectorPush
             | I::VectorPop
             | I::VectorIterNext
@@ -148,6 +149,7 @@ impl Emitter<'_, '_> {
             | I::EnvVarCopy
             | I::SysRead
             | I::SysWrite
+            | I::SysNetWrite
             | I::SysClose
             | I::SysFsOpen
             | I::SysFsStat
@@ -222,11 +224,16 @@ impl Emitter<'_, '_> {
         argument: &mir::Operand,
         destination: &mir::Place,
     ) -> Result<(), Error> {
-        let (mir::Operand::Copy(place) | mir::Operand::Move(place)) = argument else {
-            return Err(self.error("length intrinsic has no reference storage"));
+        let length = match argument {
+            mir::Operand::Copy(place) | mir::Operand::Move(place) => {
+                self.length(&place.clone().project(mir::Projection::Deref))?
+            }
+            mir::Operand::Constant { value, .. } => match value.literal_bytes() {
+                Some(bytes) => bytes.len().to_string(),
+                None => self.slice_header(argument)?.1,
+            },
+            _ => return Err(self.error("length intrinsic has no reference storage")),
         };
-        let place = place.clone().project(mir::Projection::Deref);
-        let length = self.length(&place)?;
         let destination = self.address(destination)?;
         self.store_scalar(&destination.pointer, destination.ty, &length)
     }

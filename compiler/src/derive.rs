@@ -22,14 +22,16 @@ pub(crate) enum DerivedTrait {
     Clone,
     TryClone,
     Hash,
+    Copy,
 }
 impl DerivedTrait {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::PartialEq,
         Self::Eq,
         Self::Clone,
         Self::TryClone,
         Self::Hash,
+        Self::Copy,
     ];
     fn named(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.name() == name)
@@ -41,6 +43,7 @@ impl DerivedTrait {
             Self::Clone => "Clone",
             Self::TryClone => "TryClone",
             Self::Hash => "Hash",
+            Self::Copy => "Copy",
         }
     }
 }
@@ -147,8 +150,9 @@ impl Expansion {
             return None;
         }
         let generated = match kind {
-            DerivedTrait::PartialEq | DerivedTrait::Eq => {
-                comparison::expand(ast, symbols, id, kind, origin, diagnostics)
+            DerivedTrait::PartialEq => comparison::expand(ast, symbols, id, origin, diagnostics),
+            DerivedTrait::Eq | DerivedTrait::Copy => {
+                data::expand_marker(ast, symbols, id, kind, origin, diagnostics)
             }
             DerivedTrait::Clone | DerivedTrait::TryClone => {
                 clone::expand(ast, symbols, id, kind, origin, diagnostics)
@@ -233,7 +237,7 @@ fn requests(item: &Item, symbols: &Interner, diagnostics: &mut Vec<Diagnostic>) 
                 requested.core.insert(kind, attribute.span).is_some()
             } else {
                 report(diagnostics, Diagnostic::error("E-DERIVE-TRAIT", "this trait cannot be derived", name.span)
-                    .help("supported derives are Debug, PartialEq, Eq, Clone, TryClone and Hash; permission traits require explicit checked declarations"));
+                    .help("supported derives are Debug, PartialEq, Eq, Clone, TryClone, Hash and Copy; transfer traits require explicit checked declarations"));
                 false
             };
             if repeated {

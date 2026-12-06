@@ -58,7 +58,7 @@ impl TypeContext {
         self.effect_rows.drop_bounds.insert(ty, bound);
     }
     pub(crate) fn parameter_drop_row(&self, owner: DefId, index: u32) -> Option<EffectRowId> {
-        let ty = self.indices.get(&Ty::Parameter { owner, index })?;
+        let ty = self.interned.indices.get(&Ty::Parameter { owner, index })?;
         self.effect_rows
             .ids
             .get(&EffectRow {
@@ -95,7 +95,7 @@ impl TypeContext {
                     }
                 }
                 EffectTerm::Drop(ty) => {
-                    if *ty == TyId::ERROR || self.values.get(ty.0 as usize).is_none() {
+                    if *ty == TyId::ERROR || self.values().get(ty.0 as usize).is_none() {
                         return Err(ConstError::InvalidId);
                     }
                 }

@@ -38,8 +38,8 @@ impl<'a> Staging<'a> {
 Result<i32, i32> apply_step(i32 input, &mut i32 ok_runs, &mut i32 err_runs) {
     defer(success) { *ok_runs += 1; }
     defer(error) { *err_runs += 1; }
-    if (input <= 0) { return Result::Err(input); }
-    return Result::Ok(input * 10);
+    if (input <= 0) { return Err(input); }
+    return Ok(input * 10);
 }
 
 // 4. async/await 없는 동시성: scope가 자식 완료를 보장하므로 지역 배열/변수 직접 대여
@@ -52,22 +52,22 @@ void sum_slice(&i32[ITEMS] data, usize from, usize to, &mut i32 out) {
 // 5. 내장 std::db: Serializable 트랜잭션이 동시 충돌 시 안전하게 재시도
 Result<u64, db::DbError> move_points(&db::Database store, &str from, &str to, u64 delta) {
     return store.transact_version_with(
-    db::Isolation::Serializable,
-    [move from, move to, move delta](&mut db::Transaction tx) -> Result<void, db::DbError> {
-        u64 a = match (tx.get(from)?) {
-            Option::Some(s) => match (num::parse_u64(s.as_str(), 10)) { Result::Ok(v) => v, _ => 0 },
-            Option::None => 0,
-        };
-        u64 b = match (tx.get(to)?) {
-            Option::Some(s) => match (num::parse_u64(s.as_str(), 10)) { Result::Ok(v) => v, _ => 0 },
-            Option::None => 0,
-        };
-        auto next_a = match (f"{a - delta}".to_string()) { Result::Ok(s) => move s, _ => { return Result::Err(db::DbError::Capacity); } };
-        auto next_b = match (f"{b + delta}".to_string()) { Result::Ok(s) => move s, _ => { return Result::Err(db::DbError::Capacity); } };
-        tx.put(from, next_a.as_str())?;
-        tx.put(to, next_b.as_str())?;
-        return Result::Ok(());
-    }
+        db::Isolation::Serializable,
+        [move from, move to, move delta](&mut db::Transaction tx) -> Result<void, db::DbError> {
+            u64 a = match (tx.get(from)?) {
+                .Some(s) => match (num::parse_u64(s.as_str(), 10)) { .Ok(v) => v, _ => 0 },
+                .None => 0,
+            };
+            u64 b = match (tx.get(to)?) {
+                .Some(s) => match (num::parse_u64(s.as_str(), 10)) { .Ok(v) => v, _ => 0 },
+                .None => 0,
+            };
+            auto next_a = match (f"{a - delta}".to_string()) { .Ok(s) => move s, _ => { return Err(db::DbError::Capacity); } };
+            auto next_b = match (f"{b + delta}".to_string()) { .Ok(s) => move s, _ => { return Err(db::DbError::Capacity); } };
+            tx.put(from, next_a.as_str())?;
+            tx.put(to, next_b.as_str())?;
+            return Ok(());
+        }
     );
 }
 
@@ -100,23 +100,23 @@ i32 main() {
     scope {
         auto t1 = spawn sum_slice(&data, 0, half_of(ITEMS), &mut left);
         auto t2 = spawn sum_slice(&data, half_of(ITEMS), ITEMS, &mut right);
-        match (move t1) { Result::Ok(h) => { auto done = h.join(); }, Result::Err(_) => { sum_slice(&data, 0, half_of(ITEMS), &mut left); } };
-        match (move t2) { Result::Ok(h) => { auto done = h.join(); }, Result::Err(_) => { sum_slice(&data, half_of(ITEMS), ITEMS, &mut right); } };
+        match (move t1) { .Ok(h) => { auto done = h.join(); }, .Err(_) => { sum_slice(&data, 0, half_of(ITEMS), &mut left); } }
+        match (move t2) { .Ok(h) => { auto done = h.join(); }, .Err(_) => { sum_slice(&data, half_of(ITEMS), ITEMS, &mut right); } }
     }
     io::println(f"[3] scoped tasks (no async/await): {left} + {right} = {left + right}");
 
     // [4] 내장 std::db 동시 Serializable 트랜잭션
-    auto store = match (db::Database::new()) { Result::Ok(db) => move db, _ => { return 1; } };
+    auto store = match (db::Database::new()) { .Ok(db) => move db, _ => { return 1; } };
     if (store.put("alice", "100").is_err() || store.put("bob", "20").is_err()) { return 2; }
     scope {
         auto w1 = spawn move_points(&store, "alice", "bob", 15);
         auto w2 = spawn move_points(&store, "alice", "bob", 25);
-        match (move w1) { Result::Ok(h) => { auto done = h.join(); }, Result::Err(_) => {} };
-        match (move w2) { Result::Ok(h) => { auto done = h.join(); }, Result::Err(_) => {} };
+        match (move w1) { .Ok(h) => { auto done = h.join(); }, .Err(_) => {} }
+        match (move w2) { .Ok(h) => { auto done = h.join(); }, .Err(_) => {} }
     }
-    auto alice = match (store.get("alice")) { Result::Ok(Option::Some(s)) => move s, _ => { return 3; } };
-    auto bob = match (store.get("bob")) { Result::Ok(Option::Some(s)) => move s, _ => { return 4; } };
-    auto stats = match (store.stats()) { Result::Ok(s) => s, _ => { return 5; } };
+    auto alice = match (store.get("alice")) { .Ok(.Some(s)) => move s, _ => { return 3; } };
+    auto bob = match (store.get("bob")) { .Ok(.Some(s)) => move s, _ => { return 4; } };
+    auto stats = match (store.stats()) { .Ok(s) => s, _ => { return 5; } };
     io::println(f"[4] std::db Serializable: alice={alice.as_str()}, bob={bob.as_str()}, commits={stats.commits}, conflicts={stats.conflicts}");
     return 0;
 }

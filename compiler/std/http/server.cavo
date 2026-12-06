@@ -52,35 +52,35 @@ Result<&'a mut TcpConnection, Error> writer_stream<'a>(
     &'a mut Option<Box<TcpConnection>> slot
 ) {
     return match (*slot) {
-        Option::Some(ref mut connection) => Result::Ok(connection.get_mut()),
-        _ => Result::Err(Error::InvalidState),
+        .Some(ref mut connection) => Ok(connection.get_mut()),
+        _ => Err(Error::InvalidState),
     };
 }
 
 impl ResponseWriter {
     @effects(*)
     Result<void, Error> begin_body(&mut self) {
-        if (!self.continue_pending) { return Result::Ok(()); }
+        if (!self.continue_pending) { return Ok(()); }
         self.continue_pending = false;
         auto sent = send_continue(writer_stream(&mut self.connection)?, self.write_deadline);
-        if (sent.is_err()) { auto closed = mem::replace(&mut self.connection, none); }
+        if (sent.is_err()) { auto closed = mem::replace(&mut self.connection, None); }
         return move sent;
     }
 
     @effects(*)
     Result<T, Error> reject_large_body<T>(&mut self, Result<T, Error> result) {
         return match (move result) {
-            Result::Err(Error::BodyLimit) => {
-                auto slot = mem::replace(&mut self.connection, none);
+            .Err(Error::BodyLimit) => {
+                auto slot = mem::replace(&mut self.connection, None);
                 match (move slot) {
-                    Option::Some(connection) => {
+                    .Some(connection) => {
                         auto owned = move connection;
                         reject(owned.get_mut(), Error::BodyLimit, self.write_deadline);
                         auto closed = owned.get_mut().input.source_mut().close_notify(self.write_deadline);
                     },
                     _ => {},
-                };
-                Result::Err(Error::BodyLimit)
+                }
+                Err(Error::BodyLimit)
             },
             outcome => move outcome,
         };
@@ -110,9 +110,9 @@ impl ResponseWriter {
             auto drained = writer_stream(&mut self.connection)?.discard_body(self.read_deadline);
             self.reject_large_body(move drained)?;
         }
-        auto slot = mem::replace(&mut self.connection, none);
+        auto slot = mem::replace(&mut self.connection, None);
         return match (move slot) {
-            Option::Some(connection) => Result::Ok(move connection), _ => Result::Err(Error::InvalidState),
+            .Some(connection) => Ok(move connection), _ => Err(Error::InvalidState),
         };
     }
 
@@ -123,12 +123,12 @@ impl ResponseWriter {
         write_response::<effect(TransportEffects), effect(TransportEffects)>(
             connection.get_mut(), &response, body, self.limits, self.write_deadline
         )?;
-        return Result::Ok(Handled { connection: some(move connection) });
+        return Ok(Handled { connection: Some(move connection) });
     }
 
     @finishes @effects(*)
     pub Result<Handled, Error> send_from<effect B, Reader>(move self, u16 status, &Headers headers, Reader body)
-    where Reader: io::Reader<effect(B)> {
+        where Reader: io::Reader<effect(B)> {
         auto connection = self.finish_request()?;
         auto response = ResponseOutput { status, headers, head: self.head, close: self.close };
         {
@@ -137,11 +137,11 @@ impl ResponseWriter {
                 connection.get_mut(), &response, &mut source, self.limits, self.write_deadline
             )?;
         }
-        return Result::Ok(Handled { connection: some(move connection) });
+        return Ok(Handled { connection: Some(move connection) });
     }
 
     @finishes @effects(*)
-    pub Handled abort(move self) { return Handled { connection: none }; }
+    pub Handled abort(move self) { return Handled { connection: None }; }
 }
 
 pub trait Handler {
@@ -151,8 +151,8 @@ pub trait Handler {
 
 @effects(*)
 Result<void, Error> send_continue(&mut TcpConnection connection, time::Deadline end) {
-    connection.input.source_mut().write_fully(std::str::as_bytes("HTTP/1.1 100 Continue\r\n\r\n"), some(end))?;
-    return Result::Ok(());
+    connection.input.source_mut().write_fully(b"HTTP/1.1 100 Continue\r\n\r\n", Some(end))?;
+    return Ok(());
 }
 
 @effects(*)
@@ -164,7 +164,7 @@ Result<Handled, Error> respond<H: Handler>(
     bool continue_pending = request.expect_continue && connection.get().body.mode != MODE_DONE;
     bool close = !connection.get().reusable || stopping;
     ResponseWriter writer = ResponseWriter {
-        connection: some(move connection), limits: options.limits, read_deadline: read_end,
+        connection: Some(move connection), limits: options.limits, read_deadline: read_end,
         write_deadline: write_end, head: same_text(request.method.as_str(), "HEAD"), close, continue_pending,
     };
     return handler.handle(request, move writer);
@@ -179,21 +179,21 @@ void reject(&mut TcpConnection connection, Error error, time::Deadline end) {
         _ => "HTTP/1.1 400 \r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
     };
     if (std::str::is_empty(response)) { return; }
-    auto sent = connection.input.source_mut().write_fully(std::str::as_bytes(response), some(end));
+    auto sent = connection.input.source_mut().write_fully(std::str::as_bytes(response), Some(end));
 }
 
 @effects(*)
 Result<bool, Error> await_request(&mut TcpConnection connection, &Shutdown stop, time::Deadline read_end) {
     while (!stop.requested() && !read_end.elapsed()) {
-        if (connection.input.buffered_len() != 0) { return Result::Ok(true); }
+        if (connection.input.buffered_len() != 0) { return Ok(true); }
         // Only the idle first-byte wait observes the short shutdown interval.
         auto end = sooner(read_end, deadline_after(SHUTDOWN_INTERVAL_NS)?);
         match (connection.has_input(end)) {
-            Result::Ok(available) => { return Result::Ok(available); },
-            Result::Err(error) => { if (!net::is_timeout(error)) { return Result::Ok(false); } },
-        };
+            .Ok(available) => { return Ok(available); },
+            .Err(error) => { if (!net::is_timeout(error)) { return Ok(false); } },
+        }
     }
-    return Result::Ok(false);
+    return Ok(false);
 }
 
 @effects(*)
@@ -208,17 +208,17 @@ Result<void, Error> serve_transport<H: Handler>(
     Transport stream, &H handler, &Shutdown stop, ServerOptions options
 ) {
     auto connection = match (Box::new(TcpConnection::new(move stream))) {
-        Result::Ok(connection) => move connection, _ => { return Result::Err(Error::Allocation); },
+        .Ok(connection) => move connection, _ => { return Err(Error::Allocation); },
     };
     while (!stop.requested() && connection.get().can_reuse()) {
         auto read_end = deadline_after(options.timeouts.read_ns)?;
         if (!await_request(connection.get_mut(), stop, read_end)?) { break; }
         auto request = match (connection.get_mut().read_request(options.limits, read_end)) {
-            Result::Ok(request) => move request,
-            Result::Err(error) => {
+            .Ok(request) => move request,
+            .Err(error) => {
                 match (deadline_after(options.timeouts.write_ns)) {
-                    Result::Ok(end) => { reject(connection.get_mut(), move error, end); }, _ => {},
-                };
+                    .Ok(end) => { reject(connection.get_mut(), move error, end); }, _ => {},
+                }
                 break;
             },
         };
@@ -226,15 +226,15 @@ Result<void, Error> serve_transport<H: Handler>(
             move connection, &request, handler, options, read_end, stop.requested()
         )?;
         connection = match (move handled.connection) {
-            Option::Some(next) => move next, _ => { return Result::Ok(()); },
+            .Some(next) => move next, _ => { return Ok(()); },
         };
     }
     match (deadline_after(options.timeouts.write_ns)) {
-        Result::Ok(end) => {
+        .Ok(end) => {
             auto closed = connection.get_mut().input.source_mut().close_notify(end);
         }, _ => {},
-    };
-    return Result::Ok(());
+    }
+    return Ok(());
 }
 
 struct Accepted { net::TcpStream stream; sync::OwnedPermit permit; }
@@ -244,9 +244,9 @@ void serve_worker<H: Handler + Sync + TaskTransfer>(
     channel::Receiver<Accepted> queue, &H handler, &Shutdown stop, ServerOptions options,
     Option<&tls::ServerConfig> config
 ) {
-    while (true) {
+    loop {
         auto connection = match (queue.recv()) {
-            Option::Some(connection) => move connection, _ => { return; },
+            .Some(connection) => move connection, _ => { return; },
         };
         auto outcome = serve_accepted(move connection.stream, handler, stop, options, config);
     }
@@ -256,9 +256,9 @@ void serve_worker<H: Handler + Sync + TaskTransfer>(
 Result<void, Error> serve_accepted<H: Handler>(
     net::TcpStream stream, &H handler, &Shutdown stop, ServerOptions options, Option<&tls::ServerConfig> config
 ) {
-    if (stop.requested()) { return Result::Ok(()); }
+    if (stop.requested()) { return Ok(()); }
     auto transport = match (config) {
-        Option::Some(settings) => Transport::Secure(TlsTcpStream::accept(
+        .Some(settings) => Transport::Secure(TlsTcpStream::accept(
             move stream, settings, deadline_after(options.timeouts.connect_ns)?
         )?),
         _ => Transport::Plain(move stream),
@@ -269,13 +269,14 @@ Result<void, Error> serve_accepted<H: Handler>(
 @effects(*)
 void reject_busy(net::TcpStream stream) {
     match (deadline_after(100000000)) {
-        Result::Ok(end) => {
-            auto sent = stream.write_fully(std::str::as_bytes(
-                "HTTP/1.1 503 \r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-            ), some(end));
+        .Ok(end) => {
+            auto sent = stream.write_fully(
+                b"HTTP/1.1 503 \r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                Some(end)
+            );
         },
         _ => {},
-    };
+    }
 }
 
 @effects(*)
@@ -287,16 +288,16 @@ Result<void, Error> accept_connections(
     while (!stop.requested()) {
         auto end = deadline_after(SHUTDOWN_INTERVAL_NS)?;
         auto stream = match (listener.accept_until(end)) {
-            Result::Ok(stream) => move stream,
-            Result::Err(error) => {
-                if (net::is_timeout(error)) { continue; }
-                return Result::Err(Error::Io(error));
+            .Ok(stream) => move stream,
+            .Err(error) => {
+                if (net::is_timeout(error) || net::retry_accept(error)) { continue; }
+                return Err(Error::Io(error));
             },
         };
         if (stop.requested()) { break; }
         auto permit = match (sync::Semaphore::try_acquire_owned(gate, 1)) {
-            Option::Some(permit) => move permit,
-            Option::None => {
+            .Some(permit) => move permit,
+            .None => {
                 if (!secure) { reject_busy(move stream); }
                 continue;
             },
@@ -304,24 +305,24 @@ Result<void, Error> accept_connections(
         // A reservation covers both a queued socket and an active worker.
         // Queue capacity equals the permit count, so admission never waits for space.
         match (queue.send(Accepted { stream: move stream, permit: move permit })) {
-            Result::Ok(_) => {}, _ => { return Result::Err(Error::Admission); },
-        };
+            .Ok(_) => {}, _ => { return Err(Error::Admission); },
+        }
     }
-    return Result::Ok(());
+    return Ok(());
 }
 
 @effects(*)
 pub Result<void, Error> serve<H: Handler + Sync + TaskTransfer>(
     &net::TcpListener listener, &H handler, &Shutdown stop, ServerOptions options
 ) {
-    return serve_listener(listener, handler, stop, options, none);
+    return serve_listener(listener, handler, stop, options, None);
 }
 
 @effects(*)
 pub Result<void, Error> serve_tls<H: Handler + Sync + TaskTransfer>(
     &net::TcpListener listener, &tls::ServerConfig config, &H handler, &Shutdown stop, ServerOptions options
 ) {
-    return serve_listener(listener, handler, stop, options, some(config));
+    return serve_listener(listener, handler, stop, options, Some(config));
 }
 
 @effects(*)
@@ -330,20 +331,20 @@ Result<void, Error> serve_listener<H: Handler + Sync + TaskTransfer>(
     Option<&tls::ServerConfig> config
 ) {
     usize capacity = options.connections as usize;
-    if (capacity == 0 || (capacity as u64) != options.connections) { return Result::Err(Error::Admission); }
+    if (capacity == 0 || (capacity as u64) != options.connections) { return Err(Error::Admission); }
     auto gate = match (sync::Arc::new(sync::Semaphore::new(options.connections))) {
-        Result::Ok(gate) => move gate, _ => { return Result::Err(Error::Allocation); },
+        .Ok(gate) => move gate, _ => { return Err(Error::Allocation); },
     };
     auto queue = channel::bounded::<Accepted>(capacity)?;
-    Result<void, Error> outcome = Result::Ok(());
+    Result<void, Error> outcome = Ok(());
     // A scope keeps its task records until drain. Reuse its workers across connections.
     scope {
         for (usize i = 0; i < capacity; i += 1) {
             auto receiver = queue.receiver.clone();
             match (spawn serve_worker(move receiver, handler, stop, options, config)) {
-                Result::Ok(worker) => { worker.ignore_result(); },
-                Result::Err(_) => { return Result::Err(Error::Admission); },
-            };
+                .Ok(worker) => { worker.ignore_result(); },
+                .Err(_) => { return Err(Error::Admission); },
+            }
         }
         mem::drop(move queue.receiver);
         outcome = accept_connections(listener, stop, &gate, &queue.sender, config.is_some());
@@ -366,7 +367,7 @@ Result<void, Error> serve_signalled<H: Handler + Sync + TaskTransfer>(
 pub Result<void, Error> serve_with_signals<H: Handler + Sync + TaskTransfer>(
     &net::TcpListener listener, &H handler, &mut signal::SignalSet signals, ServerOptions options
 ) {
-    return serve_listener_with_signals(listener, handler, signals, options, none);
+    return serve_listener_with_signals(listener, handler, signals, options, None);
 }
 
 @effects(*)
@@ -374,7 +375,7 @@ pub Result<void, Error> serve_tls_with_signals<H: Handler + Sync + TaskTransfer>
     &net::TcpListener listener, &tls::ServerConfig config, &H handler,
     &mut signal::SignalSet signals, ServerOptions options
 ) {
-    return serve_listener_with_signals(listener, handler, signals, options, some(config));
+    return serve_listener_with_signals(listener, handler, signals, options, Some(config));
 }
 
 @effects(*)
@@ -383,28 +384,28 @@ Result<void, Error> serve_listener_with_signals<H: Handler + Sync + TaskTransfer
     Option<&tls::ServerConfig> config
 ) {
     auto stop = Shutdown::new();
-    Option<io::Error> failure = none;
+    Option<io::Error> failure = None;
     scope {
         auto child = match (spawn serve_signalled(listener, handler, &stop, options, config)) {
-            Result::Ok(worker) => move worker, _ => { return Result::Err(Error::Admission); },
+            .Ok(worker) => move worker, _ => { return Err(Error::Admission); },
         };
         while (!stop.requested()) {
-            match (signals.wait(some(deadline_after(SHUTDOWN_INTERVAL_NS)?))) {
-                Result::Ok(_) => { stop.request(); },
-                Result::Err(error) => {
+            match (signals.wait(Some(deadline_after(SHUTDOWN_INTERVAL_NS)?))) {
+                .Ok(_) => { stop.request(); },
+                .Err(error) => {
                     if (!net::is_timeout(error)) {
-                        failure = some(error);
+                        failure = Some(error);
                         stop.request();
                     }
                 },
-            };
+            }
         }
         match (child.join()) {
-            Result::Ok(result) => { (move result)?; },
-            Result::Err(_) => { return Result::Err(Error::Admission); },
-        };
+            .Ok(result) => { (move result)?; },
+            .Err(_) => { return Err(Error::Admission); },
+        }
     }
     return match (failure) {
-        Option::Some(error) => Result::Err(Error::Io(error)), _ => Result::Ok(()),
+        .Some(error) => Err(Error::Io(error)), _ => Ok(()),
     };
 }

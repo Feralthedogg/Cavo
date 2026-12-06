@@ -55,6 +55,8 @@ impl Hole {
                 | TokenKind::Float
                 | TokenKind::String
                 | TokenKind::Char
+                | TokenKind::ByteString
+                | TokenKind::Byte(_)
                 | TokenKind::RightBrace
                 | TokenKind::RightParen
                 | TokenKind::RightBracket
@@ -131,7 +133,7 @@ impl Lexer<'_> {
                 }
                 b'\n' | b'\r' => break,
                 _ => {
-                    self.offset += self.source.text()[self.offset..]
+                    self.offset += self.text[self.offset..]
                         .chars()
                         .next()
                         .expect("format text")
@@ -207,7 +209,7 @@ impl Lexer<'_> {
                 b'"' | b'\n' | b'\r' => break,
                 _ => {}
             }
-            self.offset += self.source.text()[self.offset..]
+            self.offset += self.text[self.offset..]
                 .chars()
                 .next()
                 .expect("format spec text")
@@ -220,7 +222,7 @@ impl Lexer<'_> {
     fn format_spec_token(&mut self, tokens: &mut Vec<Token>, start: usize) {
         use crate::syntax::format::Spec;
         let span = self.span(start);
-        let raw = self.source.slice(span);
+        let raw = &self.text[start..self.offset];
         let spec = match Spec::parse(raw) {
             Ok(spec) => spec,
             Err(error) => {
@@ -233,7 +235,7 @@ impl Lexer<'_> {
                     Diagnostic::error(
                         "E-FORMAT-SPEC",
                         error.message,
-                        Span::new(self.source.id, begin, end),
+                        Span::new(self.file, begin, end),
                     )
                     .primary_label("invalid format specification"),
                 );
@@ -273,8 +275,8 @@ impl Lexer<'_> {
         if self.peek() == Some(b'"') {
             self.offset += 1;
         }
-        let span = Span::new(self.source.id, opening as u32, opening as u32 + 1);
-        let end = Span::new(self.source.id, terminal as u32, self.offset as u32);
+        let span = Span::new(self.file, opening as u32, opening as u32 + 1);
+        let end = Span::new(self.file, terminal as u32, self.offset as u32);
         self.diagnostics.push(
             Diagnostic::error(
                 "E-FORMAT-DELIMITER",

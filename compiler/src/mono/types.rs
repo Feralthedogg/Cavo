@@ -385,10 +385,7 @@ fn concrete_arguments(
             GenericArg::Type(ty) => pending.push(ty),
             GenericArg::Const(value) => {
                 if !matches!(
-                    types
-                        .constant_terms()
-                        .get(value.0 as usize)
-                        .map(|term| &term.kind),
+                    types.active_const_term(value).map(|term| &term.kind),
                     Some(ConstKind::Value(ConstValue::Usize(_)))
                 ) {
                     return Err("generic const argument is not a concrete usize".into());

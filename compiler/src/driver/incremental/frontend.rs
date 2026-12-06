@@ -1,7 +1,9 @@
 pub(super) mod functions;
 use super::{
     codec::{MAX_FILE, Record},
-    enabled, graph_fields, identity, read, trace,
+    enabled, graph_fields, identity, read,
+    receipt::{CheckReceipt, warning_text},
+    trace,
 };
 use crate::{
     Compilation,
@@ -9,6 +11,7 @@ use crate::{
     external::Digest,
     modular::capsule::CheckedInterface,
     packages::{Graph, Package},
+    stdlib::interface::Interface,
 };
 use std::{
     collections::BTreeSet,
@@ -38,17 +41,20 @@ pub(in crate::driver) fn check(
     };
     let receipt = RootCheck::new(&directory, graph);
     let whole_key = whole_key(graph, options.no_std);
-    if let Some(mir) = receipt.read(whole_key) {
-        if trace() {
-            writeln!(error, "cavo cache: whole-graph check hit")?;
-        }
+    if let Some(mir) = receipt.replay_graph(whole_key, graph, error)? {
         success(graph, mir, output)?;
         return Ok(Some(0));
     }
+    let standard = if options.no_std {
+        Vec::new()
+    } else {
+        super::native::stdlib::source_interfaces(&directory, root)
+    };
     let mut checker = Checker {
         graph,
         directory: &directory,
         no_std: options.no_std,
+        standard: &standard,
         ready: &[],
     };
     let started = Instant::now();
@@ -102,8 +108,6 @@ fn success(graph: &Graph, mir: bool, output: &mut dyn Write) -> io::Result<()> {
     crate::driver::check_success(files, mir, output)
 }
 
-pub(super) const CHECK_MAGIC: &[u8; 8] = b"CAVOCHK1";
-
 struct RootCheck {
     path: std::path::PathBuf,
 }
@@ -117,19 +121,38 @@ impl RootCheck {
     }
 
     fn read(&self, key: Digest) -> Option<bool> {
-        let bytes = read(&self.path, 41)?;
-        (bytes.len() == 41
-            && bytes[..8] == CHECK_MAGIC[..]
-            && bytes[8..40] == key.0
-            && bytes[40] < 2)
-            .then(|| bytes[40] == 1)
+        let bytes = read(&self.path, CheckReceipt::HEADER)?;
+        let receipt = CheckReceipt::decode(&bytes)?;
+        (receipt.key == key).then_some(receipt.mir)
+    }
+
+    fn replay_graph(
+        &self,
+        key: Digest,
+        graph: &Graph,
+        error: &mut dyn Write,
+    ) -> io::Result<Option<bool>> {
+        let bytes = read(&self.path, CheckReceipt::MAX_BYTES);
+        let Some(receipt) = bytes.as_deref().and_then(CheckReceipt::decode) else {
+            return Ok(None);
+        };
+        let key = if receipt.warnings.is_empty() {
+            key
+        } else {
+            warning_key(graph, key)
+        };
+        if receipt.key != key {
+            return Ok(None);
+        }
+        if trace() {
+            writeln!(error, "cavo cache: whole-graph check hit")?;
+        }
+        error.write_all(receipt.warnings.as_bytes())?;
+        Ok(Some(receipt.mir))
     }
 
     fn write(&self, key: Digest, mir: bool) {
-        let mut data = CHECK_MAGIC.to_vec();
-        data.extend_from_slice(&key.0);
-        data.push(u8::from(mir));
-        write_owned(&self.path, &data, CHECK_MAGIC);
+        CheckReceipt::write(&self.path, key, mir, "");
     }
 
     fn compile_full(
@@ -147,10 +170,28 @@ impl RootCheck {
         };
         let status =
             crate::driver::compile_output(&mut compilation, options, count, output, error)?;
-        if status == 0 && compilation.warnings.is_empty() {
-            self.write(key, compilation.mir_analysis.is_some());
+        if status == 0 {
+            self.write_full(key, graph, &compilation);
         }
         Ok(status)
+    }
+
+    fn write_full(&self, key: Digest, graph: &Graph, compilation: &Compilation) {
+        if let Some(warnings) = warning_text(compilation) {
+            self.write_with_warnings(key, graph, compilation.mir_analysis.is_some(), &warnings);
+        }
+    }
+
+    fn write_with_warnings(&self, key: Digest, graph: &Graph, mir: bool, warnings: &str) {
+        if warnings.len() > CheckReceipt::MAX_WARNINGS {
+            return;
+        }
+        let key = if warnings.is_empty() {
+            key
+        } else {
+            warning_key(graph, key)
+        };
+        CheckReceipt::write(&self.path, key, mir, warnings);
     }
 }
 
@@ -161,16 +202,38 @@ fn whole_key(graph: &Graph, no_std: bool) -> Digest {
     identity("cavo.checked.graph.v1", &fields)
 }
 
+// The rendered diagnostics include the original absolute paths.
+pub(in crate::driver) fn warning_key(graph: &Graph, key: Digest) -> Digest {
+    let mut fields = Vec::with_capacity(graph.packages.len() + 1);
+    fields.push(key.0.as_slice());
+    fields.extend(
+        graph
+            .packages
+            .iter()
+            .map(|package| package.directory.as_os_str().as_encoded_bytes()),
+    );
+    identity("cavo.checked.graph.warnings.v1", &fields)
+}
+
 /// Every package and deferred root template has passed the warning-free
 /// native check by this point. This receipt is for this exact source graph.
 pub(in crate::driver) fn record_native_check(directory: &Path, graph: &Graph, no_std: bool) {
-    RootCheck::new(directory, graph).write(whole_key(graph, no_std), true);
+    let receipt = RootCheck::new(directory, graph);
+    let key = whole_key(graph, no_std);
+    let existing = read(&receipt.path, CheckReceipt::MAX_BYTES);
+    if existing
+        .as_deref()
+        .and_then(CheckReceipt::decode)
+        .is_some_and(|cached| !cached.warnings.is_empty() && cached.key == warning_key(graph, key))
+    {
+        return;
+    }
+    receipt.write(key, true);
 }
 
-pub(super) fn write_owned(path: &Path, bytes: &[u8], magic: &[u8]) {
-    if !path.exists() || read(path, MAX_FILE).is_some_and(|data| data.starts_with(magic)) {
-        let _ = crate::artifact::atomic_bytes(path, bytes);
-    }
+pub(super) fn write_owned(path: &Path, bytes: &[u8], magic: &[u8]) -> bool {
+    (!path.exists() || read(path, MAX_FILE).is_some_and(|data| data.starts_with(magic)))
+        && crate::artifact::atomic_bytes(path, bytes).is_ok()
 }
 
 fn eligible(options: &Options) -> bool {
@@ -205,6 +268,7 @@ struct Checker<'a> {
     graph: &'a Graph,
     directory: &'a Path,
     no_std: bool,
+    standard: &'a [Interface],
     ready: &'a [Option<Checked>],
 }
 
@@ -242,15 +306,27 @@ impl Checker<'_> {
         let dependencies = self.dependencies(package);
         let key = self.key(package, &dependencies);
         let cached = receipt.read(key);
-        let Some(mir) = cached
-            .or_else(|| functions::check(self, &dependencies, error))
-            .or_else(|| self.check_root(&dependencies, error))
-        else {
-            return Ok(None);
+        let mir = if let Some(mir) = cached {
+            mir
+        } else if let Some(warnings) = functions::check(self, &dependencies, error) {
+            if warnings.is_empty() {
+                receipt.write(key, true);
+            } else {
+                error.write_all(warnings.as_bytes())?;
+                receipt.write_with_warnings(
+                    whole_key(self.graph, self.no_std),
+                    self.graph,
+                    true,
+                    &warnings,
+                );
+            }
+            true
+        } else {
+            let Some(compilation) = self.check_root(&dependencies, error) else {
+                return Ok(None);
+            };
+            self.record_root_check(receipt, key, &compilation, error)?
         };
-        if cached.is_none() {
-            receipt.write(key, mir);
-        }
         if trace() {
             let outcome = if cached.is_some() { "hit" } else { "checked" };
             writeln!(
@@ -313,12 +389,16 @@ impl Checker<'_> {
         CheckedInterface::check(&mut compilation, &files).ok()
     }
 
-    fn check_root(&self, dependencies: &BTreeSet<usize>, error: &mut dyn Write) -> Option<bool> {
+    fn check_root(
+        &self,
+        dependencies: &BTreeSet<usize>,
+        error: &mut dyn Write,
+    ) -> Option<Compilation> {
         let (mut compilation, files) = self.inputs(self.graph.root, dependencies)?;
         if !CheckedInterface::can_separate(&compilation, &files) {
             return None;
         }
-        if compilation.check().is_none() {
+        if compilation.check_semantics().is_none() {
             if trace()
                 && let Some(diag) = compilation.diagnostics.first()
             {
@@ -330,7 +410,15 @@ impl Checker<'_> {
             }
             return None;
         }
-        if trace() && compilation.warnings.is_empty() {
+        if compilation.warnings.iter().any(|warning| {
+            !matches!(
+                warning.code,
+                "W-MIR-BORROW-COVERAGE" | "W-MIR-EFFECT-COVERAGE"
+            )
+        }) {
+            return None;
+        }
+        if trace() {
             let has_library = |library| {
                 compilation
                     .bundled_interfaces
@@ -350,10 +438,26 @@ impl Checker<'_> {
                 let _ = writeln!(error, "cavo cache: stdlib-app interface hit");
             }
         }
-        compilation
-            .warnings
-            .is_empty()
-            .then_some(compilation.mir_analysis.is_some())
+        Some(compilation)
+    }
+
+    fn record_root_check(
+        &self,
+        receipt: &RootCheck,
+        key: Digest,
+        compilation: &Compilation,
+        error: &mut dyn Write,
+    ) -> io::Result<bool> {
+        let mir = compilation.mir_analysis.is_some();
+        if compilation.warnings.is_empty() {
+            receipt.write(key, mir);
+        } else {
+            for warning in &compilation.warnings {
+                error.write_all(warning.render(&compilation.sources).as_bytes())?;
+            }
+            receipt.write_full(whole_key(self.graph, self.no_std), self.graph, compilation);
+        }
+        Ok(mir)
     }
 
     fn inputs(
@@ -364,11 +468,7 @@ impl Checker<'_> {
         let mut compilation = if self.no_std {
             Compilation::default()
         } else {
-            Compilation::with_interfaces(
-                crate::stdlib::interface::Library::ALL
-                    .into_iter()
-                    .filter_map(|library| super::native::stdlib::cached(self.directory, library)),
-            )
+            Compilation::with_interfaces(self.standard.iter().cloned())
         };
         for &dependency in dependencies {
             let package = &self.graph.packages[dependency];
@@ -378,7 +478,7 @@ impl Checker<'_> {
         let sources = self.graph.package_sources(index).ok()?;
         let mut files = Vec::with_capacity(sources.len());
         for source in sources {
-            let id = compilation.sources.add(source.name, source.text).ok()?;
+            let id = source.add_to(&mut compilation.sources).ok()?;
             compilation.parse(id);
             files.push(id);
         }

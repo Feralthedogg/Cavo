@@ -99,6 +99,7 @@ impl Machine<'_> {
             | I::VectorCapacity
             | I::VectorExtendBytes
             | I::VectorReserve
+            | I::VectorReserveExactBytes
             | I::VectorPush
             | I::VectorPop
             | I::VectorIterNext
@@ -193,6 +194,7 @@ impl Machine<'_> {
             | I::EnvVarCopy
             | I::SysRead
             | I::SysWrite
+            | I::SysNetWrite
             | I::SysClose
             | I::SysFsOpen
             | I::SysFsStat

@@ -17,13 +17,13 @@ impl Duration {
     pub Self from_nanos(u64 nanos){return Self{nanos:nanos};}
     @effects() @bounded
     pub Option<Self> from_millis(u64 millis){
-        if(millis>18446744073709){return Option::None;}
-        return Option::Some(Self{nanos:millis*1000000});
+        if(millis>18446744073709){return None;}
+        return Some(Self{nanos:millis*1000000});
     }
     @effects() @bounded
     pub Option<Self> from_secs(u64 seconds){
-        if(seconds>18446744073){return Option::None;}
-        return Option::Some(Self{nanos:seconds*1000000000});
+        if(seconds>18446744073){return None;}
+        return Some(Self{nanos:seconds*1000000000});
     }
     @effects() @bounded
     pub u64 as_nanos(&self){return self.nanos;}
@@ -45,8 +45,8 @@ impl Deadline {
     @effects(ffi) @bounded
     pub Option<Self> after(Duration duration){
         u64 now=monotonic_ns();
-        if(duration.nanos>18446744073709551615-now){return Option::None;}
-        return Option::Some(Self{ticks:now+duration.nanos});
+        if(duration.nanos>18446744073709551615-now){return None;}
+        return Some(Self{ticks:now+duration.nanos});
     }
     @effects() @bounded
     pub u64 as_nanos(&self){return self.ticks;}
@@ -68,8 +68,8 @@ impl SystemTime {
         i64 seconds = 0;
         u32 nanoseconds = 0;
         i32 code = realtime(&mut seconds, &mut nanoseconds);
-        if (code != 0) { return Result::Err(IoError { code }); }
-        return Result::Ok(Self { seconds, nanoseconds });
+        if (code != 0) { return Err(IoError { code }); }
+        return Ok(Self { seconds, nanoseconds });
     }
 
     @effects() @bounded
@@ -77,7 +77,7 @@ impl SystemTime {
 
     @effects() @bounded
     pub Option<Self> from_unix_parts(i64 seconds, u32 nanoseconds) {
-        return if (nanoseconds < 1000000000) { some(Self { seconds, nanoseconds }) } else { none };
+        return if (nanoseconds < 1000000000) { Some(Self { seconds, nanoseconds }) } else { None };
     }
 
     @effects() @bounded
@@ -90,7 +90,7 @@ impl SystemTime {
     pub Option<Duration> duration_since(&self, SystemTime earlier) {
         i128 seconds = (self.seconds as i128) - (earlier.seconds as i128);
         i128 nanos = seconds * 1000000000 + (self.nanoseconds as i128) - (earlier.nanoseconds as i128);
-        if (nanos < 0 || nanos > (u64::MAX as i128)) { return none; }
-        return some(Duration::from_nanos(nanos as u64));
+        if (nanos < 0 || nanos > (u64::MAX as i128)) { return None; }
+        return Some(Duration::from_nanos(nanos as u64));
     }
 }

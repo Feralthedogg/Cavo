@@ -3,12 +3,16 @@
 use super::{Report, Trust};
 use crate::{
     diagnostic::Diagnostic,
-    external::{Digest, SummaryReport, SummaryStatus, digest::sha256, json::quote},
+    external::{
+        Digest, SummaryReport, SummaryStatus,
+        digest::{Sha256, sha256},
+        json::quote,
+    },
     hir,
     source::{FileId, SourceMap, Span},
     symbol::Interner,
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fmt::Write};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuditKind {
@@ -230,13 +234,14 @@ impl Audit {
             .collect();
         entries.sort();
         let snapshot = context.snapshot;
-        let verification = sha256(
-            format!(
-                "cavo.verification.1/{snapshot:?}/{}/{}/{base}/{entries:?}",
-                context.target, context.profile
-            )
-            .as_bytes(),
-        );
+        let mut verification = Sha256::default();
+        write!(
+            verification,
+            "cavo.verification.1/{snapshot:?}/{}/{}/{base}/{entries:?}",
+            context.target, context.profile
+        )
+        .expect("writing to a digest is infallible");
+        let verification = verification.finish();
         format!(
             "{},\"comparison_key_major\":1,\"analysis\":{},\"verification\":{{\"key\":{},\"target\":{},\"profile\":{}}},\"audit\":[{}]}}\n",
             base.trim_end()
@@ -277,15 +282,17 @@ pub(crate) fn snapshot(
         .collect();
     inputs.sort();
     let summaries: BTreeSet<_> = external.iter().map(|summary| summary.digest).collect();
-    sha256(
-        format!(
-            "{}/{}/{inputs:?}/{summaries:?}/{}",
-            super::source::SEMANTICS,
-            env!("CARGO_PKG_VERSION"),
-            mir.dump(hir, symbols)
-        )
-        .as_bytes(),
+    let mut hash = Sha256::default();
+    write!(
+        hash,
+        "{}/{}/{inputs:?}/{summaries:?}/",
+        super::source::SEMANTICS,
+        env!("CARGO_PKG_VERSION"),
     )
+    .expect("writing to a digest is infallible");
+    mir.write_dump(hir, symbols, &mut hash)
+        .expect("writing to a digest is infallible");
+    hash.finish()
 }
 
 fn qualified(hir: &hir::Program, definition: hir::DefId, symbols: &Interner) -> String {

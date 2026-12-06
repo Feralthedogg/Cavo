@@ -1,8 +1,25 @@
-use super::{BTreeMap, Span, quote, range, workspace::Workspace};
-use crate::syntax::ast::{self, Ast, Block, ItemKind, Module, Name, StmtId, StmtKind, Visibility};
-use std::sync::OnceLock;
+use super::{
+    BTreeMap, SourceFile, Span, completion_kind, members::Methods, quote, range,
+    workspace::Workspace,
+};
+use crate::{
+    sema::visible_from,
+    syntax::ast::{Ast, Module, Name, Visibility},
+    types::TyId,
+};
+use std::{collections::BTreeSet, sync::OnceLock};
+
+mod scope;
+use scope::PathScope;
 
 const MAX_COMPLETIONS: usize = 128;
+
+struct NameQuery<'a> {
+    qualifier: &'a str,
+    prefix: &'a str,
+    replacement: Span,
+    scope: Option<PathScope<'a>>,
+}
 
 impl Workspace {
     pub fn completion(&self, cursor: Span) -> String {
@@ -13,26 +30,40 @@ impl Workspace {
         let identifier_start = before.trim_end_matches(identifier_byte).len();
         if let Some(receiver) = before[..identifier_start].strip_suffix('.') {
             let prefix = &before[identifier_start..];
-            let items = self.member_items(cursor, receiver.trim_end().len(), prefix);
+            let items = self
+                .variant_items(cursor, receiver.len(), prefix)
+                .unwrap_or_else(|| self.member_items(cursor, receiver.trim_end().len(), prefix));
             return completion_list(items);
         }
         let path = before
             .rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | ':')))
             .next()
             .unwrap_or("");
+        self.complete_path(cursor, source, original.start, path)
+    }
+
+    fn complete_path(&self, cursor: Span, source: &SourceFile, end: u32, path: &str) -> String {
         let (qualifier, prefix) = path.rsplit_once("::").unwrap_or(("", path));
         let ast = &self.compilation.ast;
         let Some(module) = ast.modules.iter().find(|m| m.file == cursor.file) else {
             return "[]".into();
         };
-        let candidates = self.completion_names(module, cursor.start, qualifier);
-        let mut items: Vec<_> = candidates
-            .iter()
-            .filter(|(name, _)| name.starts_with(prefix))
-            .map(|(name, kind)| format!(r#"{{"label":{},"kind":{kind}}}"#, quote(name)))
-            .collect();
-        if !prefix.is_empty() && items.len() < MAX_COMPLETIONS {
-            items.extend(self.import_items(module, source, original.start, qualifier, prefix));
+        let start = end - prefix.len() as u32;
+        let query = NameQuery {
+            qualifier,
+            prefix,
+            replacement: Span::new(source.id, start, end),
+            scope: PathScope::resolve(self, cursor.file, end - path.len() as u32, qualifier),
+        };
+        // Look up the scope of the token even when the cursor touches the end of an arm.
+        let anchor = self
+            .mapped_span(cursor.file, start, start)
+            .unwrap_or(cursor);
+        let mut items = self.name_items(module, anchor, &query);
+        let needs_import =
+            qualifier.is_empty() || query.scope.as_ref().is_none_or(|scope| !scope.has_target());
+        if needs_import && !prefix.is_empty() && items.len() < MAX_COMPLETIONS {
+            items.extend(self.import_items(module, source, &query));
         }
         completion_list(items)
     }
@@ -45,13 +76,12 @@ impl Workspace {
         for (name, detail) in receiver.fields(prefix) {
             items.insert(name, (5, detail));
         }
-        for (name, id) in receiver.methods(prefix) {
-            let program = receiver.program;
-            let detail = program.types.display(
-                program.definitions[id].ty,
-                &receiver.view.compilation.symbols,
-                &program.definitions,
-            );
+        let Methods {
+            selections,
+            mut instantiated,
+        } = receiver.methods(prefix);
+        for (name, selection) in selections {
+            let detail = receiver.method_label(&selection, &mut instantiated);
             items.insert(name, (2, detail));
         }
         items
@@ -66,17 +96,80 @@ impl Workspace {
             .collect()
     }
 
-    fn completion_names(
+    fn variant_items(&self, cursor: Span, dot: usize, prefix: &str) -> Option<Vec<String>> {
+        let start = u32::try_from(dot).ok()?;
+        let dot = self.mapped_span(cursor.file, start, start + 1)?;
+        let (view, dot) = self.view(dot);
+        let navigation = view.compilation.navigation.as_ref()?;
+        let owner = *navigation.contextual_patterns.get(&dot)?;
+        let requester = navigation.module(dot.file)?;
+        let program = view.program.as_ref()?;
+        let members = program.enums.iter().find(|item| item.definition == owner)?;
+        let symbols = &view.compilation.symbols;
+        let detail = quote(symbols.get(program.definitions[owner].name));
+        Some(
+            members
+                .variants
+                .iter()
+                .filter_map(|&id| {
+                    let variant = &program.definitions[id];
+                    let name = symbols.get(variant.name);
+                    (name.starts_with(prefix)
+                        && visible_from(
+                            program,
+                            symbols,
+                            variant.visibility,
+                            variant.module,
+                            requester,
+                        ))
+                    .then(|| format!(r#"{{"label":{},"kind":20,"detail":{detail}}}"#, quote(name)))
+                })
+                .take(MAX_COMPLETIONS + 1)
+                .collect(),
+        )
+    }
+
+    fn name_items(&self, module: &Module, anchor: Span, query: &NameQuery<'_>) -> Vec<String> {
+        let (view, point) = self.view(anchor);
+        let bare = query.qualifier.is_empty();
+        let prefix = query.prefix;
+        let mut names = query.scope.as_ref().map_or_else(
+            || self.parsed_completion_names(module, query.qualifier, prefix),
+            |scope| scope.names(bare, prefix),
+        );
+        if bare && let Some(navigation) = &view.compilation.navigation {
+            for local in navigation.visible_locals(point) {
+                let name = view.compilation.symbols.get(local.name);
+                if name.starts_with(prefix) {
+                    names.insert(name, CompletionName::Local(local.ty));
+                }
+            }
+        }
+        names
+            .into_iter()
+            .take(MAX_COMPLETIONS + 1)
+            .map(|(name, entry)| entry.item(name, view))
+            .collect()
+    }
+
+    // A declaration error can stop semantic analysis before constructing module scopes.
+    fn parsed_completion_names(
         &self,
         module: &Module,
-        offset: u32,
         qualifier: &str,
-    ) -> BTreeMap<&str, u8> {
+        prefix: &str,
+    ) -> BTreeMap<&str, CompletionName> {
         let ast = &self.compilation.ast;
         let symbol = |name: Name| self.compilation.symbols.get(name.symbol);
+        let same_scope = ast.modules.iter().filter(|peer| {
+            peer.name
+                .iter()
+                .map(|name| name.symbol)
+                .eq(module.name.iter().map(|name| name.symbol))
+        });
         let mut candidates = BTreeMap::new();
         if !qualifier.is_empty() {
-            let imported = module.imports.iter().find(|import| {
+            let imported = same_scope.flat_map(|peer| &peer.imports).find(|import| {
                 let names = import.path.iter().copied().map(symbol);
                 names.clone().last() == Some(qualifier)
                     || names.collect::<Vec<_>>().join("::") == qualifier
@@ -93,30 +186,66 @@ impl Workspace {
                         .eq(qualifier.split("::"))
             }) {
                 item_names(ast, imported, true, |name, kind| {
-                    candidates.insert(symbol(name), kind);
+                    let name = symbol(name);
+                    if name.starts_with(prefix) {
+                        candidates.insert(name, CompletionName::Item(kind));
+                    }
                 });
             }
             return candidates;
         }
-        item_names(ast, module, false, |name, kind| {
-            candidates.insert(symbol(name), kind);
-        });
-        for import in &module.imports {
-            if let Some(&alias) = import.path.last() {
-                candidates.insert(symbol(alias), 9);
-            }
-        }
-        if let Some(function) = enclosing_function(ast, module, offset) {
-            for parameter in &function.parameters {
-                candidates.insert(symbol(parameter.name), 6);
-            }
-            if let Some(body) = &function.body {
-                block_names(ast, body, offset, &mut |name| {
-                    candidates.insert(symbol(name), 6);
-                });
+        for peer in same_scope {
+            item_names(ast, peer, false, |name, kind| {
+                let name = symbol(name);
+                if name.starts_with(prefix) {
+                    candidates.insert(name, CompletionName::Item(kind));
+                }
+            });
+            for alias in peer.imports.iter().filter_map(|import| import.path.last()) {
+                let name = symbol(*alias);
+                if name.starts_with(prefix) {
+                    candidates.entry(name).or_insert(CompletionName::Item(9));
+                }
             }
         }
         candidates
+    }
+}
+
+enum CompletionName {
+    Item(u8),
+    Local(TyId),
+    Method(String),
+}
+
+impl CompletionName {
+    fn item(self, name: &str, view: &Workspace) -> String {
+        let label = quote(name);
+        match self {
+            Self::Item(kind) => format!(r#"{{"label":{label},"kind":{kind}}}"#),
+            Self::Method(detail) => {
+                format!(
+                    r#"{{"label":{label},"kind":2,"detail":{}}}"#,
+                    quote(&detail)
+                )
+            }
+            Self::Local(ty) => {
+                if let Some(program) = &view.program
+                    && ty != TyId::ERROR
+                {
+                    let detail =
+                        program
+                            .types
+                            .display(ty, &view.compilation.symbols, &program.definitions);
+                    format!(
+                        r#"{{"label":{label},"kind":6,"detail":{}}}"#,
+                        quote(&detail)
+                    )
+                } else {
+                    format!(r#"{{"label":{label},"kind":6}}"#)
+                }
+            }
+        }
     }
 }
 
@@ -144,49 +273,57 @@ impl Workspace {
     fn import_items(
         &self,
         module: &Module,
-        source: &super::SourceFile,
-        end: u32,
-        qualifier: &str,
-        prefix: &str,
+        source: &SourceFile,
+        query: &NameQuery<'_>,
     ) -> Vec<String> {
-        let path = |names: &[Name]| {
-            names
-                .iter()
-                .map(|n| self.compilation.symbols.get(n.symbol))
-                .collect::<Vec<_>>()
-                .join("::")
-        };
-        let imported: BTreeMap<_, _> = module
-            .imports
-            .iter()
-            .filter_map(|import| {
-                let alias = self.compilation.symbols.get(import.path.last()?.symbol);
-                Some((alias, path(&import.path)))
-            })
-            .collect();
         let insertion = self.import_point(module, source);
-        if insertion >= end - prefix.len() as u32 {
+        if insertion >= query.replacement.start {
             return Vec::new();
         }
+        let qualifier = query.qualifier;
+        let prefix = query.prefix;
+        let symbols = &self.compilation.symbols;
+        let imported = |alias| {
+            query.scope.as_ref().map_or_else(
+                || {
+                    module
+                        .imports
+                        .iter()
+                        .filter_map(|import| import.path.last())
+                        .any(|name| symbols.get(name.symbol) == alias)
+                },
+                |scope| scope.has_alias(alias),
+            )
+        };
+        let current = module
+            .name
+            .iter()
+            .map(|name| symbols.get(name.symbol))
+            .collect::<Vec<_>>()
+            .join("::");
         let additional = range(source, Span::new(source.id, insertion, insertion));
-        let replacement = range(source, Span::new(source.id, end - prefix.len() as u32, end));
-        let bundled = bundled_exports();
-        let current = path(&module.name);
+        let replacement = range(source, query.replacement);
         let local = self.local_exports(module, &current);
-        bundled.iter().chain(&local).filter_map(|export| {
-            let alias = export.namespace.rsplit("::").next()?;
-            if !export.name.starts_with(prefix) || imported.contains_key(alias)
-                || !(qualifier.is_empty() || qualifier == alias || qualifier == export.namespace)
+        let local = local
+            .iter()
+            .map(|export| (export.namespace.as_str(), export.name.as_str(), export.kind));
+        bundled_exports().iter().copied().chain(local).filter_map(|(namespace, name, kind)| {
+            if !name.starts_with(prefix) {
+                return None;
+            }
+            let alias = namespace.rsplit("::").next()?;
+            if imported(alias)
+                || !(qualifier.is_empty() || qualifier == alias || qualifier == namespace)
             {
                 return None;
             }
-            let label = format!("{alias}::{}", export.name);
-            let new_text = if qualifier.is_empty() { &label } else { &export.name };
+            let label = format!("{alias}::{name}");
+            let new_text = if qualifier.is_empty() { &label } else { name };
             let import = format!("{}import {};{}", if insertion == 0 { "" } else { "\n" },
-                export.namespace, if insertion == 0 { "\n" } else { "" });
+                namespace, if insertion == 0 { "\n" } else { "" });
             Some(format!(
                 r#"{{"label":{},"filterText":{},"kind":{},"detail":{},"sortText":{},"textEdit":{{"range":{replacement},"newText":{}}},"additionalTextEdits":[{{"range":{additional},"newText":{}}}]}}"#,
-                quote(&label), quote(&export.name), export.kind, quote(&export.namespace),
+                quote(&label), quote(name), kind, quote(namespace),
                 quote(&format!("z_{label}")), quote(new_text), quote(&import),
             ))
         }).take(MAX_COMPLETIONS + 1).collect()
@@ -217,7 +354,7 @@ impl Workspace {
             .split("::")
             .next()
             .filter(|p| p.starts_with("__cavo_pkg_"));
-        let mut exports = std::collections::BTreeSet::new();
+        let mut exports = BTreeSet::new();
         for other in ast
             .modules
             .iter()
@@ -252,32 +389,23 @@ impl Workspace {
     }
 }
 
-fn bundled_exports() -> &'static [Export] {
-    static EXPORTS: OnceLock<Vec<Export>> = OnceLock::new();
+type BundledExport = (&'static str, &'static str, u8);
+
+fn bundled_exports() -> &'static [BundledExport] {
+    const TABLE: &str = include_str!(concat!(env!("OUT_DIR"), "/stdlib-exports.tsv"));
+    static EXPORTS: OnceLock<Vec<BundledExport>> = OnceLock::new();
     EXPORTS.get_or_init(|| {
-        let mut compilation = crate::Compilation::with_std();
-        for &(module, _, _) in crate::stdlib::IMPORTED {
-            compilation.load_std_module(module);
-        }
-        let mut exports = std::collections::BTreeSet::new();
-        for module in &compilation.ast.modules {
-            let [root, leaf] = module.name.as_slice() else {
-                continue;
-            };
-            let symbols = &compilation.symbols;
-            if symbols.get(root.symbol) != "std" {
-                continue;
-            }
-            let namespace = format!("std::{}", symbols.get(leaf.symbol));
-            item_names(&compilation.ast, module, true, |name, kind| {
-                exports.insert(Export {
-                    namespace: namespace.clone(),
-                    name: symbols.get(name.symbol).into(),
-                    kind,
-                });
-            });
-        }
-        exports.into_iter().collect()
+        TABLE
+            .lines()
+            .flat_map(|row| {
+                let mut columns = row.split('\t');
+                let namespace = columns.next().expect("bundled namespace");
+                columns.map(move |item| {
+                    let (name, kind) = item.split_once(':').expect("bundled export record");
+                    (namespace, name, kind.parse().expect("bundled export kind"))
+                })
+            })
+            .collect()
     })
 }
 
@@ -287,85 +415,43 @@ fn item_names(ast: &Ast, module: &Module, public: bool, mut emit: impl FnMut(Nam
         if public && item.visibility != Visibility::Public {
             continue;
         }
-        let kind = match item.kind {
-            ItemKind::Function(_) => 3,
-            ItemKind::Global(_) => 6,
-            ItemKind::Enum { .. } => 13,
-            ItemKind::Trait { .. } => 8,
-            ItemKind::Record { .. } => 22,
-            _ => 7,
-        };
-        emit(name, kind);
+        emit(name, completion_kind::of_item(&item.kind));
     }
 }
 
-fn enclosing_function<'a>(ast: &'a Ast, module: &Module, offset: u32) -> Option<&'a ast::Function> {
-    module
-        .items
-        .iter()
-        .map(|&id| ast.item(id))
-        .find_map(|item| match &item.kind {
-            ItemKind::Function(f) if f.body.as_ref().is_some_and(|b| inside(b.span, offset)) => {
-                Some(f)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_export_index_matches_live_modules() {
+        let mut compilation = crate::Compilation::with_std();
+        for &(module, _, _) in crate::stdlib::IMPORTED {
+            compilation.load_std_module(module);
+        }
+        assert!(
+            compilation.diagnostics.is_empty(),
+            "{:?}",
+            compilation.diagnostics
+        );
+        let mut parsed = BTreeSet::new();
+        let symbols = &compilation.symbols;
+        for module in &compilation.ast.modules {
+            if let [root, leaf] = module.name.as_slice()
+                && symbols.get(root.symbol) == "std"
+            {
+                let namespace = format!("std::{}", symbols.get(leaf.symbol));
+                item_names(&compilation.ast, module, true, |name, kind| {
+                    parsed.insert((namespace.clone(), symbols.get(name.symbol).to_owned(), kind));
+                });
             }
-            _ => None,
-        })
-}
-
-fn inside(span: Span, offset: u32) -> bool {
-    span.start <= offset && offset < span.end
-}
-
-fn block_names(ast: &Ast, block: &Block, offset: u32, emit: &mut impl FnMut(Name)) {
-    for &id in &block.statements {
-        let stmt = ast.stmt(id);
-        if stmt.span.end <= offset {
-            emit_declaration(ast, id, emit);
-        } else if inside(stmt.span, offset) {
-            nested_names(ast, &stmt.kind, offset, emit);
-            break;
         }
-    }
-}
-
-fn emit_declaration(ast: &Ast, id: StmtId, emit: &mut impl FnMut(Name)) {
-    if let StmtKind::Variable(variable) = &ast.stmt(id).kind {
-        emit(variable.name);
-    }
-}
-
-fn nested_names(ast: &Ast, statement: &StmtKind, offset: u32, emit: &mut impl FnMut(Name)) {
-    let body = match statement {
-        StmtKind::Block(body)
-        | StmtKind::While { body, .. }
-        | StmtKind::Scope { body, .. }
-        | StmtKind::Contract(body)
-        | StmtKind::Defer { body, .. } => body,
-        StmtKind::For {
-            initialize, body, ..
-        } => {
-            if let Some(init) = initialize.filter(|&id| ast.stmt(id).span.end <= offset) {
-                emit_declaration(ast, init, emit);
-            }
-            body
-        }
-        StmtKind::ForIn { variable, body, .. } if inside(body.span, offset) => {
-            emit(variable.name);
-            body
-        }
-        StmtKind::If {
-            then_block,
-            otherwise,
-            ..
-        } => {
-            if let Some(other) = otherwise.filter(|&id| inside(ast.stmt(id).span, offset)) {
-                nested_names(ast, &ast.stmt(other).kind, offset, emit);
-            }
-            then_block
-        }
-        _ => return,
-    };
-    if inside(body.span, offset) {
-        block_names(ast, body, offset, emit);
+        let indexed = bundled_exports()
+            .iter()
+            .map(|&(namespace, name, kind)| (namespace.to_owned(), name.to_owned(), kind));
+        assert!(
+            parsed.into_iter().eq(indexed),
+            "the bundled index differs from the parsed declarations"
+        );
     }
 }

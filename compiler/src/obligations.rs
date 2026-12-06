@@ -173,7 +173,9 @@ fn warn_discarded(
                     Diagnostic::warning("W-MUST-USE", "unused result", span)
                         .primary_label(reason)
                         .label(marked, "result is marked must_use here")
-                        .help("handle the result or bind it explicitly"),
+                        .help(
+                            "handle the result, bind it, or explicitly discard it with `_ = ...;`",
+                        ),
                 );
             }
         }

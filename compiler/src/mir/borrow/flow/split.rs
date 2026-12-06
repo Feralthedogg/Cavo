@@ -40,12 +40,36 @@ impl Location {
     }
 
     pub(super) fn stored(&self, state: &State) -> Option<Value> {
-        let stored = match self.root {
-            Root::Local(local) => &state.values[local as usize],
-            Root::External(input) => &state.memory[input as usize],
-            Root::Static => return None,
-        };
-        Some(stored.project(&self.storage_path()))
+        Some(self.root_value(state)?.project(&self.storage_path()))
+    }
+
+    pub(super) fn stored_loan_ids<'a>(
+        &'a self,
+        state: &'a State,
+    ) -> impl Iterator<Item = LoanId> + 'a {
+        self.root_value(state)
+            .map(|value| value.projected_loan_ids(self.storage_path()))
+            .into_iter()
+            .flatten()
+    }
+
+    fn root_value<'a>(&self, state: &'a State) -> Option<&'a Value> {
+        match self.root {
+            Root::Local(local) => Some(&state.values[local as usize]),
+            Root::External(input) => Some(&state.memory[input as usize]),
+            Root::Static => None,
+        }
+    }
+}
+
+impl Value {
+    fn projected_loan_ids<'a>(&'a self, path: Cow<'a, [Key]>) -> impl Iterator<Item = LoanId> + 'a {
+        // As with project(), an unknown aggregate may hold any of its loans
+        // in the selected field. The caller only needs these IDs.
+        self.fields
+            .iter()
+            .filter(move |(field, _)| self.unknown || strip_matching_prefix(field, &path).is_some())
+            .flat_map(|(_, loans)| loans.iter().copied())
     }
 }
 
@@ -112,5 +136,37 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
             );
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_loan_iteration_matches_projection_for_aliases_and_unknown_values() {
+        let mut value = Value::default();
+        value.insert(&[Key::Element, Key::Field(0)], Value::loan(LoanId(1)));
+        value.insert(&[Key::Index(1), Key::Field(1)], Value::loan(LoanId(2)));
+        value.insert(&[Key::Index(0), Key::Field(1)], Value::loan(LoanId(3)));
+        let window = Location {
+            root: Root::Local(0),
+            path: vec![Key::Window, Key::Index(1), Key::Field(1)],
+            index: None,
+        };
+        let paths = [
+            Cow::Borrowed(&[][..]),
+            Cow::Borrowed(&[Key::Index(1)][..]),
+            Cow::Borrowed(&[Key::Index(8), Key::Field(1)][..]),
+            window.storage_path(),
+        ];
+        for unknown in [false, true] {
+            value.unknown = unknown;
+            for path in &paths {
+                let expected = value.project(path).loans();
+                let found = value.projected_loan_ids(path.clone()).collect::<Loans>();
+                assert_eq!(found, expected, "{path:?}, unknown={unknown}");
+            }
+        }
     }
 }

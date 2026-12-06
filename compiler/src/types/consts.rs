@@ -19,6 +19,11 @@ pub struct ConstTerm {
     pub kind: ConstKind,
 }
 impl ConstTerm {
+    const VACANT: Self = Self {
+        ty: TyId::ERROR,
+        kind: ConstKind::Value(ConstValue::Bool(false)),
+    };
+
     pub fn visit_arguments(&self, mut visit: impl FnMut(GenericArg)) {
         visit(GenericArg::Type(self.ty));
         match &self.kind {
@@ -96,24 +101,42 @@ impl std::error::Error for ConstError {}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Constants {
     values: Vec<ConstTerm>,
-    indices: HashMap<ConstTerm, ConstId>,
+    pub(super) indices: HashMap<ConstTerm, ConstId>,
     bound: Vec<bool>,
     depths: Vec<u16>,
 }
 impl Constants {
-    fn intern(&mut self, value: ConstTerm, bound: bool, depth: u16) -> ConstId {
-        if let Some(&id) = self.indices.get(&value) {
-            return id;
-        }
-        let id = ConstId(
-            self.values
-                .len()
-                .try_into()
-                .expect("constant table exhausted"),
-        );
-        self.values.push(value.clone());
-        self.bound.push(bound);
-        self.depths.push(depth);
+    pub(super) fn reserve_slots(&mut self, count: usize) {
+        self.values.resize(count, ConstTerm::VACANT);
+        self.bound.resize(count, false);
+        self.depths.resize(count, 1);
+    }
+
+    fn insert(
+        &mut self,
+        value: ConstTerm,
+        bound: bool,
+        depth: u16,
+        reserved: Option<ConstId>,
+    ) -> ConstId {
+        let id = if let Some(id) = reserved {
+            let index = id.0 as usize;
+            self.values[index] = value.clone();
+            self.bound[index] = bound;
+            self.depths[index] = depth;
+            id
+        } else {
+            let id = ConstId(
+                self.values
+                    .len()
+                    .try_into()
+                    .expect("constant table exhausted"),
+            );
+            self.values.push(value.clone());
+            self.bound.push(bound);
+            self.depths.push(depth);
+            id
+        };
         self.indices.insert(value, id);
         id
     }
@@ -126,6 +149,38 @@ impl TypeContext {
     pub fn constant_terms(&self) -> &[ConstTerm] {
         &self.constants.values
     }
+
+    pub(crate) fn active_const_term(&self, id: ConstId) -> Option<&ConstTerm> {
+        self.constant_terms()
+            .get(id.0 as usize)
+            .filter(|term| term.ty != TyId::ERROR)
+    }
+
+    pub(crate) fn interned_const_usize(&self, value: u64) -> Option<ConstId> {
+        let ty = *self.interned.indices.get(&Ty::Integer {
+            signed: false,
+            bits: 0,
+        })?;
+        self.constants
+            .indices
+            .get(&ConstTerm {
+                ty,
+                kind: ConstKind::Value(ConstValue::Usize(value)),
+            })
+            .copied()
+    }
+
+    fn intern_const_term(&mut self, term: ConstTerm, bound: bool, depth: u16) -> ConstId {
+        let id = if let Some(&id) = self.constants.indices.get(&term) {
+            id
+        } else {
+            let reserved = self.editor_const_slot(&term);
+            self.constants.insert(term, bound, depth, reserved)
+        };
+        self.record_const_intern(id);
+        id
+    }
+
     pub fn intern_const(&mut self, term: ConstTerm) -> Result<ConstId, ConstError> {
         self.validate_const(&term)?;
         let mut bound = false;
@@ -134,11 +189,11 @@ impl TypeContext {
             bound |= self.argument_has_bound(argument);
             depth = depth.max(self.argument_depth(argument));
         });
-        Ok(self.constants.intern(term, bound, depth.saturating_add(1)))
+        Ok(self.intern_const_term(term, bound, depth.saturating_add(1)))
     }
     pub fn const_value(&mut self, value: u64) -> ConstId {
         let ty = self.builtin("usize").expect("usize type");
-        self.constants.intern(
+        self.intern_const_term(
             ConstTerm {
                 ty,
                 kind: ConstKind::Value(ConstValue::Usize(value)),
@@ -148,7 +203,7 @@ impl TypeContext {
         )
     }
     pub fn const_bool(&mut self, value: bool) -> ConstId {
-        self.constants.intern(
+        self.intern_const_term(
             ConstTerm {
                 ty: TyId::BOOL,
                 kind: ConstKind::Value(ConstValue::Bool(value)),
@@ -159,7 +214,7 @@ impl TypeContext {
     }
     pub fn const_parameter(&mut self, owner: DefId, index: u32) -> ConstId {
         let ty = self.builtin("usize").expect("usize type");
-        self.constants.intern(
+        self.intern_const_term(
             ConstTerm {
                 ty,
                 kind: ConstKind::Parameter { owner, index },
@@ -213,7 +268,7 @@ impl TypeContext {
             .collect()
     }
     pub fn const_usize(&self, id: ConstId) -> Option<u64> {
-        match self.constant_terms().get(id.0 as usize)?.kind {
+        match self.active_const_term(id)?.kind {
             ConstKind::Value(ConstValue::Usize(value)) => Some(value),
             _ => None,
         }
@@ -253,8 +308,7 @@ impl TypeContext {
             ConstKind::Value(ConstValue::Bool(_)) if term.ty == TyId::BOOL => Ok(()),
             ConstKind::Unary { op, operand } => {
                 let input = self
-                    .constant_terms()
-                    .get(operand.0 as usize)
+                    .active_const_term(*operand)
                     .ok_or(ConstError::InvalidId)?;
                 let valid = match op {
                     UnaryOp::Not => term.ty == TyId::BOOL,
@@ -277,9 +331,7 @@ impl TypeContext {
                 ..
             } => {
                 for id in arguments {
-                    self.constant_terms()
-                        .get(id.0 as usize)
-                        .ok_or(ConstError::InvalidId)?;
+                    self.active_const_term(*id).ok_or(ConstError::InvalidId)?;
                 }
                 for argument in type_arguments {
                     self.validate_generic_arg(*argument)?;
@@ -301,8 +353,7 @@ impl TypeContext {
                 .map(|_| ())
                 .ok_or(ConstError::InvalidId),
             GenericArg::Const(id) => self
-                .constant_terms()
-                .get(id.0 as usize)
+                .active_const_term(id)
                 .map(|_| ())
                 .ok_or(ConstError::InvalidId),
             GenericArg::Lifetime(_) => Ok(()),
@@ -316,14 +367,8 @@ impl TypeContext {
         right: ConstId,
         output: TyId,
     ) -> Result<(), ConstError> {
-        let left = self
-            .constant_terms()
-            .get(left.0 as usize)
-            .ok_or(ConstError::InvalidId)?;
-        let right = self
-            .constant_terms()
-            .get(right.0 as usize)
-            .ok_or(ConstError::InvalidId)?;
+        let left = self.active_const_term(left).ok_or(ConstError::InvalidId)?;
+        let right = self.active_const_term(right).ok_or(ConstError::InvalidId)?;
         if left.ty != right.ty {
             return Err(ConstError::Kind);
         }
@@ -360,7 +405,7 @@ impl TypeContext {
         arguments: &[GenericArg],
         binders: u16,
     ) -> Result<ConstId, ConstError> {
-        let mut instantiation = Instantiation::new(self, owner, arguments);
+        let mut instantiation = Instantiation::new(self, owner, Arguments::Complete(arguments));
         instantiation.binders = binders;
         let id = instantiation.constant(id, 0)?;
         self.normalize_const(id)
@@ -371,7 +416,15 @@ impl TypeContext {
         owner: DefId,
         arguments: &[GenericArg],
     ) -> Result<TyId, ConstError> {
-        Instantiation::new(self, owner, arguments).ty(ty, 0)
+        Instantiation::new(self, owner, Arguments::Complete(arguments)).ty(ty, 0)
+    }
+    pub(crate) fn substitute_available_generics(
+        &mut self,
+        ty: TyId,
+        owner: DefId,
+        arguments: &[Option<GenericArg>],
+    ) -> Result<TyId, ConstError> {
+        Instantiation::new(self, owner, Arguments::Partial(arguments)).ty(ty, 0)
     }
     pub fn substitute_arg(
         &mut self,
@@ -379,7 +432,15 @@ impl TypeContext {
         owner: DefId,
         arguments: &[GenericArg],
     ) -> Result<GenericArg, ConstError> {
-        Instantiation::new(self, owner, arguments).argument(arg, 0)
+        Instantiation::new(self, owner, Arguments::Complete(arguments)).argument(arg, 0)
+    }
+    pub(crate) fn substitute_available_arg(
+        &mut self,
+        arg: GenericArg,
+        owner: DefId,
+        arguments: &[Option<GenericArg>],
+    ) -> Result<GenericArg, ConstError> {
+        Instantiation::new(self, owner, Arguments::Partial(arguments)).argument(arg, 0)
     }
     pub fn display_const(&self, id: ConstId) -> String {
         match &self.const_term(id).kind {
@@ -392,6 +453,7 @@ impl TypeContext {
     pub(super) fn argument_has_bound(&self, argument: GenericArg) -> bool {
         match argument {
             GenericArg::Type(ty) => self
+                .interned
                 .bound_regions
                 .get(ty.0 as usize)
                 .copied()
@@ -408,7 +470,12 @@ impl TypeContext {
     }
     pub(super) fn argument_depth(&self, argument: GenericArg) -> u16 {
         match argument {
-            GenericArg::Type(ty) => self.depths.get(ty.0 as usize).copied().unwrap_or(u16::MAX),
+            GenericArg::Type(ty) => self
+                .interned
+                .depths
+                .get(ty.0 as usize)
+                .copied()
+                .unwrap_or(u16::MAX),
             GenericArg::Const(id) => self
                 .constants
                 .depths
@@ -490,8 +557,7 @@ impl TypeContext {
                     _ => {}
                 },
                 GenericArg::Const(id) => match &self
-                    .constant_terms()
-                    .get(id.0 as usize)
+                    .active_const_term(id)
                     .ok_or(ConstError::InvalidId)?
                     .kind
                 {
@@ -530,8 +596,7 @@ impl Normalizer<'_> {
         }
         let term = self
             .types
-            .constant_terms()
-            .get(id.0 as usize)
+            .active_const_term(id)
             .cloned()
             .ok_or(ConstError::InvalidId)?;
         let kind = match term.kind {
@@ -646,17 +711,31 @@ fn charge(remaining: &mut usize, depth: usize) -> Result<(), ConstError> {
     Ok(())
 }
 
+enum Arguments<'a> {
+    Complete(&'a [GenericArg]),
+    Partial(&'a [Option<GenericArg>]),
+}
+
+impl Arguments<'_> {
+    fn get(&self, index: usize) -> Option<GenericArg> {
+        match self {
+            Self::Complete(arguments) => arguments.get(index).copied(),
+            Self::Partial(arguments) => arguments.get(index).copied().flatten(),
+        }
+    }
+}
+
 struct Instantiation<'a> {
     types: &'a mut TypeContext,
     owner: DefId,
-    arguments: &'a [GenericArg],
+    arguments: Arguments<'a>,
     types_memo: HashMap<(TyId, u16), TyId>,
     const_memo: HashMap<(ConstId, u16), ConstId>,
     remaining: usize,
     binders: u16,
 }
 impl<'a> Instantiation<'a> {
-    fn new(types: &'a mut TypeContext, owner: DefId, arguments: &'a [GenericArg]) -> Self {
+    fn new(types: &'a mut TypeContext, owner: DefId, arguments: Arguments<'a>) -> Self {
         Self {
             types,
             owner,
@@ -733,8 +812,10 @@ impl<'a> Instantiation<'a> {
             }
         }
         let id_result = self.types.intern_effect_row(result);
-        if self.binders == 0 {
-            let key = (id, self.owner, self.arguments.to_vec());
+        if self.binders == 0
+            && let Arguments::Complete(arguments) = self.arguments
+        {
+            let key = (id, self.owner, arguments.to_vec());
             let instances = &mut self.types.effect_rows.instances;
             // Verification replays these substitutions after contracts are
             // sealed. Reinserting the same entry can still grow the table.
@@ -763,9 +844,9 @@ impl<'a> Instantiation<'a> {
         match self.arguments.get(index) {
             Some(GenericArg::Lifetime(Region::Bound { depth, index })) => Ok(Region::Bound {
                 depth: depth.checked_add(self.binders).ok_or(ConstError::Limit)?,
-                index: *index,
+                index,
             }),
-            Some(GenericArg::Lifetime(value)) => Ok(*value),
+            Some(GenericArg::Lifetime(value)) => Ok(value),
             _ => Err(ConstError::Kind),
         }
     }
@@ -786,7 +867,7 @@ impl<'a> Instantiation<'a> {
             let argument = self
                 .arguments
                 .get(index as usize)
-                .and_then(|arg| arg.ty())
+                .and_then(GenericArg::ty)
                 .ok_or(ConstError::Kind)?;
             return self
                 .types
@@ -890,8 +971,7 @@ impl<'a> Instantiation<'a> {
         }
         let term = self
             .types
-            .constant_terms()
-            .get(id.0 as usize)
+            .active_const_term(id)
             .cloned()
             .ok_or(ConstError::InvalidId)?;
         if let ConstKind::Parameter { owner, index } = term.kind
@@ -900,7 +980,7 @@ impl<'a> Instantiation<'a> {
             return match self.arguments.get(index as usize) {
                 Some(GenericArg::Const(value)) => self
                     .types
-                    .shift_const_regions(*value, self.binders)
+                    .shift_const_regions(value, self.binders)
                     .ok_or(ConstError::Limit),
                 _ => Err(ConstError::Kind),
             };

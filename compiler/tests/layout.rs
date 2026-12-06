@@ -294,3 +294,27 @@ fn enum_layout_uses_evaluated_discriminants_instead_of_variant_count() {
         [1, 4294967296]
     );
 }
+
+#[test]
+fn layout_rejects_invalid_constant_ir_before_resolving_roots() {
+    let (compilation, mut program) = typed(
+        "const usize base(usize n) { return n + 1; }
+         enum Choice { First = 2, Second = base(2) }
+         void f(Choice value) {}",
+    );
+    let discriminant = parameter(&program);
+    let function = program.constants.functions.values_mut().next().unwrap();
+    function.expressions[0].kind = cavo_compiler::ctfe::ExprKind::Local(u32::MAX);
+    let invalid = program.constants.validate(&program).unwrap_err();
+
+    let error = layout::compute(
+        &mut program,
+        TargetLayout::LP64,
+        &compilation.symbols,
+        &compilation.sources,
+        &[TyId::BOOL, discriminant],
+    )
+    .unwrap_err();
+    assert_eq!(error.ty, TyId::ERROR);
+    assert_eq!(error.message, format!("invalid layout input: {invalid}"));
+}

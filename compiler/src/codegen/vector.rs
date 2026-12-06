@@ -53,7 +53,9 @@ impl Emitter<'_, '_> {
                 self.vector_store(&target.pointer, &data, "0", "0");
             }
             I::VectorWithCapacity => self.vector_with_capacity(&arguments[0], &target)?,
-            I::VectorReserve => self.vector_reserve(arguments, &target)?,
+            I::VectorReserve | I::VectorReserveExactBytes => {
+                self.vector_reserve(arguments, &target, role == I::VectorReserveExactBytes)?;
+            }
             I::VectorExtendBytes => self.vector_extend_bytes(arguments, &target)?,
             I::VectorPush => self.vector_push(arguments, &target)?,
             I::VectorPop => self.vector_pop(&arguments[0], &target)?,

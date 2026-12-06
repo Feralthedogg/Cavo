@@ -3,7 +3,7 @@
 pub const MAX_WIDTH: u32 = 4096;
 pub const MAX_PRECISION: u32 = 1024;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Alignment {
     #[default]
@@ -12,7 +12,7 @@ pub enum Alignment {
     Right,
     Center,
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Sign {
     #[default]
@@ -20,7 +20,7 @@ pub enum Sign {
     Plus,
     Space,
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Kind {
     #[default]
@@ -40,7 +40,7 @@ pub enum Kind {
     Debug,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Spec {
     pub fill: char,
     pub alignment: Alignment,

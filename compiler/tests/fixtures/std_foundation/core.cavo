@@ -17,8 +17,8 @@ i32 main() {
     if (num::checked_add(255u8, 1u8).is_some()) { return 8; }
     if (math::sqrt(4.0) != 2.0 || math::pow(2.0, 3.0) != 8.0 || math::fma_f32(2.0, 4.0, 1.0) != 9.0) { return 9; }
     if (!math::is_nan(math::sqrt(-1.0)) || !math::is_infinite(math::exp(1000.0))) { return 10; }
-    if (!match (num::parse_f32("1.25e2")) { Result::Ok(x) => x == 125.0, _ => false }) { return 11; }
-    if (!match (num::parse_f64("1.2x")) { Result::Err(num::FloatParseError::Invalid(3)) => true, _ => false }) { return 12; }
+    if (!match (num::parse_f32("1.25e2")) { .Ok(x) => x == 125.0, _ => false }) { return 11; }
+    if (!match (num::parse_f64("1.2x")) { .Err(num::FloatParseError::Invalid(3)) => true, _ => false }) { return 12; }
     u32 bit_number = 0;
     while (bit_number < 128) {
         u128 wide = 1u128 << (bit_number as u128);

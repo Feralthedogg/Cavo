@@ -41,11 +41,11 @@ void receive(&channel::Receiver<i32> receiver, Loan note) {
 void select_send(&channel::Sender<Message> left, &channel::Sender<Message> right, Loan note) {
     auto set = channel::SelectSet::<Message>::new();
     match (set.send(left, Message { event: PENDING_LEFT })) {
-        Result::Ok(_) => {}, _ => { panic("left select admission"); }
-    };
+        .Ok(_) => {}, _ => { panic("left select admission"); }
+    }
     match (set.send(right, Message { event: PENDING_RIGHT })) {
-        Result::Ok(_) => {}, _ => { panic("right select admission"); }
-    };
+        .Ok(_) => {}, _ => { panic("right select admission"); }
+    }
     mark(SELECT_PARK);
     set.wait();
     mark(UNEXPECTED_RETURN);
@@ -62,36 +62,36 @@ void cond_wait(&sync::Condvar condition, &sync::Mutex<i32> lock, Loan note) {
 
 void nested_waiters(&mut Counts counts) {
     auto recv = match (channel::bounded::<i32>(1)) {
-        Result::Ok(value) => move value, _ => { panic("recv queue"); return; }
+        .Ok(value) => move value, _ => { panic("recv queue"); return; }
     };
     auto left = match (channel::bounded::<Message>(1)) {
-        Result::Ok(value) => move value, _ => { panic("left queue"); return; }
+        .Ok(value) => move value, _ => { panic("left queue"); return; }
     };
     auto right = match (channel::bounded::<Message>(1)) {
-        Result::Ok(value) => move value, _ => { panic("right queue"); return; }
+        .Ok(value) => move value, _ => { panic("right queue"); return; }
     };
     auto lock = match (sync::Mutex::new(42)) {
-        Result::Ok(value) => move value, _ => { panic("mutex"); return; }
+        .Ok(value) => move value, _ => { panic("mutex"); return; }
     };
     auto condition = match (sync::Condvar::new()) {
-        Result::Ok(value) => move value, _ => { panic("condvar"); return; }
+        .Ok(value) => move value, _ => { panic("condvar"); return; }
     };
     match (left.sender.send(Message { event: QUEUED_LEFT })) {
-        Result::Ok(_) => {}, _ => { panic("could not fill left queue"); }
-    };
+        .Ok(_) => {}, _ => { panic("could not fill left queue"); }
+    }
     match (right.sender.send(Message { event: QUEUED_RIGHT })) {
-        Result::Ok(_) => {}, _ => { panic("could not fill right queue"); }
-    };
+        .Ok(_) => {}, _ => { panic("could not fill right queue"); }
+    }
     scope {
         match (spawn receive(&recv.receiver, Loan { drops: &mut counts.recv })) {
-            Result::Ok(_) => {}, _ => { panic("recv admission"); }
-        };
+            .Ok(_) => {}, _ => { panic("recv admission"); }
+        }
         match (spawn select_send(&left.sender, &right.sender, Loan { drops: &mut counts.select })) {
-            Result::Ok(_) => {}, _ => { panic("select admission"); }
-        };
+            .Ok(_) => {}, _ => { panic("select admission"); }
+        }
         match (spawn cond_wait(&condition, &lock, Loan { drops: &mut counts.cond })) {
-            Result::Ok(_) => {}, _ => { panic("Condvar admission"); }
-        };
+            .Ok(_) => {}, _ => { panic("Condvar admission"); }
+        }
         mark(INNER_DRAIN);
     }
     // Destroying the queues and mutex here also checks for remaining waiters
@@ -102,8 +102,8 @@ i32 main() {
     Counts counts = Counts { recv: 0, select: 0, cond: 0 };
     scope {
         match (spawn nested_waiters(&mut counts)) {
-            Result::Ok(_) => {}, Result::Err(_) => { return 90; }
-        };
+            .Ok(_) => {}, .Err(_) => { return 90; }
+        }
         mark(OUTER_DRAIN);
     }
     return if (counts.recv == 1 && counts.select == 1 && counts.cond == 1) { 42 } else { 91 };

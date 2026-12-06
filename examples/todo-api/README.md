@@ -12,7 +12,7 @@
 
 ```sh
 export CAVO_LLVM_BIN=/opt/homebrew/opt/llvm/bin
-export CAVO_LLAM_SDK="$PWD/target/cavo-native-sdk/llam-3.0.0-40818558"
+export CAVO_LLAM_SDK="$PWD/target/cavo-native-sdk/llam-3.1.0-9f285eb3"
 
 target/release/cavoite build --offline -O2 --manifest-path examples/todo-api/Cavo.toml -o target/todo-api
 

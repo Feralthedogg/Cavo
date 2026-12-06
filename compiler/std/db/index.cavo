@@ -40,7 +40,7 @@ impl Table {
     @effects(StoreAlloc)
     Result<Self, AllocError> new(usize capacity, usize shard) {
         usize reserve = if (capacity < INDEX_BATCH) { capacity } else { INDEX_BATCH };
-        return Result::Ok(Self {
+        return Ok(Self {
             nodes: Vec::<IndexNode>::with_capacity(reserve)?, root: NO_NODE, free: NO_NODE,
             random: shard as u64, repair: IndexRepair::Ready
         });
@@ -107,7 +107,7 @@ impl Table {
         }
         self.link_new(move chain, parent, left)?;
         self.rebalance();
-        return Result::Ok(());
+        return Ok(());
     }
 
     // Publish the leaf and its repair obligation without a cancellation poll.
@@ -130,7 +130,7 @@ impl Table {
         else if (left) { self.nodes.as_mut_slice()[parent].links.left = node; }
         else { self.nodes.as_mut_slice()[parent].links.right = node; }
         self.repair = IndexRepair::Insert(node);
-        return Result::Ok(());
+        return Ok(());
     }
 
     @effects(StoreMut)
@@ -145,12 +145,12 @@ impl Table {
             IndexRepair::Ready => {},
             IndexRepair::Insert(node) => { self.balance_insert(node); },
             IndexRepair::Remove(node) => { self.balance_remove(node); }
-        };
+        }
     }
 
     @effects(StoreMut)
     void balance_insert(&mut self, usize node) {
-        while (true) {
+        loop {
             auto nodes = self.nodes.as_slice();
             auto links = nodes[node].links;
             if (links.parent == NO_NODE || nodes[links.parent].links.priority >= links.priority) { break; }
@@ -161,7 +161,7 @@ impl Table {
 
     @effects(StoreMut)
     void balance_remove(&mut self, usize node) {
-        while (true) {
+        loop {
             auto nodes = self.nodes.as_slice();
             auto links = nodes[node].links;
             if (links.left == NO_NODE && links.right == NO_NODE) { break; }
@@ -238,9 +238,9 @@ ShardCounts count_shard(&Shard shard, u64 snapshot) {
             auto chain = &nodes[i].chain;
             count.versions += chain.versions.len() as u64;
             match (visible(chain, snapshot)) {
-                Option::Some(version) => { if (version.value.is_some()) { count.keys += 1; } },
-                Option::None => {}
-            };
+                .Some(version) => { if (version.value.is_some()) { count.keys += 1; } },
+                .None => {}
+            }
         }
         start = end;
     }

@@ -1,6 +1,51 @@
 use super::*;
 
 #[test]
+fn byte_strings_preserve_bytes_and_length_in_all_native_modes() {
+    let source = include_str!("../fixtures/byte-literals.cavo");
+    for runtime in [Runtime::None, Runtime::Llam] {
+        for optimization in [Optimization::O0, Optimization::O2] {
+            let fixture = Fixture::new();
+            let Some(executable) = fixture.build(source, runtime, optimization) else {
+                return;
+            };
+            assert_eq!(capture(&executable, Stdio::piped()).status.code(), Some(42));
+        }
+    }
+}
+
+#[test]
+fn explicit_discard_runs_drop_once_before_the_next_loop_statement() {
+    let source = r#"
+        struct Note<'a> { &'a mut i32 count; i32 bit; }
+        impl<'a> Drop for Note<'a> {
+            @effects(write_memory) @bounded
+            void drop(&mut self) { *self.count = *self.count ^ self.bit; }
+        }
+        i32 main() {
+            i32 count = 41;
+            loop {
+                Note first = Note { count: &mut count, bit: 1 };
+                _ = move first;
+                if (count != 40) { return 1; }
+                Note second = Note { count: &mut count, bit: 2 };
+                break;
+            }
+            return count;
+        }
+    "#;
+    for runtime in [Runtime::None, Runtime::Llam] {
+        for optimization in [Optimization::O0, Optimization::O2] {
+            let fixture = Fixture::new();
+            let Some(executable) = fixture.build(source, runtime, optimization) else {
+                return;
+            };
+            assert_eq!(capture(&executable, Stdio::piped()).status.code(), Some(42));
+        }
+    }
+}
+
+#[test]
 fn guard_read_views_keep_local_aliases_and_unrelated_counter_effects() {
     let source = "enum E { A(i32), B } bool count(&mut i32 n,&i32 x) { *n += 1; return *x == 42; } i32 main() { E e = E::A(42); i32 calls = 0; i32 value = match (e) { E::A(ref x) if ({ auto alias = x; count(&mut calls,alias) }) => 41, _ => 99 }; return value + calls; }";
     for runtime in [Runtime::None, Runtime::Llam] {
@@ -58,6 +103,51 @@ fn conditional_let_values_evaluate_once_and_drop_the_selected_payload() {
                 return;
             };
             assert_eq!(capture(&executable, Stdio::piped()).status.code(), Some(42));
+        }
+    }
+}
+
+#[test]
+fn incomplete_conditionals_finish_the_branch_before_discarding_its_value() {
+    let source = r#"
+        import std::sync::atomic;
+        struct Marker<'a> { &'a atomic::Atomic<i32> last; i32 tag; }
+        impl<'a> Drop for Marker<'a> {
+            @bounded @effects(write_memory) void drop(&mut self) {
+                self.last.store(self.tag, atomic::Ordering::Relaxed);
+            }
+        }
+        i32 main() {
+            return {
+                auto last = atomic::Atomic::new(0);
+                if (true) {
+                    auto first = Marker { last: &last, tag: 1 };
+                    Marker { last: &last, tag: 2 }
+                }
+                if (last.load(atomic::Ordering::Relaxed) != 2) { return 1; }
+                if (false) { Marker { last: &last, tag: 3 } }
+                else if let (Some(tag)) = Some(5) {
+                    auto first = Marker { last: &last, tag: 4 };
+                    Marker { last: &last, tag }
+                }
+                if (last.load(atomic::Ordering::Relaxed) != 5) { return 2; }
+                42
+            };
+        }
+    "#;
+    for runtime in [Runtime::None, Runtime::Llam] {
+        for optimization in [Optimization::O0, Optimization::O2] {
+            let fixture = Fixture::new();
+            let Some(executable) = fixture.build(source, runtime, optimization) else {
+                return;
+            };
+            let output = capture(&executable, Stdio::piped());
+            assert_eq!(
+                output.status.code(),
+                Some(42),
+                "{runtime:?} {optimization:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
     }
 }

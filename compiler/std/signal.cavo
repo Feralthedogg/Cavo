@@ -22,28 +22,28 @@ impl SignalSet {
         i64 descriptor = -1;
         u32 epoch = 0;
         i32 code = register(&mut descriptor, &mut epoch);
-        if (code != 0) { return Result::Err(io::Error { code, written: 0 }); }
-        return Result::Ok(Self { descriptor, epoch });
+        if (code != 0) { return Err(io::Error { code, written: 0 }); }
+        return Ok(Self { descriptor, epoch });
     }
 
     @effects(io::OsStream)
     pub Result<Signal, io::Error> wait(&mut self, Option<std::time::Deadline> deadline) {
         u64 ticks = match (deadline) {
-            Option::Some(end) => end.as_nanos(),
-            Option::None => u64::MAX,
+            .Some(end) => end.as_nanos(),
+            .None => u64::MAX,
         };
         u8[5] data = [0; 5];
-        while (true) {
+        loop {
             usize count = 0;
             i32 code = read_signal(self.descriptor, &mut data, ticks, &mut count);
-            if (code != 0) { return Result::Err(io::Error { code, written: 0 }); }
-            if (count != 5) { return Result::Err(io::Error { code: io::INVALID_TRANSFER, written: count }); }
+            if (code != 0) { return Err(io::Error { code, written: 0 }); }
+            if (count != 5) { return Err(io::Error { code: io::INVALID_TRANSFER, written: count }); }
             u32 epoch = bytes::from_le_bytes_u32([data[0], data[1], data[2], data[3]]);
             if (epoch == self.epoch) {
-                return Result::Ok(if (data[4] == 1) { Signal::Interrupt } else { Signal::Terminate });
+                return Ok(if (data[4] == 1) { Signal::Interrupt } else { Signal::Terminate });
             }
         }
-        return Result::Err(io::Error { code: io::INVALID_TRANSFER, written: 0 });
+        return Err(io::Error { code: io::INVALID_TRANSFER, written: 0 });
     }
 }
 

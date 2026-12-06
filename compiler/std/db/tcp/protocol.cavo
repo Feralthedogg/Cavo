@@ -51,8 +51,8 @@ enum TcpReply { Unit, Missing, Value(Vec<u8>), Stamp(u64), Rejected(TcpError), P
 @effects(ReadCore)
 Result<u64, TcpError> take_tcp_word(&[u8] bytes, &mut usize used, usize width) {
     return match (take_le(bytes, used, width)) {
-        Result::Ok(word) => Result::Ok(word),
-        Result::Err(_) => Result::Err(TcpError::Protocol),
+        .Ok(word) => Ok(word),
+        .Err(_) => Err(TcpError::Protocol),
     };
 }
 
@@ -63,11 +63,11 @@ Result<u64, TcpError> tcp_word(&[u8] bytes, usize offset, usize width) {
 
 @effects(StoreAlloc)
 Result<Vec<u8>, TcpError> tcp_frame_buffer(u8 tag, usize body_len) {
-    if (body_len > TCP_MAX_FRAME_BYTES) { return Result::Err(TcpError::FrameTooLarge); }
+    if (body_len > TCP_MAX_FRAME_BYTES) { return Err(TcpError::FrameTooLarge); }
     auto header = tcp_frame_header(tag, body_len);
     auto frame = Vec::<u8>::with_capacity(TCP_HEADER_LEN + body_len)?;
     std::vec::extend_bytes(&mut frame, &header, 0, TCP_HEADER_LEN)?;
-    return Result::Ok(move frame);
+    return Ok(move frame);
 }
 
 @effects(ReadCore)
@@ -80,12 +80,12 @@ u8[9] tcp_frame_header(u8 tag, usize body_len) {
 @effects(StoreIo)
 Result<void, TcpError> write_tcp_bytes(&mut net::TcpStream stream, &[u8] bytes, Option<time::Deadline> deadline) {
     return match (deadline) {
-        Option::None => { stream.write_all(bytes)?; Result::Ok(()) },
-        Option::Some(_) => {
+        .None => { stream.write_all(bytes)?; Ok(()) },
+        .Some(_) => {
             check_tcp_deadline(deadline)?;
             match (stream.write_fully(bytes, deadline)) {
-                Result::Ok(_) => Result::Ok(()),
-                Result::Err(error) => Result::Err(tcp_io_error(error)),
+                .Ok(_) => Ok(()),
+                .Err(error) => Err(tcp_io_error(error)),
             }
         },
     };
@@ -94,7 +94,7 @@ Result<void, TcpError> write_tcp_bytes(&mut net::TcpStream stream, &[u8] bytes, 
 @effects(StoreIo)
 Result<void, TcpError> write_tcp_frame(&mut net::TcpStream stream, u8 tag, &[u8] body, Option<time::Deadline> deadline) {
     usize len = slice::len(body);
-    if (len > TCP_MAX_FRAME_BYTES) { return Result::Err(TcpError::FrameTooLarge); }
+    if (len > TCP_MAX_FRAME_BYTES) { return Err(TcpError::FrameTooLarge); }
     auto header = tcp_frame_header(tag, len);
     write_tcp_bytes(stream, &header, deadline)?;
     return write_tcp_bytes(stream, body, deadline);
@@ -105,7 +105,7 @@ Result<Vec<u8>, TcpError> encode_tcp_frame(u8 tag, &[u8] body) {
     usize len = slice::len(body);
     auto frame = tcp_frame_buffer(tag, len)?;
     std::vec::extend_bytes(&mut frame, body, 0, len)?;
-    return Result::Ok(move frame);
+    return Ok(move frame);
 }
 
 @effects(StoreIo)
@@ -113,11 +113,11 @@ Result<void, TcpError> read_tcp_exact(&mut net::TcpStream stream, &mut [u8] byte
                                       Option<time::Deadline> deadline) {
     check_tcp_deadline(deadline)?;
     return match (stream.read_exact(bytes, deadline)) {
-        Result::Ok(_) => Result::Ok(()),
-        Result::Err(error) => {
-            if (error.code != io::UNEXPECTED_EOF) { return Result::Err(tcp_io_error(error)); }
-            if (at_boundary && error.written == 0) { return Result::Err(TcpError::Closed); }
-            return Result::Err(TcpError::Protocol);
+        .Ok(_) => Ok(()),
+        .Err(error) => {
+            if (error.code != io::UNEXPECTED_EOF) { return Err(tcp_io_error(error)); }
+            if (at_boundary && error.written == 0) { return Err(TcpError::Closed); }
+            return Err(TcpError::Protocol);
         },
     };
 }
@@ -125,7 +125,7 @@ Result<void, TcpError> read_tcp_exact(&mut net::TcpStream stream, &mut [u8] byte
 @effects(StoreIo)
 Result<void, TcpError> read_tcp_body_into(&mut net::TcpStream stream, &mut Vec<u8> body, usize size,
                                           Option<time::Deadline> deadline) {
-    if (size == 0) { return Result::Ok(()); }
+    if (size == 0) { return Ok(()); }
     usize start = body.len();
     // Initialize the destination inside the reserved buffer so socket reads
     // can fill the whole frame without allocating a continuation buffer.
@@ -137,8 +137,8 @@ Result<void, TcpError> read_tcp_body_into(&mut net::TcpStream stream, &mut Vec<u
         remaining -= take;
     }
     auto window = match (slice::split_at_mut(body.as_mut_slice(), start)) {
-        Option::Some(parts) => move parts,
-        Option::None => { return Result::Err(TcpError::Protocol); },
+        .Some(parts) => move parts,
+        .None => { return Err(TcpError::Protocol); },
     };
     return read_tcp_exact(stream, move window.right, false, deadline);
 }
@@ -147,7 +147,7 @@ Result<void, TcpError> read_tcp_body_into(&mut net::TcpStream stream, &mut Vec<u
 Result<Vec<u8>, TcpError> read_tcp_body(&mut net::TcpStream stream, usize size, Option<time::Deadline> deadline) {
     auto body = Vec::<u8>::with_capacity(size)?;
     read_tcp_body_into(stream, &mut body, size, deadline)?;
-    return Result::Ok(move body);
+    return Ok(move body);
 }
 
 @effects(StoreIo)
@@ -156,49 +156,49 @@ Result<TcpFrameHeader, TcpError> read_tcp_frame_header(&mut net::TcpStream strea
     u8[9] header = [0; 9];
     read_tcp_exact(stream, &mut header, at_boundary, deadline)?;
     if (header[0] != 67 || header[1] != 68 || header[2] != 66 || header[3] != 49) {
-        return Result::Err(TcpError::Protocol);
+        return Err(TcpError::Protocol);
     }
     usize len = tcp_word(&header, 5, 4)? as usize;
-    if (len > TCP_MAX_FRAME_BYTES) { return Result::Err(TcpError::Protocol); }
-    return Result::Ok(TcpFrameHeader { tag: header[4], length: len });
+    if (len > TCP_MAX_FRAME_BYTES) { return Err(TcpError::Protocol); }
+    return Ok(TcpFrameHeader { tag: header[4], length: len });
 }
 
 @effects(StoreIo)
 Result<TcpFrame, TcpError> read_tcp_frame(&mut net::TcpStream stream) {
-    auto header = read_tcp_frame_header(stream, true, Option::None)?;
-    auto body = read_tcp_body(stream, header.length, Option::None)?;
-    return Result::Ok(TcpFrame { tag: header.tag, body: move body });
+    auto header = read_tcp_frame_header(stream, true, None)?;
+    auto body = read_tcp_body(stream, header.length, None)?;
+    return Ok(TcpFrame { tag: header.tag, body: move body });
 }
 
 @effects(StoreIo)
 Result<TcpFrame, TcpError> read_tcp_request_frame(&mut net::TcpStream stream, &mut TcpReassembly reassembly,
                                                  time::Deadline end) {
-    auto deadline = Option::Some(end);
+    auto deadline = Some(end);
     auto header = read_tcp_frame_header(stream, true, deadline)?;
     auto frame = match (header.tag) {
         tag if (tag == TCP_PUT_STREAM) => read_tcp_point_put(stream, header.length, reassembly, deadline),
         tag if (tag == TCP_GET_STREAM) => read_tcp_sized_request(stream, header.length, TCP_GET, reassembly, deadline),
         tag if (tag == TCP_DELETE_STREAM) => read_tcp_sized_request(stream, header.length, TCP_DELETE, reassembly, deadline),
         tag if (tag == TCP_SCAN_STREAM) => read_tcp_sized_request(stream, header.length, TCP_SCAN, reassembly, deadline),
-        _ => Result::Ok(TcpFrame { tag: header.tag, body: read_tcp_body(stream, header.length, deadline)? }),
+        _ => Ok(TcpFrame { tag: header.tag, body: read_tcp_body(stream, header.length, deadline)? }),
     }?;
     check_tcp_deadline(deadline)?;
-    return Result::Ok(move frame);
+    return Ok(move frame);
 }
 
 @effects(ReadCore)
 Result<TcpRequest<'a>, TcpError> decode_tcp_put<'a>(&'a [u8] body) {
     usize end = slice::len(body);
     usize key_len = tcp_word(body, 0, 4)? as usize;
-    if (key_len > end - 4) { return Result::Err(TcpError::Protocol); }
+    if (key_len > end - 4) { return Err(TcpError::Protocol); }
     usize split = 4 + key_len;
     auto key = match (slice::range(body, 4, split)) {
-        Option::Some(bytes) => bytes,
-        Option::None => { return Result::Err(TcpError::Protocol); },
+        .Some(bytes) => bytes,
+        .None => { return Err(TcpError::Protocol); },
     };
     return match (slice::range(body, split, end)) {
-        Option::Some(value) => Result::Ok(TcpRequest::Put(key, value)),
-        Option::None => Result::Err(TcpError::Protocol),
+        .Some(value) => Ok(TcpRequest::Put(key, value)),
+        .None => Err(TcpError::Protocol),
     };
 }
 
@@ -207,15 +207,15 @@ Result<TcpRequest<'a>, TcpError> decode_tcp_request<'a>(&'a TcpFrame frame) {
     auto body = frame.body.as_slice();
     usize size = slice::len(body);
     return match (frame.tag) {
-        tag if (tag == TCP_GET) => Result::Ok(TcpRequest::Get(body)),
+        tag if (tag == TCP_GET) => Ok(TcpRequest::Get(body)),
         tag if (tag == TCP_PUT) => decode_tcp_put(body),
-        tag if (tag == TCP_DELETE) => Result::Ok(TcpRequest::Delete(body)),
-        tag if (tag == TCP_BEGIN && size == 1 && body[0] == 0) => Result::Ok(TcpRequest::Begin(Isolation::Snapshot)),
-        tag if (tag == TCP_BEGIN && size == 1 && body[0] == 1) => Result::Ok(TcpRequest::Begin(Isolation::Serializable)),
-        tag if (tag == TCP_COMMIT && size == 0) => Result::Ok(TcpRequest::Commit),
-        tag if (tag == TCP_ROLLBACK && size == 0) => Result::Ok(TcpRequest::Rollback),
-        tag if (tag == TCP_SCAN) => Result::Ok(TcpRequest::Scan(decode_tcp_scan(body)?)),
-        _ => Result::Err(TcpError::Protocol),
+        tag if (tag == TCP_DELETE) => Ok(TcpRequest::Delete(body)),
+        tag if (tag == TCP_BEGIN && size == 1 && body[0] == 0) => Ok(TcpRequest::Begin(Isolation::Snapshot)),
+        tag if (tag == TCP_BEGIN && size == 1 && body[0] == 1) => Ok(TcpRequest::Begin(Isolation::Serializable)),
+        tag if (tag == TCP_COMMIT && size == 0) => Ok(TcpRequest::Commit),
+        tag if (tag == TCP_ROLLBACK && size == 0) => Ok(TcpRequest::Rollback),
+        tag if (tag == TCP_SCAN) => Ok(TcpRequest::Scan(decode_tcp_scan(body)?)),
+        _ => Err(TcpError::Protocol),
     };
 }
 
@@ -253,47 +253,47 @@ Result<Vec<u8>, TcpError> encode_tcp_fault(TcpError error) {
         TcpError::FrameTooLarge => TcpFault { code: 3, detail: 0 },
         TcpError::TransactionTooLarge => TcpFault { code: 4, detail: 0 },
         TcpError::Database(database) => tcp_db_fault(database),
-        other => { return Result::Err(move other); },
+        other => { return Err(move other); },
     };
     auto frame = tcp_frame_buffer(TCP_REJECTED, 9)?;
     std::vec::extend_bytes(&mut frame, &[fault.code], 0, 1)?;
     append_le(&mut frame, fault.detail, 8)?;
-    return Result::Ok(move frame);
+    return Ok(move frame);
 }
 
 @effects() @bounded
 Result<TcpError, TcpError> decode_tcp_fault(u8 code, u64 detail) {
     return match (code) {
-        1 => Result::Ok(TcpError::SessionActive),
-        2 => Result::Ok(TcpError::NoSession),
-        3 => Result::Ok(TcpError::FrameTooLarge),
-        4 => Result::Ok(TcpError::TransactionTooLarge),
-        16 => Result::Ok(TcpError::Database(DbError::Capacity)),
-        17 => Result::Ok(TcpError::Database(DbError::Conflict { version: detail })),
-        18 => Result::Ok(TcpError::Database(DbError::Busy)),
-        19 => Result::Ok(TcpError::Database(DbError::Nested)),
-        20 => Result::Ok(TcpError::Database(DbError::Invalid)),
-        21 => Result::Ok(TcpError::Database(DbError::Timeout)),
-        22 => Result::Ok(TcpError::Database(DbError::Closed)),
-        23 => Result::Ok(TcpError::Database(DbError::Failed)),
-        24 => Result::Ok(TcpError::Database(DbError::Exhausted)),
-        25 if (detail <= u32::MAX as u64) => Result::Ok(TcpError::Database(DbError::Io { code: detail as u32 as i32 })),
-        26 => Result::Ok(TcpError::Database(DbError::Corrupt)),
-        27 => Result::Ok(TcpError::Database(DbError::Locked)),
-        28 => Result::Ok(TcpError::Database(DbError::TooLarge)),
-        29 => Result::Ok(TcpError::Database(DbError::Uncertain)),
-        30 => Result::Ok(TcpError::Database(DbError::NotUtf8)),
-        31 => Result::Ok(TcpError::Database(DbError::Serialization { version: detail })),
-        _ => Result::Err(TcpError::Protocol),
+        1 => Ok(TcpError::SessionActive),
+        2 => Ok(TcpError::NoSession),
+        3 => Ok(TcpError::FrameTooLarge),
+        4 => Ok(TcpError::TransactionTooLarge),
+        16 => Ok(TcpError::Database(DbError::Capacity)),
+        17 => Ok(TcpError::Database(DbError::Conflict { version: detail })),
+        18 => Ok(TcpError::Database(DbError::Busy)),
+        19 => Ok(TcpError::Database(DbError::Nested)),
+        20 => Ok(TcpError::Database(DbError::Invalid)),
+        21 => Ok(TcpError::Database(DbError::Timeout)),
+        22 => Ok(TcpError::Database(DbError::Closed)),
+        23 => Ok(TcpError::Database(DbError::Failed)),
+        24 => Ok(TcpError::Database(DbError::Exhausted)),
+        25 if (detail <= u32::MAX as u64) => Ok(TcpError::Database(DbError::Io { code: detail as u32 as i32 })),
+        26 => Ok(TcpError::Database(DbError::Corrupt)),
+        27 => Ok(TcpError::Database(DbError::Locked)),
+        28 => Ok(TcpError::Database(DbError::TooLarge)),
+        29 => Ok(TcpError::Database(DbError::Uncertain)),
+        30 => Ok(TcpError::Database(DbError::NotUtf8)),
+        31 => Ok(TcpError::Database(DbError::Serialization { version: detail })),
+        _ => Err(TcpError::Protocol),
     };
 }
 
 @effects(StoreIo)
 Result<void, TcpError> send_tcp_reply(&mut net::TcpStream stream, TcpReply reply, time::Duration timeout) {
-    auto deadline = Option::Some(tcp_deadline(timeout)?);
+    auto deadline = Some(tcp_deadline(timeout)?);
     auto frame = match (move reply) {
-        TcpReply::Unit => encode_tcp_frame(TCP_UNIT, std::str::as_bytes("")),
-        TcpReply::Missing => encode_tcp_frame(TCP_MISSING, std::str::as_bytes("")),
+        TcpReply::Unit => encode_tcp_frame(TCP_UNIT, b""),
+        TcpReply::Missing => encode_tcp_frame(TCP_MISSING, b""),
         TcpReply::Value(value) => { return send_tcp_point_value(stream, value.as_slice(), deadline); },
         TcpReply::Stamp(stamp) => {
             u8[8] word = [0; 8];
@@ -310,15 +310,15 @@ Result<void, TcpError> send_tcp_reply(&mut net::TcpStream stream, TcpReply reply
 Result<TcpReply, TcpError> decode_tcp_reply(TcpFrame frame) {
     usize len = frame.body.len();
     return match (frame.tag) {
-        tag if (tag == TCP_UNIT && len == 0) => Result::Ok(TcpReply::Unit),
-        tag if (tag == TCP_MISSING && len == 0) => Result::Ok(TcpReply::Missing),
-        tag if (tag == TCP_VALUE) => Result::Ok(TcpReply::Value(move frame.body)),
-        tag if (tag == TCP_STAMP && len == 8) => Result::Ok(TcpReply::Stamp(tcp_word(frame.body.as_slice(), 0, 8)?)),
+        tag if (tag == TCP_UNIT && len == 0) => Ok(TcpReply::Unit),
+        tag if (tag == TCP_MISSING && len == 0) => Ok(TcpReply::Missing),
+        tag if (tag == TCP_VALUE) => Ok(TcpReply::Value(move frame.body)),
+        tag if (tag == TCP_STAMP && len == 8) => Ok(TcpReply::Stamp(tcp_word(frame.body.as_slice(), 0, 8)?)),
         tag if (tag == TCP_REJECTED && len == 9) => {
             auto body = frame.body.as_slice();
-            Result::Ok(TcpReply::Rejected(decode_tcp_fault(body[0], tcp_word(body, 1, 8)?)?))
+            Ok(TcpReply::Rejected(decode_tcp_fault(body[0], tcp_word(body, 1, 8)?)?))
         },
-        tag if (tag == TCP_PAGE) => Result::Ok(TcpReply::Page(decode_tcp_page(frame.body.as_slice())?)),
-        _ => Result::Err(TcpError::Protocol),
+        tag if (tag == TCP_PAGE) => Ok(TcpReply::Page(decode_tcp_page(frame.body.as_slice())?)),
+        _ => Err(TcpError::Protocol),
     };
 }

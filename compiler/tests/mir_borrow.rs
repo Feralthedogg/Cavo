@@ -88,6 +88,44 @@ fn distinctness_does_not_cross_a_branch_join_or_apply_to_replaced_indices() {
 }
 
 #[test]
+fn loop_back_edges_revisit_borrows_from_later_branches() {
+    let source = "
+        i32 inspect(bool repeat, bool choose, bool delayed) {
+            i32 left = 0;
+            i32 right = 0;
+            &i32 view = &right;
+            while (repeat) {
+                left = 1;
+                i32 seen = *view;
+                if (choose) { view = &right; }
+                else if (delayed) { view = &left; }
+                repeat = seen < 2;
+            }
+            return *view;
+        }";
+    let (compilation, mut hir, mir) = typed(source);
+    let result = mir::borrow::analyze(&mir, &mut hir).unwrap();
+    assert!(
+        result.functions[0].findings.iter().any(|finding| {
+            finding.kind == FindingKind::Conflict
+                && compilation
+                    .sources
+                    .file(finding.span.file)
+                    .slice(finding.span)
+                    .trim_end_matches(';')
+                    == "left = 1"
+        }),
+        "{result:#?}"
+    );
+    let valid = report(&source.replace("view = &left", "view = &right"));
+    assert_eq!(
+        valid.functions[0].verdict,
+        Verdict::Established,
+        "{valid:#?}"
+    );
+}
+
+#[test]
 fn temporary_storage_expiration_is_a_lifetime_failure_not_a_self_conflict() {
     for source in [
         "i32 main() { &i32 r = &0; return *r; }",

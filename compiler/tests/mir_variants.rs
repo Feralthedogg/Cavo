@@ -35,6 +35,20 @@ fn downcast_owner(place: &mir::Place) -> Option<mir::Place> {
     })
 }
 
+fn captured_variant_owner(body: &mir::Body) -> mir::Place {
+    body.blocks
+        .iter()
+        .flat_map(|block| &block.statements)
+        .find_map(|statement| match &statement.kind {
+            mir::StatementKind::Assign {
+                value: mir::Rvalue::AddressOf(place),
+                ..
+            } => downcast_owner(place),
+            _ => None,
+        })
+        .expect("captured enum payload")
+}
+
 fn retag(
     destination: mir::Place,
     tag: hir::DefId,
@@ -136,6 +150,194 @@ fn a_captured_payload_address_does_not_survive_retagging_its_owner() {
         .insert(statement + 1, retag(owner, empty, span));
     let error = mir.validate(&mut hir).unwrap_err();
     assert!(error.message.contains("capture"), "{error}");
+}
+
+#[test]
+fn borrowing_a_guarded_tag_on_either_path_revokes_the_capture_at_a_call() {
+    let (compilation, mut hir, mut mir) = typed(
+        r#"
+        struct Token { i32 value; }
+        enum E { Item(Token), Empty }
+        bool update(&mut E target) { *target = E::Empty; return true; }
+        i32 read(E value, &mut E other, bool left) {
+            return match (move value) {
+                E::Item(item) if ({
+                    auto loan = if (left) { &mut *other } else { &mut *other };
+                    update(&mut *loan)
+                }) => item.value,
+                _ => 0,
+            };
+        }
+        "#,
+    );
+    let read = variant(&compilation, &hir, "read");
+    let body = mir
+        .functions
+        .iter_mut()
+        .find(|body| body.definition == read)
+        .unwrap();
+    let owner = captured_variant_owner(body);
+    let loan = body
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.statements)
+        .find_map(|statement| match &mut statement.kind {
+            mir::StatementKind::Assign {
+                value:
+                    mir::Rvalue::Borrow {
+                        mutable: true,
+                        place,
+                    },
+                ..
+            } => Some(place),
+            _ => None,
+        })
+        .expect("first incoming borrow");
+    *loan = owner;
+    let error = mir.validate(&mut hir).unwrap_err();
+    assert!(
+        error.message.contains("no current established capture"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_call_result_written_to_a_guarded_tag_revokes_its_capture() {
+    let (compilation, mut hir, mut mir) = typed(
+        r#"
+        struct Token { i32 value; }
+        enum E { Item(Token), Empty }
+        E replacement() { return E::Empty; }
+        i32 read(E value) {
+            return match (move value) {
+                E::Item(item) if ({ replacement(); true }) => item.value,
+                _ => 0,
+            };
+        }
+        "#,
+    );
+    let read = variant(&compilation, &hir, "read");
+    let replacement = variant(&compilation, &hir, "replacement");
+    let body = mir
+        .functions
+        .iter_mut()
+        .find(|body| body.definition == read)
+        .unwrap();
+    let owner = captured_variant_owner(body);
+    let output = body
+        .blocks
+        .iter_mut()
+        .find_map(|block| match &mut block.terminator {
+            mir::Terminator::Call {
+                callee: mir::Operand::Function { definition, .. },
+                destination,
+                ..
+            } if *definition == replacement => Some(destination),
+            _ => None,
+        })
+        .expect("guard call result");
+    *output = owner;
+    let error = mir.validate(&mut hir).unwrap_err();
+    assert!(
+        error.message.contains("no current established capture"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_derived_address_expires_when_its_source_is_rebound() {
+    let (_, mut hir, mir) = typed(
+        r#"
+        struct Token { i32 value; }
+        enum E { Item(Token), Empty }
+        i32 read(E value, Token fallback) {
+            return match (move value) { .Item(item) => item.value, .Empty => 0 };
+        }
+        "#,
+    );
+    for recycle_storage in [false, true] {
+        let mut mir = mir.clone();
+        rebind_address_behind_derived_capture(&mut mir.functions[0], recycle_storage);
+        let error = mir.validate(&mut hir).unwrap_err();
+        assert!(
+            error.message.contains("no current established capture"),
+            "recycle_storage={recycle_storage}: {error}"
+        );
+    }
+}
+
+fn rebind_address_behind_derived_capture(body: &mut mir::Body, recycle_storage: bool) {
+    use mir::{Operand, Place, Projection, Rvalue, Statement, StatementKind};
+
+    let (block, capture_at, original) = payload_address_site(body);
+    let handle = body.locals[original.0 as usize].clone();
+    let fallback = body
+        .locals
+        .iter()
+        .position(|local| local.kind == mir::LocalKind::Parameter && local.ty == handle.ty)
+        .expect("alternate pointee");
+    let derived = mir::LocalId(body.locals.len() as u32);
+    body.locals.push(handle);
+    let statements = &mut body.blocks[block].statements;
+    let pointee = Place::local(original).project(Projection::Deref);
+    let commit_at = statements
+        .iter_mut()
+        .enumerate()
+        .skip(capture_at + 1)
+        .find_map(|(index, stmt)| match &mut stmt.kind {
+            StatementKind::Assign {
+                value: Rvalue::Use(Operand::Move(place)),
+                ..
+            } if *place == pointee => {
+                *place = Place::local(derived).project(Projection::Deref);
+                Some(index)
+            }
+            _ => None,
+        })
+        .expect("owned payload move");
+    let span = statements[capture_at].span;
+    let statement = |kind| Statement { kind, span };
+    let mut inserted = vec![
+        statement(StatementKind::StorageLive(derived)),
+        statement(StatementKind::Assign {
+            destination: Place::local(derived),
+            value: Rvalue::AddressOf(pointee),
+        }),
+    ];
+    if recycle_storage {
+        inserted.extend([
+            statement(StatementKind::StorageDead(original)),
+            statement(StatementKind::StorageLive(original)),
+        ]);
+    }
+    statements.insert(
+        commit_at + 1,
+        statement(StatementKind::StorageDead(derived)),
+    );
+    inserted.push(statement(StatementKind::Assign {
+        destination: Place::local(original),
+        value: Rvalue::AddressOf(Place::local(mir::LocalId(fallback as u32))),
+    }));
+    statements.splice(capture_at + 1..capture_at + 1, inserted);
+}
+
+fn payload_address_site(body: &mir::Body) -> (usize, usize, mir::LocalId) {
+    body.blocks
+        .iter()
+        .enumerate()
+        .find_map(|(block, data)| {
+            data.statements
+                .iter()
+                .enumerate()
+                .find_map(|(index, stmt)| match &stmt.kind {
+                    mir::StatementKind::Assign {
+                        destination,
+                        value: mir::Rvalue::AddressOf(_),
+                    } => Some((block, index, destination.local)),
+                    _ => None,
+                })
+        })
+        .expect("payload address capture")
 }
 
 #[test]

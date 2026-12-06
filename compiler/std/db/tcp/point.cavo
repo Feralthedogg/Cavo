@@ -21,7 +21,7 @@ Result<Vec<u8>, TcpError> encode_tcp_put(&[u8] key, &[u8] value) {
     append_le(&mut frame, key_len as u64, 4)?;
     std::vec::extend_bytes(&mut frame, key, 0, key_len)?;
     std::vec::extend_bytes(&mut frame, value, 0, value_len)?;
-    return Result::Ok(move frame);
+    return Ok(move frame);
 }
 
 @effects(StoreIo)
@@ -30,27 +30,30 @@ Result<void, TcpError> send_tcp_point_put(&mut net::TcpStream stream, &[u8] key,
     append_le(&mut frame, slice::len(key) as u64, 4)?;
     append_le(&mut frame, slice::len(value) as u64, 4)?;
     stream.write_all(frame.as_slice())?;
-    send_tcp_chunks(stream, key, Option::None)?;
-    return send_tcp_chunks(stream, value, Option::None);
+    send_tcp_chunks(stream, key, None)?;
+    return send_tcp_chunks(stream, value, None);
 }
 
 @effects(StoreIo)
 Result<TcpFrame, TcpError> read_tcp_point_put(&mut net::TcpStream stream, usize header_size,
                                              &mut TcpReassembly reassembly, Option<time::Deadline> deadline) {
-    if (header_size != 8) { return Result::Err(TcpError::Protocol); }
+    if (header_size != 8) { return Err(TcpError::Protocol); }
     u8[8] header = [0; 8];
     read_tcp_exact(stream, &mut header, false, deadline)?;
     usize key_len = tcp_word(&header, 0, 4)? as usize;
     usize value_len = tcp_word(&header, 4, 4)? as usize;
     if (!tcp_point_fits(key_len, value_len) || key_len + value_len <= TCP_MAX_FRAME_BYTES - 4) {
-        return Result::Err(TcpError::Protocol);
+        return Err(TcpError::Protocol);
     }
     // Rebuild the ordinary PUT body without exposing a partial key or value.
-    auto body = reassembly.allocate(4 + key_len + value_len)?;
+    usize total = 4 + key_len + value_len;
+    if (total > reassembly.budget.capacity) { return Err(TcpError::Database(DbError::Busy)); }
+    auto body = Vec::<u8>::new();
+    reassembly.grow(&mut body, 4, total)?;
     append_le(&mut body, key_len as u64, 4)?;
-    read_tcp_chunks_into(stream, &mut body, key_len, deadline)?;
-    read_tcp_chunks_into(stream, &mut body, value_len, deadline)?;
-    return Result::Ok(TcpFrame { tag: TCP_PUT, body: move body });
+    read_reassembled_field(stream, &mut body, key_len, total, reassembly, deadline)?;
+    read_reassembled_field(stream, &mut body, value_len, total, reassembly, deadline)?;
+    return Ok(TcpFrame { tag: TCP_PUT, body: move body });
 }
 
 @effects(StoreIo)

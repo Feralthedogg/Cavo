@@ -36,16 +36,16 @@ impl Ast {
     }
 
     pub fn expr(&self, id: ExprId) -> &Expr {
-        &self.expressions[id]
+        &self.expressions[id.0 as usize]
     }
     pub fn stmt(&self, id: StmtId) -> &Stmt {
-        &self.statements[id]
+        &self.statements[id.0 as usize]
     }
     pub fn ty(&self, id: TypeId) -> &Type {
         &self.types[id.0 as usize]
     }
     pub fn item(&self, id: ItemId) -> &Item {
-        &self.items[id]
+        &self.items[id.0 as usize]
     }
     pub(crate) fn add_expr(&mut self, kind: ExprKind, span: Span) -> ExprId {
         let id = ExprId(
@@ -397,6 +397,8 @@ pub enum LiteralKind {
     Integer,
     Float,
     String,
+    ByteString,
+    Byte(u8),
     FormatText,
     LinkedText(u32),
     Char,
@@ -452,6 +454,8 @@ pub struct MatchArm {
     pub pattern: Pattern,
     pub guard: Option<ExprId>,
     pub value: ExprId,
+    /// Source region where the arm's pattern bindings are in scope.
+    pub binding_span: Span,
 }
 #[derive(Debug)]
 pub struct Pattern {
@@ -473,13 +477,15 @@ pub enum PatternKind {
     Negative(Span),
     Record {
         path: Vec<Name>,
+        contextual: bool,
         fields: Vec<(Name, Pattern)>,
         rest: bool,
     },
     Wildcard,
+    Binding(Name),
     Path {
         path: Vec<Name>,
-        fields: Vec<Pattern>,
+        fields: Option<Vec<Pattern>>,
     },
     Literal(LiteralKind),
     Error,
@@ -499,6 +505,7 @@ pub enum StmtKind {
     Variable(Variable),
     StaticAssert(StaticAssert),
     Expression(ExprId),
+    Discard(ExprId),
     Assign {
         target: ExprId,
         op: Option<BinaryOp>,

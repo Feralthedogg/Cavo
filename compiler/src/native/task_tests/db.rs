@@ -863,9 +863,27 @@ fn cancelled_scans_end_their_waits_and_release_their_slots() {
             return;
         };
         let artifact = db_artifact(&image, CANCELLED_SCANS, true);
+        assert_group_cancel_order(&artifact.llvm_ir);
         let tracked = track_resources(artifact.llvm_ir.clone());
         image.execute(with_ir(&artifact, tracked), 42);
     }
+}
+
+fn assert_group_cancel_order(ir: &str) {
+    let mut sites = 0;
+    for (offset, _) in ir.match_indices(" = call i32 @llam_task_group_cancel(") {
+        let mut prior = ir[..offset].lines().rev();
+        let block = prior.find(|line| line.ends_with(':')).unwrap();
+        assert!(block.starts_with("records_done"), "cancel in {block}");
+        assert!(
+            prior
+                .take_while(|line| !line.ends_with(':'))
+                .any(|line| line.contains("store atomic i32 1, ") && line.contains(" release,")),
+            "group cancellation must follow release stores to the child flags",
+        );
+        sites += 1;
+    }
+    assert!(sites > 0, "fixture must propagate scope cancellation");
 }
 
 /// Exactly one allocation fails per run, anywhere in put, delete, transact,
@@ -1064,8 +1082,24 @@ fn allocation_failures_across_every_path_leave_the_store_consistent() {
 #[cfg(unix)]
 fn fail_fsync_number(ir: String, failure: u32) -> String {
     let call = "call i32 @llam_fsync_async(";
-    assert!(ir.contains(call), "must gate a real LLAM file fsync");
-    let mut output = ir.replace(call, "call i32 @__cavo_test_fsync_gate(");
+    let mut output = if ir.contains(call) {
+        let mut async_ir = ir.replace(call, "call i32 @__cavo_test_fsync_gate(");
+        async_ir.push_str(
+            r#"
+define internal i32 @__cavo_test_fsync_gate(i32 %fd) {
+entry:
+  %wide = sext i32 %fd to i64
+  %gated = call i64 @__cavo_test_sync_fd(i64 %wide)
+  %target = trunc i64 %gated to i32
+  %result = call i32 @llam_fsync_async(i32 %target)
+  ret i32 %result
+}
+"#,
+        );
+        async_ir
+    } else {
+        gate_blocking_fsync(&ir)
+    };
     if !output.contains("declare i64 @cavo_rt_atomic_rmw64(") {
         output.push_str("\ndeclare i64 @cavo_rt_atomic_rmw64(ptr, i64, i64, i32, i32, i32, ptr)\n");
         foreign_fast(&mut output, &["cavo_rt_atomic_rmw64"]);
@@ -1073,18 +1107,47 @@ fn fail_fsync_number(ir: String, failure: u32) -> String {
     output.push_str(&format!(
         r#"
 @__cavo_test_fsync_count = internal global i64 0, align 8
-define internal i32 @__cavo_test_fsync_gate(i32 %fd) {{
+define internal i64 @__cavo_test_sync_fd(i64 %fd) {{
 entry:
   %matched = alloca i8, align 1
   %old = call i64 @cavo_rt_atomic_rmw64(ptr @__cavo_test_fsync_count, i64 1, i64 0, i32 1, i32 0, i32 0, ptr %matched)
   %next = add i64 %old, 1
   %fail = icmp eq i64 %next, {failure}
-  %target = select i1 %fail, i32 -1, i32 %fd
-  %result = call i32 @llam_fsync_async(i32 %target)
-  ret i32 %result
+  %target = select i1 %fail, i64 -1, i64 %fd
+  ret i64 %target
 }}
 "#
     ));
+    output
+}
+
+#[cfg(unix)]
+fn gate_blocking_fsync(ir: &str) -> String {
+    let mut output = String::with_capacity(ir.len());
+    let mut lines = ir.lines().peekable();
+    let mut sites = 0;
+    while let Some(line) = lines.next() {
+        if lines
+            .peek()
+            .is_some_and(|next| next.contains("call ptr @cavo_rt_sys_blocking_cb(i32 1)"))
+        {
+            let stored = line
+                .trim()
+                .strip_prefix("store i64 ")
+                .expect("file sync descriptor slot");
+            let (fd, slot) = stored.split_once(", ptr ").expect("file sync job storage");
+            writeln!(
+                output,
+                "  %test_sync_{sites} = call i64 @__cavo_test_sync_fd(i64 {fd})"
+            )
+            .unwrap();
+            writeln!(output, "  store i64 %test_sync_{sites}, ptr {slot}").unwrap();
+            sites += 1;
+        } else {
+            writeln!(output, "{line}").unwrap();
+        }
+    }
+    assert_ne!(sites, 0, "must gate a real blocking file sync");
     output
 }
 
@@ -1107,8 +1170,8 @@ const FAILED_GROUP_SYNC: &str = r#"
             Result::Err(db::DbError::Io { code: 9 }) => {},
             _ => { return 83; }
         };
-        // This process aborted the write in memory; the log still holds it.
-        match (store.get("k")) { Result::Ok(Option::None) => {}, _ => { return 84; } };
+        // Reads also refuse to report a value from this failed writer.
+        match (store.get("k")) { Result::Err(db::DbError::Io { code: 9 }) => {}, _ => { return 84; } };
         return match (store.close()) { Result::Err(db::DbError::Io { code: 9 }) => 0, _ => 85 };
     }
 

@@ -51,7 +51,7 @@ impl<'a> Url<'a> {
     @effects() @bounded
     pub Option<Authority<'a>> authority(&self) {
         return match (self.parts.authority) {
-            Option::Some(parts) => some(Authority { text: self.text, parts }), _ => none,
+            .Some(parts) => Some(Authority { text: self.text, parts }), _ => None,
         };
     }
     @effects() @bounded
@@ -62,7 +62,7 @@ impl<'a> Url<'a> {
     pub Option<&'a str> fragment(&self) { return optional_text(self.text, self.fragment); }
 
     @effects(alloc, write_memory, free_memory, poll, cancel)
-    pub Result<String, Error> serialize(&self) { return Result::Ok(String::from_str(self.text)?); }
+    pub Result<String, Error> serialize(&self) { return Ok(String::from_str(self.text)?); }
 }
 
 @effects() @bounded
@@ -70,13 +70,13 @@ impl<'a> Url<'a> {
 
 @effects() @bounded
 Option<&'a str> optional_text<'a>(&'a str text, Option<Span> range) {
-    return match (range) { Option::Some(span) => some(span_text(text, span)), _ => none };
+    return match (range) { .Some(span) => Some(span_text(text, span)), _ => None };
 }
 
 @effects() @bounded
 &'a str part<'a>(&'a str text, usize start, usize end) {
     return match (std::str::range(text, start, end)) {
-        Option::Some(piece) => piece, _ => "",
+        .Some(piece) => piece, _ => "",
     };
 }
 
@@ -122,15 +122,15 @@ Result<void, Error> validate(&str text, Component kind) {
     while (index < end) {
         if (data[index] == 37) {
             if (end - index < 3 || hex(data[index + 1]).is_none() || hex(data[index + 2]).is_none()) {
-                return Result::Err(Error::InvalidEscape(index));
+                return Err(Error::InvalidEscape(index));
             }
             index += 3;
         } else {
-            if (!component_byte(kind, data[index])) { return Result::Err(Error::InvalidComponent); }
+            if (!component_byte(kind, data[index])) { return Err(Error::InvalidComponent); }
             index += 1;
         }
     }
-    return Result::Ok(());
+    return Ok(());
 }
 
 @effects(write_memory, poll, cancel)
@@ -169,22 +169,22 @@ usize delimiter(&[u8] bytes, usize start, usize end, u8 value) {
 Result<Span, Error> literal_span(&str text, usize first, usize end) {
     auto data = std::str::as_bytes(text);
     usize close = delimiter(data, first + 1, end, 93);
-    if (close == end) { return Result::Err(Error::InvalidAuthority); }
+    if (close == end) { return Err(Error::InvalidAuthority); }
     auto host = part(text, first + 1, close);
-    bool ip6 = match (net::parse_ip(host)) { Option::Some(net::IpAddr::V6(_)) => true, _ => false };
-    if (!ip6 && !ipvfuture(host)) { return Result::Err(Error::InvalidAuthority); }
-    return Result::Ok(Span { start: first + 1, end: close });
+    bool ip6 = match (net::parse_ip(host)) { .Some(net::IpAddr::V6(_)) => true, _ => false };
+    if (!ip6 && !ipvfuture(host)) { return Err(Error::InvalidAuthority); }
+    return Ok(Span { start: first + 1, end: close });
 }
 
 @effects(write_memory, poll, cancel)
 Result<AuthorityParts, Error> authority_parts(&str text, usize start, usize end) {
     auto data = std::str::as_bytes(text);
     usize at = delimiter(data, start, end, 64);
-    Option<Span> userinfo = none;
+    Option<Span> userinfo = None;
     usize first = start;
     if (at != end) {
         validate(part(text, start, at), Component::User)?;
-        userinfo = some(Span { start, end: at });
+        userinfo = Some(Span { start, end: at });
         first = at + 1;
     }
     bool literal = first < end && data[first] == 91;
@@ -192,15 +192,15 @@ Result<AuthorityParts, Error> authority_parts(&str text, usize start, usize end)
         else { Span { start: first, end: delimiter(data, first, end, 58) } };
     if (!literal) { validate(span_text(text, host), Component::Host)?; }
     usize suffix = host.end + (if (literal) { 1 } else { 0 });
-    Option<Span> port = none;
+    Option<Span> port = None;
     if (suffix < end) {
-        if (data[suffix] != 58) { return Result::Err(Error::InvalidAuthority); }
+        if (data[suffix] != 58) { return Err(Error::InvalidAuthority); }
         for (usize pos = suffix + 1; pos < end; pos += 1) {
-            if (!digit(data[pos])) { return Result::Err(Error::InvalidAuthority); }
+            if (!digit(data[pos])) { return Err(Error::InvalidAuthority); }
         }
-        port = some(Span { start: suffix + 1, end });
+        port = Some(Span { start: suffix + 1, end });
     }
-    return Result::Ok(AuthorityParts { raw: Span { start, end }, userinfo, host, port, literal });
+    return Ok(AuthorityParts { raw: Span { start, end }, userinfo, host, port, literal });
 }
 
 @effects(write_memory, poll, cancel)
@@ -208,30 +208,30 @@ Result<UrlParts, Error> hierarchy(&str text, usize end) {
     auto data = std::str::as_bytes(text);
     usize slash = delimiter(data, 0, end, 47);
     usize colon = delimiter(data, 0, slash, 58);
-    Option<Span> scheme = none;
+    Option<Span> scheme = None;
     usize start = 0;
     if (colon < slash) {
-        if (!valid_scheme(part(text, 0, colon))) { return Result::Err(Error::InvalidScheme); }
-        scheme = some(Span { start: 0, end: colon });
+        if (!valid_scheme(part(text, 0, colon))) { return Err(Error::InvalidScheme); }
+        scheme = Some(Span { start: 0, end: colon });
         start = colon + 1;
     }
-    Option<AuthorityParts> authority = none;
+    Option<AuthorityParts> authority = None;
     if (end - start >= 2 && data[start] == 47 && data[start + 1] == 47) {
         usize stop = delimiter(data, start + 2, end, 47);
-        authority = some(authority_parts(text, start + 2, stop)?);
+        authority = Some(authority_parts(text, start + 2, stop)?);
         start = stop;
     }
     auto path = Span { start, end };
     validate(span_text(text, path), Component::Path)?;
-    return Result::Ok(UrlParts { scheme, authority, path });
+    return Ok(UrlParts { scheme, authority, path });
 }
 
 @effects(write_memory, poll, cancel)
 Result<Option<Span>, Error> tail_span(&str text, usize delimiter, usize end) {
-    if (delimiter == end) { return Result::Ok(none); }
+    if (delimiter == end) { return Ok(None); }
     auto span = Span { start: delimiter + 1, end };
     validate(span_text(text, span), Component::Tail)?;
-    return Result::Ok(some(span));
+    return Ok(Some(span));
 }
 
 @effects(write_memory, poll, cancel)
@@ -243,15 +243,15 @@ pub Result<Url<'a>, Error> parse<'a>(&'a str text) {
     auto parts = hierarchy(text, query_at)?;
     auto query = tail_span(text, query_at, fragment_at)?;
     auto fragment = tail_span(text, fragment_at, size)?;
-    return Result::Ok(Url { text, parts, query, fragment });
+    return Ok(Url { text, parts, query, fragment });
 }
 
 @effects(alloc, write_memory, free_memory, poll, cancel)
 Result<void, Error> append_optional(&mut String output, &str separator, Option<&str> value) {
     match (value) {
-        Option::Some(text) => { output.push_str(separator)?; output.push_str(text)?; },
+        .Some(text) => { output.push_str(separator)?; output.push_str(text)?; },
         _ => {},
-    };
-    return Result::Ok(());
+    }
+    return Ok(());
 }
 

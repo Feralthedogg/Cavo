@@ -19,6 +19,7 @@ pub enum SystemOp {
     TlsRead,
     TlsWrite,
     TlsFree,
+    NetTransientAccept,
 }
 
 impl SystemOp {
@@ -35,6 +36,7 @@ impl SystemOp {
             "system_net_endpoint" => Self::NetEndpoint,
             "system_net_control" => Self::NetControl,
             "system_net_disconnected" => Self::NetDisconnected,
+            "system_net_transient_accept" => Self::NetTransientAccept,
             "system_unix_bind" => Self::UnixBind,
             "system_unix_connect" => Self::UnixConnect,
             "system_tls_open" => Self::TlsOpen,
@@ -122,7 +124,9 @@ pub(crate) fn shape(types: &TypeContext, parameters: &[TyId], result: TyId, op: 
                 && int(*value, true, 32)
                 && int(result, true, 32)
         }
-        (SystemOp::NetDisconnected, [error]) => int(*error, true, 32) && int(result, true, 32),
+        (SystemOp::NetDisconnected | SystemOp::NetTransientAccept, [error]) => {
+            int(*error, true, 32) && int(result, true, 32)
+        }
         (SystemOp::UnixBind, [path, stream]) => {
             text(*path) && output(*stream, true, 64) && int(result, true, 32)
         }

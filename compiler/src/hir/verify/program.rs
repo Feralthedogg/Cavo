@@ -1,6 +1,9 @@
 use super::*;
 
-pub(super) fn metadata(program: &Program) -> Result<(), InvariantError> {
+pub(super) fn metadata(
+    program: &Program,
+    scopes: &mut types::RegionScopes<'_>,
+) -> Result<(), InvariantError> {
     for (index, module) in program.modules.iter().enumerate() {
         for &id in &module.definitions {
             require(
@@ -27,10 +30,10 @@ pub(super) fn metadata(program: &Program) -> Result<(), InvariantError> {
                 "variadic ABI metadata requires a bodyless C prototype with fixed parameters",
             )?;
         }
-        declaration(program, definition)?;
+        declaration(program, definition, scopes)?;
     }
     for record in &program.records {
-        record_metadata(program, record)?;
+        record_metadata(program, record, scopes)?;
     }
     for enumeration in &program.enums {
         enum_metadata(program, enumeration)?;
@@ -38,7 +41,11 @@ pub(super) fn metadata(program: &Program) -> Result<(), InvariantError> {
     Ok(())
 }
 
-fn declaration(program: &Program, definition: &Definition) -> Result<(), InvariantError> {
+fn declaration(
+    program: &Program,
+    definition: &Definition,
+    scopes: &mut types::RegionScopes<'_>,
+) -> Result<(), InvariantError> {
     body::const_origin(program, definition)?;
     require(
         definition.lifetime_parameters.len() <= 64,
@@ -61,7 +68,7 @@ fn declaration(program: &Program, definition: &Definition) -> Result<(), Invaria
         "definition has an invalid type",
     )?;
     require(
-        program.types.valid_region_scope(definition.ty),
+        scopes.valid(definition.ty),
         "definition has an escaping bound region or invalid callable binder",
     )?;
     require(
@@ -76,19 +83,15 @@ fn declaration(program: &Program, definition: &Definition) -> Result<(), Invaria
     for attribute in &definition.attributes {
         if let Some(id) = attribute.constant {
             require(
-                program
-                    .types
-                    .constant_terms()
-                    .get(id.0 as usize)
-                    .is_some_and(|term| {
-                        matches!(
-                            program.types.get(term.ty),
-                            Ty::Integer {
-                                signed: false,
-                                bits: 0
-                            }
-                        )
-                    }),
+                program.types.active_const_term(id).is_some_and(|term| {
+                    matches!(
+                        program.types.get(term.ty),
+                        Ty::Integer {
+                            signed: false,
+                            bits: 0
+                        }
+                    )
+                }),
                 "invalid attribute constant",
             )?;
         }
@@ -96,7 +99,11 @@ fn declaration(program: &Program, definition: &Definition) -> Result<(), Invaria
     Ok(())
 }
 
-fn record_metadata(program: &Program, record: &Record) -> Result<(), InvariantError> {
+fn record_metadata(
+    program: &Program,
+    record: &Record,
+    scopes: &mut types::RegionScopes<'_>,
+) -> Result<(), InvariantError> {
     require(
         program
             .definitions
@@ -114,10 +121,7 @@ fn record_metadata(program: &Program, record: &Record) -> Result<(), InvariantEr
             field.ty != TyId::ERROR && (field.ty.0 as usize) < program.types.values().len(),
             "field has an invalid type",
         )?;
-        require(
-            program.types.valid_region_scope(field.ty),
-            "field has an escaping bound region",
-        )?;
+        require(scopes.valid(field.ty), "field has an escaping bound region")?;
     }
     Ok(())
 }
@@ -157,8 +161,7 @@ fn enum_metadata(program: &Program, enumeration: &Enum) -> Result<(), InvariantE
         require(
             program
                 .types
-                .constant_terms()
-                .get(discriminant.0 as usize)
+                .active_const_term(*discriminant)
                 .is_some_and(|term| {
                     matches!(
                         program.types.get(term.ty),

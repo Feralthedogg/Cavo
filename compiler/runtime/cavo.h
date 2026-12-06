@@ -12,6 +12,7 @@ typedef struct cavo_result {
 void cavo_program_entry(void *result);
 void *cavo_rt_allocate(uint64_t count, uint64_t size, uint64_t alignment);
 void cavo_rt_free(void *pointer);
+void *cavo_rt_resize_bytes(void *pointer, uint64_t bytes);
 /* Internal context ABI v2 begins with the atomic uint32_t cancellation word.
  * Extended contexts reserve 32 bytes for task-owned locals/deadline/domain.
  * All generated workers use v2; root code without local state still uses NULL.
@@ -126,6 +127,7 @@ int32_t cavo_rt_sys_errno(void);
 int32_t cavo_rt_sys_error_kind(int32_t error, int32_t has_deadline);
 int32_t cavo_rt_sys_is_timeout(int32_t error);
 int32_t cavo_rt_sys_net_disconnected(int32_t error);
+int32_t cavo_rt_sys_net_transient_accept(int32_t error);
 int32_t cavo_rt_tls_open(const void *job);
 int32_t cavo_rt_tls_read(const void *job);
 int32_t cavo_rt_tls_write(const void *job);
@@ -137,6 +139,10 @@ int32_t cavo_rt_sys_read_sync(int64_t fd, void *buf, uint64_t len, int32_t has_d
                               uint64_t deadline_ns, uint64_t *out_n);
 int32_t cavo_rt_sys_write_sync(int64_t fd, const void *buf, uint64_t len, int32_t has_deadline,
                                uint64_t deadline_ns, uint64_t *out_n);
+#if !defined(_WIN32)
+int32_t cavo_rt_sys_net_write_sync(int64_t fd, const void *buf, uint64_t len, int32_t has_deadline,
+                                   uint64_t deadline_ns, uint64_t *out_n);
+#endif
 int32_t cavo_rt_sys_close_sync(int64_t fd);
 int32_t cavo_rt_sys_close_file_sync(int64_t fd);
 int32_t cavo_rt_sys_fs_open_sync(const char *cpath, int32_t mode, int64_t *out_handle);
@@ -170,6 +176,7 @@ int32_t cavo_rt_sys_net_prepare_connect(const uint8_t *ip, uint64_t ip_len, uint
 int32_t cavo_rt_sys_net_accept_sync(int64_t listener, uint64_t deadline, int64_t *out_stream);
 int32_t cavo_rt_sys_net_connect_sync(const uint8_t *ip, uint64_t ip_len, uint16_t port,
                                    uint32_t scope, uint64_t deadline, int64_t *out_stream);
+int32_t cavo_rt_sys_net_control(int64_t fd, int32_t operation, int32_t value);
 int32_t cavo_rt_sys_udp_bind(const uint8_t *ip, uint64_t ip_len, uint16_t port,
                             uint32_t scope, int64_t *out_handle);
 int32_t cavo_rt_sys_udp_encode(const uint8_t *ip, uint64_t ip_len, uint16_t port,

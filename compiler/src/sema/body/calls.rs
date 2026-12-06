@@ -560,9 +560,11 @@ impl Body<'_, '_> {
         if arguments.is_empty() {
             return;
         }
-        let all = kinds.len() - prefix;
+        let explicit_lifetimes = arguments
+            .iter()
+            .any(|argument| matches!(argument, ast::GenericArg::Lifetime(_)));
         let slots: Vec<_> = (prefix..kinds.len())
-            .filter(|&index| arguments.len() == all || kinds[index] != GenericParamKind::Lifetime)
+            .filter(|&index| explicit_lifetimes || kinds[index] != GenericParamKind::Lifetime)
             .collect();
         // A supplied prefix seeds inference; omitted trailing arguments must
         // still be established by values or the expected result before finish.
@@ -592,7 +594,18 @@ impl Body<'_, '_> {
             return None;
         }
         let arguments: Option<Vec<_>> = call.inferred.iter().copied().collect();
-        Some(self.substitute_call_type(formal, owner, &arguments?, call.span))
+        if let Some(arguments) = arguments {
+            return Some(self.substitute_call_type(formal, owner, &arguments, call.span));
+        }
+        // An argument can have a known type before unrelated slots are solved.
+        // For example, a deadline can constrain None before inferring a reader's row.
+        let ty = self
+            .context
+            .program
+            .types
+            .substitute_available_generics(formal, owner, &call.inferred)
+            .ok()?;
+        Some(self.normalize_call_type(ty, call.span))
     }
 
     fn infer_argument(&mut self, call: &mut Invocation, argument: ExprId) {
@@ -651,6 +664,13 @@ impl Body<'_, '_> {
             let mut slots =
                 generics::GenericSlots::new(&mut call.inferred, &call.fixed, &mut call.effects);
             self.infer_callable_arguments(owner, &mut slots, call.span);
+            if let Err(problem) =
+                hir::traits::infer_trait_effects(&mut self.context.program, owner, slots.inferred)
+            {
+                self.context
+                    .error("E-EFFECT-INFER", problem.to_string(), call.span);
+                return None;
+            }
             if let Some((result, expected)) = call.expected_result {
                 slots.fill_only = true;
                 self.infer_generic_with(result, expected, owner, &mut slots, -1, call.span);
@@ -761,19 +781,23 @@ impl Body<'_, '_> {
             .types
             .substitute_generics(ty, owner, arguments)
         {
-            Ok(ty) => match crate::ctfe::normalize_type_constants(
-                &mut self.context.program,
-                ty,
-                crate::ctfe::Limits::default(),
-            ) {
-                Ok(ty) => ty,
-                Err(error) => {
-                    self.context.error(error.code, error.message, span);
-                    TyId::ERROR
-                }
-            },
+            Ok(ty) => self.normalize_call_type(ty, span),
             Err(error) => {
                 self.context.error("E-CONST-EVAL", error.to_string(), span);
+                TyId::ERROR
+            }
+        }
+    }
+
+    fn normalize_call_type(&mut self, ty: TyId, span: Span) -> TyId {
+        match crate::ctfe::normalize_type_constants(
+            &mut self.context.program,
+            ty,
+            crate::ctfe::Limits::default(),
+        ) {
+            Ok(ty) => ty,
+            Err(error) => {
+                self.context.error(error.code, error.message, span);
                 TyId::ERROR
             }
         }

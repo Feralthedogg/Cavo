@@ -1,7 +1,6 @@
 //! Auto traits are structural obligations, not promises supplied by their names.
 use crate::{
-    hir::{self, traits::LanguageItem},
-    local::properties::{Properties, Structural},
+    hir::{self, properties::Structural, traits::LanguageItem},
     types::{Ty, TyId},
 };
 use std::{collections::HashSet, fmt};
@@ -82,7 +81,7 @@ impl fmt::Display for Failure {
 
 pub(crate) fn check(
     program: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
     ty: TyId,
     property: Property,
 ) -> Result<(), Failure> {
@@ -112,15 +111,6 @@ pub(crate) fn check_bound(
 }
 
 pub(crate) fn establish(
-    program: &hir::Program,
-    properties: &Properties,
-    ty: TyId,
-    property: Property,
-) -> Result<std::collections::BTreeSet<hir::DefId>, Failure> {
-    establish_structural(program, properties, ty, property)
-}
-
-fn establish_structural(
     program: &hir::Program,
     properties: &Structural,
     ty: TyId,

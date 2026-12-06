@@ -19,7 +19,7 @@ impl Default for isize { @effects() @bounded Self default() { return 0; } }
 impl Default for bool { @effects() @bounded Self default() { return false; } }
 impl Default for f32 { @effects() @bounded Self default() { return 0.0; } }
 impl Default for f64 { @effects() @bounded Self default() { return 0.0; } }
-impl<T> Default for Option<T> { @effects(free_memory, poll, cancel, drop(T)) Self default() { return none; } }
+impl<T> Default for Option<T> { @effects(free_memory, poll, cancel, drop(T)) Self default() { return None; } }
 impl<T> Default for Vec<T> { @effects(free_memory, poll, cancel, drop(T)) Self default() { return Self::new(); } }
 impl Default for String { @effects(free_memory, poll, cancel) Self default() { return Self::new(); } }
 

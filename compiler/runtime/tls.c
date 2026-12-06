@@ -1,4 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1
+#endif
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE 1
+#endif
 #include "cavo.h"
 
 #include <stdbool.h>
@@ -48,6 +54,7 @@ enum { TLS_PLAINTEXT, TLS_CIPHERTEXT, TLS_HANDSHAKE, TLS_CLOSE_NOTIFY };
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <unistd.h>
 #endif
 #include <stdlib.h>
 #include <string.h>
@@ -185,9 +192,16 @@ static bool load_ssl(const wchar_t *path, DWORD search)
 
 static bool rooted_path(const wchar_t *path, DWORD length)
 {
-    return length >= 3 &&
-        ((path[1] == L':' && path[2] == L'\\') ||
-         (path[0] == L'\\' && path[1] == L'\\'));
+    // An extended-length path may still name a local drive.
+    if (length >= 4 && path[0] == L'\\' && path[1] == L'\\' && path[2] == L'?' && path[3] == L'\\') {
+        path += 4;
+        length -= 4;
+    }
+    if (length < 3 || path[1] != L':' || path[2] != L'\\') return false;
+    wchar_t drive = path[0];
+    if (!((drive >= L'A' && drive <= L'Z') || (drive >= L'a' && drive <= L'z'))) return false;
+    wchar_t root[] = {drive, L':', L'\\', L'\0'};
+    return GetDriveTypeW(root) != DRIVE_REMOTE;
 }
 
 static BOOL CALLBACK init_ssl(PINIT_ONCE once, void *param, void **context)
@@ -220,7 +234,11 @@ static bool load_ssl(const char *path)
 }
 static void init_ssl(void)
 {
-    const char *override = getenv("CAVO_OPENSSL_LIBRARY");
+#if defined(__linux__)
+    const char *override = secure_getenv("CAVO_OPENSSL_LIBRARY");
+#else
+    const char *override = issetugid() ? NULL : getenv("CAVO_OPENSSL_LIBRARY");
+#endif
     if (override != NULL && override[0] != '\0') {
         tls_available = override[0] == '/' && load_ssl(override);
         return;

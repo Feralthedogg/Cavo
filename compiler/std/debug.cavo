@@ -79,7 +79,7 @@ impl<const usize N> Formatter<N> {
                 9 => { self.text("\\t"); },
                 0 => { self.text("\\0"); },
                 _ => { self.quote_byte(bytes, index, byte_value); }
-            };
+            }
             index += 1;
         }
         self.text("\"");
@@ -89,7 +89,7 @@ impl<const usize N> Formatter<N> {
     void quote_byte(&mut self, &[u8] bytes, usize index, u8 byte_value) {
         if (byte_value < 32 || byte_value == 127) {
             self.text("\\x");
-            auto digits = std::str::as_bytes("0123456789abcdef");
+            auto digits = b"0123456789abcdef";
             self.output.append_range(digits, (byte_value / 16) as usize, 1);
             self.output.append_range(digits, (byte_value % 16) as usize, 1);
         } else { self.output.append_range(bytes, index, 1); }
@@ -98,15 +98,15 @@ impl<const usize N> Formatter<N> {
     @effects() @bounded
     Result<Buffer<N>, Error> finish(move self) {
         match (self.failure) {
-            DebugFailure::Depth => { return Result::Err(Error::DepthLimit); },
-            DebugFailure::Visits => { return Result::Err(Error::VisitLimit); },
+            DebugFailure::Depth => { return Err(Error::DepthLimit); },
+            DebugFailure::Visits => { return Err(Error::VisitLimit); },
             _ => {}
-        };
+        }
         match (self.output.error()) {
-            Option::Some(error) => { return Result::Err(error); },
+            .Some(error) => { return Err(error); },
             _ => {}
-        };
-        return Result::Ok(move self.output);
+        }
+        return Ok(move self.output);
     }
 }
 
@@ -166,18 +166,18 @@ impl<T: Debug> Debug for Option<T> {
     @effects(write_memory, poll, cancel)
     void debug<const usize N>(&self, &mut Formatter<N> f) {
         match (*self) {
-            Option::Some(ref value) => { f.text("Option::Some("); f.value(value); f.text(")"); },
-            Option::None => { f.text("Option::None"); }
-        };
+            .Some(ref value) => { f.text("Option::Some("); f.value(value); f.text(")"); },
+            .None => { f.text("Option::None"); }
+        }
     }
 }
 impl<T: Debug, E: Debug> Debug for Result<T, E> {
     @effects(write_memory, poll, cancel)
     void debug<const usize N>(&self, &mut Formatter<N> f) {
         match (*self) {
-            Result::Ok(ref value) => { f.text("Result::Ok("); f.value(value); f.text(")"); },
-            Result::Err(ref error) => { f.text("Result::Err("); f.value(error); f.text(")"); }
-        };
+            .Ok(ref value) => { f.text("Result::Ok("); f.value(value); f.text(")"); },
+            .Err(ref error) => { f.text("Result::Err("); f.value(error); f.text(")"); }
+        }
     }
 }
 

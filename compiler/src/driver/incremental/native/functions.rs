@@ -7,7 +7,8 @@ mod standard_dependencies;
 pub(in crate::driver::incremental) use source::Bodies;
 
 use super::{
-    Build, PackageInput, PackageSession, generics, identity, root::Plan, schedule, timing,
+    Build, BuildError, BuildResult, PackageInput, PackageSession, generics, identity, root::Plan,
+    schedule, timing,
 };
 use crate::{
     build_cache::compiler_identity, driver::incremental::receipt::Action, external::Digest,
@@ -195,7 +196,7 @@ pub(super) fn build(
     input: PackageInput<'_>,
     deps: &[(usize, &NativeView)],
     helpers: &BTreeSet<u16>,
-) -> Result<Vec<Unit>, String> {
+) -> BuildResult<Vec<Unit>> {
     let context = Context::new(build, input, deps, helpers);
     let namespace = &build.graph.packages[build.graph.root].namespace;
     let mut units = Vec::new();
@@ -235,12 +236,17 @@ pub(super) fn build(
         // A concrete HIR/MIR graph is owned by each worker. Bound the number
         // of simultaneous graphs even when a machine reports many CPUs.
         let workers = super::super::workers(pending.len()).min(4);
-        let results = schedule::run(&vec![Vec::new(); pending.len()], workers, |j, _| {
-            let (i, slot) = &pending[j];
-            let (unit, dependencies) = prepared.emit(build, session, plan, *i, slot, input)?;
-            slot.write(&unit, &dependencies);
-            Ok::<_, String>(unit)
-        })?;
+        let results = schedule::run_prioritized(
+            &vec![Vec::new(); pending.len()],
+            workers,
+            |j, _| {
+                let (i, slot) = &pending[j];
+                let (unit, dependencies) = prepared.emit(build, session, plan, *i, slot, input)?;
+                slot.write(&unit, &dependencies);
+                Ok(unit)
+            },
+            BuildError::is_terminal,
+        )?;
         for ((i, _), unit) in pending.into_iter().zip(results) {
             units[i] = Some(unit);
         }

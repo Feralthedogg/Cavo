@@ -18,6 +18,7 @@ use std::{collections::BTreeSet, path::Path, time::Instant};
 pub(super) mod bundled;
 mod cache;
 mod entry;
+mod error;
 pub(super) mod functions;
 mod package;
 pub(super) mod root;
@@ -27,8 +28,10 @@ mod symbols;
 
 use bundled::Bundled;
 use cache::PackageUnit;
+pub(in crate::driver) use error::BuildError;
+pub(super) use error::BuildResult;
 use package::{PackageInput, StandardUnits};
-use root::{BodyScope, Plan};
+use root::{BodyScope, Plan, RootSyntax};
 pub(in crate::driver) use stdlib::prebuild as prebuild_standard;
 use symbols::{bindings, link_symbol};
 
@@ -44,26 +47,44 @@ pub(in crate::driver) struct Build<'a> {
 }
 
 impl Build<'_> {
-    pub fn execute(&self) -> Result<Option<Digest>, String> {
+    pub fn execute(&self) -> BuildResult<Option<Digest>> {
         let session = self
             .compiler
-            .package_session(self.objects, self.toolchain, self.output)
-            .map_err(|error| error.to_string())?;
+            .package_session(self.objects, self.toolchain, self.output)?;
         let bundled = Bundled::new(self.interfaces);
-        let mut plan = Plan::read(self.graph, BodyScope::EntryAndHandlers);
+        let syntax = RootSyntax::read(self.graph);
+        let mut plan = syntax
+            .as_ref()
+            .and_then(|syntax| syntax.plan(BodyScope::EntryAndHandlers));
         let request = stdlib::Demand::read(self);
         if request.core {
-            let core = self.standard(&session, Library::Core, None);
-            match self.link_with_standard(&session, &bundled, &mut plan, &request, core.as_ref()) {
+            let syntax = syntax.filter(|_| plan.as_ref().is_some_and(Plan::has_bodies));
+            let core = self.standard(&session, Library::Core, None)?;
+            match self.link_with_standard(
+                &session,
+                &bundled,
+                syntax,
+                &mut plan,
+                &request,
+                core.as_ref(),
+            ) {
                 Ok(link) => return Ok(link),
-                Err(problem) => trace_package("stdlib", &format!("source fallback ({problem})")),
+                Err(BuildError::Retry(problem)) => {
+                    trace_package("stdlib", &format!("source fallback ({problem})"))
+                }
+                Err(error) => return Err(error),
             }
+        } else {
+            drop(syntax);
         }
         let empty = stdlib::Demand::empty();
         if let Some(plan) = &plan {
             match self.link(&session, &bundled, Some(plan), &empty, None) {
                 Ok(link) => return Ok(link),
-                Err(problem) => trace_package("root", &format!("source fallback ({problem})")),
+                Err(BuildError::Retry(problem)) => {
+                    trace_package("root", &format!("source fallback ({problem})"))
+                }
+                Err(error) => return Err(error),
             }
         }
         self.link(&session, &bundled, None, &empty, None)
@@ -73,25 +94,30 @@ impl Build<'_> {
         &self,
         session: &PackageSession<'_>,
         bundled: &Bundled<'_>,
+        syntax: Option<RootSyntax<'_>>,
         plan: &mut Option<Plan>,
         demand: &stdlib::Demand,
         core: Option<&stdlib::Unit>,
-    ) -> Result<Option<Digest>, String> {
-        if plan.as_ref().is_some_and(Plan::has_bodies) {
+    ) -> BuildResult<Option<Digest>> {
+        if let Some(syntax) = syntax {
             if plan.as_ref().is_some_and(Plan::has_entry) {
                 match self.link(session, bundled, plan.as_ref(), demand, core) {
                     Ok(link) => return Ok(link),
-                    Err(problem) => {
+                    Err(BuildError::Retry(problem)) => {
                         trace_package("root", &format!("entry scope retry ({problem})"))
                     }
+                    Err(error) => return Err(error),
                 }
-                *plan = Plan::read(self.graph, BodyScope::Handlers);
+                *plan = syntax.plan(BodyScope::Handlers);
             }
             match self.link(session, bundled, plan.as_ref(), demand, core) {
                 Ok(link) => return Ok(link),
-                Err(problem) => trace_package("root", &format!("function scope retry ({problem})")),
+                Err(BuildError::Retry(problem)) => {
+                    trace_package("root", &format!("function scope retry ({problem})"))
+                }
+                Err(error) => return Err(error),
             }
-            *plan = Plan::read(self.graph, BodyScope::Image);
+            *plan = syntax.plan(BodyScope::Image);
         }
         self.link(session, bundled, plan.as_ref(), demand, core)
     }
@@ -103,7 +129,7 @@ impl Build<'_> {
         plan: Option<&Plan>,
         demand: &stdlib::Demand,
         core: Option<&stdlib::Unit>,
-    ) -> Result<Option<Digest>, String> {
+    ) -> BuildResult<Option<Digest>> {
         let started = Instant::now();
         let (units, standard) = self.packages(session, bundled, plan, demand, core)?;
         timing("packages", "wall", started.elapsed());
@@ -113,7 +139,7 @@ impl Build<'_> {
         if let Some(plan) = separated {
             inputs.extend_functions(self, session, plan, core, &standard)?;
         }
-        let view = plan.map(|plan| &plan.view);
+        let view = plan.map(|plan| plan.view.as_ref());
         inputs.objects.extend(generics::build(
             self,
             session,
@@ -137,9 +163,7 @@ impl Build<'_> {
         if let Some(plan) = plan {
             inputs.objects.extend(plan.object(session)?);
         }
-        let link = session
-            .link(inputs.objects, self.previous_link)
-            .map_err(|error| error.to_string())?;
+        let link = session.link(inputs.objects, self.previous_link)?;
         if let Some(plan) = separated {
             let deps = dependencies(self.graph, &self.graph.packages[self.graph.root]);
             super::frontend::functions::seed_native(
@@ -201,7 +225,7 @@ impl LinkInputs {
         plan: &Plan,
         core: Option<&stdlib::Unit>,
         standard: &StandardUnits,
-    ) -> Result<(), String> {
+    ) -> BuildResult<()> {
         let input = PackageInput {
             plan: Some(plan),
             core: core.map(|unit| &unit.interface),

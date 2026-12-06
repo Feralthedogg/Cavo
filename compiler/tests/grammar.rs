@@ -183,7 +183,7 @@ const PRODUCTIONS: &[(&[&str], &str)] = &[
 
 #[test]
 fn legacy_productions_keep_their_parser_compatibility_examples() {
-    assert_eq!(syntax::GRAMMAR_VERSION, "S1.1");
+    assert_eq!(syntax::GRAMMAR_VERSION, "S1.2");
     let mut covered = BTreeSet::new();
     for &(productions, source) in PRODUCTIONS {
         let compilation = parsed(source);

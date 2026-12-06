@@ -236,14 +236,18 @@ impl<'a> Evaluator<'a> {
                 function.span,
             ));
         }
+        let types = &self.program.types;
         for (&parameter, argument) in function.parameters.iter().zip(arguments) {
-            if !matches!(
-                self.program.types.get(argument.ty),
+            let scalar = matches!(
+                types.get(argument.ty),
                 Ty::Integer { .. } | Ty::Bool | Ty::Char
-            ) {
+            );
+            let static_bytes = matches!(argument.kind, ValueKind::Bytes(_))
+                && types.byte_slice_element(argument.ty).is_some();
+            if !scalar && !static_bytes {
                 return Err(Error::new(
                     "E-CONST-CONTEXT",
-                    "const call arguments must instantiate to scalar values",
+                    "const call arguments must be scalar values or static bytes",
                     function.span,
                 ));
             }

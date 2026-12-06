@@ -12,46 +12,46 @@ pub Result<Document, Error> parse(&[u8] bytes) { return parse_with_limits(bytes,
 
 @effects(*)
 pub Result<Document, Error> parse_with_limits(&[u8] bytes, Limits limits) {
-    if (slice::len(bytes) > limits.input_bytes) { return Result::Err(Error::Limit(Limit::Input, limits.input_bytes)); }
+    if (slice::len(bytes) > limits.input_bytes) { return Err(Error::Limit(Limit::Input, limits.input_bytes)); }
     auto text = match (std::str::from_utf8(bytes)) {
-        Result::Ok(text) => text, Result::Err(problem) => { return Result::Err(Error::Utf8(problem.valid_up_to)); },
+        .Ok(text) => text, .Err(problem) => { return Err(Error::Utf8(problem.valid_up_to)); },
     };
     auto parser = Parser {
         offset: 0, limits, frames: Vec::new(),
         document: Document::empty(),
     };
-    parser.value(text, none)?;
+    parser.value(text, None)?;
     while (!parser.frames.is_empty()) { parser.container(text)?; }
     parser.space(text);
-    if (parser.offset != slice::len(bytes)) { return Result::Err(Error::Syntax(parser.offset)); }
-    return Result::Ok(move parser.document);
+    if (parser.offset != slice::len(bytes)) { return Err(Error::Syntax(parser.offset)); }
+    return Ok(move parser.document);
 }
 
 @effects(*)
 pub Result<Document, Error> read_from<effect R, S>(&mut S source, Limits limits, Option<time::Deadline> deadline)
-where S: io::Reader<effect(R)> {
+    where S: io::Reader<effect(R)> {
     auto bytes = Vec::<u8>::new();
     u8[4096] buffer = [0; 4096];
-    while (true) {
+    loop {
         usize remaining = limits.input_bytes - bytes.len();
         usize capacity = if (remaining < 4096) { remaining + 1 } else { 4096 };
         usize count = read_prefix::<effect(R)>(source, &mut buffer, capacity, deadline)?;
         if (count == 0) { return parse_with_limits(bytes.as_slice(), limits); }
-        if (count > remaining) { return Result::Err(Error::Limit(Limit::Input, limits.input_bytes)); }
+        if (count > remaining) { return Err(Error::Limit(Limit::Input, limits.input_bytes)); }
         std::vec::extend_bytes(&mut bytes, &buffer, 0, count)?;
     }
-    return Result::Err(Error::Syntax(bytes.len()));
+    return Err(Error::Syntax(bytes.len()));
 }
 
 @effects(*)
 Result<usize, Error> read_prefix<effect R, S>(&mut S source, &mut [u8] buffer, usize capacity, Option<time::Deadline> deadline)
-where S: io::Reader<effect(R)> {
+    where S: io::Reader<effect(R)> {
     auto split = match (slice::split_at_mut(buffer, capacity)) {
-        Option::Some(split) => move split, _ => { return Result::Err(Error::Syntax(0)); },
+        .Some(split) => move split, _ => { return Err(Error::Syntax(0)); },
     };
     usize count = source.read_chunk(move split.left, 0, deadline)?;
-    if (count > capacity) { return Result::Err(Error::Io(io::Error { code: io::INVALID_TRANSFER, written: 0 })); }
-    return Result::Ok(count);
+    if (count > capacity) { return Err(Error::Io(io::Error { code: io::INVALID_TRANSFER, written: 0 })); }
+    return Ok(count);
 }
 
 impl Parser {
@@ -69,7 +69,7 @@ impl Parser {
 
     @effects(*)
     Result<void, Error> expect(&mut self, &str source, u8 expected) {
-        return if (self.eat(source, expected)) { Result::Ok(()) } else { Result::Err(Error::Syntax(self.offset)) };
+        return if (self.eat(source, expected)) { Ok(()) } else { Err(Error::Syntax(self.offset)) };
     }
 
     @effects(*)
@@ -81,18 +81,18 @@ impl Parser {
     Result<void, Error> literal(&mut self, &str source, &str expected) {
         auto bytes = std::str::as_bytes(expected);
         for (usize i = 0; i < slice::len(bytes); i += 1) { self.expect(source, bytes[i])?; }
-        return Result::Ok(());
+        return Ok(());
     }
 
     @effects(*)
     Result<Data, Error> scalar(&mut self, &str source, u8 delimiter) {
         return match (delimiter) {
-            110 => { self.literal(source, "null")?; Result::Ok(Data::Null) },
-            116 => { self.literal(source, "true")?; Result::Ok(Data::Bool(true)) },
-            102 => { self.literal(source, "false")?; Result::Ok(Data::Bool(false)) },
-            34 => Result::Ok(Data::String(self.quoted(source)?)),
-            45 | 48..=57 => Result::Ok(Data::Number(self.number_token(source)?)),
-            _ => Result::Err(Error::Syntax(self.offset)),
+            110 => { self.literal(source, "null")?; Ok(Data::Null) },
+            116 => { self.literal(source, "true")?; Ok(Data::Bool(true)) },
+            102 => { self.literal(source, "false")?; Ok(Data::Bool(false)) },
+            34 => Ok(Data::String(self.quoted(source)?)),
+            45 | 48..=57 => Ok(Data::Number(self.number_token(source)?)),
+            _ => Err(Error::Syntax(self.offset)),
         };
     }
 
@@ -100,26 +100,26 @@ impl Parser {
     Result<void, Error> value(&mut self, &str source, Option<Span> key) {
         self.space(source);
         usize index = self.document.nodes.len();
-        if (index >= self.limits.values) { return Result::Err(Error::Limit(Limit::Values, self.offset)); }
+        if (index >= self.limits.values) { return Err(Error::Limit(Limit::Values, self.offset)); }
         u8 delimiter = self.peek(source);
         if (delimiter == 91 || delimiter == 123) { return self.open(index, key, delimiter == 123); }
         auto data = self.scalar(source, delimiter)?;
         if (self.document.nodes.push(Node { data, key, next: index + 1 }).is_err()) {
-            return Result::Err(Error::Allocation);
+            return Err(Error::Allocation);
         }
-        return Result::Ok(());
+        return Ok(());
     }
 
     @effects(*)
     Result<void, Error> open(&mut self, usize index, Option<Span> key, bool object) {
-        if (self.frames.len() >= self.limits.depth) { return Result::Err(Error::Limit(Limit::Depth, self.offset)); }
+        if (self.frames.len() >= self.limits.depth) { return Err(Error::Limit(Limit::Depth, self.offset)); }
         self.offset += 1;
         auto node = Node { data: Data::Null, key, next: index + 1 };
         auto frame = Frame::new(index, object);
         if (self.document.nodes.push(node).is_err() || self.frames.push(frame).is_err()) {
-            return Result::Err(Error::Allocation);
+            return Err(Error::Allocation);
         }
-        return Result::Ok(());
+        return Ok(());
     }
 
     @effects(*)
@@ -130,9 +130,9 @@ impl Parser {
         self.expect(source, 58)?;
         auto document = &self.document;
         if (document.find_member(frame.node + 1, document.nodes.len(), frame.member_root, document.text_at(key)).is_some()) {
-            return Result::Err(Error::DuplicateKey(offset));
+            return Err(Error::DuplicateKey(offset));
         }
-        return Result::Ok(key);
+        return Ok(key);
     }
 
     @effects(*)
@@ -143,11 +143,11 @@ impl Parser {
         if (self.eat(source, if (frame.object) { 125 } else { 93 })) {
             auto removed = self.frames.pop();
             self.document.seal_container(frame);
-            return Result::Ok(());
+            return Ok(());
         }
         if (frame.count > 0) { self.expect(source, 44)?; self.space(source); }
-        if (frame.count >= self.limits.items) { return Result::Err(Error::Limit(Limit::Items, self.offset)); }
-        Option<Span> key = if (frame.object) { some(self.member(source, frame)?) } else { none };
+        if (frame.count >= self.limits.items) { return Err(Error::Limit(Limit::Items, self.offset)); }
+        Option<Span> key = if (frame.object) { Some(self.member(source, frame)?) } else { None };
         if (!frame.object || frame.count < LINEAR_MEMBERS) {
             self.frames.as_mut_slice()[top].count = frame.count + 1;
             return self.value(source, key);
@@ -157,6 +157,6 @@ impl Parser {
         self.value(source, key)?;
         auto updated = self.document.record_child(frame, child)?;
         self.frames.as_mut_slice()[top] = updated;
-        return Result::Ok(());
+        return Ok(());
     }
 }

@@ -70,7 +70,7 @@ impl Emitter<'_, '_> {
         self.ir
             .line(format!("br i1 {valid}, label %{in_bounds}, label %{oob}"));
         self.ir.start(&oob);
-        self.emit_abort()?;
+        self.abort()?;
         self.ir.start(&in_bounds);
         if size == 0 {
             self.ir.line(format!("br label %{}", labels[0]));
@@ -168,7 +168,7 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    fn store_slice_descriptor(&mut self, pointer: &str, data: &str, length: &str) {
+    pub(super) fn store_slice_descriptor(&mut self, pointer: &str, data: &str, length: &str) {
         let length_slot = self.ir.offset(pointer, 8);
         self.ir
             .line(format!("store ptr {data}, ptr {pointer}, align 1"));
@@ -279,23 +279,37 @@ impl Emitter<'_, '_> {
                 let slice = self.address(place)?;
                 (slice.ty, slice.pointer)
             }
-            mir::Operand::Constant { ty, .. } => (*ty, self.string_slot(argument)?),
+            mir::Operand::Constant { ty, value } => {
+                if let Some(bytes) = value.literal_bytes() {
+                    let element = self.slice_element(*ty)?;
+                    return Ok((
+                        self.static_bytes_address(bytes),
+                        bytes.len().to_string(),
+                        element,
+                    ));
+                }
+                (*ty, self.string_slot(argument)?)
+            }
             _ => return Err(self.error("view operation requires a slice or str reference")),
         };
-        let Ty::Reference { inner, .. } = self.module.program.hir.types.get(ty) else {
-            return Err(self.error("slice operand is not a reference"));
-        };
-        let element = match self.module.program.hir.types.get(*inner) {
-            Ty::Slice(element) => *element,
-            Ty::Str => TyId::STR,
-            _ => return Err(self.error("view operand does not refer to a slice or str")),
-        };
+        let element = self.slice_element(ty)?;
         let data = self.ir.temp(format!("load ptr, ptr {pointer}, align 1"));
         let length_slot = self.ir.offset(&pointer, 8);
         let length = self
             .ir
             .temp(format!("load i64, ptr {length_slot}, align 1"));
         Ok((data, length, element))
+    }
+
+    fn slice_element(&self, ty: TyId) -> Result<TyId, Error> {
+        let Ty::Reference { inner, .. } = self.module.program.hir.types.get(ty) else {
+            return Err(self.error("slice operand is not a reference"));
+        };
+        match self.module.program.hir.types.get(*inner) {
+            Ty::Slice(element) => Ok(*element),
+            Ty::Str => Ok(TyId::STR),
+            _ => Err(self.error("view operand does not refer to a slice or str")),
+        }
     }
 
     fn swap_indexed_elements(
@@ -318,16 +332,6 @@ impl Emitter<'_, '_> {
         self.copy(&temporary, &left_ptr, size)?;
         self.copy(&left_ptr, &right_ptr, size)?;
         self.copy(&right_ptr, &temporary, size)
-    }
-
-    fn emit_abort(&mut self) -> Result<(), Error> {
-        self.module.runtime_import(
-            "cavo_rt_abort",
-            "declare void @cavo_rt_abort() cold noreturn nounwind",
-        )?;
-        self.ir.line("call void @cavo_rt_abort()".into());
-        self.ir.line("unreachable".into());
-        Ok(())
     }
 
     pub(super) fn panic_intrinsic(

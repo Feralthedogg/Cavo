@@ -11,7 +11,7 @@ pub Path<'a> from_str<'a>(&'a str text) { return Path { text }; }
 
 @effects() @bounded
 &'a str path_part<'a>(&'a str text, usize start, usize end) {
-    return match (std::str::range(text, start, end)) { Option::Some(part) => part, Option::None => "" };
+    return match (std::str::range(text, start, end)) { .Some(part) => part, .None => "" };
 }
 
 @effects(write_memory, poll, cancel)
@@ -40,17 +40,17 @@ impl<'a> Path<'a> {
     @effects(write_memory, poll, cancel)
     pub Option<Path<'a>> parent(&self) {
         usize end = trim_separators(self.text, std::str::len(self.text));
-        if (end == 0) { return none; }
+        if (end == 0) { return None; }
         usize component = component_start(self.text, end);
         usize previous = trim_separators(self.text, component);
         if (previous == 0 && self.is_absolute()) { previous = 1; }
-        return some(from_str(path_part(self.text, 0, previous)));
+        return Some(from_str(path_part(self.text, 0, previous)));
     }
 
     @effects(write_memory, poll, cancel)
     pub Option<&'a str> file_name(&self) {
         usize end = trim_separators(self.text, std::str::len(self.text));
-        if (end == 0) { return none; }
+        if (end == 0) { return None; }
         usize start = component_start(self.text, end);
         return std::str::range(self.text, start, end);
     }
@@ -58,23 +58,23 @@ impl<'a> Path<'a> {
     @effects(write_memory, poll, cancel)
     pub Option<&'a str> extension(&self) {
         match (self.file_name()) {
-            Option::None => { return none; },
-            Option::Some(name) => {
+            .None => { return None; },
+            .Some(name) => {
                 return match (extension_dot(name)) {
-                    Option::Some(dot) => std::str::range(name, dot + 1, std::str::len(name)),
-                    Option::None => none,
+                    .Some(dot) => std::str::range(name, dot + 1, std::str::len(name)),
+                    .None => None,
                 };
             },
-        };
+        }
     }
 
     @effects(write_memory, poll, cancel)
     pub Option<&'a str> file_stem(&self) {
         return match (self.file_name()) {
-            Option::None => none,
-            Option::Some(name) => match (extension_dot(name)) {
-                Option::Some(dot) => std::str::range(name, 0, dot),
-                Option::None => some(name),
+            .None => None,
+            .Some(name) => match (extension_dot(name)) {
+                .Some(dot) => std::str::range(name, 0, dot),
+                .None => Some(name),
             },
         };
     }
@@ -89,7 +89,7 @@ impl<'a> Path<'a> {
             if (!std::str::ends_with(self.text, "/")) { text.push_str("/")?; }
             text.push_str(suffix)?;
         }
-        return Result::Ok(PathBuf { text: move text });
+        return Ok(PathBuf { text: move text });
     }
 
     @effects(alloc, write_memory, free_memory, poll, cancel)
@@ -101,10 +101,10 @@ impl<'a> Path<'a> {
 
 @effects(write_memory, poll, cancel)
 Option<usize> extension_dot(&str name) {
-    if (std::str::cmp(name, "..") == 0) { return none; }
+    if (std::str::cmp(name, "..") == 0) { return None; }
     return match (std::str::rfind(name, ".")) {
-        Option::Some(index) => if (index == 0) { none } else { some(index) },
-        Option::None => none,
+        .Some(index) => if (index == 0) { None } else { Some(index) },
+        .None => None,
     };
 }
 
@@ -112,10 +112,10 @@ Option<usize> extension_dot(&str name) {
 Result<Vec<&'a str>, AllocError> normalized_components<'a>(&'a str text, bool absolute) {
     auto components = Vec::<&'a str>::new();
     auto parts = std::str::split(text, "/");
-    while (true) {
+    loop {
         auto part = match (parts.next()) {
-            Option::Some(part) => part,
-            Option::None => { return Result::Ok(move components); },
+            .Some(part) => part,
+            .None => { return Ok(move components); },
         };
         if (std::str::is_empty(part) || std::str::cmp(part, ".") == 0) { continue; }
         if (std::str::cmp(part, "..") == 0) {
@@ -128,7 +128,7 @@ Result<Vec<&'a str>, AllocError> normalized_components<'a>(&'a str text, bool ab
         }
         components.push(part)?;
     }
-    return Result::Ok(move components);
+    return Ok(move components);
 }
 
 @effects(alloc, write_memory, free_memory, poll, cancel)
@@ -141,13 +141,13 @@ Result<PathBuf, AllocError> assemble(&[&str] components, bool absolute) {
         if (index != 0) { text.push_str("/")?; }
         text.push_str(components[index])?;
     }
-    return Result::Ok(PathBuf { text: move text });
+    return Ok(PathBuf { text: move text });
 }
 
 impl PathBuf {
     @effects(alloc, write_memory, free_memory, poll, cancel)
     pub Result<Self, AllocError> from_str(&str text) {
-        return Result::Ok(Self { text: String::from_str(text)? });
+        return Ok(Self { text: String::from_str(text)? });
     }
 
     @effects(free_memory, poll, cancel) @bounded

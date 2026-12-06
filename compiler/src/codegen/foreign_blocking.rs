@@ -83,10 +83,6 @@ impl Module<'_> {
             "cavo_rt_sys_error_kind",
             "declare i32 @cavo_rt_sys_error_kind(i32, i32)",
         )?;
-        self.runtime_import(
-            "cavo_rt_abort",
-            "declare void @cavo_rt_abort() cold noreturn nounwind",
-        )?;
         self.declare(
             "llvm.memmove.p0.p0.i64",
             "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1 immarg)".into(),
@@ -103,6 +99,8 @@ impl Module<'_> {
         let ok = ir.temp(format!("icmp eq i32 {status}, 0"));
         ir.line(format!("br i1 {ok}, label %completed, label %failed"));
         blocking_result(&mut ir, &job, &completed, &scratch, layout.size);
+        ir.start("invalid");
+        self.abort(&mut ir)?;
 
         let parameters = (0..function.parameters.len())
             .map(|index| format!(", ptr %p{index}"))
@@ -150,9 +148,6 @@ fn blocking_result(ir: &mut ir::Writer, job: &str, completed: &str, scratch: &st
     ));
     ir.start("cancelled");
     ir.line("ret i32 2".into());
-    ir.start("invalid");
-    ir.line("call void @cavo_rt_abort()".into());
-    ir.line("unreachable".into());
 }
 
 fn worker_values(layouts: &layout::Table, function: &Function) -> bool {

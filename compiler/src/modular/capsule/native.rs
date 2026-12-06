@@ -464,6 +464,7 @@ impl ScalarBody<'_> {
                 LiteralKind::Integer
                     | LiteralKind::Float
                     | LiteralKind::Char
+                    | LiteralKind::Byte(_)
                     | LiteralKind::Bool(_)
             ),
             ExprKind::Group(inner)

@@ -1,7 +1,9 @@
 #include "../../runtime/supervised.h"
 #include <assert.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <pthread.h>
+#include <sched.h>
 extern void cavo_rt_supervised_begin(void);
 extern void *cavo_rt_supervised_create(void *,void *);
 extern void *cavo_rt_supervised_seal(void);
@@ -47,7 +49,11 @@ static void test_reclaim_and_cap(void)
         cavo_rt_supervised_close(c,1);
         assert(cavo_rt_supervised_idle(c));
         assert(cavo_rt_supervised_drain_claim(c)==1);
+        assert(cavo_rt_supervised_drain_claim(c)==0);
+        cavo_rt_supervised_drain_done(c,0);
+        assert(cavo_rt_supervised_drain_claim(c)==1);
         cavo_rt_supervised_drain_done(c,1);
+        assert(cavo_rt_supervised_drain_claim(c)==2);
         /* Release handle first, then observation: observation must claim reclaim. */
         assert(cavo_rt_supervised_handle_release(c)==NULL);
         assert(cavo_rt_supervised_obs_release(r)==c);
@@ -66,6 +72,69 @@ static void test_reclaim_and_cap(void)
     while(list!=NULL){cavo_supervisor *next=list->next;free(list);list=next;sealed_count++;}
     assert(sealed_count==1024);
 }
+
+struct create_race {
+    _Atomic(unsigned int) ready;
+    _Atomic(unsigned int) running;
+};
+
+struct creator {
+    struct create_race *race;
+    unsigned int published;
+};
+
+static void *create_while_sealing(void *arg)
+{
+    struct creator *worker = arg;
+    assert(cavo_rt_supervised_create((void *)1, NULL) != NULL);
+    worker->published = 1;
+    atomic_fetch_add_explicit(&worker->race->ready, 1, memory_order_release);
+    while (atomic_load_explicit(&worker->race->running, memory_order_acquire) == 0) {
+        sched_yield();
+    }
+    for (unsigned int i = 0; i < 32; i++) {
+        if (cavo_rt_supervised_create((void *)1, NULL) == NULL) break;
+        worker->published++;
+    }
+    return NULL;
+}
+
+static void test_create_concurrent_with_seal(void)
+{
+    enum { WORKERS = 4 };
+    for (unsigned int round = 0; round < 64; round++) {
+        struct create_race race;
+        atomic_init(&race.ready, 0);
+        atomic_init(&race.running, 0);
+        pthread_t threads[WORKERS];
+        struct creator creators[WORKERS];
+        cavo_rt_supervised_begin();
+        for (unsigned int i = 0; i < WORKERS; i++) {
+            creators[i] = (struct creator){ .race = &race, .published = 0 };
+            assert(pthread_create(&threads[i], NULL, create_while_sealing, &creators[i]) == 0);
+        }
+        while (atomic_load_explicit(&race.ready, memory_order_acquire) < WORKERS) {
+            sched_yield();
+        }
+        atomic_store_explicit(&race.running, 1, memory_order_release);
+        cavo_supervisor *list = cavo_rt_supervised_seal();
+        unsigned int published = 0;
+        for (unsigned int i = 0; i < WORKERS; i++) {
+            assert(pthread_join(threads[i], NULL) == 0);
+            published += creators[i].published;
+        }
+        unsigned int sealed = 0;
+        while (list != NULL) {
+            cavo_supervisor *next = list->next;
+            free(list);
+            list = next;
+            sealed++;
+        }
+        assert(sealed == published);
+        assert(cavo_rt_supervised_create((void *)1, NULL) == NULL);
+    }
+}
+
 int main(void)
 {
     cavo_rt_supervised_begin();
@@ -85,5 +154,6 @@ int main(void)
     while(r!=NULL){struct record *next=r->next;free(r);r=next;count++;}
     assert(count==2000);free(c);
     test_reclaim_and_cap();
+    test_create_concurrent_with_seal();
     return 0;
 }

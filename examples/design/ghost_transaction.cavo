@@ -10,10 +10,10 @@ Option<i32> raw_at(&[i32] words, usize index, usize end) {
     if (index < end && end <= slice::len(words)) {
         contract {
             auto base = ptr::slice_at(words, 0);
-            return Option::Some(ptr::read(ptr::offset_const(base, index)));
+            return Some(ptr::read(ptr::offset_const(base, index)));
         }
     }
-    return Option::None;
+    return None;
 }
 
 struct LocalCounter { cell::Cell<i32> value; }
@@ -40,20 +40,20 @@ i32 local_job(usize index) {
 
     i32[3] words = [7, 19, 31];
     i32 word = match (raw_at(&words, index, 3)) {
-        Option::Some(value) => value,
-        Option::None => { return -1; }
+        .Some(value) => value,
+        .None => { return -1; }
     };
 
     auto counter = LocalCounter { value: cell::Cell::new(basis) };
     scope {
         auto child = match (spawn add_local(&mut counter, word)) {
-            Result::Ok(t) => move t,
-            Result::Err(_) => { return -1; }
+            .Ok(t) => move t,
+            .Err(_) => { return -1; }
         };
         match (child.join()) {
-            Result::Ok(_) => {},
-            Result::Err(_) => { return -1; }
-        };
+            .Ok(_) => {},
+            .Err(_) => { return -1; }
+        }
     }
     return counter.value.get();
 }
@@ -101,10 +101,10 @@ Result<bool, AllocError> run() {
     auto executor = task::ThreadExecutor::new()?;
     auto observation = executor.spawn_fn(local_job, 1usize, u64::MAX)?;
     i32 base = match (observation.join()) {
-        Result::Ok(value) => value,
-        Result::Err(_) => -1
+        .Ok(value) => value,
+        .Err(_) => -1
     };
-    if (executor.wait().is_err() || base != 41) { return Result::Ok(false); }
+    if (executor.wait().is_err() || base != 41) { return Ok(false); }
 
     auto bonus = Box::new(1)?;
     auto add = [move bonus](i32 n) -> i32 { return n + *bonus.get(); };
@@ -119,8 +119,8 @@ Result<bool, AllocError> run() {
     scope {
         auto child = match (spawn speculative_write(&ready, &changed,
             &mut destination, &mut cancelled, candidate)) {
-            Result::Ok(t) => move t,
-            Result::Err(_) => { return Result::Ok(false); }
+            .Ok(t) => move t,
+            .Err(_) => { return Ok(false); }
         };
         {
             auto guard = ready.lock();
@@ -128,22 +128,22 @@ Result<bool, AllocError> run() {
         }
         child.cancel();
         stopped = match (child.join()) {
-            Result::Err(task::TaskError::Cancelled) => true,
+            .Err(task::TaskError::Cancelled) => true,
             _ => false
         };
     }
     io::println(f"cancelled={cancelled}, destination={destination}");
-    if (!stopped || cancelled != 1 || destination != 0) { return Result::Ok(false); }
+    if (!stopped || cancelled != 1 || destination != 0) { return Ok(false); }
 
     auto pending = PendingWrite { destination: &mut destination, value: candidate };
     i32 committed = pending.commit();
     io::println(f"committed={committed}, destination={destination}");
-    return Result::Ok(committed == 42 && destination == 42);
+    return Ok(committed == 42 && destination == 42);
 }
 
 i32 main() {
     return match (run()) {
-        Result::Ok(true) => { io::println("all checks passed"); 0 },
+        .Ok(true) => { io::println("all checks passed"); 0 },
         _ => { io::println("check failed"); 1 }
     };
 }

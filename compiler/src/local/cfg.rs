@@ -421,7 +421,9 @@ impl Builder<'_> {
                     event,
                 });
             }
-            StmtKind::Expression(value) => self.emit(Operation::Evaluate(*value)),
+            StmtKind::Expression(value) | StmtKind::Discard(value) => {
+                self.emit(Operation::Evaluate(*value))
+            }
             StmtKind::Assign { target, op, value } => {
                 let event = self.event(EventKind::Initialize, statement.span, None);
                 self.emit(Operation::Assign {

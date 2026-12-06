@@ -5,25 +5,25 @@ import std::time;
 
 time::Deadline deadline() {
     return match (time::Deadline::after(time::Duration::from_nanos(1000000000))) {
-        Option::Some(value) => value, _ => time::Deadline::at(time::Instant::now()),
+        .Some(value) => value, _ => time::Deadline::at(time::Instant::now()),
     };
 }
 
 Result<bool, http::Error> incoming() {
-    auto bytes = std::str::as_bytes("POST /objects HTTP/1.1\r\nHost: example\r\nTransfer-Encoding: chunked\r\n\r\n3;x=yes\r\nA\0B\r\n2\r\nCD\r\n0\r\nX-Trailer: ok\r\n\r\nGET /next?ok HTTP/1.1\r\nHost: example\r\n\r\n");
+    auto bytes = b"POST /objects HTTP/1.1\r\nHost: example\r\nTransfer-Encoding: chunked\r\n\r\n3;x=yes\r\nA\0B\r\n2\r\nCD\r\n0\r\nX-Trailer: ok\r\n\r\nGET /next?ok HTTP/1.1\r\nHost: example\r\n\r\n";
     auto stream = http::Connection::<io::SliceReader, effect(io::MemoryStream)>::new(io::reader(bytes));
     auto limits = http::Limits::defaults();
     auto due = deadline();
     auto first = stream.read_request(limits, due)?;
     if (std::str::cmp(first.target.as_str(), "/objects") != 0 || stream.can_reuse()) {
-        return Result::Ok(false);
+        return Ok(false);
     }
     auto body = stream.collect_body(due)?;
     if (!slice::eq_bytes(body.as_slice(), &[65u8, 0, 66, 67, 68]) || !stream.can_reuse()) {
-        return Result::Ok(false);
+        return Ok(false);
     }
     auto second = stream.read_request(limits, due)?;
-    return Result::Ok(std::str::cmp(second.target.as_str(), "/next?ok") == 0);
+    return Ok(std::str::cmp(second.target.as_str(), "/next?ok") == 0);
 }
 
 bool bad_head(&str message, http::Limits limits) {
@@ -33,20 +33,20 @@ bool bad_head(&str message, http::Limits limits) {
 
 Result<bool, http::Error> body_errors() {
     auto truncated = http::Connection::<io::SliceReader, effect(io::MemoryStream)>::new(io::reader(
-        std::str::as_bytes("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab")
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab"
     ));
     auto limits = http::Limits::defaults();
     truncated.read_response("GET", limits, deadline())?;
     if (!match (truncated.collect_body(deadline())) {
-        Result::Err(http::Error::Truncated) => true, _ => false,
-    }) { return Result::Ok(false); }
+        .Err(http::Error::Truncated) => true, _ => false,
+    }) { return Ok(false); }
     limits.body_bytes = 2;
     auto chunked = http::Connection::<io::SliceReader, effect(io::MemoryStream)>::new(io::reader(
-        std::str::as_bytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n123\r\n0\r\n\r\n")
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n123\r\n0\r\n\r\n"
     ));
     chunked.read_response("GET", limits, deadline())?;
-    return Result::Ok(match (chunked.collect_body(deadline())) {
-        Result::Err(http::Error::BodyLimit) => true, _ => false,
+    return Ok(match (chunked.collect_body(deadline())) {
+        .Err(http::Error::BodyLimit) => true, _ => false,
     });
 }
 
@@ -62,12 +62,12 @@ Result<bool, http::Error> outgoing() {
     http::write_response_from::<effect(io::MemoryStream), effect(io::GrowingStream), effect(io::MemoryStream)>(
         &mut transport, &response, &mut source, limits, deadline()
     )?;
-    auto cursor = (move transport).into_stream()?;
-    auto bytes = (move cursor).into_inner();
+    auto cursor = transport.into_stream()?;
+    auto bytes = cursor.into_inner();
     auto reader = http::Connection::<io::SliceReader, effect(io::MemoryStream)>::new(io::reader(bytes.as_slice()));
     auto reply = reader.read_response("GET", limits, deadline())?;
     auto body = reader.collect_body(deadline())?;
-    return Result::Ok(reply.status == 200 && slice::eq_bytes(body.as_slice(), &[65u8, 0, 255]));
+    return Ok(reply.status == 200 && slice::eq_bytes(body.as_slice(), &[65u8, 0, 255]));
 }
 
 struct Replies { io::Cursor<Vec<u8>> input; }
@@ -82,20 +82,20 @@ impl io::Reader<effect(io::MemoryStream)> for Replies {
 impl io::Writer<effect(io::MemoryStream)> for Replies {
     @effects(io::MemoryStream)
     Result<usize, io::Error> write_chunk(&mut self, &[u8] buffer, Option<time::Deadline> end) {
-        return Result::Ok(slice::len(buffer));
+        return Ok(slice::len(buffer));
     }
 }
 
 Result<bool, http::Error> closing_request(bool chunked) {
     auto input = Vec::<u8>::new();
-    auto recipe = std::str::as_bytes("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+    auto recipe = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
     std::vec::extend_bytes(&mut input, recipe, 0, slice::len(recipe))?;
     auto conn = http::Connection::<Replies, effect(io::MemoryStream)>::new(Replies { input: io::Cursor::new(move input) });
     auto headers = http::Headers::new();
     auto request = http::RequestOutput { method: "GET", target: "/", host: "example", headers: &headers, close: true };
     auto limits = http::Limits::defaults();
     auto end = deadline();
-    auto empty = std::str::as_bytes("");
+    auto empty = b"";
     if (chunked) {
         auto payload = io::reader(empty);
         http::write_request_from::<effect(io::MemoryStream), effect(io::MemoryStream), effect(io::MemoryStream)>(
@@ -104,10 +104,10 @@ Result<bool, http::Error> closing_request(bool chunked) {
     } else {
         http::write_request::<effect(io::MemoryStream), effect(io::MemoryStream)>(&mut conn, &request, empty, limits, end)?;
     }
-    if (conn.can_reuse()) { return Result::Ok(false); }
+    if (conn.can_reuse()) { return Ok(false); }
     auto response = conn.read_response("GET", limits, end)?;
     auto body = conn.collect_body(end)?;
-    return Result::Ok(response.status == 200 && slice::eq_bytes(body.as_slice(), std::str::as_bytes("OK"))
+    return Ok(response.status == 200 && slice::eq_bytes(body.as_slice(), b"OK")
         && !conn.can_reuse() && http::write_request::<effect(io::MemoryStream), effect(io::MemoryStream)>(
             &mut conn, &request, empty, limits, end
         ).is_err());
@@ -118,7 +118,7 @@ struct UnusedBody {}
 impl io::Reader<effect(io::MemoryStream)> for UnusedBody {
     @effects(io::MemoryStream)
     Result<usize, io::Error> read_chunk(&mut self, &mut [u8] buffer, usize start, Option<time::Deadline> end) {
-        return Result::Err(io::Error { code: io::INVALID_TRANSFER, written: 0 });
+        return Err(io::Error { code: io::INVALID_TRANSFER, written: 0 });
     }
 }
 
@@ -132,31 +132,31 @@ Result<bool, http::Error> head_from_stream() {
     http::write_response_from::<effect(io::MemoryStream), effect(io::GrowingStream), effect(io::MemoryStream)>(
         &mut output, &response, &mut source, http::Limits::defaults(), deadline()
     )?;
-    auto cursor = (move output).into_stream()?;
-    auto wire = (move cursor).into_inner();
-    return Result::Ok(slice::eq_bytes(wire.as_slice(), std::str::as_bytes("HTTP/1.1 200 \r\n\r\n")));
+    auto cursor = output.into_stream()?;
+    auto wire = cursor.into_inner();
+    return Ok(slice::eq_bytes(wire.as_slice(), b"HTTP/1.1 200 \r\n\r\n"));
 }
 
 Result<bool, http::Error> optional_reason_and_extension_budget() {
     auto limits = http::Limits::defaults();
     limits.header_bytes = 64;
-    auto input = io::reader(std::str::as_bytes(
-        "HTTP/1.1 200\r\nTransfer-Encoding: chunked\r\n\r\n1;v=012345678901234567890123456789\r\nA\r\n0;v=012345678901234567890123456789\r\n\r\n"
-    ));
+    auto input = io::reader(
+        b"HTTP/1.1 200\r\nTransfer-Encoding: chunked\r\n\r\n1;v=012345678901234567890123456789\r\nA\r\n0;v=012345678901234567890123456789\r\n\r\n"
+    );
     auto conn = http::Connection::<io::SliceReader, effect(io::MemoryStream)>::new(move input);
     auto end = deadline();
     auto head = conn.read_response("GET", limits, end)?;
     u8[1] payload = [0];
     if (head.status != 200 || conn.read_body(&mut payload, end)? != 1 || payload[0] != 65) {
-        return Result::Ok(false);
+        return Ok(false);
     }
-    return Result::Ok(match (conn.read_body(&mut payload, end)) {
-        Result::Err(http::Error::BodyLimit) => !conn.can_reuse(), _ => false,
+    return Ok(match (conn.read_body(&mut payload, end)) {
+        .Err(http::Error::BodyLimit) => !conn.can_reuse(), _ => false,
     });
 }
 
 i32 main() {
-    if (!match (incoming()) { Result::Ok(true) => true, _ => false }) { return 1; }
+    if (!match (incoming()) { .Ok(true) => true, _ => false }) { return 1; }
     auto limits = http::Limits::defaults();
     if (!bad_head("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", limits)
         || !bad_head("GET / HTTP/1.1\nHost: a\n\n", limits)
@@ -164,10 +164,10 @@ i32 main() {
         || !bad_head("GET / HTTP/1.1\r\nHost : a\r\n\r\n", limits)) { return 2; }
     limits.header_bytes = 16;
     if (!bad_head("GET / HTTP/1.1\r\nHost: a\r\n\r\n", limits)) { return 3; }
-    if (!match (body_errors()) { Result::Ok(true) => true, _ => false }) { return 4; }
-    if (!match (outgoing()) { Result::Ok(true) => true, _ => false }) { return 5; }
-    if (!match (closing_request(false)) { Result::Ok(true) => true, _ => false }) { return 6; }
-    if (!match (closing_request(true)) { Result::Ok(true) => true, _ => false }) { return 7; }
-    if (!match (head_from_stream()) { Result::Ok(true) => true, _ => false }) { return 8; }
-    return if (match (optional_reason_and_extension_budget()) { Result::Ok(true) => true, _ => false }) { 0 } else { 9 };
+    if (!match (body_errors()) { .Ok(true) => true, _ => false }) { return 4; }
+    if (!match (outgoing()) { .Ok(true) => true, _ => false }) { return 5; }
+    if (!match (closing_request(false)) { .Ok(true) => true, _ => false }) { return 6; }
+    if (!match (closing_request(true)) { .Ok(true) => true, _ => false }) { return 7; }
+    if (!match (head_from_stream()) { .Ok(true) => true, _ => false }) { return 8; }
+    return if (match (optional_reason_and_extension_budget()) { .Ok(true) => true, _ => false }) { 0 } else { 9 };
 }

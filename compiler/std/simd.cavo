@@ -155,11 +155,11 @@ pub Result<Vector<T, N>, AccessError> gather<T: Lane, const usize N>(
     for (usize lane = 0; lane < N; lane += 1) {
         if (mask.lanes[lane]) {
             usize index = indices.lanes[lane];
-            if (index >= length) { return Result::Err(AccessError::Bounds); }
+            if (index >= length) { return Err(AccessError::Bounds); }
             result[lane] = source[index];
         }
     }
-    return Result::Ok(Vector { lanes: result });
+    return Ok(Vector { lanes: result });
 }
 
 @effects(write_memory, poll, cancel)
@@ -170,17 +170,17 @@ pub Result<void, AccessError> scatter<T: Lane, const usize N>(
     for (usize lane = 0; lane < N; lane += 1) {
         if (!mask.lanes[lane]) { continue; }
         usize index = indices.lanes[lane];
-        if (index >= length) { return Result::Err(AccessError::Bounds); }
+        if (index >= length) { return Err(AccessError::Bounds); }
         for (usize other = 0; other < lane; other += 1) {
             if (mask.lanes[other] && indices.lanes[other] == index) {
-                return Result::Err(AccessError::Overlap);
+                return Err(AccessError::Overlap);
             }
         }
     }
     for (usize lane = 0; lane < N; lane += 1) {
         if (mask.lanes[lane]) { destination[indices.lanes[lane]] = values.lanes[lane]; }
     }
-    return Result::Ok(());
+    return Ok(());
 }
 
 @effects(write_memory, poll, cancel)
@@ -192,11 +192,11 @@ pub Result<Vector<T, N>, AccessError> load<T: Lane, const usize N>(
     for (usize lane = 0; lane < N; lane += 1) {
         if (!mask.lanes[lane]) { continue; }
         if (offset >= length || lane >= length - offset) {
-            return Result::Err(AccessError::Bounds);
+            return Err(AccessError::Bounds);
         }
         result[lane] = source[offset + lane];
     }
-    return Result::Ok(Vector { lanes: result });
+    return Ok(Vector { lanes: result });
 }
 
 @effects(write_memory, poll, cancel)
@@ -206,13 +206,13 @@ pub Result<void, AccessError> store<T: Lane, const usize N>(
     usize length = slice::len(&*destination);
     for (usize lane = 0; lane < N; lane += 1) {
         if (mask.lanes[lane] && (offset >= length || lane >= length - offset)) {
-            return Result::Err(AccessError::Bounds);
+            return Err(AccessError::Bounds);
         }
     }
     for (usize lane = 0; lane < N; lane += 1) {
         if (mask.lanes[lane]) { destination[offset + lane] = values.lanes[lane]; }
     }
-    return Result::Ok(());
+    return Ok(());
 }
 
 @effects(write_memory, poll, cancel)

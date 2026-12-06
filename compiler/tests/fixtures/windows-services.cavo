@@ -12,13 +12,13 @@ Result<bool, io::Error> file_round_trip() {
     u8[3] bytes = [1, 0, 255];
     file.write_all(&bytes)?;
     file.sync_all()?;
-    (move file).close()?;
+    file.close()?;
     auto reader = fs::File::open("managed-io.tmp")?;
     u8[3] output = [0; 3];
     usize count = reader.read_at(&mut output, 0)?;
-    (move reader).close()?;
+    reader.close()?;
     fs::remove_file("managed-io.tmp")?;
-    return Result::Ok(count == 3 && slice::eq_bytes(&bytes, &output));
+    return Ok(count == 3 && slice::eq_bytes(&bytes, &output));
 }
 
 Result<bool, io::Error> tcp_round_trip() {
@@ -28,15 +28,15 @@ Result<bool, io::Error> tcp_round_trip() {
     u8[3] bytes = [3, 0, 255];
     client.write_all(&bytes)?;
     u8[3] output = [0; 3];
-    server.read_exact(&mut output, none)?;
-    return Result::Ok(slice::eq_bytes(&bytes, &output));
+    server.read_exact(&mut output, None)?;
+    return Ok(slice::eq_bytes(&bytes, &output));
 }
 
 Result<bool, process::Error> process_round_trip(&str program) {
     auto child = process::Command::new(program)?;
     child.arg(CHILD_ARG)?;
     auto output = child.output_with_limit(128)?;
-    return Result::Ok(match (output.status) {
+    return Ok(match (output.status) {
         process::ExitStatus::Exited(42) => slice::eq_bytes(output.stdout.as_slice(), &CHILD_BYTES),
         _ => false,
     });
@@ -44,18 +44,18 @@ Result<bool, process::Error> process_round_trip(&str program) {
 
 i32 main() {
     match (env::arg(1)) {
-        Result::Ok(Option::Some(argument)) => {
+        .Ok(.Some(argument)) => {
             if (std::str::cmp(argument.as_str(), CHILD_ARG) != 0) { return 4; }
             return if (io::print_bytes(&CHILD_BYTES, 3).is_ok()) { 42 } else { 5 };
         },
         _ => {},
-    };
-    if (!match (file_round_trip()) { Result::Ok(true) => true, _ => false }) { return 1; }
-    if (!match (tcp_round_trip()) { Result::Ok(true) => true, _ => false }) { return 2; }
+    }
+    if (!match (file_round_trip()) { .Ok(true) => true, _ => false }) { return 1; }
+    if (!match (tcp_round_trip()) { .Ok(true) => true, _ => false }) { return 2; }
     auto program = match (env::arg(0)) {
-        Result::Ok(Option::Some(argument)) => move argument, _ => { return 3; },
+        .Ok(.Some(argument)) => move argument, _ => { return 3; },
     };
     return if (match (process_round_trip(program.as_str())) {
-        Result::Ok(true) => true, _ => false,
+        .Ok(true) => true, _ => false,
     }) { 0 } else { 3 };
 }

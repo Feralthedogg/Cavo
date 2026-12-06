@@ -1,20 +1,53 @@
 use super::*;
+use std::collections::HashMap;
 
-pub(crate) fn dependencies(
-    body: &Body,
-    hir: &hir::Program,
-    properties: &Properties,
-) -> BTreeSet<hir::DefId> {
-    let mut dependencies = BTreeSet::new();
-    for block in &body.blocks {
-        if let Terminator::Drop { place, .. } = &block.terminator
-            && let Some(ty) = place_type(body, place, hir, properties)
-            && let Some(methods) = methods(ty, hir, properties)
-        {
-            dependencies.extend(methods);
+/// Destructor selection for one immutable HIR and storage-shape snapshot.
+pub(crate) struct Dependencies<'a> {
+    hir: &'a hir::Program,
+    properties: &'a Structural,
+    methods: HashMap<TyId, Option<Box<[hir::DefId]>>>,
+    remaining: usize,
+}
+
+impl<'a> Dependencies<'a> {
+    pub(crate) fn new(hir: &'a hir::Program, properties: &'a Structural) -> Self {
+        Self {
+            hir,
+            properties,
+            methods: HashMap::new(),
+            remaining: 65_536,
         }
     }
-    dependencies
+
+    pub(crate) fn for_body(&mut self, body: &Body) -> BTreeSet<hir::DefId> {
+        let mut dependencies = BTreeSet::new();
+        for block in &body.blocks {
+            if let Terminator::Drop { place, .. } = &block.terminator
+                && let Some(ty) = place_type(body, place, self.hir, self.properties)
+                && self.properties.get(ty).may_drop
+            {
+                self.extend(ty, &mut dependencies);
+            }
+        }
+        dependencies
+    }
+
+    fn extend(&mut self, ty: TyId, dependencies: &mut BTreeSet<hir::DefId>) {
+        if let Some(cached) = self.methods.get(&ty) {
+            dependencies.extend(cached.iter().flatten().copied());
+            return;
+        }
+        let selected = methods(ty, self.hir, self.properties);
+        dependencies.extend(selected.iter().flatten().copied());
+        // Charge one slot per queried type and one per retained method. Large
+        // dependency sets can still be used even when there is no cache room.
+        let cost = 1 + selected.as_ref().map_or(0, BTreeSet::len);
+        if let Some(remaining) = self.remaining.checked_sub(cost) {
+            self.remaining = remaining;
+            self.methods
+                .insert(ty, selected.map(|methods| methods.into_iter().collect()));
+        }
+    }
 }
 
 pub(in crate::mir::borrow) fn known(
@@ -41,7 +74,7 @@ pub(in crate::mir::borrow) fn preserves_origins(
     summary: &FunctionSummary,
     frame: &Frame,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
 ) -> bool {
     if !summary.complete || summary.limited || summary.panic.is_some() || summary.cancel.is_some() {
         return false;
@@ -65,7 +98,7 @@ fn scalar_target(
     target: &Footprint,
     frame: &Frame,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
 ) -> bool {
     let Some(input) = frame.inputs.get(target.input as usize) else {
         return false;
@@ -114,7 +147,7 @@ fn scalar_target(
     )
 }
 
-fn methods(ty: TyId, hir: &hir::Program, properties: &Properties) -> Option<BTreeSet<hir::DefId>> {
+fn methods(ty: TyId, hir: &hir::Program, properties: &Structural) -> Option<BTreeSet<hir::DefId>> {
     let mut methods = BTreeSet::new();
     let mut seen = HashSet::new();
     let mut pending = vec![ty];
@@ -182,7 +215,7 @@ fn place_type(
     body: &Body,
     place: &Place,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
 ) -> Option<TyId> {
     let local = body.local(place.local);
     let mut ty = local.ty;
@@ -215,4 +248,60 @@ fn place_type(
         };
     }
     Some(ty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_dependencies_distinguish_instantiations_of_the_same_record() {
+        let mut compilation = crate::Compilation::default();
+        let file = compilation
+            .sources
+            .add(
+                "drop-dependencies.cavo",
+                "
+            @lang(drop) trait Drop { void drop(&mut self); }
+            struct First {} impl Drop for First { void drop(&mut self) {} }
+            struct Second {} impl Drop for Second { void drop(&mut self) {} }
+            struct Wrapper<T> { T item; }
+            void first(Wrapper<First> value) {}
+            void second(Wrapper<Second> value) {}
+        "
+                .into(),
+            )
+            .unwrap();
+        compilation.parse(file);
+        let mut hir = compilation
+            .check_types()
+            .unwrap_or_else(|| panic!("{:#?}", compilation.diagnostics));
+        let mir = crate::mir::lower(&mut hir).unwrap();
+        mir.validate(&mut hir).unwrap();
+        let properties = Structural::compute(&mut hir);
+        let mut dependencies = Dependencies::new(&hir, &properties);
+        for (function, payload) in [("first", "First"), ("second", "Second"), ("first", "First")] {
+            let body = mir
+                .functions
+                .iter()
+                .find(|body| {
+                    compilation
+                        .symbols
+                        .get(hir.definitions[body.definition].name)
+                        == function
+                })
+                .unwrap();
+            let ty = hir
+                .definitions
+                .iter()
+                .find(|d| compilation.symbols.get(d.name) == payload)
+                .unwrap()
+                .ty;
+            let drop = hir::traits::select_drop(&hir, ty).unwrap().unwrap();
+            assert_eq!(
+                dependencies.for_body(body),
+                BTreeSet::from([drop.definition])
+            );
+        }
+    }
 }

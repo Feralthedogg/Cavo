@@ -1,4 +1,4 @@
-use super::{FileId, Span, navigation, quote, range, utf16_position, workspace::Workspace};
+use super::{FileId, SourceFile, Span, navigation, quote, range, workspace::Workspace};
 use crate::{
     hir::{self, DefId, DefinitionKind as D, ExprKind},
     syntax::ast::{Item, ItemKind},
@@ -7,52 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const LEGEND: &str = r#"{"tokenTypes":["type","struct","enum","interface","enumMember","function","method","property","parameter","variable"],"tokenModifiers":["declaration"]}"#;
 
-const MAX_SYMBOLS: usize = 256;
 const MAX_TOKENS: usize = 40_000;
 
 impl Workspace {
-    pub(super) fn workspace_symbols(&self, query: &str) -> String {
-        let Some(program) = &self.program else {
-            return "[]".into();
-        };
-        let query = query.to_ascii_lowercase();
-        let mut matches = Vec::new();
-        for d in &program.definitions {
-            let name = self.compilation.symbols.get(d.name);
-            let lower = name.to_ascii_lowercase();
-            let Some(score) = lower.find(&query) else {
-                continue;
-            };
-            let Some(kind) = symbol_kind(d.kind) else {
-                continue;
-            };
-            let Some((uri, source, span)) = self.original_span(d.span) else {
-                continue;
-            };
-            if source.slice(span) != name {
-                continue;
-            }
-            let container = program.modules[d.module.0 as usize]
-                .path
-                .iter()
-                .map(|&s| self.compilation.symbols.get(s))
-                .filter(|p| !p.starts_with("__cavo_pkg_"))
-                .collect::<Vec<_>>()
-                .join("::");
-            matches.push((score, name, span.start, format!(
-                r#"{{"name":{},"kind":{kind},"location":{{"uri":{},"range":{}}},"containerName":{}}}"#,
-                quote(name), quote(uri), range(source, span), quote(&container),
-            )));
-        }
-        matches.sort_unstable();
-        list(
-            matches
-                .into_iter()
-                .take(MAX_SYMBOLS)
-                .map(|(_, _, _, item)| item),
-        )
-    }
-
     pub(super) fn document_symbols(&self, file: FileId) -> String {
         let ast = &self.compilation.ast;
         let Some(module) = ast.modules.iter().find(|m| m.file == file) else {
@@ -150,7 +107,7 @@ impl Workspace {
     }
 
     pub(super) fn semantic_tokens(&self, id: FileId) -> String {
-        let Some(uri) = self.uri(id) else {
+        let Some((uri, source)) = self.uri(id).zip(self.source(id)) else {
             return r#"{"data":[]}"#.into();
         };
         let mut tokens = BTreeMap::new();
@@ -158,7 +115,7 @@ impl Workspace {
             let Some(file) = view.file(uri) else { continue };
             self.collect_tokens(view, file, &mut tokens);
         }
-        encode_tokens(tokens)
+        encode_tokens(source, tokens)
     }
 
     fn collect_tokens(&self, view: &Self, file: FileId, tokens: &mut Tokens) {
@@ -186,9 +143,7 @@ impl Workspace {
         {
             return;
         }
-        let slot = tokens
-            .entry(utf16_position(source, span.start))
-            .or_insert(token);
+        let slot = tokens.entry(span.start).or_insert(token);
         if token.declaration && !slot.declaration {
             *slot = token;
         }
@@ -261,7 +216,7 @@ struct Token {
     kind: u8,
     declaration: bool,
 }
-type Tokens = BTreeMap<(usize, usize), Token>;
+type Tokens = BTreeMap<u32, Token>;
 
 fn collect_locals(
     view: &Workspace,
@@ -307,12 +262,14 @@ fn collect_locals(
     }
 }
 
-fn encode_tokens(tokens: Tokens) -> String {
+fn encode_tokens(source: &SourceFile, tokens: Tokens) -> String {
     use std::fmt::Write;
     let mut data = String::from(r#"{"data":["#);
+    let mut cursor = source.utf16_cursor();
     let mut previous = (0, 0);
     let mut end = 0;
-    for ((line, start), token) in tokens.into_iter().take(MAX_TOKENS) {
+    for (offset, token) in tokens.into_iter().take(MAX_TOKENS) {
+        let (line, start) = cursor.advance(offset);
         if line == previous.0 && start < end {
             continue;
         }
@@ -349,19 +306,6 @@ fn token_kind(kind: D, method: bool) -> Option<u8> {
         D::Function if method => 6,
         D::Function | D::Contract => 5,
         D::Global => 9,
-        D::Impl => return None,
-    })
-}
-
-fn symbol_kind(kind: D) -> Option<u8> {
-    Some(match kind {
-        D::Function | D::Contract => 12,
-        D::Record | D::Union => 23,
-        D::Enum => 10,
-        D::Variant { .. } => 22,
-        D::Trait => 11,
-        D::Global => 14,
-        D::TypeAlias | D::EffectAlias => 5,
         D::Impl => return None,
     })
 }

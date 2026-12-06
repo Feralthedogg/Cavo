@@ -16,8 +16,18 @@ impl Interner {
         if let Some(&symbol) = self.indices.get(value) {
             return symbol;
         }
+        self.insert(Arc::from(value))
+    }
+
+    pub(crate) fn intern_shared(&mut self, value: &Arc<str>) -> Symbol {
+        if let Some(&symbol) = self.indices.get(value) {
+            return symbol;
+        }
+        self.insert(Arc::clone(value))
+    }
+
+    fn insert(&mut self, value: Arc<str>) -> Symbol {
         let symbol = Symbol(u32::try_from(self.values.len()).expect("symbol table exhausted"));
-        let value: Arc<str> = Arc::from(value);
         self.values.push(Arc::clone(&value));
         self.indices.insert(value, symbol);
         symbol
@@ -36,5 +46,9 @@ impl Interner {
             .iter()
             .enumerate()
             .map(|(index, text)| (Symbol(index as u32), text.as_ref()))
+    }
+
+    pub(crate) fn into_names(self) -> Vec<Arc<str>> {
+        self.values
     }
 }

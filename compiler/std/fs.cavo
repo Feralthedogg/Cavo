@@ -52,14 +52,14 @@ i32 read_dir_raw(&str path, &mut [u8] names, &mut usize bytes);
 
 @effects() @bounded
 Result<usize, io::Error> finish_count(i32 code, usize count) {
-    if (code != 0) { return Result::Err(io::Error { code: code, written: count }); }
-    return Result::Ok(count);
+    if (code != 0) { return Err(io::Error { code: code, written: count }); }
+    return Ok(count);
 }
 
 @effects() @bounded
 Result<void, io::Error> finish_unit(i32 code) {
-    if (code != 0) { return Result::Err(io::Error { code: code, written: 0 }); }
-    return Result::Ok(());
+    if (code != 0) { return Err(io::Error { code: code, written: 0 }); }
+    return Ok(());
 }
 
 impl Drop for File {
@@ -77,11 +77,11 @@ impl io::Reader<effect(io::OsStream)> for File {
     @effects(io::OsStream)
     Result<usize, io::Error> read_chunk(&mut self, &mut [u8] buffer, usize start, Option<std::time::Deadline> deadline) {
         if (deadline.is_some()) {
-            return Result::Err(io::Error { code: io::DEADLINE_UNSUPPORTED, written: 0 });
+            return Err(io::Error { code: io::DEADLINE_UNSUPPORTED, written: 0 });
         }
         return match (slice::split_at_mut(buffer, start)) {
-            Option::Some(parts) => self.read(move parts.right),
-            Option::None => Result::Err(io::Error { code: io::INVALID_TRANSFER, written: 0 }),
+            .Some(parts) => self.read(move parts.right),
+            .None => Err(io::Error { code: io::INVALID_TRANSFER, written: 0 }),
         };
     }
 }
@@ -90,7 +90,7 @@ impl io::Writer<effect(io::OsStream)> for File {
     @effects(io::OsStream)
     Result<usize, io::Error> write_chunk(&mut self, &[u8] buffer, Option<std::time::Deadline> deadline) {
         if (deadline.is_some()) {
-            return Result::Err(io::Error { code: io::DEADLINE_UNSUPPORTED, written: 0 });
+            return Err(io::Error { code: io::DEADLINE_UNSUPPORTED, written: 0 });
         }
         return self.write(buffer);
     }
@@ -127,8 +127,8 @@ impl File {
     Result<File, io::Error> open_mode(&str path, i32 mode) {
         i64 handle = -1;
         i32 code = open_raw(path, mode, &mut handle);
-        if (code != 0) { return Result::Err(io::Error { code: code, written: 0 }); }
-        return Result::Ok(File { handle: handle });
+        if (code != 0) { return Err(io::Error { code: code, written: 0 }); }
+        return Ok(File { handle: handle });
     }
 
     @effects(write_memory, ffi, poll, park, cancel)
@@ -164,7 +164,7 @@ impl File {
     Result<u64, io::Error> control(&self, i32 operation, u64 value) {
         u64 out = 0;
         finish_unit(control_raw(self.handle, operation, value, &mut out))?;
-        return Result::Ok(out);
+        return Ok(out);
     }
 
     @effects(FileControl)
@@ -173,14 +173,14 @@ impl File {
     @effects(FileControl)
     pub Result<void, io::Error> truncate(&mut self, u64 length) {
         self.control(1, length)?;
-        return Result::Ok(());
+        return Ok(());
     }
 
     // Ok(false) means another open file description already holds the lock.
     // Closing the file releases the lock, including on Drop and process exit.
     @effects(FileControl)
     pub Result<bool, io::Error> try_lock_exclusive(&mut self) {
-        return Result::Ok(self.control(2, 0)? != 0);
+        return Ok(self.control(2, 0)? != 0);
     }
 
     @effects(FileControl)
@@ -193,11 +193,11 @@ impl File {
         while (offset < total) {
             usize count = 0;
             i32 code = write_raw(self.handle, buffer, offset, u64::MAX, &mut count);
-            if (code != 0) { return Result::Err(io::Error { code: code, written: offset }); }
-            if (count == 0) { return Result::Err(io::Error { code: 5, written: offset }); }
+            if (code != 0) { return Err(io::Error { code: code, written: offset }); }
+            if (count == 0) { return Err(io::Error { code: 5, written: offset }); }
             offset += count;
         }
-        return Result::Ok(offset);
+        return Ok(offset);
     }
 
     @effects(write_memory, ffi, block, poll, cancel)
@@ -219,8 +219,8 @@ pub Result<Metadata, io::Error> metadata(&str path) {
     u64 size = 0;
     u32 kind = 0;
     i32 code = stat_raw(path, &mut size, &mut kind);
-    if (code != 0) { return Result::Err(io::Error { code: code, written: 0 }); }
-    return Result::Ok(Metadata { size: size, is_file: kind == 1, is_dir: kind == 2 });
+    if (code != 0) { return Err(io::Error { code: code, written: 0 }); }
+    return Ok(Metadata { size: size, is_file: kind == 1, is_dir: kind == 2 });
 }
 
 @effects(write_memory, ffi, block, poll, cancel)
@@ -247,34 +247,34 @@ pub Result<void, io::Error> create_dir(&str path) {
 @effects(io::OsStream, alloc, free_memory)
 pub Result<Vec<Vec<u8>>, ReadDirError> read_dir(&str path) {
     usize capacity = 4096;
-    while (true) {
+    loop {
         auto names = std::vec::zeroed_bytes(capacity)?;
         usize count = 0;
         i32 code = read_dir_raw(path, names.as_mut_slice(), &mut count);
         if (code == 0) { return split_directory_names(names.as_slice(), count); }
         if (count <= capacity || count > DIRECTORY_BYTES_LIMIT) {
-            return Result::Err(ReadDirError::Os(io::Error { code, written: 0 }));
+            return Err(ReadDirError::Os(io::Error { code, written: 0 }));
         }
         usize doubled = capacity * 2;
         if (doubled > DIRECTORY_BYTES_LIMIT) { doubled = DIRECTORY_BYTES_LIMIT; }
         capacity = if (count > doubled) { count } else { doubled };
     }
-    return Result::Err(ReadDirError::InvalidListing);
+    return Err(ReadDirError::InvalidListing);
 }
 
 @effects(alloc, write_memory, free_memory, poll, cancel)
 Result<Vec<Vec<u8>>, ReadDirError> split_directory_names(&[u8] bytes, usize count) {
-    if (count > slice::len(bytes)) { return Result::Err(ReadDirError::InvalidListing); }
+    if (count > slice::len(bytes)) { return Err(ReadDirError::InvalidListing); }
     auto entries = Vec::<Vec<u8>>::new();
     usize start = 0;
     for (usize end = 0; end < count; end += 1) {
         if (bytes[end] != 0) { continue; }
-        if (start == end) { return Result::Err(ReadDirError::InvalidListing); }
+        if (start == end) { return Err(ReadDirError::InvalidListing); }
         auto name = Vec::<u8>::with_capacity(end - start)?;
         std::vec::extend_bytes(&mut name, bytes, start, end - start)?;
-        if (entries.push(move name).is_err()) { return Result::Err(ReadDirError::Allocation); }
+        if (entries.push(move name).is_err()) { return Err(ReadDirError::Allocation); }
         start = end + 1;
     }
-    if (start != count) { return Result::Err(ReadDirError::InvalidListing); }
-    return Result::Ok(move entries);
+    if (start != count) { return Err(ReadDirError::InvalidListing); }
+    return Ok(move entries);
 }

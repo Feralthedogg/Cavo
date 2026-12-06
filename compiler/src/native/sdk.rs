@@ -8,10 +8,10 @@ use std::{collections::BTreeMap, ffi::OsString, io::Read};
 mod release;
 pub(crate) use release::prepare as prepare_archive;
 
-pub const LLAM_RELEASE: &str = "3.0.1";
+pub const LLAM_RELEASE: &str = "3.1.0";
 pub const LLAM_PUBLIC_ABI: &str = "2.7";
-pub const LLAM_SDK_DIRECTORY: &str = "llam-3.0.1-15aa2f73";
-pub const LLAM_REVISION: &str = "15aa2f73aa4f737dfbd177d781a47a35b7ea934b";
+pub const LLAM_SDK_DIRECTORY: &str = "llam-3.1.0-9f285eb3";
+pub const LLAM_REVISION: &str = "9f285eb35a9dde063dd036d26e4eea7e0afd53e2";
 /// Usable bytes of `LLAM_STACK_CLASS_DEFAULT` at [`LLAM_REVISION`], excluding
 /// the guard page (`llam_stack_bytes` in src/core/context/stack_sample.c).
 /// Cavo spawns every task, including the root task, with the default class.
@@ -38,11 +38,11 @@ pub(super) const NATIVE_VERIFIER: &str = if cfg!(windows) {
     "bin/llam-managed-verify"
 };
 
-const SOURCE_FILES: [(&str, &str, &str); 6] = [
+const SOURCE_FILES: [(&str, &str, &str); 7] = [
     (
         "include/llam/runtime.h",
         "include/llam/runtime.h",
-        "sha256:7995c6653d6df18414b012ba0e08dd638d94b70b632b65dca7ec8b32d42db4df",
+        "sha256:c993ef6e1da10f75014166d63a9accb6ceb19be97114d1edf7dea1be4e97cdc9",
     ),
     (
         "include/llam/managed.h",
@@ -62,7 +62,12 @@ const SOURCE_FILES: [(&str, &str, &str); 6] = [
     (
         "tools/preempt/managed_verify.py",
         "libexec/llam/managed_verify.py",
-        "sha256:9330776cf4dee8654ea35685780827bbda051ac00074b9a8ec077cd9fe02f111",
+        "sha256:cb466f9cd99f9a1471c81d17886e9d64a1fe1f1551f06ccdf1eb8b5534b333b7",
+    ),
+    (
+        "tools/preempt/managed_driver.py",
+        "libexec/llam/managed_driver.py",
+        "sha256:b3b5bb981989de58f8451b6cf93efd8035705d0bcbe6eb62d91bc49267849515",
     ),
     // Keep the independent reference decoder usable by SDK mutation tests.
     (

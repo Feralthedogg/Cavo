@@ -106,13 +106,11 @@ impl<'a> Drop for Section<'a> {
 
 // ------------------------------------------------------- 1. bytecode VM
 
-@derive(Debug)
+@derive(Debug, Copy)
 enum Op { Push(i64), Load(usize), Store(usize), Add, Sub, Mul, Div, Mod, Assert, Jz(usize), Jmp(usize), Halt }
-impl Copy for Op {}
 
-@derive(Debug, PartialEq, Eq)
+@derive(Debug, PartialEq, Eq, Copy)
 enum VmError { StackOverflow, StackUnderflow, DivideByZero, Overflow, BadSlot(usize), BadJump(usize), StepLimit(u64) }
-impl Copy for VmError {}
 
 struct Stack<const usize N> { i64[N] items; usize len; }
 
@@ -120,16 +118,16 @@ impl<const usize N> Stack<N> {
     Self new() { return Stack { items: [0; N], len: 0 }; }
 
     Result<usize, VmError> push(&mut self, i64 value) {
-        if (self.len == N) { return Result::Err(VmError::StackOverflow); }
+        if (self.len == N) { return Err(VmError::StackOverflow); }
         self.items[self.len] = value;
         self.len += 1;
-        return Result::Ok(self.len);
+        return Ok(self.len);
     }
 
     Result<i64, VmError> pop(&mut self) {
-        if (self.len == 0) { return Result::Err(VmError::StackUnderflow); }
+        if (self.len == 0) { return Err(VmError::StackUnderflow); }
         self.len -= 1;
-        return Result::Ok(self.items[self.len]);
+        return Ok(self.items[self.len]);
     }
 }
 
@@ -146,8 +144,8 @@ u64 magnitude(i64 v) {
 
 Result<i64, VmError> checked_mul(i64 a, i64 b) {
     i128 product = (a as i128) * (b as i128);
-    if (product > (MAX as i128) || product < (MIN as i128)) { return Result::Err(VmError::Overflow); }
-    return Result::Ok(product as i64);
+    if (product > (MAX as i128) || product < (MIN as i128)) { return Err(VmError::Overflow); }
+    return Ok(product as i64);
 }
 
 // One interpreter loop with every opcode in a single match.
@@ -158,29 +156,29 @@ Result<i64, VmError> run<const usize P>(&Op[P] code, u64 limit) {
     u64 steps = 0;
     while (pc < P) {
         steps += 1;
-        if (steps > limit) { return Result::Err(VmError::StepLimit(limit)); }
+        if (steps > limit) { return Err(VmError::StepLimit(limit)); }
         Op op = code[pc];
         pc += 1;
         match (op) {
             Op::Push(value) => { stack.push(value)?; },
             Op::Load(slot) => {
-                if (slot >= 8) { return Result::Err(VmError::BadSlot(slot)); }
+                if (slot >= 8) { return Err(VmError::BadSlot(slot)); }
                 stack.push(slots[slot])?;
             },
             Op::Store(slot) => {
-                if (slot >= 8) { return Result::Err(VmError::BadSlot(slot)); }
+                if (slot >= 8) { return Err(VmError::BadSlot(slot)); }
                 slots[slot] = stack.pop()?;
             },
             Op::Add => {
                 i64 b = stack.pop()?;
                 i64 a = stack.pop()?;
-                if ((b > 0 && a > MAX - b) || (b < 0 && a < MIN - b)) { return Result::Err(VmError::Overflow); }
+                if ((b > 0 && a > MAX - b) || (b < 0 && a < MIN - b)) { return Err(VmError::Overflow); }
                 stack.push(a + b)?;
             },
             Op::Sub => {
                 i64 b = stack.pop()?;
                 i64 a = stack.pop()?;
-                if ((b < 0 && a > MAX + b) || (b > 0 && a < MIN + b)) { return Result::Err(VmError::Overflow); }
+                if ((b < 0 && a > MAX + b) || (b > 0 && a < MIN + b)) { return Err(VmError::Overflow); }
                 stack.push(a - b)?;
             },
             Op::Mul => {
@@ -191,15 +189,15 @@ Result<i64, VmError> run<const usize P>(&Op[P] code, u64 limit) {
             Op::Div => {
                 i64 b = stack.pop()?;
                 i64 a = stack.pop()?;
-                if (b == 0) { return Result::Err(VmError::DivideByZero); }
-                if (a == MIN && b == -1) { return Result::Err(VmError::Overflow); }
+                if (b == 0) { return Err(VmError::DivideByZero); }
+                if (a == MIN && b == -1) { return Err(VmError::Overflow); }
                 stack.push(a / b)?;
             },
             Op::Mod => {
                 i64 b = stack.pop()?;
                 i64 a = stack.pop()?;
-                if (b == 0) { return Result::Err(VmError::DivideByZero); }
-                if (a == MIN && b == -1) { return Result::Err(VmError::Overflow); }
+                if (b == 0) { return Err(VmError::DivideByZero); }
+                if (a == MIN && b == -1) { return Err(VmError::Overflow); }
                 stack.push(a % b)?;
             },
             Op::Assert => {
@@ -208,16 +206,16 @@ Result<i64, VmError> run<const usize P>(&Op[P] code, u64 limit) {
             Op::Jz(target) => {
                 i64 condition = stack.pop()?;
                 if (condition == 0) {
-                    if (target > P) { return Result::Err(VmError::BadJump(target)); }
+                    if (target > P) { return Err(VmError::BadJump(target)); }
                     pc = target;
                 }
             },
             Op::Jmp(target) => {
-                if (target > P) { return Result::Err(VmError::BadJump(target)); }
+                if (target > P) { return Err(VmError::BadJump(target)); }
                 pc = target;
             },
             Op::Halt => { return stack.pop(); }
-        };
+        }
     }
     return stack.pop();
 }
@@ -270,32 +268,31 @@ Result<i64, VmError> vm_job(u32 which) {
     };
 }
 
-@derive(Debug, PartialEq, Eq)
+@derive(Debug, PartialEq, Eq, Copy)
 enum Outcome { Value(i64), Fault(VmError), Panicked, Cancelled, NotStarted }
-impl Copy for Outcome {}
 
 Outcome settle<'s>(task::Task<'s, Result<i64, VmError>> t) {
     return match (task::join_result(move t)) {
-        Result::Ok(value) => Outcome::Value(value),
-        Result::Err(task::TaskResultError::Work(error)) => Outcome::Fault(error),
-        Result::Err(task::TaskResultError::Task(task::TaskError::Panicked)) => Outcome::Panicked,
-        Result::Err(task::TaskResultError::Task(task::TaskError::Cancelled)) => Outcome::Cancelled
+        .Ok(value) => Outcome::Value(value),
+        .Err(task::TaskResultError::Work(error)) => Outcome::Fault(error),
+        .Err(task::TaskResultError::Task(task::TaskError::Panicked)) => Outcome::Panicked,
+        .Err(task::TaskResultError::Task(task::TaskError::Cancelled)) => Outcome::Cancelled
     };
 }
 
 void show_outcome(&str label, &Outcome outcome) {
     match (fmt::try_format::<128>(f"  {label:<14} -> {outcome:?}")) {
-        Result::Ok(line) => { line.println(); },
-        Result::Err(_) => { io::println("  <format error>"); }
-    };
+        .Ok(line) => { line.println(); },
+        .Err(_) => { io::println("  <format error>"); }
+    }
 }
 
 void disassemble<const usize P>(&Op[P] code) {
     for (usize pc = 0; pc < P; pc += 1) {
         match (fmt::try_format::<64>(f"    {pc:>2} | {&code[pc]:?}")) {
-            Result::Ok(line) => { line.println(); },
-            Result::Err(_) => { io::println("    <format error>"); }
-        };
+            .Ok(line) => { line.println(); },
+            .Err(_) => { io::println("    <format error>"); }
+        }
     }
 }
 
@@ -314,15 +311,15 @@ Outcome[7] run_jobs() {
         auto t4 = spawn vm_job(4);
         auto t5 = spawn vm_job(5);
         auto t6 = spawn vm_job(6);
-        results[0] = match (move t0) { Result::Ok(t) => settle(move t), Result::Err(_) => Outcome::NotStarted };
-        results[1] = match (move t1) { Result::Ok(t) => settle(move t), Result::Err(_) => Outcome::NotStarted };
-        results[2] = match (move t2) { Result::Ok(t) => settle(move t), Result::Err(_) => Outcome::NotStarted };
-        results[3] = match (move t3) { Result::Ok(t) => settle(move t), Result::Err(_) => Outcome::NotStarted };
-        results[4] = match (move t4) { Result::Ok(t) => settle(move t), Result::Err(_) => Outcome::NotStarted };
-        results[5] = match (move t5) { Result::Ok(t) => settle(move t), Result::Err(_) => Outcome::NotStarted };
+        results[0] = match (move t0) { .Ok(t) => settle(move t), .Err(_) => Outcome::NotStarted };
+        results[1] = match (move t1) { .Ok(t) => settle(move t), .Err(_) => Outcome::NotStarted };
+        results[2] = match (move t2) { .Ok(t) => settle(move t), .Err(_) => Outcome::NotStarted };
+        results[3] = match (move t3) { .Ok(t) => settle(move t), .Err(_) => Outcome::NotStarted };
+        results[4] = match (move t4) { .Ok(t) => settle(move t), .Err(_) => Outcome::NotStarted };
+        results[5] = match (move t5) { .Ok(t) => settle(move t), .Err(_) => Outcome::NotStarted };
         results[6] = match (move t6) {
-            Result::Ok(t) => { t.cancel(); settle(move t) },
-            Result::Err(_) => Outcome::NotStarted
+            .Ok(t) => { t.cancel(); settle(move t) },
+            .Err(_) => Outcome::NotStarted
         };
     }
     return results;
@@ -335,10 +332,10 @@ i32 vm_section(&mut i64 checksum) {
     disassemble(&gcd_program(1071, 462));
 
     io::println("  faults caught in the caller:");
-    Outcome underflow = match (run(&[Op::Add], 100)) { Result::Ok(v) => Outcome::Value(v), Result::Err(e) => Outcome::Fault(e) };
-    Outcome jump = match (run(&[Op::Push(0), Op::Jz(99)], 100)) { Result::Ok(v) => Outcome::Value(v), Result::Err(e) => Outcome::Fault(e) };
-    Outcome slow = match (run(&fibonacci_program(90), 50)) { Result::Ok(v) => Outcome::Value(v), Result::Err(e) => Outcome::Fault(e) };
-    Outcome signs = match (run(&[Op::Push(-100), Op::Push(7), Op::Div, Op::Push(-100), Op::Push(7), Op::Mod, Op::Mul, Op::Halt], 100)) { Result::Ok(v) => Outcome::Value(v), Result::Err(e) => Outcome::Fault(e) };
+    Outcome underflow = match (run(&[Op::Add], 100)) { .Ok(v) => Outcome::Value(v), .Err(e) => Outcome::Fault(e) };
+    Outcome jump = match (run(&[Op::Push(0), Op::Jz(99)], 100)) { .Ok(v) => Outcome::Value(v), .Err(e) => Outcome::Fault(e) };
+    Outcome slow = match (run(&fibonacci_program(90), 50)) { .Ok(v) => Outcome::Value(v), .Err(e) => Outcome::Fault(e) };
+    Outcome signs = match (run(&[Op::Push(-100), Op::Push(7), Op::Div, Op::Push(-100), Op::Push(7), Op::Mod, Op::Mul, Op::Halt], 100)) { .Ok(v) => Outcome::Value(v), .Err(e) => Outcome::Fault(e) };
     show_outcome("underflow", &underflow);
     show_outcome("bad jump", &jump);
     show_outcome("step limit", &slow);
@@ -566,10 +563,10 @@ i32 stats_section(&mut u64 seed) {
         auto c1 = spawn count_range(&values, chunk, 2 * chunk, &mut b1);
         auto c2 = spawn count_range(&values, 2 * chunk, 3 * chunk, &mut b2);
         auto c3 = spawn count_range(&values, 3 * chunk, SAMPLES, &mut b3);
-        match (move c0) { Result::Ok(t) => { auto done = t.join(); }, Result::Err(_) => { count_range(&values, 0, chunk, &mut b0); } };
-        match (move c1) { Result::Ok(t) => { auto done = t.join(); }, Result::Err(_) => { count_range(&values, chunk, 2 * chunk, &mut b1); } };
-        match (move c2) { Result::Ok(t) => { auto done = t.join(); }, Result::Err(_) => { count_range(&values, 2 * chunk, 3 * chunk, &mut b2); } };
-        match (move c3) { Result::Ok(t) => { auto done = t.join(); }, Result::Err(_) => { count_range(&values, 3 * chunk, SAMPLES, &mut b3); } };
+        match (move c0) { .Ok(t) => { auto done = t.join(); }, .Err(_) => { count_range(&values, 0, chunk, &mut b0); } }
+        match (move c1) { .Ok(t) => { auto done = t.join(); }, .Err(_) => { count_range(&values, chunk, 2 * chunk, &mut b1); } }
+        match (move c2) { .Ok(t) => { auto done = t.join(); }, .Err(_) => { count_range(&values, 2 * chunk, 3 * chunk, &mut b2); } }
+        match (move c3) { .Ok(t) => { auto done = t.join(); }, .Err(_) => { count_range(&values, 3 * chunk, SAMPLES, &mut b3); } }
     }
     u32[BUCKETS] sequential = [0; BUCKETS];
     count_range(&values, 0, SAMPLES, &mut sequential);
@@ -607,9 +604,9 @@ u64 fingerprint<T: Hash>(&T value) {
 
 i32 event_value(Event event) {
     return match (move event) {
-        Event::Sample { value: 0..=9, .. } => 1,
-        Event::Sample { value, scale: '℃' } if (value >= 10 && value <= 49) => value,
-        Event::Idle | Event::Offline => 0,
+        .Sample { value: 0..=9, .. } => 1,
+        .Sample { value, scale: '℃' } if (value >= 10 && value <= 49) => value,
+        .Idle | .Offline => 0,
         _ => -1
     };
 }
@@ -625,32 +622,32 @@ i32 values_section() {
     check(&mut failures, original == changed, "derived Clone preserves every field");
     u64 before = fingerprint(&original);
     check(&mut failures, before == fingerprint(&changed), "equal records have equal hashes");
-    match (changed) { Reading { value: ref mut reading, .. } => { *reading = 43; } };
+    match (changed) { Reading { value: ref mut reading, .. } => { *reading = 43; } }
     check(&mut failures, original.value == 42 && changed.value == 43 && original != changed,
-          "ref mut changes the cloned record, not the original");
+        "ref mut changes the cloned record, not the original");
     check(&mut failures, before != fingerprint(&changed), "this changed field changes the example hash");
 
     Event event = Event::Sample { value, scale };
-    i32 cloned = if let (Result::Ok(copy) = event.try_clone()) { event_value(move copy) } else { -1 };
+    i32 cloned = if let .Ok(copy) = event.try_clone() { event_value(move copy) } else { -1 };
     check(&mut failures, cloned == 42, "named payload TryClone and value if let");
     check(&mut failures, event_value(Event::Sample { value: 3, scale }) == 1 &&
-          event_value(Event::Idle) == 0 && event_value(Event::Offline) == 0,
-          "range and OR patterns select the intended arms");
+        event_value(Event::Idle) == 0 && event_value(Event::Offline) == 0,
+        "range and OR patterns select the intended arms");
     check(&mut failures, event_value(Event::Sample { value: 50, scale }) == -1 &&
-          event_value(Event::Sample { value, scale: 'F' }) == -1,
-          "failed guards and unmatched fields reach the fallback");
-    Option<i32> cursor = some(2);
+        event_value(Event::Sample { value, scale: 'F' }) == -1,
+        "failed guards and unmatched fields reach the fallback");
+    Option<i32> cursor = Some(2);
     i32 visits = 0;
-    while let (Option::Some(n) = cursor) {
+    while let .Some(n) = cursor {
         visits += 1;
-        cursor = if (n == 0) { none } else { some(n - 1) };
+        cursor = if (n == 0) { None } else { Some(n - 1) };
     }
     check(&mut failures, visits == 3, "while let tests its updated subject");
     io::println(f"  sensor={original.sensor}, value={original.value}, unit={original.scale}");
     match (fmt::try_format::<128>(f"  {&original:?}")) {
-        Result::Ok(line) => { line.println(); },
-        Result::Err(_) => { check(&mut failures, false, "record Debug fits its output buffer"); }
-    };
+        .Ok(line) => { line.println(); },
+        .Err(_) => { check(&mut failures, false, "record Debug fits its output buffer"); }
+    }
     return failures;
 }
 
@@ -677,7 +674,7 @@ i32 accumulate<F>(F operation) where F: FnMut(i32) -> i32 {
 }
 
 T consume_once<T, F>(F operation) where F: FnOnce() -> T {
-    return (move operation)();
+    return operation();
 }
 
 i32 callable_section() {
@@ -699,26 +696,25 @@ i32 callable_section() {
     auto take = [move owner]() -> Reading { return move owner; };
     Reading received = consume_once(move take);
     check(&mut failures, received.sensor == 8 && received.value == 42,
-          "FnOnce transfers a non-Copy captured owner");
+        "FnOnce transfers a non-Copy captured owner");
     return failures;
 }
 
 // --------------------------------------- 7. local errors and typed cleanup
 
-@derive(Debug, PartialEq, Eq)
+@derive(Debug, PartialEq, Eq, Copy)
 enum ReviewError { Rejected { i32 value; } }
-impl Copy for ReviewError {}
 
 Result<void, ReviewError> require_positive(i32 value) {
-    if (value <= 0) { return Result::Err(ReviewError::Rejected { value }); }
-    return Result::Ok(());
+    if (value <= 0) { return Err(ReviewError::Rejected { value }); }
+    return Ok(());
 }
 
 Result<i32, ReviewError> review(i32 value, &mut i32 good, &mut i32 bad) {
     defer(success) { *good += 1; }
     defer(error) { *bad += 1; }
     require_positive(value)?;
-    return Result::Ok(value * 2);
+    return Ok(value * 2);
 }
 
 i32 cleanup_section() {
@@ -733,12 +729,12 @@ i32 cleanup_section() {
         reached_tail = 1;
         accepted
     };
-    check(&mut failures, result == Result::Err(ReviewError::Rejected { value: 0 }),
-          "try catches a typed error without returning from the function");
+    check(&mut failures, result == Err(ReviewError::Rejected { value: 0 }),
+        "try catches a typed error without returning from the function");
     check(&mut failures, reached_tail == 0, "question mark skips the remaining try body");
     check(&mut failures, good == 1 && bad == 1, "success/error defer runs only its selected cleanup");
     Result<void, ReviewError> completed = require_positive(1);
-    check(&mut failures, completed == Result::Ok(()), "unit is a typed successful completion");
+    check(&mut failures, completed == Ok(()), "unit is a typed successful completion");
     io::println(f"  success cleanups={good}, error cleanups={bad}, reached tail={reached_tail}");
     return failures;
 }
@@ -751,7 +747,7 @@ Result<i32, AllocFailed<i32>> boxed_roundtrip(i32 value) {
     i32 before = *view;
     // The shared view's last use is above, so NLL permits an exclusive view.
     *owner.get_mut() = before + 2;
-    return Result::Ok(owner.into_inner());
+    return Ok(owner.into_inner());
 }
 
 Result<void, AllocError> boxed_borrow(&mut i32 value) {
@@ -759,7 +755,7 @@ Result<void, AllocError> boxed_borrow(&mut i32 value) {
     // Extracting the reference preserves the lifetime supplied by the caller.
     auto reference = owner.into_inner();
     *reference += 1;
-    return Result::Ok(());
+    return Ok(());
 }
 
 struct HeapMark<'a> { &'a mut i32 drops; }
@@ -773,7 +769,7 @@ Result<void, AllocError> boxed_elements(&mut i32 first, &mut i32 second) {
         HeapMark { drops: &mut *second }
     ])?;
     // Returning drops both elements before releasing their allocation.
-    return Result::Ok(());
+    return Ok(());
 }
 
 i32 owned_section() {
@@ -781,30 +777,30 @@ i32 owned_section() {
     heading("8. owned heap values");
     i32 boxed = 0;
     match (boxed_roundtrip(40)) {
-        Result::Ok(value) => { boxed = value; },
-        Result::Err(failure) => {
+        .Ok(value) => { boxed = value; },
+        .Err(failure) => {
             io::println(f"  Box allocation failed; original value={failure.value}");
         }
-    };
+    }
     check(&mut failures, boxed == 42,
-          "Box get and get_mut update the owned value before extraction");
+        "Box get and get_mut update the owned value before extraction");
 
     i32 borrowed = 41;
     bool updated = match (boxed_borrow(&mut borrowed)) {
-        Result::Ok(_) => true,
-        Result::Err(_) => false
+        .Ok(_) => true,
+        .Err(_) => false
     };
     check(&mut failures, updated && borrowed == 42,
-          "into_inner returns the borrowed reference to its caller");
+        "into_inner returns the borrowed reference to its caller");
 
     i32 first = 0;
     i32 second = 0;
     bool allocated = match (boxed_elements(&mut first, &mut second)) {
-        Result::Ok(_) => true,
-        Result::Err(_) => false
+        .Ok(_) => true,
+        .Err(_) => false
     };
     check(&mut failures, allocated && first == 1 && second == 1,
-          "boxed array elements are dropped exactly once");
+        "boxed array elements are dropped exactly once");
     io::println(f"  boxed value={boxed}, borrowed value={borrowed}, element drops={first}/{second}");
     return failures;
 }
@@ -817,33 +813,33 @@ Result<void, AllocError> vector_values(&mut i32 failures) {
     values.reserve(1)?;
     usize grown_capacity = values.capacity();
     check(failures, values.len() == 12 && grown_capacity >= 13,
-          "Vec grows to hold twelve initialized values");
+        "Vec grows to hold twelve initialized values");
     auto shared = values.as_slice();
     i32 total = 0;
     for (usize i = 0; i < slice::len(shared); i += 1) { total += shared[i]; }
     check(failures, total == 66, "a slice view preserves values across Vec growth");
-    bool missing = match (values.get(12)) { Option::None => true, Option::Some(_) => false };
+    bool missing = match (values.get(12)) { .None => true, .Some(_) => false };
     check(failures, missing, "Vec get rejects spare capacity beyond its length");
 
     match (values.get_mut(0)) {
-        Option::Some(value) => { *value = 100; },
-        Option::None => { check(failures, false, "Vec get_mut finds its first element"); }
-    };
+        .Some(value) => { *value = 100; },
+        .None => { check(failures, false, "Vec get_mut finds its first element"); }
+    }
     auto unique = values.as_mut_slice();
     unique[1] = 101;
-    i32 last = match (values.pop()) { Option::Some(value) => value, Option::None => -1 };
+    i32 last = match (values.pop()) { .Some(value) => value, .None => -1 };
     check(failures, last == 11 && values.len() == 11, "Vec pop moves out the last value");
     values.truncate(3);
     auto prefix = values.as_slice();
     i32 prefix_total = 0;
     for (usize i = 0; i < slice::len(prefix); i += 1) { prefix_total += prefix[i]; }
     check(failures, values.len() == 3 && prefix_total == 203,
-          "mutable views and truncate preserve the retained prefix");
+        "mutable views and truncate preserve the retained prefix");
     io::println(f"  vector sum={total}, popped={last}, prefix sum={prefix_total}");
     values.clear();
     check(failures, values.is_empty() && values.capacity() == grown_capacity,
-          "Vec clear removes values while retaining capacity");
-    return Result::Ok(());
+        "Vec clear removes values while retaining capacity");
+    return Ok(());
 }
 
 Result<bool, AllocError> vector_marks(&mut i32 first, &mut i32 second, &mut i32 third) {
@@ -855,28 +851,28 @@ Result<bool, AllocError> vector_marks(&mut i32 first, &mut i32 second, &mut i32 
     // The third value is dropped by truncate; the second moves out and is
     // dropped at the end of its arm; clear drops only the first value.
     values.truncate(2);
-    bool popped = match (values.pop()) { Option::Some(mark) => true, Option::None => false };
+    bool popped = match (values.pop()) { .Some(mark) => true, .None => false };
     values.clear();
-    return Result::Ok(popped && values.is_empty());
+    return Ok(popped && values.is_empty());
 }
 
 i32 vector_section() {
     i32 failures = 0;
     heading("9. dynamic vectors");
     bool grown = match (vector_values(&mut failures)) {
-        Result::Ok(_) => true,
-        Result::Err(_) => false
+        .Ok(_) => true,
+        .Err(_) => false
     };
     check(&mut failures, grown, "fallible vector operations completed");
     i32 first = 0;
     i32 second = 0;
     i32 third = 0;
     bool retired = match (vector_marks(&mut first, &mut second, &mut third)) {
-        Result::Ok(value) => value,
-        Result::Err(_) => false
+        .Ok(value) => value,
+        .Err(_) => false
     };
     check(&mut failures, retired && first == 1 && second == 1 && third == 1,
-          "Vec drops exactly the initialized prefix, once per element");
+        "Vec drops exactly the initialized prefix, once per element");
     io::println(f"  vector element drops={first}/{second}/{third}");
     return failures;
 }
@@ -886,26 +882,26 @@ i32 vector_section() {
 void utf8_validation(&mut i32 failures) {
     u8[7] valid = [234, 176, 128, 240, 159, 166, 138];
     match (std::str::from_utf8(&valid)) {
-        Result::Ok(text) => {
+        .Ok(text) => {
             check(failures, text.eq("가🦊") && std::str::len(text) == 7,
-                  "UTF-8 validation borrows seven bytes as two Unicode scalars");
+                "UTF-8 validation borrows seven bytes as two Unicode scalars");
             io::println(f"  UTF-8 text={text}, bytes={std::str::len(text)}");
         },
-        Result::Err(_) => { check(failures, false, "valid UTF-8 is accepted"); }
-    };
+        .Err(_) => { check(failures, false, "valid UTF-8 is accepted"); }
+    }
     u8[4] invalid = [65, 225, 128, 65];
     usize invalid_at = 99;
     usize invalid_length = 99;
     match (std::str::from_utf8(&invalid)) {
-        Result::Err(error) => { invalid_at = error.valid_up_to; invalid_length = error.error_len; },
-        Result::Ok(_) => {}
-    };
+        .Err(error) => { invalid_at = error.valid_up_to; invalid_length = error.error_len; },
+        .Ok(_) => {}
+    }
     check(failures, invalid_at == 1 && invalid_length == 2,
-          "UTF-8 errors locate the invalid sequence after the valid prefix");
+        "UTF-8 errors locate the invalid sequence after the valid prefix");
     u8[3] truncated = [240, 159, 166];
     bool incomplete = match (std::str::from_utf8(&truncated)) {
-        Result::Err(error) => error.valid_up_to == 0 && error.error_len == 0,
-        Result::Ok(_) => false
+        .Err(error) => error.valid_up_to == 0 && error.error_len == 0,
+        .Ok(_) => false
     };
     check(failures, incomplete, "UTF-8 errors distinguish an incomplete scalar");
     io::println(f"  UTF-8 invalid byte={invalid_at}, length={invalid_length}, incomplete={incomplete}");
@@ -918,20 +914,20 @@ Result<void, AllocError> string_values(&mut i32 failures) {
     text.push('🦊')?;
     auto copy = text.try_clone()?;
     check(failures, text.eq(&copy) && text.len() == 9,
-          "String appends UTF-8 fragments and clones their owned bytes");
+        "String appends UTF-8 fragments and clones their owned bytes");
     text.push('!')?;
     check(failures, copy.as_str().eq("Cavo 🦊") && text.as_str().eq("Cavo 🦊!"),
-          "String clones stay independent after the original changes");
+        "String clones stay independent after the original changes");
     check(failures, !text.truncate(6) && text.len() == 10,
-          "String truncate refuses to split a Unicode scalar");
+        "String truncate refuses to split a Unicode scalar");
     check(failures, text.truncate(5) && text.as_str().eq("Cavo "),
-          "String truncate accepts a byte index at a scalar boundary");
+        "String truncate accepts a byte index at a scalar boundary");
     io::println(f"  string clone={copy}, bytes={copy.len()}, truncated bytes={text.len()}");
     usize capacity = text.capacity();
     text.clear();
     check(failures, text.is_empty() && text.capacity() == capacity,
-          "String clear retains its reserved byte capacity");
-    return Result::Ok(());
+        "String clear retains its reserved byte capacity");
+    return Ok(());
 }
 
 Result<void, AllocError> string_recovery(&mut i32 failures) {
@@ -941,27 +937,27 @@ Result<void, AllocError> string_recovery(&mut i32 failures) {
     bytes.push(40)?;
     usize capacity = bytes.capacity();
     match (String::from_utf8(move bytes)) {
-        Result::Err(error) => {
+        .Err(error) => {
             auto problem = error.utf8_error();
             auto recovered = error.into_bytes();
             auto view = recovered.as_slice();
             check(failures, problem.valid_up_to == 1 && problem.error_len == 1
-                  && recovered.capacity() == capacity && recovered.len() == 3
-                  && view[0] == 65 && view[1] == 195 && view[2] == 40,
-                  "failed String conversion returns the original bytes and capacity");
+                && recovered.capacity() == capacity && recovered.len() == 3
+                && view[0] == 65 && view[1] == 195 && view[2] == 40,
+                "failed String conversion returns the original bytes and capacity");
             recovered.as_mut_slice()[2] = 169;
             match (String::from_utf8(move recovered)) {
-                Result::Ok(text) => {
+                .Ok(text) => {
                     check(failures, text.as_str().eq("Aé") && text.capacity() == capacity,
-                          "repaired UTF-8 moves into String without reallocating");
+                        "repaired UTF-8 moves into String without reallocating");
                     io::println(f"  recovered UTF-8={text}, bytes={text.len()}");
                 },
-                Result::Err(_) => { check(failures, false, "repaired UTF-8 is accepted"); }
+                .Err(_) => { check(failures, false, "repaired UTF-8 is accepted"); }
             };
         },
-        Result::Ok(_) => { check(failures, false, "malformed String input is rejected"); }
-    };
-    return Result::Ok(());
+        .Ok(_) => { check(failures, false, "malformed String input is rejected"); }
+    }
+    return Ok(());
 }
 
 Result<String, std::string::FormatError> owned_string_line() {
@@ -973,33 +969,33 @@ Result<String, std::string::FormatError> owned_string_line() {
 Result<void, std::string::FormatError> string_formatting(&mut i32 failures) {
     String line = owned_string_line()?;
     check(failures, line.as_str().eq("owned 가🦊: 0x002a, 1.25"),
-          "explicit owned formatting survives its borrowed input");
+        "explicit owned formatting survives its borrowed input");
     io::println(f"  {line}");
     String digits = f"value={7:04}".to_string()?;
     check(failures, digits.as_str().eq("value=0007"),
-          "format arguments can explicitly become an owned String");
+        "format arguments can explicitly become an owned String");
     auto debug = fmt::try_format::<96>(f"{&line:?}")?;
     String quoted = debug.to_string()?;
     check(failures, quoted.as_str().eq("\"owned 가🦊: 0x002a, 1.25\""),
-          "String Debug stages through a fixed buffer before ownership");
+        "String Debug stages through a fixed buffer before ownership");
     io::println(f"  String Debug={quoted}");
     auto small = fmt::buffer::<2>();
     small.push("가");
     bool capacity_error = match (small.to_string()) {
-        Result::Err(std::string::FormatError::Formatting(fmt::Error::Capacity)) => true,
+        .Err(std::string::FormatError::Formatting(fmt::Error::Capacity)) => true,
         _ => false
     };
     check(failures, capacity_error, "owned conversion preserves a buffer capacity error");
-    return Result::Ok(());
+    return Ok(());
 }
 
 i32 string_section() {
     i32 failures = 0;
     heading("10. UTF-8 and owned strings");
     utf8_validation(&mut failures);
-    bool values = match (string_values(&mut failures)) { Result::Ok(_) => true, Result::Err(_) => false };
-    bool recovered = match (string_recovery(&mut failures)) { Result::Ok(_) => true, Result::Err(_) => false };
-    bool formatted = match (string_formatting(&mut failures)) { Result::Ok(_) => true, Result::Err(_) => false };
+    bool values = match (string_values(&mut failures)) { .Ok(_) => true, .Err(_) => false };
+    bool recovered = match (string_recovery(&mut failures)) { .Ok(_) => true, .Err(_) => false };
+    bool formatted = match (string_formatting(&mut failures)) { .Ok(_) => true, .Err(_) => false };
     check(&mut failures, values && recovered && formatted, "fallible String operations completed");
     return failures;
 }
@@ -1018,12 +1014,12 @@ Result<sync::Weak<SharedMark>, AllocError> live_weak(SharedCounter drops, &mut i
     auto weak = owner.downgrade();
     check(failures, alias.get().value == 42, "Arc clones share a live payload");
     bool live = match (weak.upgrade()) {
-        Option::Some(strong) => strong.get().value == 42,
-        Option::None => false
+        .Some(strong) => strong.get().value == 42,
+        .None => false
     };
     check(failures, live, "Weak upgrades while a strong owner is alive");
     // The returned Weak keeps the control block, not the payload, alive.
-    return Result::Ok(weak.clone());
+    return Ok(weak.clone());
 }
 
 Result<void, AllocError> shared_values(&mut i32 failures) {
@@ -1031,16 +1027,16 @@ Result<void, AllocError> shared_values(&mut i32 failures) {
     auto weak = live_weak(drops.clone(), failures)?;
     i32 count = drops.get().load(atomic::Ordering::SeqCst);
     check(failures, count == 1, "the last Arc drops its payload exactly once");
-    bool retired = match (weak.upgrade()) { Option::None => true, Option::Some(_) => false };
+    bool retired = match (weak.upgrade()) { .None => true, .Some(_) => false };
     check(failures, retired, "Weak cannot resurrect a retired payload");
     io::println(f"  Arc/Weak payload drops={count}, retired={retired}");
-    return Result::Ok(());
+    return Ok(());
 }
 
 i32 shared_section() {
     i32 failures = 0;
     heading("11. shared ownership and atomics");
-    bool ready = match (shared_values(&mut failures)) { Result::Ok(_) => true, Result::Err(_) => false };
+    bool ready = match (shared_values(&mut failures)) { .Ok(_) => true, .Err(_) => false };
     check(&mut failures, ready, "fallible shared ownership operations completed");
     return failures;
 }
@@ -1048,7 +1044,7 @@ i32 shared_section() {
 // ------------------------------------------- 12. channels and single commit
 
 bool send_sample(channel::Sender<i32> sender) {
-    return match (sender.send(42)) { Result::Ok(_) => true, Result::Err(_) => false };
+    return match (sender.send(42)) { .Ok(_) => true, .Err(_) => false };
 }
 
 Result<void, AllocError> channel_roundtrip(&mut i32 failures) {
@@ -1057,67 +1053,67 @@ Result<void, AllocError> channel_roundtrip(&mut i32 failures) {
     bool sent = false;
     scope {
         auto child = match (spawn send_sample(move pipe.sender)) {
-            Result::Ok(child) => move child,
-            Result::Err(_) => { return Result::Err(AllocError {}); }
+            .Ok(child) => move child,
+            .Err(_) => { return Err(AllocError {}); }
         };
-        received = match (pipe.receiver.recv()) { Option::Some(value) => value, Option::None => -1 };
-        sent = match (child.join()) { Result::Ok(value) => value, Result::Err(_) => false };
+        received = match (pipe.receiver.recv()) { .Some(value) => value, .None => -1 };
+        sent = match (child.join()) { .Ok(value) => value, .Err(_) => false };
     }
-    bool eof = match (pipe.receiver.recv()) { Option::None => true, Option::Some(_) => false };
+    bool eof = match (pipe.receiver.recv()) { .None => true, .Some(_) => false };
     check(failures, received == 42 && sent, "a bounded channel transfers a child's value");
     check(failures, eof, "the final sender closes the channel after completion");
     io::println(f"  channel value={received}, sent={sent}, EOF={eof}");
-    return Result::Ok(());
+    return Ok(());
 }
 
 Result<void, AllocError> select_values(&mut i32 failures) {
     auto a = channel::bounded::<i32>(1)?;
     auto b = channel::bounded::<i32>(1)?;
     auto sending = channel::SelectSet::<i32>::new();
-    match (sending.send(&a.sender, 12)) { Result::Ok(_) => {}, Result::Err(_) => { return Result::Err(AllocError {}); } };
-    match (sending.send(&b.sender, 30)) { Result::Ok(_) => {}, Result::Err(_) => { return Result::Err(AllocError {}); } };
+    match (sending.send(&a.sender, 12)) { .Ok(_) => {}, .Err(_) => { return Err(AllocError {}); } }
+    match (sending.send(&b.sender, 30)) { .Ok(_) => {}, .Err(_) => { return Err(AllocError {}); } }
     usize chosen = match (sending.try_wait()) {
-        Result::Ok(channel::Selection::Sent(index)) => index,
-        _ => { check(failures, false, "select commits a ready send"); return Result::Ok(()); }
+        .Ok(channel::Selection::Sent(index)) => index,
+        _ => { check(failures, false, "select commits a ready send"); return Ok(()); }
     };
     check(failures, chosen < 2, "select commits exactly one ready send");
     usize other = if (chosen == 0) { 1 } else { 0 };
-    i32 pending = match (sending.take_send(other)) { Option::Some(value) => value, Option::None => -1 };
-    bool consumed = match (sending.take_send(chosen)) { Option::None => true, Option::Some(_) => false };
+    i32 pending = match (sending.take_send(other)) { .Some(value) => value, .None => -1 };
+    bool consumed = match (sending.take_send(chosen)) { .None => true, .Some(_) => false };
     check(failures, consumed && pending == if (other == 0) { 12 } else { 30 },
-          "select retains only the unselected send payload");
+        "select retains only the unselected send payload");
     sending.clear();
     select_receive(&a, &b, chosen, pending, failures)?;
-    return Result::Ok(());
+    return Ok(());
 }
 
 Result<void, AllocError> select_receive(&channel::Endpoints<i32> a, &channel::Endpoints<i32> b,
-                                       usize chosen, i32 pending, &mut i32 failures) {
+    usize chosen, i32 pending, &mut i32 failures) {
     auto receiving = channel::SelectSet::<i32>::new();
     receiving.recv(&a.receiver)?;
     receiving.recv(&b.receiver)?;
     i32 delivered = -1;
     usize selected = 99;
     match (receiving.try_wait()) {
-        Result::Ok(channel::Selection::Received(index, value)) => { selected = index; delivered = value; },
+        .Ok(channel::Selection::Received(index, value)) => { selected = index; delivered = value; },
         _ => {}
-    };
+    }
     check(failures, selected == chosen && delivered == if (chosen == 0) { 12 } else { 30 },
-          "select receives from the committed channel");
-    bool empty = match (receiving.try_wait()) { Result::Ok(channel::Selection::TimedOut) => true, _ => false };
+        "select receives from the committed channel");
+    bool empty = match (receiving.try_wait()) { .Ok(channel::Selection::TimedOut) => true, _ => false };
     check(failures, empty, "unselected channel operations have no side effects");
     b.sender.close();
-    bool closed = match (receiving.try_wait()) { Result::Ok(channel::Selection::Closed(1)) => true, _ => false };
+    bool closed = match (receiving.try_wait()) { .Ok(channel::Selection::Closed(1)) => true, _ => false };
     check(failures, closed, "select reports a closed channel without parking");
     io::println(f"  select delivered + recovered={delivered + pending}, empty={empty}, closed={closed}");
-    return Result::Ok(());
+    return Ok(());
 }
 
 i32 channel_section() {
     i32 failures = 0;
     heading("12. channels and single-commit select");
-    bool transferred = match (channel_roundtrip(&mut failures)) { Result::Ok(_) => true, Result::Err(_) => false };
-    bool selected = match (select_values(&mut failures)) { Result::Ok(_) => true, Result::Err(_) => false };
+    bool transferred = match (channel_roundtrip(&mut failures)) { .Ok(_) => true, .Err(_) => false };
+    bool selected = match (select_values(&mut failures)) { .Ok(_) => true, .Err(_) => false };
     check(&mut failures, transferred && selected, "fallible channel and select operations completed");
     return failures;
 }
@@ -1126,11 +1122,11 @@ i32 channel_section() {
 
 struct SupervisedInput { channel::Sender<i32> out; task_local::LocalKey<i32> slot; }
 bool supervised_sample(SupervisedInput input) {
-    bool fresh = match (input.slot.get()) { Option::None => true, Option::Some(_) => false };
+    bool fresh = match (input.slot.get()) { .None => true, .Some(_) => false };
     if (!fresh) { return false; }
-    match (input.slot.set(42)) { Result::Ok(_) => {}, Result::Err(_) => { return false; } };
-    i32 value = match (input.slot.take()) { Option::Some(value) => value, Option::None => -1 };
-    return match (input.out.send(value)) { Result::Ok(_) => true, Result::Err(_) => false };
+    match (input.slot.set(42)) { .Ok(_) => {}, .Err(_) => { return false; } }
+    i32 value = match (input.slot.take()) { .Some(value) => value, .None => -1 };
+    return match (input.out.send(value)) { .Ok(_) => true, .Err(_) => false };
 }
 
 i32 supervised_add(i32 value) { return value + 1; }
@@ -1141,25 +1137,25 @@ Result<void, AllocError> supervisor_values(&mut i32 failures) {
     auto pipe = channel::bounded::<i32>(1)?;
     auto supervisor = task::Supervisor::new()?;
     auto observation = supervisor.spawn_fn(supervised_sample, SupervisedInput { out: move pipe.sender, slot }, 18446744073709551615)?;
-    i32 value = match (pipe.receiver.recv()) { Option::Some(value) => value, Option::None => -1 };
-    bool completed = match (observation.join()) { Result::Ok(value) => value, Result::Err(_) => false };
+    i32 value = match (pipe.receiver.recv()) { .Some(value) => value, .None => -1 };
+    bool completed = match (observation.join()) { .Ok(value) => value, .Err(_) => false };
     check(failures, completed && value == 42, "Supervisor observations join an owned channel job");
-    i32 parent = match (slot.take()) { Option::Some(value) => value, Option::None => -1 };
+    i32 parent = match (slot.take()) { .Some(value) => value, .None => -1 };
     check(failures, parent == 7, "task-local values stay isolated across supervised jobs");
     auto expired = time::Deadline::at(time::Instant::now());
     auto timed = supervisor.spawn_until([]() -> i32 { return 99; }, expired)?;
-    bool cancelled = match (timed.join()) { Result::Err(task::TaskError::Cancelled) => true, _ => false };
+    bool cancelled = match (timed.join()) { .Err(task::TaskError::Cancelled) => true, _ => false };
     check(failures, cancelled, "an expired supervised deadline returns Cancelled");
-    bool waited = match (supervisor.wait()) { Result::Ok(_) => true, Result::Err(_) => false };
+    bool waited = match (supervisor.wait()) { .Ok(_) => true, .Err(_) => false };
     bool refused = match (supervisor.spawn_fn(supervised_add, 41, 18446744073709551615)) {
-        Result::Err(error) => error.value == 41,
-        Result::Ok(_) => false
+        .Err(error) => error.value == 41,
+        .Ok(_) => false
     };
     check(failures, waited && refused, "a closed Supervisor returns the original admission input");
-    bool stopped = match (supervisor.shutdown()) { Result::Ok(_) => true, Result::Err(_) => false };
+    bool stopped = match (supervisor.shutdown()) { .Ok(_) => true, .Err(_) => false };
     check(failures, stopped, "Supervisor shutdown confirms group quiescence");
     io::println(f"  supervised value={value}, parent task-local={parent}, deadline cancelled={cancelled}");
-    return Result::Ok(());
+    return Ok(());
 }
 
 struct LocalCounter { cell::Cell<i32> value; }
@@ -1189,21 +1185,21 @@ impl !Send for LocalCounter {}
 
 @thread_bound u32 local_counter_job(i32 initial) {
     u32 checks = if (cell_reference_swap()) { 1 } else { 0 };
-    auto spawner = match (task::LocalSpawner::current()) { Option::Some(value) => value, Option::None => { return checks; } };
+    auto spawner = match (task::LocalSpawner::current()) { .Some(value) => value, .None => { return checks; } };
     auto owned = LocalCounter { value: cell::Cell::new(10) };
     auto child = match (spawner.spawn_local_fn(owned_local_counter, move owned, 18446744073709551615)) {
-        Result::Ok(value) => move value,
-        Result::Err(_) => { return checks; }
+        .Ok(value) => move value,
+        .Err(_) => { return checks; }
     };
-    i32 result = match (child.join()) { Result::Ok(value) => value, Result::Err(_) => -1 };
+    i32 result = match (child.join()) { .Ok(value) => value, .Err(_) => -1 };
     if (result == 11) { checks = checks | 2; }
     auto counter = LocalCounter { value: cell::Cell::new(initial) };
     scope {
         auto borrowed = match (spawn bump_local_counter(&mut counter)) {
-            Result::Ok(value) => move value,
-            Result::Err(_) => { return checks; }
+            .Ok(value) => move value,
+            .Err(_) => { return checks; }
         };
-        match (borrowed.join()) { Result::Ok(_) => {}, Result::Err(_) => { return checks; } };
+        match (borrowed.join()) { .Ok(_) => {}, .Err(_) => { return checks; } }
     }
     if (counter.value.get() == 42) { checks = checks | 4; }
     i32 old = counter.value.replace(99);
@@ -1215,22 +1211,22 @@ impl !Send for LocalCounter {}
 Result<void, AllocError> thread_executor_values(&mut i32 failures) {
     auto executor = task::ThreadExecutor::new()?;
     auto observation = executor.spawn_fn(local_counter_job, 41, 18446744073709551615)?;
-    u32 checks = match (observation.join()) { Result::Ok(value) => value, Result::Err(_) => 0 };
+    u32 checks = match (observation.join()) { .Ok(value) => value, .Err(_) => 0 };
     check(failures, (checks & 1) != 0, "Cell aliases track the new reference and preserve old snapshots");
     check(failures, (checks & 2) != 0, "LocalSpawner moves an owned !Send Cell task on its executor");
     check(failures, (checks & 4) != 0, "a local scope releases its !Send borrow after join and drain");
     check(failures, (checks & 8) != 0, "Cell replace and consuming extraction preserve their values");
-    bool retired = match (executor.wait()) { Result::Ok(_) => true, Result::Err(_) => false };
+    bool retired = match (executor.wait()) { .Ok(_) => true, .Err(_) => false };
     check(failures, retired, "ThreadExecutor wait confirms native retirement");
     io::println(f"  local executor checks={checks}, retired={retired}");
-    return Result::Ok(());
+    return Ok(());
 }
 
 i32 supervision_section() {
     i32 failures = 0;
     heading("13. supervised and local tasks");
-    bool supervised = match (supervisor_values(&mut failures)) { Result::Ok(_) => true, Result::Err(_) => false };
-    bool local = match (thread_executor_values(&mut failures)) { Result::Ok(_) => true, Result::Err(_) => false };
+    bool supervised = match (supervisor_values(&mut failures)) { .Ok(_) => true, .Err(_) => false };
+    bool local = match (thread_executor_values(&mut failures)) { .Ok(_) => true, .Err(_) => false };
     check(&mut failures, supervised && local, "fallible supervised and local task operations completed");
     return failures;
 }
@@ -1240,7 +1236,7 @@ i32 supervision_section() {
 struct WaitTrace { i32 cancel_cleanups; i32 capture_drops; }
 
 void wait_for_cancellation(&sync::Mutex<bool> ready, &sync::Condvar changed,
-                           &mut i32 cancel_cleanups, HeapMark capture) {
+    &mut i32 cancel_cleanups, HeapMark capture) {
     defer(cancel) { *cancel_cleanups += 1; }
     auto guard = ready.lock();
     *guard.get_mut() = true;
@@ -1251,13 +1247,13 @@ void wait_for_cancellation(&sync::Mutex<bool> ready, &sync::Condvar changed,
 }
 
 Result<void, AllocError> cancel_waiter(&sync::Mutex<bool> ready, &sync::Condvar changed,
-                                     &mut WaitTrace trace) {
+    &mut WaitTrace trace) {
     scope {
         auto waiter = match (spawn wait_for_cancellation(
             ready, changed, &mut trace.cancel_cleanups, HeapMark { drops: &mut trace.capture_drops }
         )) {
-            Result::Ok(task) => move task,
-            Result::Err(_) => { return Result::Err(AllocError {}); }
+            .Ok(task) => move task,
+            .Err(_) => { return Err(AllocError {}); }
         };
         {
             // The waiter publishes ready while holding the mutex. Acquiring
@@ -1271,7 +1267,7 @@ Result<void, AllocError> cancel_waiter(&sync::Mutex<bool> ready, &sync::Condvar 
         // The inner scope still owns the waiter and drains it on exit.
         waiter.ignore_result();
     }
-    return Result::Ok(());
+    return Ok(());
 }
 
 Result<void, AllocError> cancelled_wait_values(&mut i32 failures) {
@@ -1281,13 +1277,13 @@ Result<void, AllocError> cancelled_wait_values(&mut i32 failures) {
     bool drained = false;
     scope {
         auto controller = match (spawn cancel_waiter(&ready, &changed, &mut trace)) {
-            Result::Ok(task) => move task,
-            Result::Err(_) => { return Result::Err(AllocError {}); }
+            .Ok(task) => move task,
+            .Err(_) => { return Err(AllocError {}); }
         };
-        drained = match (controller.join()) { Result::Ok(Result::Ok(_)) => true, _ => false };
+        drained = match (controller.join()) { .Ok(.Ok(_)) => true, _ => false };
     }
     check(failures, drained && trace.cancel_cleanups == 1 && trace.capture_drops == 1,
-          "nested scope drain completes the cancel defer and capture Drop once");
+        "nested scope drain completes the cancel defer and capture Drop once");
     bool mutex_reusable = false;
     {
         auto guard = ready.lock();
@@ -1297,15 +1293,15 @@ Result<void, AllocError> cancelled_wait_values(&mut i32 failures) {
     }
     check(failures, mutex_reusable, "a cancelled Condvar waiter leaves the mutex reusable");
     io::println(f"  cancel cleanups={trace.cancel_cleanups}, capture drops={trace.capture_drops}, mutex reusable={mutex_reusable}");
-    return Result::Ok(());
+    return Ok(());
 }
 
 i32 cancellation_section() {
     i32 failures = 0;
     heading("14. cancellation and nested drain");
     bool completed = match (cancelled_wait_values(&mut failures)) {
-        Result::Ok(_) => true,
-        Result::Err(_) => false
+        .Ok(_) => true,
+        .Err(_) => false
     };
     check(&mut failures, completed, "fallible cancellation setup completed");
     return failures;
@@ -1333,10 +1329,10 @@ Option<i32> read_offset_word(&[i32] words, usize index, usize end) {
     if (index < end && end <= slice::len(words)) {
         contract {
             auto base = ptr::slice_at(words, 0);
-            return Option::Some(ptr::read(ptr::offset_const(base, index)));
+            return Some(ptr::read(ptr::offset_const(base, index)));
         }
     }
-    return Option::None;
+    return None;
 }
 
 @nopreempt @bounded @effects()
@@ -1352,11 +1348,11 @@ i32 contract_section() {
     check(&mut failures, observed == 42, "a live, initialized heap element satisfies the raw read contract");
     i32[3] words = [7, 19, 31];
     i32 offset = match (read_offset_word(&words, 2, 3)) {
-        Option::Some(value) => value,
-        Option::None => 0,
+        .Some(value) => value,
+        .None => 0,
     };
     check(&mut failures, offset == 31 && read_offset_word(&words, 3, 3).is_none()
-          && read_offset_word(&words, 2, 4).is_none(),
+        && read_offset_word(&words, 2, 4).is_none(),
         "a range check proves the dynamic slice offset");
     i32 guarded = read_slice_word(&words, 1);
     check(&mut failures, guarded == 19, "a slice bounds guard permits one raw element read");
@@ -1376,8 +1372,8 @@ i32 collections_section() {
     auto counts = collections::HashMap::<i32, i32>::with_seed(13, 29);
     for (i32 reading in move readings) {
         i32 prior = match (counts.get(&reading)) {
-            Option::Some(count) => *count,
-            Option::None => 0,
+            .Some(count) => *count,
+            .None => 0,
         };
         if (counts.insert(reading, prior + 1).is_err()) { return 1; }
     }
@@ -1389,8 +1385,8 @@ i32 collections_section() {
     }
     usize kinds = counts.len();
     check(&mut failures, kinds == 3 && samples == 5 && total == 19,
-          "consuming Vec iteration and borrowed HashMap entries preserve sample totals");
-    bool removed = match (counts.remove(&4)) { Option::Some(2) => true, _ => false };
+        "consuming Vec iteration and borrowed HashMap entries preserve sample totals");
+    bool removed = match (counts.remove(&4)) { .Some(2) => true, _ => false };
     check(&mut failures, removed && counts.get(&4).is_none(), "HashMap removal returns the owned count");
     io::println(f"  reading kinds={kinds}, samples={samples}, sum={total}");
     return failures;
@@ -1411,7 +1407,7 @@ i32 parallel_section() {
     i32[4] samples = [10, -2, 21, 0];
     bool joined = parallel::parallel_for(&mut samples, 2usize, double_samples).is_ok();
     check(&mut failures, joined && samples[0] == 20 && samples[1] == -4
-          && samples[2] == 42 && samples[3] == 0, "scoped children update disjoint borrowed halves");
+        && samples[2] == 42 && samples[3] == 0, "scoped children update disjoint borrowed halves");
     io::println(f"  parallel doubled={samples[0]}/{samples[1]}/{samples[2]}/{samples[3]}");
     return failures;
 }
@@ -1436,28 +1432,28 @@ Result<usize, num::ParseError> sum_hex_lines(&str text) {
     for (auto line in std::str::lines(text)) {
         total += num::parse_usize(line, 16)?;
     }
-    return Result::Ok(total);
+    return Ok(total);
 }
 
 @nosuspend bool buffered_prefix() {
     u8[2] input = [20u8, 22u8];
     auto reader = io::buffered::<1, effect(io::MemoryStream)>(io::reader(&input));
     u8[4] buffer = [0u8; 4];
-    match (reader.read_exact(&mut buffer, none)) {
-        Result::Err(error) => {
+    match (reader.read_exact(&mut buffer, None)) {
+        .Err(error) => {
             if (error.code != io::UNEXPECTED_EOF || error.written != 2) { return false; }
         },
-        Result::Ok(_) => { return false; },
-    };
+        .Ok(_) => { return false; },
+    }
     u8[2] output = [0u8; 2];
     {
         auto writer = io::writer(&mut output);
-        match (writer.write_fully(&buffer, none)) {
-            Result::Err(error) => {
+        match (writer.write_fully(&buffer, None)) {
+            .Err(error) => {
                 if (error.code != io::WRITE_ZERO || error.written != 2) { return false; }
             },
-            Result::Ok(_) => { return false; },
-        };
+            .Ok(_) => { return false; },
+        }
     }
     return output[0] == 20 && output[1] == 22;
 }
@@ -1467,11 +1463,11 @@ i32 text_section() {
     heading("18. text parsing and streams");
     check(&mut failures, unicode_indices(), "char_indices reports byte offsets at scalar boundaries");
     usize sum = match (sum_hex_lines("+2a\r\n7f\r\n")) {
-        Result::Ok(value) => value,
-        Result::Err(_) => 0,
+        .Ok(value) => value,
+        .Err(_) => 0,
     };
-    check(&mut failures, sum == 169 && num::parse_i64("-9223372036854775808", 10) == Result::Ok(i64::MIN),
-          "CRLF records and signed integer bounds parse without copying");
+    check(&mut failures, sum == 169 && num::parse_i64("-9223372036854775808", 10) == Ok(i64::MIN),
+        "CRLF records and signed integer bounds parse without copying");
     check(&mut failures, buffered_prefix(), "buffered reads and writes report the accepted prefix");
     io::println(f"  parsed hex sum={sum}");
     return failures;
@@ -1550,9 +1546,9 @@ i32 main() {
     check(&mut failures, done == 524287, "every section's Drop guard ran");
     Summary summary = Summary { sections: done, failures, vm_checksum: checksum, final_seed: seed };
     match (fmt::try_format::<192>(f"  {&summary:?}")) {
-        Result::Ok(line) => { line.println(); },
-        Result::Err(_) => { io::println("  <format error>"); }
-    };
+        .Ok(line) => { line.println(); },
+        .Err(_) => { io::println("  <format error>"); }
+    }
     if (failures == 0) {
         io::println("all checks passed");
     } else {

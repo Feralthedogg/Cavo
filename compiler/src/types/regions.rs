@@ -48,8 +48,7 @@ impl TypeContext {
                 .visit_arguments(|arg| children.push(arg)),
             GenericArg::Lifetime(_) => {}
             GenericArg::Const(id) => self
-                .constant_terms()
-                .get(id.0 as usize)?
+                .active_const_term(id)?
                 .visit_arguments(|arg| children.push(arg)),
             GenericArg::Type(ty) => match self.values().get(ty.0 as usize)? {
                 Ty::Reference { region, inner, .. } => {
@@ -124,7 +123,11 @@ impl TypeContext {
         }))
     }
     pub(crate) fn valid_region_scope(&self, root: TyId) -> bool {
-        let mut pending = vec![(GenericArg::Type(root), Vec::<u16>::new())];
+        let root = GenericArg::Type(root);
+        if !self.argument_has_bound(root) {
+            return true;
+        }
+        let mut pending = vec![(root, Vec::<u16>::new())];
         let mut seen = HashSet::new();
         while let Some((argument, mut binders)) = pending.pop() {
             if !self.argument_has_bound(argument) {

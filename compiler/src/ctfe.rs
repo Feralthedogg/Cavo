@@ -7,15 +7,16 @@ mod terms;
 mod verify;
 
 pub use normalize::{check_associated_cycle, normalize_type_constants};
+pub(crate) use terms::TypeQueries;
 pub use terms::{check_assertions, evaluate_term};
 
 use crate::{
     hir,
     source::Span,
     syntax::ast::{BinaryOp, UnaryOp},
-    types::{GenericArg, TyId},
+    types::{GenericArg, Ty, TyId, TypeContext},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Value {
@@ -32,6 +33,7 @@ pub enum ValueKind {
     Bool(bool),
     Char(char),
     String(String),
+    Bytes(Arc<[u8]>),
     FloatBits(u64),
     Array(Vec<Value>),
     Record {
@@ -70,6 +72,7 @@ impl Value {
             ValueKind::Bool(value) => hir::Constant::Bool(*value),
             ValueKind::Char(value) => hir::Constant::Char(*value),
             ValueKind::String(value) => hir::Constant::String(value.clone()),
+            ValueKind::Bytes(value) => hir::Constant::Bytes(Arc::clone(value)),
             ValueKind::FloatBits(value) => hir::Constant::Float(f64::from_bits(*value)),
             _ => return None,
         })
@@ -86,10 +89,18 @@ impl Value {
             hir::Constant::Bool(value) => ValueKind::Bool(value),
             hir::Constant::Char(value) => ValueKind::Char(value),
             hir::Constant::String(value) => ValueKind::String(value),
+            hir::Constant::Bytes(value) => ValueKind::Bytes(value),
             hir::Constant::Float(value) => ValueKind::FloatBits(value.to_bits()),
             hir::Constant::Null | hir::Constant::LinkedText(_) => return None,
         };
         Some(Self { ty, kind })
+    }
+}
+
+pub(crate) fn index_element(types: &TypeContext, ty: TyId) -> Option<TyId> {
+    match *types.get(ty) {
+        Ty::Array { inner, .. } => Some(inner),
+        _ => types.byte_slice_element(ty),
     }
 }
 

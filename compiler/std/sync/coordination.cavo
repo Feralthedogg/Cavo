@@ -49,20 +49,20 @@ impl Once {
             if (phase == ONCE_EMPTY &&
                 self.phase.compare_exchange(ONCE_EMPTY, ONCE_BUSY, atomic::Ordering::AcqRel,
                                             atomic::Ordering::Acquire).is_ok()) {
-                return some(Initialization { once: self, published: false });
+                return Some(Initialization { once: self, published: false });
             }
             if (phase == ONCE_BUSY) { wait_for_change(&self.phase, phase); }
             phase = self.phase.load(atomic::Ordering::Acquire);
         }
-        return none;
+        return None;
     }
 
     // A panic or cancellation releases the claim for a later caller.
     @effects(E, Coordination)
     pub bool call_once<effect E>(&self, fn() -> void @effects(E) action) {
         auto permit = match (self.claim()) {
-            Option::Some(permit) => move permit,
-            Option::None => { return false; },
+            .Some(permit) => move permit,
+            .None => { return false; },
         };
         action();
         permit.publish();
@@ -83,51 +83,51 @@ impl<'a, T> OnceValue<'a, T> {
 @effects() @bounded
 Option<&'a T> initialized_ref<'a, T>(&'a Option<T> option) {
     return match (*option) {
-        Option::Some(ref value) => some(value),
-        Option::None => none,
+        .Some(ref value) => Some(value),
+        .None => None,
     };
 }
 
 impl<T> OnceLock<T> {
     @effects(alloc, free_memory, write_memory, ffi, poll, cancel, drop(T))
     pub Result<Self, AllocError> new() {
-        return Result::Ok(Self { once: Once::new(), value: Mutex::<Option<T>>::new(none)? });
+        return Ok(Self { once: Once::new(), value: Mutex::<Option<T>>::new(None)? });
     }
 
     @effects(Coordination)
     pub Option<OnceValue<'a, T>> get<'a>(&'a self) {
-        if (!self.once.is_completed()) { return none; }
-        return some(OnceValue { guard: self.value.lock() });
+        if (!self.once.is_completed()) { return None; }
+        return Some(OnceValue { guard: self.value.lock() });
     }
 
     @effects(Coordination, drop(T))
     void store_value(&self, T value) {
         auto slot = self.value.lock();
-        auto previous = mem::replace(slot.get_mut(), some(move value));
+        auto previous = mem::replace(slot.get_mut(), Some(move value));
     }
 
     @effects(Coordination, drop(T))
     pub Result<void, T> set(&self, T value) {
         auto permit = match (self.once.claim()) {
-            Option::Some(permit) => move permit,
-            Option::None => { return Result::Err(move value); },
+            .Some(permit) => move permit,
+            .None => { return Err(move value); },
         };
         self.store_value(move value);
         permit.publish();
-        return Result::Ok(());
+        return Ok(());
     }
 
     @effects(E, Coordination, drop(T))
     pub OnceValue<'a, T> get_or_init<'a, effect E>(&'a self, fn() -> T @effects(E) initialize) {
         match (self.once.claim()) {
-            Option::Some(permit) => {
+            .Some(permit) => {
                 auto claim = move permit;
                 auto value = initialize();
                 self.store_value(move value);
                 claim.publish();
             },
-            Option::None => {},
-        };
+            .None => {},
+        }
         return OnceValue { guard: self.value.lock() };
     }
 }
@@ -169,19 +169,19 @@ impl Semaphore {
         while (count <= before) {
             match (self.permits.compare_exchange(before, before - count, atomic::Ordering::AcqRel,
                                                   atomic::Ordering::Acquire)) {
-                Result::Ok(_) => { *acquired = count; return Result::Ok(()); },
-                Result::Err(current) => { before = current; },
-            };
+                .Ok(_) => { *acquired = count; return Ok(()); },
+                .Err(current) => { before = current; },
+            }
         }
-        return Result::Err(before);
+        return Err(before);
     }
 
     @effects(write_memory, free_memory, poll, cancel)
     pub Option<Permit<'a>> try_acquire<'a>(&'a self, u64 count) {
         auto permit = Permit { owner: self, count: 0 };
         return match (self.take_available(count, &mut permit.count)) {
-            Result::Ok(_) => some(move permit),
-            Result::Err(_) => none,
+            .Ok(_) => Some(move permit),
+            .Err(_) => None,
         };
     }
 
@@ -189,22 +189,22 @@ impl Semaphore {
     pub Option<OwnedPermit> try_acquire_owned(&Arc<Semaphore> owner, u64 count) {
         auto permit = OwnedPermit { owner: owner.clone(), count: 0 };
         return match (permit.owner.get().take_available(count, &mut permit.count)) {
-            Result::Ok(_) => some(move permit),
-            Result::Err(_) => none,
+            .Ok(_) => Some(move permit),
+            .Err(_) => None,
         };
     }
 
     @effects(Coordination)
     pub Option<Permit<'a>> acquire<'a>(&'a self, u64 count) {
-        if (count > self.capacity) { return none; }
-        while (true) {
+        if (count > self.capacity) { return None; }
+        loop {
             auto permit = Permit { owner: self, count: 0 };
             match (self.take_available(count, &mut permit.count)) {
-                Result::Ok(_) => { return some(move permit); },
-                Result::Err(observed) => { wait_for_change(&self.permits, observed); },
-            };
+                .Ok(_) => { return Some(move permit); },
+                .Err(observed) => { wait_for_change(&self.permits, observed); },
+            }
         }
-        return none;
+        return None;
     }
 }
 
@@ -223,12 +223,12 @@ impl Latch {
         while (count <= old) {
             match (self.remaining.compare_exchange(old, old - count, atomic::Ordering::AcqRel,
                                                    atomic::Ordering::Acquire)) {
-                Result::Ok(_) => {
+                .Ok(_) => {
                     if (old != 0 && count == old) { notify_change(&self.remaining); }
                     return true;
                 },
-                Result::Err(current) => { old = current; },
-            };
+                .Err(current) => { old = current; },
+            }
         }
         return false;
     }
@@ -252,27 +252,27 @@ impl Copy for Arrival {}
 impl Barrier {
     @effects() @bounded
     pub Option<Self> new(u32 parties) {
-        if (parties == 0) { return none; }
+        if (parties == 0) { return None; }
         u64 count = parties as u64;
-        return some(Self { state: atomic::Atomic::new(count), parties: count });
+        return Some(Self { state: atomic::Atomic::new(count), parties: count });
     }
 
     @effects(write_memory, poll, cancel)
     Arrival arrive(&self) {
         u64 before = self.state.load(atomic::Ordering::Acquire);
-        while (true) {
+        loop {
             u64 phase = before >> 32;
             bool leader = (before & 0xffffffffu64) == 1;
             u64 next = if (leader) { (((phase + 1) & 0xffffffffu64) << 32) | self.parties }
                        else { before - 1 };
             match (self.state.compare_exchange(before, next, atomic::Ordering::AcqRel,
                                                atomic::Ordering::Acquire)) {
-                Result::Ok(_) => {
+                .Ok(_) => {
                     if (leader) { notify_change(&self.state); }
                     return Arrival { phase, leader };
                 },
-                Result::Err(current) => { before = current; },
-            };
+                .Err(current) => { before = current; },
+            }
         }
         return Arrival { phase: 0, leader: false };
     }

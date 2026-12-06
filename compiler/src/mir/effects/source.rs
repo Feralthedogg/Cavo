@@ -4,8 +4,7 @@
 use super::{Boundedness, FunctionEffects, InvariantError, Unknown, error, propagate};
 use crate::{
     diagnostic::{Diagnostic, report},
-    hir::{self, ExprKind as H, StmtKind as S},
-    local::properties::Properties,
+    hir::{self, ExprKind as H, StmtKind as S, properties::Properties},
     source::Span,
 };
 use std::collections::BTreeSet;
@@ -25,6 +24,10 @@ pub struct CleanupCandidates {
 }
 
 impl CleanupCandidates {
+    pub(in crate::mir) fn properties(&self) -> &Properties {
+        &self.properties
+    }
+
     pub(crate) fn can_omit_checkpoint(&self, definition: hir::DefId) -> bool {
         self.bounded_leaves
             .get(definition.0 as usize)
@@ -43,6 +46,12 @@ pub fn cleanup_candidates(program: &mut hir::Program) -> Result<CleanupCandidate
     program
         .validate()
         .map_err(|problem| error(&format!("invalid cleanup input HIR: {problem}")))?;
+    cleanup_candidates_validated(program)
+}
+
+pub(in crate::mir) fn cleanup_candidates_validated(
+    program: &mut hir::Program,
+) -> Result<CleanupCandidates, InvariantError> {
     let properties = Properties::compute(program);
     prepare_drop_bounds(program, &properties);
     let mut indices = vec![None; program.definitions.len()];
@@ -603,7 +612,7 @@ impl<'a> Walker<'a> {
                     self.expression_work(*value);
                 }
             }
-            S::Expression(value) => self.expression_work(*value),
+            S::Expression(value) | S::Discard(value) => self.expression_work(*value),
             S::TryExit { value, .. } => self.expression_work(*value),
             S::Assign { target, value, .. } => {
                 self.pending.push(Work::Place(*target));

@@ -13,16 +13,12 @@ fn role_kind(role: Option<LanguageItem>) -> Option<ClosureKind> {
     }
 }
 
-pub(crate) fn closure_selection(
+pub(super) fn closure_selection_for_role(
     program: &Program,
     target: TyId,
-    reference: &TraitRef,
+    role: Option<LanguageItem>,
 ) -> Option<MethodSelection> {
-    let trait_ = program
-        .traits
-        .iter()
-        .find(|trait_| trait_.definition == reference.definition)?;
-    let required = role_kind(trait_.language_item)?;
+    let required = role_kind(role)?;
     let Ty::Named {
         definition,
         arguments,
@@ -57,14 +53,16 @@ pub(crate) fn validate_closure_trait(
     target: TyId,
     reference: &TraitRef,
 ) -> Result<bool, SelectionError> {
-    let Some(selected) = closure_selection(program, target, reference) else {
-        return Ok(false);
-    };
-    let trait_ = program
+    let Some(trait_) = program
         .traits
         .iter()
         .find(|trait_| trait_.definition == reference.definition)
-        .expect("selection retained trait");
+    else {
+        return Ok(false);
+    };
+    let Some(selected) = closure_selection_for_role(program, target, trait_.language_item) else {
+        return Ok(false);
+    };
     let Some(method) = trait_.methods.first() else {
         return Err(error("callable trait has no call method"));
     };

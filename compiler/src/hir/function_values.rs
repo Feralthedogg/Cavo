@@ -21,10 +21,10 @@ pub(crate) fn has_required_contract(program: &Program, definition: DefId) -> boo
     required(definition)
         || program
             .implementations
+            .method_declarations(definition)
             .iter()
-            .flat_map(|item| &item.methods)
-            .filter(|method| method.implementation == definition)
-            .filter_map(|method| method.declaration)
+            .flatten()
+            .copied()
             .any(required)
 }
 

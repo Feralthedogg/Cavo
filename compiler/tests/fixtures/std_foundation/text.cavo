@@ -6,14 +6,14 @@ import std::fs;
 
 i32 text_operations() {
     if (std::str::cmp(std::str::trim("　 가나다 "), "가나다") != 0) { return 11; }
-    if (!match (std::str::rfind("a가b가", "가")) { Option::Some(5) => true, _ => false }) { return 12; }
+    if (!match (std::str::rfind("a가b가", "가")) { .Some(5) => true, _ => false }) { return 12; }
     if (std::char::to_ascii_uppercase('z') != 'Z' || std::char::is_ascii_digit('가')) { return 13; }
     if (!match (std::str::replace("가나", "", "/")) {
-        Result::Ok(value) => std::str::cmp(value.as_str(), "/가/나/") == 0,
+        .Ok(value) => std::str::cmp(value.as_str(), "/가/나/") == 0,
         _ => false,
     }) { return 14; }
     if (!match (path::from_str("/a/../b//./c").normalize()) {
-        Result::Ok(value) => std::str::cmp(value.as_str(), "/b/c") == 0,
+        .Ok(value) => std::str::cmp(value.as_str(), "/b/c") == 0,
         _ => false,
     }) { return 15; }
     return 0;
@@ -24,14 +24,14 @@ i32 streams() {
     auto input = io::reader(&data);
     auto output = io::Cursor::new(Vec::<u8>::new());
     if (!match (io::copy::<effect(io::MemoryStream), effect(io::GrowingStream)>(
-                    &mut input, &mut output, Option::None)) {
-        Result::Ok(3) => true, _ => false,
+                    &mut input, &mut output, None)) {
+        .Ok(3) => true, _ => false,
     }) { return 21; }
     output.seek(5);
     auto buffered = io::buffered_writer::<2, effect(io::GrowingStream)>(move output);
-    if (buffered.write_fully(&[7u8], Option::None).is_err()) { return 22; }
-    auto saved = match (buffered.finish(Option::None)) {
-        Result::Ok(cursor) => cursor.into_inner(),
+    if (buffered.write_fully(&[7u8], None).is_err()) { return 22; }
+    auto saved = match (buffered.finish(None)) {
+        .Ok(cursor) => cursor.into_inner(),
         _ => { return 23; },
     };
     if (!slice::eq_bytes(saved.as_slice(), &[1u8, 2, 3, 0, 0, 7])) { return 24; }
@@ -42,13 +42,13 @@ i32 filesystem() {
     if (fs::current_dir().is_err() || fs::temp_dir().is_err() || fs::canonicalize("work").is_err()) { return 31; }
     if (fs::write_bytes("work/start", std::str::as_bytes("가나다")).is_err()) { return 32; }
     if (fs::copy("work/start", "work/start").is_ok()) { return 33; }
-    if (!match (fs::copy("work/start", "work/copy")) { Result::Ok(9) => true, _ => false }) { return 34; }
+    if (!match (fs::copy("work/start", "work/copy")) { .Ok(9) => true, _ => false }) { return 34; }
     if (!match (fs::read_to_string("work/copy")) {
-        Result::Ok(text) => std::str::cmp(text.as_str(), "가나다") == 0,
+        .Ok(text) => std::str::cmp(text.as_str(), "가나다") == 0,
         _ => false,
     }) { return 35; }
     if (!match (fs::symlink_metadata("work/shortcut")) {
-        Result::Ok(properties) => properties.is_symlink && !properties.is_dir, _ => false,
+        .Ok(properties) => properties.is_symlink && !properties.is_dir, _ => false,
     }) { return 36; }
     if (fs::remove_dir_all("work").is_err() || fs::metadata("work").is_ok()) { return 37; }
     if (fs::read_bytes("outside/keep.txt").is_err()) { return 38; }
@@ -59,7 +59,7 @@ i32 filesystem() {
 i32 main() {
     auto stdin = io::stdin();
     u8[2] startup = [0; 2];
-    if (stdin.read_exact(&mut startup, Option::None).is_err() || startup[0] != 111 || startup[1] != 107) { return 1; }
+    if (stdin.read_exact(&mut startup, None).is_err() || startup[0] != 111 || startup[1] != 107) { return 1; }
     i32 text = text_operations();
     if (text != 0) { return text; }
     i32 copied = streams();

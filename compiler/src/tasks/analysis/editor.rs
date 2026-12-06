@@ -27,7 +27,7 @@ pub(crate) fn analyze(
     if hir.tasks.scopes.is_empty() {
         return Ok((cache, diagnostics, checked));
     }
-    let properties = Properties::compute(hir);
+    let properties = Structural::compute(hir);
     let context = Frames::new(hir, &properties, symbols, effects, permissions);
     for (index, body) in mir.functions.iter().enumerate() {
         let input = context.input(body);

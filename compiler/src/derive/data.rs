@@ -16,6 +16,32 @@ pub(super) enum Payload {
     Named(Vec<(Name, TypeId)>),
 }
 
+pub(super) fn expand_marker(
+    ast: &mut Ast,
+    symbols: &mut Interner,
+    id: ItemId,
+    kind: DerivedTrait,
+    origin: Span,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<ItemId> {
+    let mut data = Data::describe(ast, id, origin, diagnostics)?;
+    let mut builder = Builder {
+        ast,
+        symbols,
+        origin,
+    };
+    let trait_type = builder.path_type(&["std", "prelude", kind.name()], Vec::new());
+    data.constrain_fields(trait_type, origin);
+    let target = builder.target(data.name, &data.generics);
+    Some(builder.implementation(
+        data.generics,
+        target,
+        trait_type,
+        Vec::new(),
+        data.predicates,
+    ))
+}
+
 impl Data {
     pub fn describe(
         ast: &Ast,
@@ -141,6 +167,7 @@ impl Payload {
         let kind = match self {
             Self::Named(names) => PatternKind::Record {
                 path,
+                contextual: false,
                 fields: names
                     .iter()
                     .zip(fields)
@@ -148,7 +175,10 @@ impl Payload {
                     .collect(),
                 rest: false,
             },
-            _ => PatternKind::Path { path, fields },
+            _ => PatternKind::Path {
+                path,
+                fields: (!fields.is_empty()).then_some(fields),
+            },
         };
         (
             Pattern {

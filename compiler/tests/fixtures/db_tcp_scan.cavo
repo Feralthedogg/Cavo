@@ -7,7 +7,7 @@ bool row_is(&db::ByteRow row, &[u8] key, u8 marker, u64 version) {
 }
 
 Result<void, db::TcpError> seed(&mut db::TcpClient peer) {
-    auto empty = std::str::as_bytes("");
+    auto empty = b"";
     peer.put_bytes(&[255u8, 255u8], &[0u8, 6u8])?;
     peer.put_bytes(&[255u8, 0u8], &[0u8, 2u8])?;
     peer.put_bytes(&[254u8, 255u8], &[0u8, 8u8])?;
@@ -15,32 +15,32 @@ Result<void, db::TcpError> seed(&mut db::TcpClient peer) {
     peer.put_bytes(&[255u8, 128u8], &[0u8, 4u8])?;
     peer.put_bytes(&[255u8], &[0u8, 1u8])?;
     peer.put_bytes(empty, empty)?;
-    return Result::Ok(());
+    return Ok(());
 }
 
 Result<bool, db::TcpError> empty_cursor(&mut db::TcpClient client) {
-    auto bounds = db::ScanBounds::Prefix(std::str::as_bytes(""));
+    auto bounds = db::ScanBounds::Prefix(b"");
     auto zero = client.scan_bytes(bounds, 0)?;
-    if (!zero.rows.is_empty() || zero.next_cursor().is_some()) { return Result::Ok(false); }
+    if (!zero.rows.is_empty() || zero.next_cursor().is_some()) { return Ok(false); }
     auto first = client.scan_bytes(bounds, 1)?;
     if (first.rows.len() != 1 || !first.rows.as_slice()[0].key.is_empty()
         || !first.rows.as_slice()[0].value.is_empty() || first.rows.as_slice()[0].version != 7) {
-        return Result::Ok(false);
+        return Ok(false);
     }
     auto after = match (first.next_cursor()) {
-        Option::Some(cursor) => cursor,
-        Option::None => { return Result::Ok(false); },
+        .Some(cursor) => cursor,
+        .None => { return Ok(false); },
     };
-    if (slice::len(after) != 0) { return Result::Ok(false); }
+    if (slice::len(after) != 0) { return Ok(false); }
     auto next = client.scan_after_bytes(bounds, after, 1)?;
-    return Result::Ok(next.rows.len() == 1 && row_is(&next.rows.as_slice()[0], &[254u8, 255u8], 8, 3));
+    return Ok(next.rows.len() == 1 && row_is(&next.rows.as_slice()[0], &[254u8, 255u8], 8, 3));
 }
 
 Result<void, db::TcpError> write_between_pages(&mut db::TcpClient peer) {
     peer.put_bytes(&[255u8, 128u8], &[0u8, 128u8])?;
     peer.delete_bytes(&[255u8, 255u8])?;
     peer.put_bytes(&[255u8, 2u8], &[0u8, 250u8])?;
-    return Result::Ok(());
+    return Ok(());
 }
 
 Result<bool, db::TcpError> rest_of_prefix(&mut db::TcpClient client, db::ScanBounds bounds, &[u8] after) {
@@ -48,19 +48,19 @@ Result<bool, db::TcpError> rest_of_prefix(&mut db::TcpClient client, db::ScanBou
     auto rows = second.rows.as_slice();
     if (second.rows.len() != 2 || !row_is(&rows[0], &[255u8, 128u8], 4, 5)
         || !row_is(&rows[1], &[255u8, 254u8], 254, 0)) {
-        return Result::Ok(false);
+        return Ok(false);
     }
     auto next = match (second.next_cursor()) {
-        Option::Some(cursor) => cursor,
-        Option::None => { return Result::Ok(false); },
+        .Some(cursor) => cursor,
+        .None => { return Ok(false); },
     };
     auto third = client.scan_after_bytes(bounds, next, 2)?;
-    return Result::Ok(third.rows.len() == 1 && row_is(&third.rows.as_slice()[0], &[255u8, 255u8], 6, 1)
+    return Ok(third.rows.len() == 1 && row_is(&third.rows.as_slice()[0], &[255u8, 255u8], 6, 1)
         && third.next_cursor().is_none());
 }
 
 Result<bool, db::TcpError> check_snapshot(&mut db::TcpClient client, &mut db::TcpClient peer) {
-    if (client.begin(db::Isolation::Snapshot)? != 7) { return Result::Ok(false); }
+    if (client.begin(db::Isolation::Snapshot)? != 7) { return Ok(false); }
     client.put_bytes(&[255u8, 0u8], &[0u8, 255u8])?;
     client.delete_bytes(&[255u8, 1u8])?;
     client.put_bytes(&[255u8, 254u8], &[0u8, 254u8])?;
@@ -70,11 +70,11 @@ Result<bool, db::TcpError> check_snapshot(&mut db::TcpClient client, &mut db::Tc
     auto rows = first.rows.as_slice();
     if (first.rows.len() != 2 || !row_is(&rows[0], &[255u8], 1, 6)
         || !row_is(&rows[1], &[255u8, 0u8], 255, 0)) {
-        return Result::Ok(false);
+        return Ok(false);
     }
     auto after = match (first.next_cursor()) {
-        Option::Some(cursor) => cursor,
-        Option::None => { return Result::Ok(false); },
+        .Some(cursor) => cursor,
+        .None => { return Ok(false); },
     };
     // The second connection commits after the first page and before the next.
     write_between_pages(peer)?;
@@ -87,22 +87,22 @@ Result<bool, db::TcpError> check_range(&mut db::TcpClient client) {
     auto bounds = db::ScanBounds::Range(&low, &high);
     auto first = client.scan_bytes(bounds, 1)?;
     if (first.rows.len() != 1 || !row_is(&first.rows.as_slice()[0], &low, 255, 0)) {
-        return Result::Ok(false);
+        return Ok(false);
     }
     auto after = match (first.next_cursor()) {
-        Option::Some(cursor) => cursor,
-        Option::None => { return Result::Ok(false); },
+        .Some(cursor) => cursor,
+        .None => { return Ok(false); },
     };
     auto second = client.scan_after_bytes(bounds, after, 10)?;
     auto rows = second.rows.as_slice();
-    return Result::Ok(second.rows.len() == 2 && row_is(&rows[0], &[255u8, 128u8], 4, 5)
+    return Ok(second.rows.len() == 2 && row_is(&rows[0], &[255u8, 128u8], 4, 5)
         && row_is(&rows[1], &[255u8, 254u8], 254, 0) && second.next_cursor().is_none());
 }
 
 Result<bool, db::TcpError> check_committed(&mut db::TcpClient peer) {
     auto ending = peer.scan_bytes(db::ScanBounds::Prefix(&[255u8]), usize::MAX)?;
     auto rows = ending.rows.as_slice();
-    return Result::Ok(ending.rows.len() == 5 && row_is(&rows[0], &[255u8], 1, 6)
+    return Ok(ending.rows.len() == 5 && row_is(&rows[0], &[255u8], 1, 6)
         && row_is(&rows[1], &[255u8, 0u8], 2, 2)
         && row_is(&rows[2], &[255u8, 1u8], 3, 4)
         && row_is(&rows[3], &[255u8, 2u8], 250, 10)
@@ -120,7 +120,7 @@ Result<Vec<u8>, AllocError> scan_pattern(usize length, u8 first, u8 second) {
     }
     bytes.as_mut_slice()[0] = first;
     bytes.as_mut_slice()[1] = second;
-    return Result::Ok(move bytes);
+    return Ok(move bytes);
 }
 
 Result<db::ByteRow, db::TcpError> seed_large_scan(&db::Database store) {
@@ -130,30 +130,30 @@ Result<db::ByteRow, db::TcpError> seed_large_scan(&db::Database store) {
     u64 version = store.put_bytes(key.as_slice(), value.as_slice())?;
     store.put_bytes(&[249u8, 1u8], &[0u8, 6u8])?;
     store.put_bytes(&[249u8, 3u8], &[0u8, 3u8])?;
-    return Result::Ok(db::ByteRow { key: move key, value: move value, version });
+    return Ok(db::ByteRow { key: move key, value: move value, version });
 }
 
 Result<bool, db::TcpError> check_large_tail(&mut db::TcpClient client, db::ScanBounds bounds,
                                           &[u8] after, &db::ByteRow expected) {
     auto page = client.scan_after_bytes(bounds, after, 3)?;
-    if (page.rows.len() != 1) { return Result::Ok(false); }
+    if (page.rows.len() != 1) { return Ok(false); }
     auto row = &page.rows.as_slice()[0];
     if (row.version != expected.version || !slice::eq_bytes(row.key.as_slice(), expected.key.as_slice())
-        || !slice::eq_bytes(row.value.as_slice(), expected.value.as_slice())) { return Result::Ok(false); }
+        || !slice::eq_bytes(row.value.as_slice(), expected.value.as_slice())) { return Ok(false); }
     auto cursor = match (page.next_cursor()) {
-        Option::Some(key) => key,
-        Option::None => { return Result::Ok(false); },
+        .Some(key) => key,
+        .None => { return Ok(false); },
     };
     auto tail = client.scan_after_bytes(bounds, cursor, 3)?;
     auto rows = tail.rows.as_slice();
-    return Result::Ok(tail.rows.len() == 2 && row_is(&rows[0], &[249u8, 1u8], 6, expected.version + 1)
+    return Ok(tail.rows.len() == 2 && row_is(&rows[0], &[249u8, 1u8], 6, expected.version + 1)
         && row_is(&rows[1], &[249u8, 2u8], 254, 0) && tail.next_cursor().is_none());
 }
 
 Result<bool, db::TcpError> check_fragmented_scan(&db::Database store, &mut db::TcpClient client,
                                                &mut db::TcpClient peer) {
     auto expected = seed_large_scan(store)?;
-    if (client.begin(db::Isolation::Snapshot)? != expected.version + 2) { return Result::Ok(false); }
+    if (client.begin(db::Isolation::Snapshot)? != expected.version + 2) { return Ok(false); }
     client.put_bytes(&[249u8, 2u8], &[0u8, 254u8])?;
     client.delete_bytes(&[249u8, 3u8])?;
     u8[1] low = [249];
@@ -161,17 +161,17 @@ Result<bool, db::TcpError> check_fragmented_scan(&db::Database store, &mut db::T
     auto bounds = db::ScanBounds::Range(&low, &high);
     auto first = client.scan_bytes(bounds, 3)?;
     if (first.rows.len() != 1 || !row_is(&first.rows.as_slice()[0], &low, 1, expected.version - 1)) {
-        return Result::Ok(false);
+        return Ok(false);
     }
     auto after = match (first.next_cursor()) {
-        Option::Some(key) => key,
-        Option::None => { return Result::Ok(false); },
+        .Some(key) => key,
+        .None => { return Ok(false); },
     };
     peer.put_bytes(&[249u8, 1u8], &[0u8, 128u8])?;
     peer.put_bytes(&[249u8, 4u8], &[0u8, 4u8])?;
     bool valid = check_large_tail(client, bounds, after, &expected)?;
     client.rollback()?;
-    return Result::Ok(valid);
+    return Ok(valid);
 }
 
 Result<i32, db::TcpError> exercise() {
@@ -182,24 +182,24 @@ Result<i32, db::TcpError> exercise() {
     auto client = db::TcpClient::connect(address)?;
     auto peer = db::TcpClient::connect(address)?;
     seed(&mut peer)?;
-    if (!empty_cursor(&mut client)?) { return Result::Ok(81); }
-    if (!check_snapshot(&mut client, &mut peer)?) { return Result::Ok(82); }
-    if (!check_range(&mut client)?) { return Result::Ok(83); }
+    if (!empty_cursor(&mut client)?) { return Ok(81); }
+    if (!check_snapshot(&mut client, &mut peer)?) { return Ok(82); }
+    if (!check_range(&mut client)?) { return Ok(83); }
     client.rollback()?;
-    if (!check_committed(&mut peer)?) { return Result::Ok(84); }
-    if (!check_fragmented_scan(&store, &mut client, &mut peer)?) { return Result::Ok(86); }
+    if (!check_committed(&mut peer)?) { return Ok(84); }
+    if (!check_fragmented_scan(&store, &mut client, &mut peer)?) { return Ok(86); }
     server.shutdown()?;
-    return Result::Ok(0);
+    return Ok(0);
 }
 
 i32 main() {
     return match (exercise()) {
-        Result::Ok(code) => code,
-        Result::Err(error) => {
+        .Ok(code) => code,
+        .Err(error) => {
             match (fmt::try_format::<128>(f"{&error:?}")) {
-                Result::Ok(message) => { message.eprintln(); },
-                Result::Err(_) => {},
-            };
+                .Ok(message) => { message.eprintln(); },
+                .Err(_) => {},
+            }
             85
         },
     };

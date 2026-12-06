@@ -60,12 +60,16 @@ impl Emitter<'_, '_> {
         self.branch_or_abort(&ok, &next)
     }
 
-    pub(super) fn cancel_record(&mut self, record: &str) -> Result<(), Error> {
-        // Publish language cancellation before waking a blocked runtime wait.
-        // The registry owns both this word and the token until actual drain.
+    fn mark_cancelled(&mut self, record: &str) {
         let word = self.ir.offset(record, CANCELLED);
         self.ir
             .line(format!("store atomic i32 1, ptr {word} release, align 4"));
+    }
+
+    pub(super) fn cancel_record(&mut self, record: &str) -> Result<(), Error> {
+        // Publish language cancellation before waking a blocked runtime wait.
+        // The registry owns both this word and the token until actual drain.
+        self.mark_cancelled(record);
         let slot = self.ir.offset(record, TOKEN);
         let token = self.ir.temp(format!("load ptr, ptr {slot}, align 8"));
         self.checked_llam("llam_cancel_token_cancel", &token)

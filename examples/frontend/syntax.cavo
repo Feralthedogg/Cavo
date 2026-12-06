@@ -1,5 +1,7 @@
-// Parser coverage for scoped-task syntax; the task library is still pending.
+// Type aliases, memory contracts, and a scoped task borrowing a local array.
 module frontend::syntax;
+
+import std::task;
 
 type ReadBuffer<'a> = &'a [byte];
 
@@ -7,20 +9,25 @@ contract NonEmpty<T>(&[T] values) {
     requires (slice::len(values) > 0);
 }
 
-@nopreempt
-u32 load_word(ptr<const u32> address)
-    requires (ptr::Readable::<u32>(address, 1))
-{
+@nopreempt @bounded @effects()
+u32 load_word(&u32 word) {
     contract {
-        return ptr::read(address);
+        return ptr::read(ptr::as_ptr(word));
     }
 }
 
-void tasks() {
+void fill(&mut byte[4096] bytes) {
+    bytes[0] = b'A';
+}
+
+Result<void, task::TaskError> tasks() {
     byte[4096] bytes = [0; 4096];
     scope requests {
-        auto child = spawn fill(&mut bytes)?;
-        auto io_result = child.join()?;
-        (move io_result)?;
+        match (spawn fill(&mut bytes)) {
+            .Ok(child) => { child.join()?; },
+            .Err(_) => { fill(&mut bytes); },
+        }
     }
+    assert(bytes[0] == b'A', "scoped task did not fill the buffer");
+    return Ok(());
 }

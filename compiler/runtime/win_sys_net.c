@@ -27,6 +27,8 @@ static int win_socket_error(int error)
     case WSAECONNREFUSED: return ECONNREFUSED;
     case WSAECONNRESET: return ECONNRESET;
     case WSAECONNABORTED: return ECONNABORTED;
+    case WSAEMFILE: return EMFILE;
+    case WSAENOBUFS: return ENOBUFS;
     case WSAENOTCONN: return ENOTCONN;
     case WSAESHUTDOWN: return EPIPE;
     case WSAEADDRINUSE: return EADDRINUSE;

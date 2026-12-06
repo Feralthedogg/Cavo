@@ -5,10 +5,7 @@ use super::*;
 mod extended;
 mod guards;
 mod named;
-use crate::{
-    hir::{BindingMode, Pattern, PatternKind},
-    local::properties::Properties,
-};
+use crate::hir::{BindingMode, Pattern, PatternKind};
 use std::collections::HashSet;
 
 mod coverage;
@@ -16,6 +13,16 @@ mod coverage;
 #[derive(Clone, Copy)]
 struct Subject {
     ty: TyId,
+    shorthand: bool,
+}
+
+impl Subject {
+    fn explicit(ty: TyId) -> Self {
+        Self {
+            ty,
+            shorthand: false,
+        }
+    }
 }
 
 impl Body<'_, '_> {
@@ -28,8 +35,8 @@ impl Body<'_, '_> {
     ) -> ExprId {
         let subject = self.expression(value, None);
         let ty = self.ty(subject);
-        let subject_copy = self.context.properties().get(ty).copy;
-        let view = Subject { ty };
+        let subject_copy = self.context.is_copy(ty);
+        let view = Subject::explicit(ty);
         let temporary = self.pattern_temporary(ty, span);
         let before = self.states.clone();
         let mut checked = Vec::with_capacity(arms.len());
@@ -81,24 +88,19 @@ impl Body<'_, '_> {
         subject: Subject,
         expected: Option<ExpectedType>,
     ) -> hir::MatchArm {
-        self.scopes.push(HashMap::new());
-        // Release the shape snapshot before checking a nested match. New types
-        // can then extend the shared semantic cache in place.
-        let pattern = {
-            let properties = self.context.properties();
-            self.pattern(&arm.pattern, subject, &properties, 0)
-        };
+        self.enter_name_scope(arm.binding_span);
+        let pattern = self.pattern(&arm.pattern, subject, 0);
+        self.record_pattern_bindings(arm.binding_span.start);
         let guard = arm
             .guard
             .map(|guard| self.expression(guard, Some(TyId::BOOL)));
         if let Some(guard) = guard {
-            let properties = self.context.properties();
-            self.check_guard_view(guard, &pattern, &properties);
+            self.check_guard_view(guard, &pattern);
         }
         let value = self.expression_expected(arm.value, expected);
         // Only name lookup leaves this arm's lexical scope. The caller joins
         // the surviving outer-local initialization state after typing the arm.
-        self.scopes.pop();
+        self.leave_name_scope();
         hir::MatchArm {
             pattern,
             guard,
@@ -221,13 +223,7 @@ impl Body<'_, '_> {
         true
     }
 
-    fn pattern(
-        &mut self,
-        source: &ast::Pattern,
-        subject: Subject,
-        properties: &Properties,
-        depth: usize,
-    ) -> Pattern {
+    fn pattern(&mut self, source: &ast::Pattern, subject: Subject, depth: usize) -> Pattern {
         if depth >= 128 {
             self.context.error(
                 "E-MATCH-LIMIT",
@@ -248,9 +244,10 @@ impl Body<'_, '_> {
                 span: source.span,
             };
         }
+        self.record_contextual_pattern(source, subject.ty);
         let kind = match &source.kind {
             ast::PatternKind::Or(alternatives) => {
-                self.or_pattern(alternatives, subject, properties, depth, source.span)
+                self.or_pattern(alternatives, subject, depth, source.span)
             }
             ast::PatternKind::Range {
                 start,
@@ -263,9 +260,7 @@ impl Body<'_, '_> {
             ast::PatternKind::Negative(literal) => {
                 PatternKind::Literal(self.negative_pattern(*literal, subject.ty))
             }
-            ast::PatternKind::Record { .. } => {
-                self.named_pattern(source, subject, properties, depth)
-            }
+            ast::PatternKind::Record { .. } => self.named_pattern(source, subject, depth),
             ast::PatternKind::Wildcard => PatternKind::Wildcard,
             ast::PatternKind::Error => {
                 self.context.error(
@@ -276,9 +271,15 @@ impl Body<'_, '_> {
                 PatternKind::Wildcard
             }
             ast::PatternKind::Literal(kind) => self.pattern_literal(*kind, subject.ty, source.span),
-            ast::PatternKind::Path { path, fields } => {
-                self.pattern_path(path, fields, subject, properties, depth, source.span)
+            ast::PatternKind::Binding(name) => {
+                if !subject.shorthand {
+                    self.warn_variant_binding(*name, subject.ty);
+                }
+                let mode = self.value_binding_mode(subject.ty);
+                let local = self.bind(*name, subject.ty, false, Init::Initialized);
+                PatternKind::Binding { local, mode }
             }
+            ast::PatternKind::Path { .. } => self.pattern_path(source, subject, depth),
         };
         Pattern {
             kind,
@@ -302,7 +303,7 @@ impl Body<'_, '_> {
                     self.recover_pattern_bindings(first, depth + 1);
                 }
             }
-            ast::PatternKind::Ref { name, .. } => {
+            ast::PatternKind::Binding(name) | ast::PatternKind::Ref { name, .. } => {
                 self.bind(*name, TyId::ERROR, false, Init::Initialized);
             }
             ast::PatternKind::Range { .. } | ast::PatternKind::Negative(_) => {}
@@ -311,13 +312,12 @@ impl Body<'_, '_> {
                     self.recover_pattern_bindings(field, depth + 1);
                 }
             }
-            ast::PatternKind::Path { path, fields } => {
-                if path.len() == 1 && fields.is_empty() {
-                    self.bind(path[0], TyId::ERROR, false, Init::Initialized);
-                } else {
-                    for field in fields {
-                        self.recover_pattern_bindings(field, depth + 1);
-                    }
+            ast::PatternKind::Path {
+                fields: Some(fields),
+                ..
+            } => {
+                for field in fields {
+                    self.recover_pattern_bindings(field, depth + 1);
                 }
             }
             ast::PatternKind::Literal(kind) => {
@@ -328,7 +328,7 @@ impl Body<'_, '_> {
                 "an invalid pattern cannot be type checked",
                 source.span,
             ),
-            ast::PatternKind::Wildcard => {}
+            ast::PatternKind::Wildcard | ast::PatternKind::Path { fields: None, .. } => {}
         }
     }
 
@@ -361,19 +361,21 @@ impl Body<'_, '_> {
 
     fn pattern_path(
         &mut self,
-        path: &[ast::Name],
-        fields: &[ast::Pattern],
+        source: &ast::Pattern,
         subject: Subject,
-        properties: &Properties,
         depth: usize,
-        span: Span,
     ) -> PatternKind {
-        if fields.is_empty()
+        let ast::PatternKind::Path { path, fields } = &source.kind else {
+            unreachable!("positional pattern syntax");
+        };
+        let span = source.span;
+        if fields.is_none()
             && let Some(value) = self.qualified_pattern_constant(path, subject.ty, span)
         {
             return PatternKind::Literal(value);
         }
-        let variant = self.pattern_variant(path, subject.ty);
+        let fields = fields.as_deref().unwrap_or_default();
+        let variant = self.pattern_variant(path, subject.ty, true);
         if let Some(variant) = variant {
             if self.context.program.named_variant_fields(variant).is_some() {
                 self.context.error(
@@ -393,17 +395,12 @@ impl Body<'_, '_> {
             let fields = fields
                 .iter()
                 .zip(types)
-                .map(|(field, ty)| self.pattern(field, Subject { ty }, properties, depth + 1))
+                .map(|(field, ty)| self.pattern(field, Subject::explicit(ty), depth + 1))
                 .collect();
             return PatternKind::Variant {
                 definition: variant,
                 fields,
             };
-        }
-        if path.len() == 1 && fields.is_empty() {
-            let (ty, mode) = self.binding_type(subject, properties);
-            let local = self.bind(path[0], ty, false, Init::Initialized);
-            return PatternKind::Binding { local, mode };
         }
         if !self.reference_pattern_error(subject.ty, span) {
             self.context.error(
@@ -427,26 +424,72 @@ impl Body<'_, '_> {
         true
     }
 
-    fn binding_type(&mut self, subject: Subject, properties: &Properties) -> (TyId, BindingMode) {
-        (
-            subject.ty,
-            if properties.get(subject.ty).copy {
-                BindingMode::Copy
-            } else {
-                BindingMode::Move
-            },
-        )
+    pub(super) fn value_binding_mode(&mut self, ty: TyId) -> BindingMode {
+        if self.context.is_copy(ty) {
+            BindingMode::Copy
+        } else {
+            BindingMode::Move
+        }
     }
 
-    fn pattern_variant(&mut self, path: &[ast::Name], ty: TyId) -> Option<DefId> {
+    fn warn_variant_binding(&mut self, name: ast::Name, ty: TyId) {
+        let context = &mut *self.context;
+        let Some(warnings) = &mut context.warnings else {
+            return;
+        };
+        let spelling = context.symbols.get(name.symbol);
+        if !spelling
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_uppercase)
+        {
+            return;
+        }
+        let types = &context.program.types;
+        let Ty::Named { definition, .. } = types.get(ty) else {
+            return;
+        };
+        let Some(&variant) = context.variants.get(&(*definition, name.symbol)) else {
+            return;
+        };
+        let declared = &context.program.definitions[variant];
+        let form = if context.program.named_variant_fields(variant).is_some() {
+            format!(".{spelling} {{ .. }}")
+        } else if let Ty::Function { parameters, .. } = types.get(declared.ty)
+            && !parameters.is_empty()
+        {
+            format!(".{spelling}({})", vec!["_"; parameters.len()].join(", "))
+        } else {
+            format!(".{spelling}")
+        };
+        let diagnostic = Diagnostic::warning(
+            "W-MATCH-VARIANT-BINDING",
+            format!("`{spelling}` binds the matched value. Write `{form}` to match the variant"),
+            name.span,
+        )
+        .label(declared.span, "variant declared here")
+        .help("choose a different name to keep the binding");
+        report(warnings, diagnostic);
+    }
+
+    fn pattern_variant(
+        &mut self,
+        path: &[ast::Name],
+        ty: TyId,
+        infer_owner: bool,
+    ) -> Option<DefId> {
         let Ty::Named { definition, .. } = self.type_kind(ty) else {
             return None;
         };
         let owner = *definition;
-        if path.len() == 1 {
-            return None;
-        }
-        let found = self.context.resolve(self.module, path)?;
+        let found = match path {
+            [name] if infer_owner => {
+                let definition = *self.context.variants.get(&(owner, name.symbol))?;
+                self.context.use_definition(self.module, path, definition)?
+            }
+            [_] => return None,
+            _ => self.context.resolve(self.module, path)?,
+        };
         matches!(self.context.definition(found).kind, hir::DefinitionKind::Variant { parent, .. } if parent == owner).then_some(found)
     }
 
@@ -490,21 +533,15 @@ impl Body<'_, '_> {
         tail: Option<ast::ExprId>,
         expected: Option<TyId>,
     ) -> ExprId {
-        self.scopes.push(HashMap::new());
-        let mut statements = Vec::with_capacity(source.statements.len());
-        let mut falls = true;
-        for &statement in &source.statements {
-            let (statement, next) = self.statement(statement);
-            statements.push(statement);
-            falls &= next;
-        }
+        self.enter_name_scope(source.span);
+        let (statements, falls) = self.statements(&source.statements);
         let value = tail.map(|value| self.expression(value, expected));
         let ty = if falls {
             value.map_or(TyId::VOID, |value| self.ty(value))
         } else {
             expected.unwrap_or(TyId::VOID)
         };
-        self.scopes.pop();
+        self.leave_name_scope();
         let body = hir::Block {
             statements,
             span: source.span,
@@ -534,12 +571,13 @@ impl Body<'_, '_> {
         match &self.function.statements[statement].kind {
             S::Return(_) | S::TryExit { .. } => true,
             S::Block(body) => self.block_diverges(body),
-            S::Expression(value) => self.expression_diverges(*value),
+            S::Expression(value) | S::Discard(value) => self.expression_diverges(*value),
             S::If {
                 then_block,
                 otherwise: Some(otherwise),
                 ..
             } => self.block_diverges(then_block) && self.statement_diverges(*otherwise),
+            S::For { .. } => self.divergent_loops.contains(&statement),
             _ => false,
         }
     }

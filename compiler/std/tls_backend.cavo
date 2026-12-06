@@ -43,9 +43,9 @@ Error failure(i32 code) {
 @effects() @bounded
 Result<Step, Error> outcome(i32 code, usize count) {
     return match (code) {
-        0 => Result::Ok(Step::Ready(count)), -10 => Result::Ok(Step::WantInput),
-        -11 => Result::Ok(Step::WantOutput), -12 => Result::Ok(Step::Closed),
-        _ => Result::Err(failure(code)),
+        0 => Ok(Step::Ready(count)), -10 => Ok(Step::WantInput),
+        -11 => Ok(Step::WantOutput), -12 => Ok(Step::Closed),
+        _ => Err(failure(code)),
     };
 }
 
@@ -54,8 +54,8 @@ impl ClientContext {
     pub Result<Self, Error> open(&str trust_file) {
         auto owner = Self { handle: 0 };
         i32 code = open_raw(trust_file, "", 0, 0, &mut owner.handle);
-        if (code != 0) { return Result::Err(failure(code)); }
-        return Result::Ok(move owner);
+        if (code != 0) { return Err(failure(code)); }
+        return Ok(move owner);
     }
 }
 
@@ -64,8 +64,8 @@ impl ServerContext {
     pub Result<Self, Error> open(&str chain, &str key, bool http11) {
         auto owner = Self { handle: 0 };
         i32 code = open_raw(chain, key, if (http11) { 5 } else { 1 }, 0, &mut owner.handle);
-        if (code != 0) { return Result::Err(failure(code)); }
-        return Result::Ok(move owner);
+        if (code != 0) { return Err(failure(code)); }
+        return Ok(move owner);
     }
 }
 
@@ -74,16 +74,16 @@ impl Session {
     pub Result<Self, Error> client(&ClientContext owner, &str host, bool http11) {
         auto session = Self { handle: 0 };
         i32 code = open_raw(host, "", if (http11) { 6 } else { 2 }, owner.handle, &mut session.handle);
-        if (code != 0) { return Result::Err(failure(code)); }
-        return Result::Ok(move session);
+        if (code != 0) { return Err(failure(code)); }
+        return Ok(move session);
     }
 
     @effects(Operation)
     pub Result<Self, Error> server(&ServerContext owner) {
         auto session = Self { handle: 0 };
         i32 code = open_raw("", "", 3, owner.handle, &mut session.handle);
-        if (code != 0) { return Result::Err(failure(code)); }
-        return Result::Ok(move session);
+        if (code != 0) { return Err(failure(code)); }
+        return Ok(move session);
     }
 
     @effects(Operation)
@@ -104,14 +104,14 @@ impl Session {
     pub Result<usize, Error> drain(&mut self, &mut [u8] output) {
         usize used = 0;
         i32 code = read_raw(self.handle, 1, output, 0, &mut used);
-        return if (code == 0) { Result::Ok(used) } else { Result::Err(failure(code)) };
+        return if (code == 0) { Ok(used) } else { Err(failure(code)) };
     }
 
     @effects(Operation)
     pub Result<void, Error> feed(&mut self, &[u8] input) {
         usize used = 0;
         i32 code = write_raw(self.handle, 1, input, &mut used);
-        return if (code == 0) { Result::Ok(()) } else { Result::Err(failure(code)) };
+        return if (code == 0) { Ok(()) } else { Err(failure(code)) };
     }
 
     @effects(Operation)

@@ -1,4 +1,6 @@
-use super::super::{bindings, emission_error, entry::Catalog, link_symbol, source_error, stdlib};
+use super::super::{
+    BuildResult, bindings, emission_error, entry::Catalog, link_symbol, source_error, stdlib,
+};
 use super::{
     Build, PackageSession, Plan, Slot, Unit, generics, standard_dependencies::Dependency, timing,
 };
@@ -151,7 +153,7 @@ impl Prepared {
         index: usize,
         slot: &Slot<'_>,
         input: super::PackageInput<'_>,
-    ) -> Result<(Unit, Vec<Dependency>), String> {
+    ) -> BuildResult<(Unit, Vec<Dependency>)> {
         let label = &plan.bodies.entries[index].name;
         let c = &self.compilation;
         let support = self.support(index);
@@ -186,7 +188,7 @@ impl Prepared {
             )
         };
         if image.contains(&root) {
-            return Err(format!("{label} needs its owning native image"));
+            return Err(format!("{label} needs its owning native image").into());
         }
         timing("mono", label, started.elapsed());
         let dependencies = slot.standard.map_or_else(Vec::new, |standard| {
@@ -216,9 +218,7 @@ impl Prepared {
             .map_err(|e| emission_error(c, e))?;
         timing("ir", label, started.elapsed());
         let standard = stdlib::required(c, &program.hir, &bindings, &artifact.llvm_ir);
-        let object = session
-            .compile(&slot.name, &artifact)
-            .map_err(|e| e.to_string())?;
+        let object = session.compile(&slot.name, &artifact)?;
         if crate::driver::incremental::trace() {
             eprintln!(
                 "cavo cache: root function {label} built ({} concrete bodies)",
@@ -253,16 +253,9 @@ fn specialize(
     linked: &BTreeSet<hir::DefId>,
     provider: Option<&mono::InstanceProvider<'_>>,
 ) -> Result<mono::Program, String> {
-    let keys: Vec<_> = roots
-        .iter()
-        .map(|&definition| mono::InstanceKey {
-            definition,
-            arguments: Vec::new(),
-        })
-        .collect();
     let program = mono::instantiate_with_provider(
         hir,
-        &keys,
+        &root_keys(roots),
         mono::Context {
             symbols: &c.symbols,
             sources: &c.sources,
@@ -273,8 +266,26 @@ fn specialize(
         provider,
     )
     .map_err(|e| source_error(c, e.span, &e))?;
+    check_ownership(&program.analysis, roots, label)?;
+    Ok(program)
+}
+
+fn root_keys(roots: &[hir::DefId]) -> Vec<mono::InstanceKey> {
+    roots
+        .iter()
+        .map(|&definition| mono::InstanceKey {
+            definition,
+            arguments: Vec::new(),
+        })
+        .collect()
+}
+
+fn check_ownership(
+    analysis: &crate::mir::Analysis,
+    roots: &[hir::DefId],
+    label: &str,
+) -> Result<(), String> {
     // These roots have no type or const parameters and retain their original DefId.
-    let analysis = &program.analysis;
     let complete: BTreeSet<_> = analysis
         .borrows
         .summaries
@@ -293,7 +304,7 @@ fn specialize(
     {
         return Err(format!("{label} needs whole-image ownership analysis"));
     }
-    Ok(program)
+    Ok(())
 }
 
 pub(in crate::driver::incremental) fn check_definitions(
@@ -303,14 +314,28 @@ pub(in crate::driver::incremental) fn check_definitions(
     label: &str,
     linked: &BTreeSet<hir::DefId>,
 ) -> Result<(), String> {
-    let mut program = specialize(c, hir, roots, label, linked, None)?;
-    let frames = crate::tasks::independent_frames(
-        &program.mir,
-        &mut program.hir,
-        &c.symbols,
-        &program.analysis.effects.functions,
-        &program.analysis.contracts,
-    )?;
+    let context = mono::Context {
+        symbols: &c.symbols,
+        sources: &c.sources,
+        external: &[],
+    };
+    let mut concrete = mono::prepare_concrete(
+        hir,
+        &root_keys(roots),
+        &context,
+        mono::Options::default(),
+        linked,
+        None,
+    )
+    .map_err(|e| source_error(c, e.span, &e))?;
+    let mut analysis = concrete
+        .check_frames(&context)
+        .map_err(|e| source_error(c, e.span, &e))?;
+    check_ownership(analysis.analysis(), roots, label)?;
+    if !analysis.coverage_warnings(&c.stdlib_files).is_empty() {
+        return Err(format!("{label} needs whole-source coverage diagnostics"));
+    }
+    let frames = analysis.independent_frames(&c.symbols)?;
     if !frames.assumptions.is_empty() || roots.iter().any(|id| !frames.established.contains(id)) {
         return Err(format!("{label} needs its caller's task frame"));
     }

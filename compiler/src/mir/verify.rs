@@ -4,10 +4,11 @@ mod flow;
 mod operations;
 mod task_scopes;
 use crate::diagnostic::MoveCertainty;
-use crate::{local::properties::Properties, types::Ty};
+use crate::{hir::properties::Properties, types::Ty};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt,
+    sync::Arc,
 };
 
 const LIMIT: usize = 200_000;
@@ -123,10 +124,86 @@ impl fmt::Display for InvariantError {
 impl std::error::Error for InvariantError {}
 
 pub(super) struct Validated {
+    setup: Arc<CachedSetup>,
+    dropped: Vec<BTreeSet<u32>>,
+}
+
+struct CachedSetup {
     types: crate::types::TypeContext,
+    inputs: VerificationInputs,
+}
+
+struct VerificationInputs {
+    properties: Properties,
     callables: Vec<Option<TyId>>,
     signatures: calls::Signatures,
-    dropped: Vec<BTreeSet<u32>>,
+}
+
+impl VerificationInputs {
+    fn prepare(mir: &Program, program: &mut hir::Program) -> Result<Self, InvariantError> {
+        Ok(Self {
+            callables: callable_types(program)?,
+            signatures: calls::Signatures::prepare(mir, program)?,
+            properties: Properties::compute(program),
+        })
+    }
+}
+
+impl Validated {
+    pub(super) fn types(&self) -> &crate::types::TypeContext {
+        &self.setup.types
+    }
+
+    pub(super) fn properties(&self) -> &Properties {
+        &self.setup.inputs.properties
+    }
+
+    pub(super) fn matches_calls(&self, mir: &Program) -> bool {
+        self.setup.inputs.signatures.matches_calls(mir)
+    }
+}
+
+struct PreviousBodies<'a> {
+    verified: &'a Validated,
+    same: &'a [bool],
+    same_setup: bool,
+}
+
+impl<'a> PreviousBodies<'a> {
+    fn for_setup(
+        (verified, same): (&'a Validated, &'a [bool]),
+        setup: &Arc<CachedSetup>,
+    ) -> Option<Self> {
+        let same_setup = Arc::ptr_eq(&verified.setup, setup);
+        let prior = &verified.setup;
+        (same_setup
+            || (setup.types.editor_compatibility(&prior.types).is_some()
+                && prior.inputs.callables == setup.inputs.callables
+                && prior
+                    .inputs
+                    .signatures
+                    .same_dynamic(&setup.inputs.signatures)))
+        .then_some(Self {
+            verified,
+            same,
+            same_setup,
+        })
+    }
+
+    fn dropped(
+        &self,
+        index: usize,
+        body: &Body,
+        current: &VerificationInputs,
+    ) -> Option<&BTreeSet<u32>> {
+        let previous = &self.verified.setup.inputs;
+        if self.same.get(index) != Some(&true)
+            || (!self.same_setup && !previous.signatures.same_direct(&current.signatures, body))
+        {
+            return None;
+        }
+        self.verified.dropped.get(index)
+    }
 }
 
 impl Program {
@@ -134,41 +211,49 @@ impl Program {
     /// Indirect pointee initialization, loans, effects and Drop glue remain separate
     /// obligations; passing this verifier is not authorization for native codegen.
     pub fn validate(&self, program: &mut hir::Program) -> Result<(), InvariantError> {
-        self.validate_bodies(program, None, false).map(|_| ())
+        validate_hir(program)?;
+        let inputs = VerificationInputs::prepare(self, program)?;
+        self.validate_bodies(program, &inputs, None, false)
+            .map(|_| ())
     }
 
     pub(super) fn validate_editor(
         &self,
         program: &mut hir::Program,
         previous: Option<(&Validated, &[bool])>,
+        reuse_setup: bool,
     ) -> Result<(Validated, usize), InvariantError> {
-        let (snapshot, checked) = self.validate_bodies(program, previous, true)?;
-        Ok((snapshot.expect("editor validation snapshot"), checked))
+        validate_hir(program)?;
+        // The editor proves identical declaration and type inputs and the
+        // same direct call instances before replaying the prepared arena.
+        let setup = if let Some((old, _)) = previous.filter(|_| reuse_setup) {
+            program.types.clone_from(&old.setup.types);
+            Arc::clone(&old.setup)
+        } else {
+            let inputs = VerificationInputs::prepare(self, program)?;
+            Arc::new(CachedSetup {
+                types: program.types.editor_snapshot(),
+                inputs,
+            })
+        };
+        let saved = previous.and_then(|old| PreviousBodies::for_setup(old, &setup));
+        let (dropped, checked) = self.validate_bodies(program, &setup.inputs, saved, true)?;
+        Ok((Validated { setup, dropped }, checked))
     }
 
     fn validate_bodies(
         &self,
-        program: &mut hir::Program,
-        previous: Option<(&Validated, &[bool])>,
+        program: &hir::Program,
+        inputs: &VerificationInputs,
+        previous: Option<PreviousBodies<'_>>,
         retain: bool,
-    ) -> Result<(Option<Validated>, usize), InvariantError> {
-        program
-            .validate()
-            .map_err(|error| InvariantError::new(format!("invalid HIR: {error}")))?;
-        let callable_types = callable_types(program)?;
-        let signatures = calls::Signatures::prepare(self, program)?;
-        let properties = Properties::compute(program);
+    ) -> Result<(Vec<BTreeSet<u32>>, usize), InvariantError> {
         let sources = body_sources(program)?;
-        let previous = previous.filter(|(old, _)| {
-            old.types == program.types
-                && old.callables == callable_types
-                && old.signatures.same_dynamic(&signatures)
-        });
         let context = ValidationContext {
             program,
-            properties: &properties,
-            callable_types: &callable_types,
-            signatures: &signatures,
+            properties: &inputs.properties,
+            callable_types: &inputs.callables,
+            signatures: &inputs.signatures,
             sources: &sources,
         };
         let mut definitions = HashSet::new();
@@ -181,9 +266,10 @@ impl Program {
                 "duplicate MIR function",
             )?;
             let cached = previous
-                .filter(|(old, same)| same[index] && old.signatures.same_direct(&signatures, body));
-            let params = if let Some((old, _)) = cached {
-                old.dropped[index].clone()
+                .as_ref()
+                .and_then(|old| old.dropped(index, body, inputs));
+            let params = if let Some(saved) = cached {
+                saved.clone()
             } else {
                 checked += 1;
                 context.check(body)?
@@ -195,19 +281,23 @@ impl Program {
                 dropped.insert(body.definition, params);
             }
         }
-        flow::check_generic_drops(self, program, &properties, &mut dropped)?;
+        flow::check_generic_drops(self, program, &inputs.properties, &mut dropped)?;
         require(
             definitions.len() == program.functions.len(),
             "MIR program is missing a HIR function body",
         )?;
-        let snapshot = retain.then(|| Validated {
-            types: program.types.clone(),
-            callables: callable_types,
-            signatures,
-            dropped: local_drops,
-        });
-        Ok((snapshot, checked))
+        Ok((local_drops, checked))
     }
+}
+
+pub(super) fn same_call_inputs(old: &Body, new: &Body) -> bool {
+    calls::direct_calls(old).eq(calls::direct_calls(new))
+}
+
+fn validate_hir(program: &hir::Program) -> Result<(), InvariantError> {
+    program
+        .validate()
+        .map_err(|error| InvariantError::new(format!("invalid HIR: {error}")))
 }
 
 struct ValidationContext<'a> {
@@ -436,8 +526,7 @@ impl Verifier<'_> {
                 let term = self
                     .program
                     .types
-                    .constant_terms()
-                    .get(value.0 as usize)
+                    .active_const_term(*value)
                     .ok_or_else(|| {
                         InvariantError::new("invalid symbolic constant operand".into())
                     })?;
@@ -479,6 +568,7 @@ impl Verifier<'_> {
                     hir::Constant::String(_) | hir::Constant::LinkedText(_) => {
                         matches!(kind, Ty::Reference { mutable: false, inner, .. } if *inner == TyId::STR)
                     }
+                    hir::Constant::Bytes(_) => self.program.types.byte_slice_element(*ty).is_some(),
                 };
                 require(valid, "constant does not fit its MIR type")?;
                 Ok(*ty)

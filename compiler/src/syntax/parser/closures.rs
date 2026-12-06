@@ -10,12 +10,7 @@ impl Parser<'_> {
         }
         let result = self.closure_result()?;
         let attributes = self.attributes()?;
-        let (mut body, tail) = self.value_block_parts()?;
-        if let Some(value) = tail {
-            let span = self.ast.expr(value).span;
-            body.statements
-                .push(self.ast.add_stmt(StmtKind::Return(Some(value)), span));
-        }
+        let body = self.callable_body()?;
         Ok(self.ast.add_expr(
             ExprKind::Closure {
                 captures,

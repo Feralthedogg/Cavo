@@ -20,6 +20,42 @@ fn modes(source: &str) {
 }
 
 #[test]
+fn calls_in_generic_guards_preserve_the_selected_owned_payload() {
+    modes(
+        r#"
+        struct Field<T> { T value; }
+        impl<T: Copy> Copy for Field<T> {}
+        struct Owner<T> { Field<T> item; }
+        enum Status<T> { Ready(Owner<T>), Empty }
+
+        bool inspect<T>(Field<T> item) { return true; }
+        bool observe<T>(&Field<T> item) { return true; }
+        bool gate(&mut i32 count, bool pass) { *count += 1; return pass; }
+
+        T choose<T>(Status<T> status, &mut i32 count, bool pass, T success, T empty)
+            where T: Copy
+        {
+            return match (move status) {
+                .Ready(owner) if (observe(&owner.item) &&
+                    gate(&mut *count, pass) && inspect(move owner.item)) => success,
+                .Ready(owner) => owner.item.value,
+                .Empty => empty,
+            };
+        }
+
+        i32 main() {
+            i32 count = 0;
+            auto first = Owner { item: Field { value: 6 } };
+            auto second = Owner { item: Field { value: 7 } };
+            i32 selected = choose(Status::<i32>::Ready(move first), &mut count, true, 42, 0);
+            i32 retained = choose(Status::<i32>::Ready(move second), &mut count, false, 42, 0);
+            return if (selected == 42 && retained == 7 && count == 2) { 42 } else { 1 };
+        }
+        "#,
+    );
+}
+
+#[test]
 fn issue_unused_trait_coercions_do_not_emit_undefined_vtables() {
     modes(
         "trait Measure: Sync + SuspendSafe { i32 measure(&self); } struct Item { i32 n; } impl Measure for Item { i32 measure(&self) { return self.n; } } i32 read(&dyn Measure item) { return item.measure(); } i32 unused() { Item item = Item { n: 7 }; return read(&item); } i32 main() { return 42; }",

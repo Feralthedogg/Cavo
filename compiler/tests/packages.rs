@@ -67,7 +67,13 @@ fn compile(graph: &packages::Graph) -> Compilation {
 fn path_packages_have_stable_namespaces_and_content_pinned_locks() {
     let project = Project::new();
     project.setup("pub");
+    project.put("lib/src/extra.cavo", "module extra; // 한글\n");
     let first = packages::resolve(&project.manifest(), false, true).unwrap();
+    // The digest includes the manifest and sorted source names and bytes separated by NULs.
+    assert_eq!(
+        first.packages[0].digest,
+        "sha256:62330cbf74fe45afc1a556c9959da2fb9fb4d43fb5ff10fc402f262ff29a7241",
+    );
     let compilation = compile(&first);
     assert!(
         compilation.diagnostics.is_empty(),
@@ -167,6 +173,24 @@ fn a_local_copy_trait_cannot_grant_copy_to_a_dependency_type() {
 fn cli_lock_check_and_capsule_round_trip_work_without_source_dependencies() {
     let project = Project::new();
     project.setup("pub");
+    let manifest = concat!(
+        "[package]\r\n",
+        "name = 'app'\r\n",
+        "version = \"0.1.0\"\r\n",
+        "sources = [\r\n",
+        "    \"src/main.cavo\", # main module\r\n",
+        "    'extra/[#],helper.cavo',\r\n",
+        "]\r\n",
+        "[dependencies]\r\n",
+        "library = {\r\n",
+        "    path = \"../lib\", # local library\r\n",
+        "}\r\n",
+    );
+    project.put("app/Cavo.toml", manifest);
+    project.put(
+        "app/extra/[#],helper.cavo",
+        "module helper; i32 extra() { return 35; }",
+    );
     let binary = env!("CARGO_BIN_EXE_cavoite");
     let run = |args: &[&str]| {
         std::process::Command::new(binary)
@@ -199,7 +223,14 @@ fn cli_lock_check_and_capsule_round_trip_work_without_source_dependencies() {
         &std::fs::read_to_string(project.0.join("module.cavm")).unwrap(),
     )
     .unwrap();
-    assert_eq!(imported.sources().len(), 2);
+    assert_eq!(imported.sources().len(), 3);
+    project.put(
+        "app/Cavo.toml",
+        &manifest.replace("# main module", "# entry module"),
+    );
+    let stale = run(&["check", "--locked", "--offline"]);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("Cavo.lock"));
     // All proof inputs are in the capsule. Its reader never opens the original
     // package files, even after those temporary source fixtures disappear.
     std::fs::remove_dir_all(project.0.join("lib")).unwrap();
@@ -209,6 +240,121 @@ fn cli_lock_check_and_capsule_round_trip_work_without_source_dependencies() {
         )
         .is_ok()
     );
+}
+
+#[test]
+fn malformed_manifest_lists_report_the_original_line_and_column() {
+    let project = Project::new();
+    for (list, position, message) in [
+        (
+            "[\n    \"src/main.cavo\"\n    \"other.cavo\"\n]",
+            "6:5",
+            "expected ','",
+        ),
+        (
+            "[\n    \"src/main.cavo\n]",
+            "5:5",
+            "unterminated manifest string",
+        ),
+        (
+            "[\"src/main.cavo\", ,]",
+            "4:29",
+            "manifest value must be a quoted string",
+        ),
+        (
+            "[\"src/main.cavo\"] version = \"0.1.0\"",
+            "4:29",
+            "expected end of manifest entry",
+        ),
+    ] {
+        project.put(
+            "app/Cavo.toml",
+            &format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nsources = {list}\n"),
+        );
+        let error = packages::resolve(&project.manifest(), false, true).unwrap_err();
+        assert!(
+            error.ends_with(&format!("Cavo.toml:{position}: {message}")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn cli_renders_package_diagnostics_in_the_original_files() {
+    let project = Project::new();
+    project.setup("pub");
+    let main =
+        "i32 main() { /* 한국어 🦊 */ return match (library::data::choose()) { Done => 0 }; }";
+    let dependency = "module data; pub enum Choice { Done } @effects() pub Choice choose() { return Choice::Done; }";
+    project.put("app/src/main.cavo", main);
+    project.put("lib/src/lib.cavo", dependency);
+
+    let mut check = std::process::Command::new(env!("CARGO_BIN_EXE_cavoite"));
+    check
+        .args(["check", "--offline", "--manifest-path"])
+        .arg(project.manifest())
+        .env_remove("CAVO_CACHE_TRACE")
+        .env_remove("CAVO_NO_INCREMENTAL");
+    let output = check.output().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("warning[W-MATCH-VARIANT-BINDING]"),
+        "{stderr}"
+    );
+    for (arrow, path, source) in [
+        ("-->", "app/src/main.cavo", main),
+        (":::", "lib/src/lib.cavo", dependency),
+    ] {
+        let file = project.0.join(path).canonicalize().unwrap();
+        let column = source.split_once("Done").unwrap().0.chars().count() + 1;
+        assert!(
+            stderr.contains(&format!("{arrow} {}:1:{column}", file.display())),
+            "{stderr}"
+        );
+        assert!(stderr.contains(&format!("1 | {source}")), "{stderr}");
+    }
+    assert!(!stderr.contains("__cavo_pkg_"), "{stderr}");
+
+    let cached = check.env("CAVO_CACHE_TRACE", "1").output().unwrap();
+    let replay = String::from_utf8(cached.stderr).unwrap();
+    assert!(cached.status.success(), "{replay}");
+    assert_eq!(cached.stdout, output.stdout);
+    assert_eq!(
+        replay.strip_prefix("cavo cache: whole-graph check hit\n"),
+        Some(stderr.as_str()),
+    );
+}
+
+#[test]
+fn cli_reports_original_parse_errors_before_package_namespace_resolution() {
+    let project = Project::new();
+    project.setup("pub");
+    project.put(
+        "lib/src/z-extra.cavo",
+        "// broken function signature\ni32 value( -> i32 { 0 }\n",
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cavoite"))
+        .args(["check", "--offline", "--manifest-path"])
+        .arg(project.manifest())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    let path = project
+        .0
+        .join("lib/src/z-extra.cavo")
+        .canonicalize()
+        .unwrap();
+    assert!(
+        stderr.contains("error[E-PARSE-001]: expected a type"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("--> {}:2:12", path.display())),
+        "{stderr}"
+    );
+    assert!(stderr.contains("2 | i32 value( -> i32 { 0 }"), "{stderr}");
 }
 
 #[test]

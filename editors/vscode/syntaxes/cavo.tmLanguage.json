@@ -5,6 +5,8 @@
   "patterns": [
     { "include": "#comments" },
     { "include": "#format-string" },
+    { "include": "#byte-string" },
+    { "include": "#byte" },
     { "include": "#string" },
     { "include": "#character" },
     { "include": "#tokens" }
@@ -62,6 +64,18 @@
       "name": "string.quoted.single.cavo",
       "match": "'(?:\\\\(?:u\\{[0-9a-fA-F]+\\}|x[0-9a-fA-F]{2}|[^\\r\\n])|[^'\\\\\\r\\n])'"
     },
+    "byte-string": {
+      "name": "string.quoted.double.byte.cavo",
+      "begin": "\\bb\"",
+      "end": "\"|$",
+      "patterns": [
+        { "name": "constant.character.escape.cavo", "match": "\\\\(?:x[0-9a-fA-F]{2}|[nrt0\\\\'\"])" }
+      ]
+    },
+    "byte": {
+      "name": "string.quoted.single.byte.cavo",
+      "match": "\\bb'(?:\\\\(?:x[0-9a-fA-F]{2}|[nrt0\\\\'\"])|(?!['\\\\\\r\\n])[\\x00-\\x7f])'"
+    },
     "escape": {
       "name": "constant.character.escape.cavo",
       "match": "\\\\(?:u\\{[0-9a-fA-F]+\\}|x[0-9a-fA-F]{2}|[nrt0\\\\'\"])"
@@ -71,6 +85,7 @@
         { "name": "storage.modifier.lifetime.cavo", "match": "'[A-Za-z_][A-Za-z0-9_]*\\b(?!')" },
         { "name": "entity.name.function.attribute.cavo", "match": "@[A-Za-z_][A-Za-z0-9_]*" },
         { "name": "keyword.control.cavo", "match": "\\b(?:if|else|for|in|while|match|break|continue|return|try|scope|spawn|defer)\\b" },
+        { "name": "keyword.control.cavo", "match": "\\bloop(?=\\s*\\{)" },
         { "name": "keyword.other.contract.cavo", "match": "\\b(?:contract|requires|ensures|assume|because|static_assert)\\b" },
         { "name": "keyword.other.declaration.cavo", "match": "\\b(?:module|import|package|type|struct|enum|union|trait|impl|extern|effect|where|let)\\b" },
         { "name": "storage.modifier.cavo", "match": "\\b(?:pub|const|auto|mut|move|dyn|fn|ref)\\b" },

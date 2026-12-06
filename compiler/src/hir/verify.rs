@@ -21,10 +21,11 @@ impl Program {
     pub fn validate(&self) -> Result<(), InvariantError> {
         let types = self.types.values().len();
         types::validate(self)?;
-        program::metadata(self)?;
+        let mut scopes = types::RegionScopes::new(&self.types);
+        program::metadata(self, &mut scopes)?;
         crate::contracts::validate_hir(self)?;
         for function in &self.functions {
-            self.validate_function(function, types)?;
+            self.validate_function(function, types, &mut scopes)?;
         }
         crate::tasks::validate_hir(self)?;
         crate::owned::validate_hir(self)?;
@@ -47,7 +48,12 @@ impl Program {
         Ok(())
     }
 
-    fn validate_function(&self, function: &Function, types: usize) -> Result<(), InvariantError> {
+    fn validate_function(
+        &self,
+        function: &Function,
+        types: usize,
+        scopes: &mut types::RegionScopes<'_>,
+    ) -> Result<(), InvariantError> {
         body::function_header(self, function)?;
         require(
             self.definitions
@@ -59,7 +65,7 @@ impl Program {
             (function.result.0 as usize) < types && function.result != TyId::ERROR,
             "function has an invalid result type",
         )?;
-        body::locals_and_clauses(self, function)?;
+        body::locals_and_clauses(self, function, scopes)?;
         require(
             function.contract_calls.iter().all(|id| {
                 function.expressions.get(id.0 as usize).is_some_and(|expr| {
@@ -77,10 +83,10 @@ impl Program {
                 "expression has an invalid type",
             )?;
             require(
-                self.types.valid_region_scope(expression.ty),
+                scopes.valid(expression.ty),
                 "expression has an escaping bound region",
             )?;
-            body::expression(self, function, expression)?;
+            body::expression(self, function, expression, scopes)?;
         }
         body::statements(self, function)?;
         body_graph(function)
@@ -219,7 +225,8 @@ fn stmt_expressions(kind: &StmtKind, visit: &mut dyn FnMut(ExprId)) {
         }
         | StmtKind::Return(Some(value))
         | StmtKind::TryExit { value, .. }
-        | StmtKind::Expression(value) => visit(*value),
+        | StmtKind::Expression(value)
+        | StmtKind::Discard(value) => visit(*value),
         StmtKind::Assign { target, value, .. } => {
             visit(*target);
             visit(*value);

@@ -34,12 +34,12 @@ impl Drop for Counter {
 }
 
 Result<i32, i32> produce(i32 value) {
-    return ok(value);
+    return Ok(value);
 }
 
 Result<i32, i32> increment(i32 value) {
     i32 next = produce(value)?;
-    return ok(next + 1);
+    return Ok(next + 1);
 }
 
 i32 run() {
@@ -50,7 +50,7 @@ i32 run() {
         return packet.values[0] + value;
     };
     return match (increment(add(view.read()))) {
-        Result::Ok(value) => value,
-        Result::Err(error) => error
+        .Ok(value) => value,
+        .Err(error) => error
     };
 }

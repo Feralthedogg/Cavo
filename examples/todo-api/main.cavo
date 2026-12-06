@@ -31,7 +31,7 @@ struct App {
 @effects(*)
 i64 unix_now() {
     return match (time::SystemTime::now()) {
-        Result::Ok(now) => now.unix_seconds(),
+        .Ok(now) => now.unix_seconds(),
         _ => 0,
     };
 }
@@ -39,15 +39,15 @@ i64 unix_now() {
 @effects(*)
 Option<u64> route_id(&http::RouteMatch<Endpoint> route) {
     return match (route.param("id")) {
-        Option::Some(raw) => parse_positive_id(raw),
-        _ => none,
+        .Some(raw) => parse_positive_id(raw),
+        _ => None,
     };
 }
 
 @effects(*)
 Result<http::Handled, http::Error> send_payload_error(
-http::ResponseWriter writer,
-PayloadError error
+    http::ResponseWriter writer,
+    PayloadError error
 ) {
     u16 status = match (error) {
         PayloadError::TooLarge => 413,
@@ -60,22 +60,22 @@ PayloadError error
 @effects(*)
 Result<http::Handled, http::Error> handle_health(http::ResponseWriter writer, &App app) {
     auto stats = match (app.store.stats()) {
-        Result::Ok(stats) => stats,
+        .Ok(stats) => stats,
         _ => { return send_error(move writer, 500, "database stats failed"); },
     };
     auto rows = match (app.store.scan(TODO_PREFIX, MAX_SCAN_TODOS)) {
-        Result::Ok(rows) => move rows,
+        .Ok(rows) => move rows,
         _ => { return send_error(move writer, 500, "database scan failed"); },
     };
     u64 uptime_ms = app.started_at.elapsed().as_nanos() / 1000000;
     auto body = match (encode_health(
-    app.store.mode(),
-    rows.len() as u64,
-    uptime_ms,
-    stats.version,
-    app.store.wal_syncs()
+        app.store.mode(),
+        rows.len() as u64,
+        uptime_ms,
+        stats.version,
+        app.store.wal_syncs()
     )) {
-        Result::Ok(body) => move body,
+        .Ok(body) => move body,
         _ => { return send_error(move writer, 500, "encoding failed"); },
     };
     return send_json(move writer, 200, body.as_slice());
@@ -83,23 +83,23 @@ Result<http::Handled, http::Error> handle_health(http::ResponseWriter writer, &A
 
 @effects(*)
 Result<http::Handled, http::Error> handle_list(
-http::ResponseWriter writer,
-&App app,
-&str target
+    http::ResponseWriter writer,
+    &App app,
+    &str target
 ) {
     auto filter = match (parse_done_filter(target)) {
-        Result::Ok(filter) => filter,
-        Result::Err(error) => { return send_payload_error(move writer, error); },
+        .Ok(filter) => filter,
+        .Err(error) => { return send_payload_error(move writer, error); },
     };
     auto rows = match (app.store.scan(TODO_PREFIX, MAX_SCAN_TODOS)) {
-        Result::Ok(rows) => move rows,
+        .Ok(rows) => move rows,
         _ => { return send_error(move writer, 500, "database scan failed"); },
     };
     auto items = Vec::<TodoRecord>::new();
     auto raw_rows = rows.as_slice();
     for (usize i = 0; i < slice::len(raw_rows); i += 1) {
         auto record = match (decode_todo_record(raw_rows[i].value.as_bytes())) {
-            Option::Some(record) => move record,
+            .Some(record) => move record,
             _ => { return send_error(move writer, 500, "corrupt stored todo"); },
         };
         bool matches = match (filter) {
@@ -111,7 +111,7 @@ http::ResponseWriter writer,
         }
     }
     auto body = match (encode_todo_list(&items)) {
-        Result::Ok(body) => move body,
+        .Ok(body) => move body,
         _ => { return send_error(move writer, 500, "encoding failed"); },
     };
     return send_json(move writer, 200, body.as_slice());
@@ -119,98 +119,98 @@ http::ResponseWriter writer,
 
 @effects(*)
 Result<http::Handled, http::Error> handle_create(
-http::ResponseWriter writer,
-&App app
+    http::ResponseWriter writer,
+    &App app
 ) {
     auto body = match (writer.collect_body()) {
-        Result::Ok(body) => move body,
-        Result::Err(error) => { auto closed = writer.abort(); return Result::Err(move error); },
+        .Ok(body) => move body,
+        .Err(error) => { auto closed = writer.abort(); return Err(move error); },
     };
     auto input = match (parse_create_body(body.as_slice())) {
-        Result::Ok(input) => move input,
-        Result::Err(error) => { return send_payload_error(move writer, error); },
+        .Ok(input) => move input,
+        .Err(error) => { return send_payload_error(move writer, error); },
     };
     auto created = match (app.store.create_todo(input.title.as_str(), input.done, unix_now())) {
-        Result::Ok(record) => move record,
+        .Ok(record) => move record,
         _ => { return send_error(move writer, 500, "failed to store todo"); },
     };
     auto response_bytes = match (encode_todo(&created)) {
-        Result::Ok(bytes) => move bytes,
+        .Ok(bytes) => move bytes,
         _ => { return send_error(move writer, 500, "encoding failed"); },
     };
     auto headers = http::Headers::new();
     match (f"/todos/{created.id}".to_string()) {
-        Result::Ok(location) => {
+        .Ok(location) => {
             match (headers.append("Location", location.as_bytes())) {
-                Result::Err(error) => { auto closed = writer.abort(); return Result::Err(move error); },
+                .Err(error) => { auto closed = writer.abort(); return Err(move error); },
                 _ => {},
             };
         },
         _ => {},
-    };
+    }
     return send_json_headers(move writer, 201, &mut headers, response_bytes.as_slice());
 }
 
 @effects(*)
 Result<http::Handled, http::Error> handle_get_one(
-http::ResponseWriter writer,
-&App app,
-u64 id
+    http::ResponseWriter writer,
+    &App app,
+    u64 id
 ) {
     auto key = match (todo_key(id)) {
-        Result::Ok(key) => move key,
+        .Ok(key) => move key,
         _ => { return send_error(move writer, 500, "allocation failed"); },
     };
     return match (app.store.get(key.as_str())) {
-        Result::Ok(Option::Some(raw)) => send_json(move writer, 200, raw.as_bytes()),
-        Result::Ok(Option::None) => send_error(move writer, 404, "todo not found"),
-        Result::Err(_) => send_error(move writer, 500, "database read failed"),
+        .Ok(.Some(raw)) => send_json(move writer, 200, raw.as_bytes()),
+        .Ok(.None) => send_error(move writer, 404, "todo not found"),
+        .Err(_) => send_error(move writer, 500, "database read failed"),
     };
 }
 
 @effects(*)
 Result<http::Handled, http::Error> handle_patch_one(
-http::ResponseWriter writer,
-&App app,
-u64 id
+    http::ResponseWriter writer,
+    &App app,
+    u64 id
 ) {
     auto body = match (writer.collect_body()) {
-        Result::Ok(body) => move body,
-        Result::Err(error) => { auto closed = writer.abort(); return Result::Err(move error); },
+        .Ok(body) => move body,
+        .Err(error) => { auto closed = writer.abort(); return Err(move error); },
     };
     auto patch = match (parse_patch_body(body.as_slice())) {
-        Result::Ok(patch) => move patch,
-        Result::Err(error) => { return send_payload_error(move writer, error); },
+        .Ok(patch) => move patch,
+        .Err(error) => { return send_payload_error(move writer, error); },
     };
     auto key = match (todo_key(id)) {
-        Result::Ok(key) => move key,
+        .Ok(key) => move key,
         _ => { return send_error(move writer, 500, "allocation failed"); },
     };
     bool has_title = patch.title.is_some();
     &str title_ref = match (patch.title) {
-        Option::Some(ref text) => text.as_str(),
+        .Some(ref text) => text.as_str(),
         _ => "",
     };
     bool has_done = patch.done.is_some();
     bool done_val = match (patch.done) {
-        Option::Some(flag) => flag,
+        .Some(flag) => flag,
         _ => false,
     };
     auto outcome = match (app.store.patch_todo(
-    key.as_str(),
-    has_title,
-    title_ref,
-    has_done,
-    done_val,
-    unix_now()
+        key.as_str(),
+        has_title,
+        title_ref,
+        has_done,
+        done_val,
+        unix_now()
     )) {
-        Result::Ok(outcome) => move outcome,
+        .Ok(outcome) => move outcome,
         _ => { return send_error(move writer, 500, "database write failed"); },
     };
     return match (move outcome) {
         PatchOutcome::NotFound => send_error(move writer, 404, "todo not found"),
         PatchOutcome::Updated(record) => match (encode_todo(&record)) {
-            Result::Ok(bytes) => send_json(move writer, 200, bytes.as_slice()),
+            .Ok(bytes) => send_json(move writer, 200, bytes.as_slice()),
             _ => send_error(move writer, 500, "encoding failed"),
         },
     };
@@ -218,47 +218,47 @@ u64 id
 
 @effects(*)
 Result<http::Handled, http::Error> handle_delete_one(
-http::ResponseWriter writer,
-&App app,
-u64 id
+    http::ResponseWriter writer,
+    &App app,
+    u64 id
 ) {
     auto key = match (todo_key(id)) {
-        Result::Ok(key) => move key,
+        .Ok(key) => move key,
         _ => { return send_error(move writer, 500, "allocation failed"); },
     };
     return match (app.store.delete_todo(key.as_str())) {
-        Result::Ok(true) => send_no_content(move writer),
-        Result::Ok(false) => send_error(move writer, 404, "todo not found"),
-        Result::Err(_) => send_error(move writer, 500, "database delete failed"),
+        .Ok(true) => send_no_content(move writer),
+        .Ok(false) => send_error(move writer, 404, "todo not found"),
+        .Err(_) => send_error(move writer, 500, "database delete failed"),
     };
 }
 
 impl http::Handler for App {
     @effects(*)
     Result<http::Handled, http::Error> handle(
-    &self,
-    &http::Request request,
-    http::ResponseWriter writer
+        &self,
+        &http::Request request,
+        http::ResponseWriter writer
     ) {
         auto matched = match (self.routes.route(request.method.as_str(), request.target.as_str())) {
-            Result::Ok(Option::Some(route)) => move route,
-            Result::Ok(Option::None) => { return send_error(move writer, 404, "missing route"); },
-            Result::Err(error) => { auto closed = writer.abort(); return Result::Err(move error); },
+            .Ok(.Some(route)) => move route,
+            .Ok(.None) => { return send_error(move writer, 404, "missing route"); },
+            .Err(error) => { auto closed = writer.abort(); return Err(move error); },
         };
         return match (matched.id) {
             Endpoint::Health => handle_health(move writer, self),
             Endpoint::List => handle_list(move writer, self, request.target.as_str()),
             Endpoint::Create => handle_create(move writer, self),
             Endpoint::GetOne => match (route_id(&matched)) {
-                Option::Some(id) => handle_get_one(move writer, self, id),
+                .Some(id) => handle_get_one(move writer, self, id),
                 _ => send_error(move writer, 400, "invalid todo id"),
             },
             Endpoint::PatchOne => match (route_id(&matched)) {
-                Option::Some(id) => handle_patch_one(move writer, self, id),
+                .Some(id) => handle_patch_one(move writer, self, id),
                 _ => send_error(move writer, 400, "invalid todo id"),
             },
             Endpoint::DeleteOne => match (route_id(&matched)) {
-                Option::Some(id) => handle_delete_one(move writer, self, id),
+                .Some(id) => handle_delete_one(move writer, self, id),
                 _ => send_error(move writer, 400, "invalid todo id"),
             },
         };
@@ -268,12 +268,12 @@ impl http::Handler for App {
 @effects(*)
 Option<u16> parse_port() {
     return match (env::arg(1)) {
-        Result::Ok(Option::None) => some(8080u16),
-        Result::Ok(Option::Some(text)) => match (parse_positive_or_zero_port(text.as_bytes())) {
-            Option::Some(port) => some(port),
-            _ => none,
+        .Ok(.None) => Some(8080u16),
+        .Ok(.Some(text)) => match (parse_positive_or_zero_port(text.as_bytes())) {
+            .Some(port) => Some(port),
+            _ => None,
         },
-        _ => none,
+        _ => None,
     };
 }
 
@@ -281,20 +281,20 @@ Option<u16> parse_port() {
 Option<u16> parse_positive_or_zero_port(&[u8] raw) {
     usize length = slice::len(raw);
     if (length == 0 || length > 5) {
-        return none;
+        return None;
     }
     for (usize i = 0; i < length; i += 1) {
         if (raw[i] < 48 || raw[i] > 57) {
-            return none;
+            return None;
         }
     }
     auto text = match (std::str::from_utf8(raw)) {
-        Result::Ok(text) => text,
-        _ => { return none; },
+        .Ok(text) => text,
+        _ => { return None; },
     };
     return match (num::parse_u64(text, 10)) {
-        Result::Ok(value) => if (value <= 65535) { some(value as u16) } else { none },
-        _ => none,
+        .Ok(value) => if (value <= 65535) { Some(value as u16) } else { None },
+        _ => None,
     };
 }
 
@@ -325,22 +325,22 @@ Result<void, http::Error> serve(&net::TcpListener listener, Store store) {
 
 i32 main() {
     u16 selected = match (parse_port()) {
-        Option::Some(port) => port,
+        .Some(port) => port,
         _ => {
             auto ignored = io::eprintln("usage: todo-api [port] [data-dir]");
             return 1;
         },
     };
     auto data_dir = match (env::arg(2)) {
-        Result::Ok(value) => move value,
+        .Ok(value) => move value,
         _ => { return 1; },
     };
     Option<&str> dir_ref = match (data_dir) {
-        Option::Some(ref path) => some(path.as_str()),
-        _ => none,
+        .Some(ref path) => Some(path.as_str()),
+        _ => None,
     };
     auto store = match (Store::open(dir_ref)) {
-        Result::Ok(store) => move store,
+        .Ok(store) => move store,
         _ => {
             auto ignored = io::eprintln("failed to open std::db store");
             return 2;
@@ -348,7 +348,7 @@ i32 main() {
     };
     auto closing = store.clone();
     auto listener = match (net::TcpListener::bind_loopback(selected)) {
-        Result::Ok(listener) => move listener,
+        .Ok(listener) => move listener,
         _ => {
             auto closed = closing.close();
             auto ignored = io::eprintln("failed to bind loopback port");

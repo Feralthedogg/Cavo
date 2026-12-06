@@ -1,22 +1,21 @@
-//! Source ownership spelling remains mandatory when execution MIR replaces the
-//! older expression-atomic local CFG. This pass grants no loan/region proofs.
+//! Explicit ownership syntax for the execution MIR pipeline.
 
 use crate::{
     diagnostic::{Diagnostic, report},
-    hir::{self, ExprId, ExprKind as H, StmtId, StmtKind as S},
-    local::properties::Properties,
-    syntax::ast::{Ast, BinaryOp, ExprKind as A, UnaryOp},
+    hir::{self, ExprId, ExprKind as H, StmtId, StmtKind as S, properties::CopyPermissions},
+    syntax::ast::{Ast, ExprKind as A, UnaryOp},
     types::Ty,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 mod copy_hint;
 pub(crate) use copy_hint::suggest as suggest_copy;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 enum Use {
-    Value,
-    Place,
-    Move,
+    Value = 1,
+    Place = 2,
+    Move = 4,
 }
 enum Work {
     Statement(StmtId),
@@ -24,25 +23,37 @@ enum Work {
 }
 
 pub(crate) fn validate(program: &mut hir::Program, ast: &Ast, diagnostics: &mut Vec<Diagnostic>) {
-    let properties = Properties::compute(program);
+    let first = diagnostics.len();
+    let copies = CopyPermissions::compute(program);
+    let mut seen = Vec::new();
+    let mut pending = Vec::new();
     for function in &program.functions {
-        Walker {
-            program,
-            function,
-            properties: &properties,
-            diagnostics,
-            seen: HashSet::new(),
-            pending: function
+        seen.clear();
+        seen.resize(function.expressions.len(), 0);
+        pending.clear();
+        pending.extend(
+            function
                 .body
                 .statements
                 .iter()
                 .copied()
-                .map(Work::Statement)
-                .collect(),
+                .map(Work::Statement),
+        );
+        Walker {
+            program,
+            function,
+            copies: &copies,
+            diagnostics,
+            seen: &mut seen,
+            pending: &mut pending,
             remaining: 200_000,
         }
         .run();
     }
+    diagnostics[first..].sort_by_key(|diagnostic| {
+        let span = diagnostic.primary;
+        (span.file, span.start, span.end)
+    });
     explain_propagation_moves(ast, diagnostics);
 }
 
@@ -99,149 +110,13 @@ fn explain_propagation_moves(ast: &Ast, diagnostics: &mut [Diagnostic]) {
     }
 }
 
-/// Structured expressions have early exits and arm-specific ownership commits;
-/// the legacy expression-atomic CFG cannot represent their effects faithfully.
-pub(crate) fn requires_execution_mir(program: &mut hir::Program) -> bool {
-    if has_structured_forms(program) {
-        return true;
-    }
-    let iterables: Vec<_> = program
-        .functions
-        .iter()
-        .flat_map(|function| {
-            function
-                .statements
-                .iter()
-                .filter_map(|statement| match statement.kind {
-                    S::ForIn { iterable, .. } => Some(function.expressions[iterable].ty),
-                    _ => None,
-                })
-        })
-        .collect();
-    if iterables.is_empty() {
-        return false;
-    }
-    let properties = Properties::compute(program);
-    iterables.into_iter().any(|ty| !properties.get(ty).copy)
-}
-
-fn has_structured_forms(program: &hir::Program) -> bool {
-    has_callable_contracts(program)
-        || program
-            .definitions
-            .iter()
-            .any(|d| d.kind == hir::DefinitionKind::Union)
-        || !program.tasks.scopes.is_empty()
-        || !program.contracts.predicates.is_empty()
-        || !program.contracts.intrinsics.is_empty()
-        || program
-            .contracts
-            .signatures
-            .values()
-            .any(|function| !function.clauses.is_empty())
-        || !program.implementations.is_empty()
-        || !program.traits.is_empty()
-        || !program.closures.is_empty()
-        || program
-            .types
-            .values()
-            .iter()
-            .any(|ty| matches!(ty, Ty::Dynamic { .. } | Ty::SymbolicArray { .. }))
-        || program.functions.iter().any(|function| {
-            function
-                .statements
-                .iter()
-                .any(|statement| matches!(statement.kind, S::Assume(_)))
-                || (!function.clauses.is_empty()
-                    && program.definitions[function.definition]
-                        .const_origin
-                        .is_some())
-                || has_index_refinements(program, function)
-                || function.expressions.iter().any(|expression| {
-                    if let H::Unary {
-                        op: UnaryOp::Dereference,
-                        operand,
-                    } = expression.kind
-                        && matches!(
-                            program.types.get(function.expressions[operand].ty),
-                            Ty::Pointer { .. }
-                        )
-                    {
-                        return true;
-                    }
-                    matches!(
-                        expression.kind,
-                        H::Match { .. }
-                            | H::BlockValue { .. }
-                            | H::IsVariant { .. }
-                            | H::VariantField { .. }
-                            | H::DynCoerce { .. }
-                            | H::DynCall { .. }
-                            | H::ConstTerm(_)
-                            | H::RepeatConst { .. }
-                    )
-                })
-        })
-}
-
-fn has_index_refinements(program: &hir::Program, function: &hir::Function) -> bool {
-    let usize_type = |ty| {
-        matches!(
-            program.types.get(ty),
-            Ty::Integer {
-                signed: false,
-                bits: 0
-            }
-        )
-    };
-    // Only this case needs the result of an index comparison on a CFG edge.
-    let compared = function
-        .parameters
-        .iter()
-        .filter(|&&local| usize_type(function.locals[local].ty))
-        .nth(1)
-        .is_some()
-        && function.expressions.iter().any(|expression| {
-            matches!(expression.kind,
-                H::Binary {
-                    op: BinaryOp::Equal | BinaryOp::NotEqual | BinaryOp::Less | BinaryOp::Greater,
-                    left, right,
-                } if usize_type(function.expressions[left].ty)
-                    && usize_type(function.expressions[right].ty))
-        });
-    compared
-        && function.expressions.iter().any(|expression| {
-            matches!(expression.kind, H::Index { index, .. }
-            if !matches!(function.expressions[index].kind, H::Constant(_)))
-        })
-}
-
-fn has_callable_contracts(program: &hir::Program) -> bool {
-    if program
-        .modular
-        .functions
-        .keys()
-        .any(|&id| crate::modular::usable(program, id))
-    {
-        return true;
-    }
-    let top = crate::mir::effects::all_effects();
-    // Declaring a foreign row supplies no memory/region summary. Keep its
-    // missing-summary behavior rather than treating the row as a certificate.
-    program.types.values().iter().any(|ty| {
-        matches!(ty,
-        Ty::Function { effects, .. } if effects.execution == crate::types::ExecutionClass::Managed
-            && (effects.bounded || effects.upper != top))
-    })
-}
-
 struct Walker<'a> {
     program: &'a hir::Program,
     function: &'a hir::Function,
-    properties: &'a Properties,
+    copies: &'a CopyPermissions,
     diagnostics: &'a mut Vec<Diagnostic>,
-    seen: HashSet<(ExprId, Use)>,
-    pending: Vec<Work>,
+    seen: &'a mut [u8],
+    pending: &'a mut Vec<Work>,
     remaining: usize,
 }
 
@@ -284,7 +159,8 @@ impl Walker<'_> {
             }
             | S::Return(Some(value))
             | S::TryExit { value, .. }
-            | S::Expression(value) => self.push(*value, Use::Value),
+            | S::Expression(value)
+            | S::Discard(value) => self.push(*value, Use::Value),
             S::Assign { target, value, .. } => {
                 self.push(*target, Use::Place);
                 self.push(*value, Use::Value);
@@ -355,14 +231,18 @@ impl Walker<'_> {
             | S::Return(Some(_))
             | S::TryExit { .. }
             | S::Expression(_)
+            | S::Discard(_)
             | S::Assign { .. } => unreachable!("value statements handled before control traversal"),
         }
     }
 
     fn expression(&mut self, id: ExprId, mode: Use) {
-        if !self.seen.insert((id, mode)) {
+        let visited = &mut self.seen[id.0 as usize];
+        let flag = mode as u8;
+        if *visited & flag != 0 {
             return;
         }
+        *visited |= flag;
         self.place_use(id, mode);
         let kind = &self.function.expressions[id].kind;
         if matches!(kind, H::Match { .. } | H::BlockValue { .. }) {
@@ -488,8 +368,8 @@ impl Walker<'_> {
         let expression = &self.function.expressions[id];
         // The nested place receives the same use mode and owns the diagnostic.
         if matches!(expression.kind, H::Group(_))
-            || self.properties.get(expression.ty).copy
             || mode == Use::Place
+            || self.copies.allows(expression.ty)
             || !self.is_lvalue(id)
         {
             return;
@@ -503,10 +383,11 @@ impl Walker<'_> {
             self.invalid_move(id)
         };
         if let Some((code, message)) = problem {
-            report(
-                self.diagnostics,
-                Diagnostic::error(code, message, expression.span),
-            );
+            let mut diagnostic = Diagnostic::error(code, message, expression.span);
+            if mode == Use::Value {
+                diagnostic = diagnostic.help("use `move` to transfer ownership of this place");
+            }
+            report(self.diagnostics, diagnostic);
         }
     }
 

@@ -6,6 +6,9 @@ use cavo_compiler::{
 mod abstractions;
 #[path = "native_io/buffers.rs"]
 mod buffers;
+#[cfg(unix)]
+#[path = "support/c_fixture.rs"]
+mod c_fixture;
 #[path = "native_io/callables.rs"]
 mod callables;
 #[path = "native_io/debug.rs"]
@@ -158,6 +161,24 @@ fn wait(child: &mut Child) -> std::process::ExitStatus {
             panic!("native I/O did not complete");
         }
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_owned_descriptors_and_disconnected_writes_under_sanitizers() {
+    let fixture = Fixture::new();
+    let executable = fixture.0.join("descriptor-check");
+    if c_fixture::build(
+        &executable,
+        &["runtime/sys_io.c", "tests/fixtures/runtime-descriptors.c"],
+    ) {
+        let mut child = Command::new(executable)
+            .current_dir(&fixture.0)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(wait(&mut child).success());
     }
 }
 

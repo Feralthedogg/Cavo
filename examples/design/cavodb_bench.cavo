@@ -36,7 +36,7 @@ void sort_samples(&mut Vec<u64> samples) {
 u64 percentile_us(&Vec<u64> sorted, usize per_mille) {
     usize count = sorted.len();
     if (count == 0) { return 0; }
-    return match (sorted.get((count - 1) * per_mille / 1000)) { Option::Some(value) => *value / 1000, Option::None => 0 };
+    return match (sorted.get((count - 1) * per_mille / 1000)) { .Some(value) => *value / 1000, .None => 0 };
 }
 
 Result<Vec<String>, db::DbError> make_keys(usize count) {
@@ -44,11 +44,11 @@ Result<Vec<String>, db::DbError> make_keys(usize count) {
     for (usize n = 0; n < count; n += 1) {
         auto text = f"key:{n}".format::<32>();
         match (text.to_string()) {
-            Result::Ok(owned) => { keys.push(move owned)?; },
-            Result::Err(_) => { return Result::Err(db::DbError::Capacity); }
-        };
+            .Ok(owned) => { keys.push(move owned)?; },
+            .Err(_) => { return Err(db::DbError::Capacity); }
+        }
     }
-    return Result::Ok(move keys);
+    return Ok(move keys);
 }
 
 void report(&str what, usize operations, u64 nanos) {
@@ -66,9 +66,9 @@ void writer(&db::Database store, &[String] keys, usize first, usize stride, usiz
         auto outcome = store.transact([move key](&mut db::Transaction tx) -> Result<void, db::DbError> {
             auto seen = tx.get(key)?;
             tx.put(key, "v")?;
-            return Result::Ok(());
+            return Ok(());
         });
-        match (outcome) { Result::Ok(_) => { committed.fetch_add(1, atomic::Ordering::Relaxed); }, Result::Err(_) => {} };
+        match (outcome) { .Ok(_) => { committed.fetch_add(1, atomic::Ordering::Relaxed); }, .Err(_) => {} }
     }
 }
 
@@ -91,7 +91,7 @@ Result<void, db::DbError> contended(&db::Database store, &[String] keys, usize s
     u64 per_second = rate(commits as usize, elapsed);
     u64 conflicts = after.conflicts - before.conflicts;
     io::println(f"  {what}: {commits} of 2000 committed, {per_second} commits/s, {conflicts} conflicts");
-    return Result::Ok(());
+    return Ok(());
 }
 
 Result<void, db::DbError> throughput(&Vec<String> keys) {
@@ -130,7 +130,7 @@ Result<void, db::DbError> throughput(&Vec<String> keys) {
     u64 median = percentile_us(&samples, 500);
     u64 tail = percentile_us(&samples, 990);
     io::println(f"  scan limit 10 over {count} keys: p50 {median} us, p99 {tail} us");
-    return Result::Ok(());
+    return Ok(());
 }
 
 void check(&mut i32 failures, bool ok, &str what) {
@@ -180,16 +180,16 @@ Result<i32, db::DbError> reclamation(&Vec<String> keys) {
     check(&mut failures, after_delete.versions == (count - count / 2) as u64 && after_delete.keys == (count - count / 2) as u64
           && retired.retired == (count / 2) as u64,
           "deleted keys are retired with their tombstones");
-    return Result::Ok(failures);
+    return Ok(failures);
 }
 
 i32 main() {
     io::println("cavodb bench");
-    auto keys = match (make_keys(KEYS)) { Result::Ok(value) => move value, Result::Err(_) => { return 90; } };
+    auto keys = match (make_keys(KEYS)) { .Ok(value) => move value, .Err(_) => { return 90; } };
     io::println("throughput and latency (machine dependent):");
-    match (throughput(&keys)) { Result::Ok(_) => {}, Result::Err(_) => { return 91; } };
+    match (throughput(&keys)) { .Ok(_) => {}, .Err(_) => { return 91; } }
     io::println("reclamation:");
-    i32 failures = match (reclamation(&keys)) { Result::Ok(count) => count, Result::Err(_) => { return 92; } };
+    i32 failures = match (reclamation(&keys)) { .Ok(count) => count, .Err(_) => { return 92; } };
     if (failures == 0) { io::println("all reclamation checks passed"); }
     return failures;
 }

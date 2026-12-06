@@ -10,6 +10,7 @@ pub(crate) fn suggest(
     program: &mut hir::Program,
     symbols: &Interner,
     diagnostics: &mut [Diagnostic],
+    copy_derive: bool,
 ) {
     let wanted = diagnostics
         .iter()
@@ -46,7 +47,15 @@ pub(crate) fn suggest(
         }
         let definition = &program.definitions[definition];
         let name = symbols.get(definition.name);
+        let derives = copy_derive
+            && matches!(
+                definition.kind,
+                hir::DefinitionKind::Record | hir::DefinitionKind::Enum
+            );
         let help = match &role {
+            Some(_) if derives => format!(
+                "if duplicating `{name}` is intended, add `@derive(Copy)` to its declaration"
+            ),
             Some(role) if definition.generic_parameter_kinds.is_empty() => format!(
                 "if duplicating `{name}` is intended, add `impl {role} for {name} {{}}` beside its declaration"
             ),

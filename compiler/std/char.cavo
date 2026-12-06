@@ -62,8 +62,8 @@ pub bool is_ascii_control(char value) {
 pub char to_ascii_lowercase(char value) {
     if (!is_ascii_uppercase(value)) { return value; }
     return match (std::str::from_codepoint(char_codepoint(value) + 32)) {
-        Option::Some(lower) => lower,
-        Option::None => value,
+        .Some(lower) => lower,
+        .None => value,
     };
 }
 
@@ -71,7 +71,7 @@ pub char to_ascii_lowercase(char value) {
 pub char to_ascii_uppercase(char value) {
     if (!is_ascii_lowercase(value)) { return value; }
     return match (std::str::from_codepoint(char_codepoint(value) - 32)) {
-        Option::Some(upper) => upper,
-        Option::None => value,
+        .Some(upper) => upper,
+        .None => value,
     };
 }

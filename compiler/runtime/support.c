@@ -89,6 +89,16 @@ void cavo_rt_free(void *pointer)
 #endif
 }
 
+void *cavo_rt_resize_bytes(void *pointer, uint64_t bytes)
+{
+    if (bytes == 0 || bytes > INT64_MAX) return NULL;
+#if defined(_WIN32)
+    return _aligned_realloc(pointer, (size_t)bytes, sizeof(void *));
+#else
+    return realloc(pointer, (size_t)bytes);
+#endif
+}
+
 _Noreturn void cavo_rt_abort(void)
 {
     fputs("cavoite / E-RUNTIME-CHECK\nA fatal arithmetic, bounds, contract or cleanup check failed.\n", stderr);

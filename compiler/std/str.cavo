@@ -74,8 +74,8 @@ impl<'a> std::iter::Iterator for Chars<'a> {
     @effects(write_memory, writes(self.*.offset)) @bounded
     Option<char> next(&mut self) {
         return match (next_indexed(self.text, &mut self.offset)) {
-            Option::Some(item) => some(item.value),
-            Option::None => none,
+            .Some(item) => Some(item.value),
+            .None => None,
         };
     }
 }
@@ -84,7 +84,7 @@ impl<'a> std::iter::Iterator for Chars<'a> {
 Option<IndexedChar> next_indexed(&str text, &mut usize offset) {
     auto bytes = as_bytes(text);
     usize index = *offset;
-    if (index == slice::len(bytes)) { return none; }
+    if (index == slice::len(bytes)) { return None; }
     u32 lead = bytes[index] as u32;
     if (lead < 128) {
         *offset = index + 1;
@@ -108,8 +108,8 @@ Option<IndexedChar> next_indexed(&str text, &mut usize offset) {
 @effects() @bounded
 Option<IndexedChar> indexed_char(usize index, u32 codepoint) {
     return match (from_codepoint(codepoint)) {
-        Option::Some(value) => some(IndexedChar { index, value }),
-        Option::None => none,
+        .Some(value) => Some(IndexedChar { index, value }),
+        .None => None,
     };
 }
 
@@ -121,7 +121,7 @@ impl<'a> std::iter::Iterator for Lines<'a> {
         auto bytes = as_bytes(self.text);
         usize count = slice::len(bytes);
         usize start = self.offset;
-        if (start == count) { return none; }
+        if (start == count) { return None; }
         usize stop = start;
         while (stop < count && bytes[stop] != 10) { stop += 1; }
         usize end = stop;

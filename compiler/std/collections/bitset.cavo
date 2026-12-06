@@ -13,7 +13,7 @@ impl BitSet {
     pub Result<Self, AllocError> new(usize length) {
         auto value = Self { words: Vec::new(), length: 0 };
         value.resize(length)?;
-        return Result::Ok(move value);
+        return Ok(move value);
     }
 
     @effects() @bounded
@@ -36,7 +36,7 @@ impl BitSet {
             self.words.as_mut_slice()[count - 1] &= (1u64 << (tail as u64)) - 1;
         }
         self.length = length;
-        return Result::Ok(());
+        return Ok(());
     }
 
     @effects() @bounded
@@ -66,16 +66,16 @@ impl BitSet {
 
     @effects(write_memory, poll, cancel)
     pub Option<usize> next_set(&self, usize start) {
-        if (start >= self.length) { return none; }
+        if (start >= self.length) { return None; }
         auto words = self.words.as_slice();
         usize index = start / 64;
         u64 word = words[index] & (u64::MAX << ((start % 64) as u64));
         usize active = bit_words(self.length);
         while (word == 0) {
             index += 1;
-            if (index == active) { return none; }
+            if (index == active) { return None; }
             word = words[index];
         }
-        return some(index * 64 + bit::trailing_zeros(word) as usize);
+        return Some(index * 64 + bit::trailing_zeros(word) as usize);
     }
 }

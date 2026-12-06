@@ -175,17 +175,19 @@ impl Context<'_> {
     fn pattern_binding_names(&mut self, pattern: &ast::Pattern) {
         let mut pending = vec![pattern];
         while let Some(pattern) = pending.pop() {
-            if let ast::PatternKind::Path { path, fields } = &pattern.kind {
-                if path.len() == 1 && fields.is_empty() {
-                    self.binding_name(path[0]);
+            match &pattern.kind {
+                ast::PatternKind::Binding(name) | ast::PatternKind::Ref { name, .. } => {
+                    self.binding_name(*name);
                 }
-                pending.extend(fields);
-            } else if let ast::PatternKind::Ref { name, .. } = pattern.kind {
-                self.binding_name(name);
-            } else if let ast::PatternKind::Or(alternatives) = &pattern.kind {
-                pending.extend(alternatives);
-            } else if let ast::PatternKind::Record { fields, .. } = &pattern.kind {
-                pending.extend(fields.iter().map(|(_, field)| field));
+                ast::PatternKind::Path {
+                    fields: Some(fields),
+                    ..
+                }
+                | ast::PatternKind::Or(fields) => pending.extend(fields),
+                ast::PatternKind::Record { fields, .. } => {
+                    pending.extend(fields.iter().map(|(_, field)| field));
+                }
+                _ => {}
             }
         }
     }

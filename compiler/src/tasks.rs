@@ -14,8 +14,10 @@ use crate::{
 };
 pub use analysis::Report;
 pub(crate) use analysis::analyze;
-pub(crate) use analysis::independent_frames;
-pub(crate) use analysis::{AnalysisError, FramePermissions, editor};
+pub(crate) use analysis::{
+    AnalysisError, FrameEvidence, FramePermissions, collect_independent_frames, editor,
+    independent_frames,
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct Declarations {

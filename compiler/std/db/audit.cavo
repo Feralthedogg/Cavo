@@ -45,14 +45,14 @@ void audit_chain(&Chain chain, AuditPlan plan, &Tally tally) {
         bump(&tally.versions, 1);
     }
     match (visible(chain, plan.at)) {
-        Option::Some(version) => {
+        .Some(version) => {
             match (version.value) {
-                Option::Some(_) => { bump(&tally.live, 1); },
-                Option::None => { bump(&tally.tombstones, 1); }
+                .Some(_) => { bump(&tally.live, 1); },
+                .None => { bump(&tally.tombstones, 1); }
             };
         },
-        Option::None => {}
-    };
+        .None => {}
+    }
 }
 
 @thread_bound @effects(write_memory, free_memory, ffi, poll, park, cancel)
@@ -95,14 +95,14 @@ Result<Audit, DbError> audit_shards(&Engine engine) {
             // A local child that cannot start audits its shard inline, so an
             // allocation failure never reads as a violation.
             match (spawn audit_shard(&shards[i], plan, view)) {
-                Result::Ok(child) => { child.ignore_result(); },
-                Result::Err(_) => { audit_shard(&shards[i], plan, view); }
-            };
+                .Ok(child) => { child.ignore_result(); },
+                .Err(_) => { audit_shard(&shards[i], plan, view); }
+            }
         }
     }
     // The audit's own slot is not an open reader.
     u64 open = engine.open_readers();
-    return Result::Ok(Audit {
+    return Ok(Audit {
         version: at,
         shards: slice::len(shards) as u64,
         keys: tally.keys.get(),
@@ -121,15 +121,15 @@ Result<Audit, DbError> audit_shards(&Engine engine) {
 Result<Audit, DbError> audit_job(sync::Arc<Engine> shared) {
     auto report = audit_shards(shared.get())?;
     match (task::LocalSpawner::current()) {
-        Option::Some(spawner) => {
+        .Some(spawner) => {
             match (spawner.spawn_local_fn(census, shared.clone(), NO_DEADLINE)) {
-                Result::Ok(child) => { match (child.join()) { Result::Ok(count) => { report.readers = count; }, Result::Err(_) => {} }; },
-                Result::Err(_) => {}
+                .Ok(child) => { match (child.join()) { .Ok(count) => { report.readers = count; }, .Err(_) => {} }; },
+                .Err(_) => {}
             };
         },
-        Option::None => {}
-    };
-    return Result::Ok(report);
+        .None => {}
+    }
+    return Ok(report);
 }
 
 // Audits every shard on a fresh ThreadExecutor and retires it before
@@ -138,19 +138,19 @@ Result<Audit, DbError> audit_job(sync::Arc<Engine> shared) {
 @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel)
 Result<Audit, DbError> run_database_audit(&Database db) {
     auto executor = match (task::ThreadExecutor::new()) {
-        Result::Ok(created) => move created,
-        Result::Err(_) => { return Result::Err(DbError::Exhausted); }
+        .Ok(created) => move created,
+        .Err(_) => { return Err(DbError::Exhausted); }
     };
     auto observation = match (executor.spawn_fn(audit_job, db.engine.clone(), NO_DEADLINE)) {
-        Result::Ok(admitted) => move admitted,
-        Result::Err(_) => { return Result::Err(DbError::Exhausted); }
+        .Ok(admitted) => move admitted,
+        .Err(_) => { return Err(DbError::Exhausted); }
     };
     auto outcome = observation.join();
-    bool retired = match (executor.shutdown()) { Result::Ok(_) => true, Result::Err(_) => false };
-    if (!retired) { return Result::Err(DbError::Failed); }
+    bool retired = match (executor.shutdown()) { .Ok(_) => true, .Err(_) => false };
+    if (!retired) { return Err(DbError::Failed); }
     return match (outcome) {
-        Result::Ok(report) => report,
-        Result::Err(_) => Result::Err(DbError::Failed)
+        .Ok(report) => report,
+        .Err(_) => Err(DbError::Failed)
     };
 }
 
@@ -162,14 +162,14 @@ struct AuditJob { sync::Weak<Engine> engine; channel::Receiver<AuditRequest> inb
 @thread_bound @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel, panic, async_preempt)
 u64 audit_loop(AuditJob job) {
     u64 served = 0;
-    while (true) {
+    loop {
         auto request = match (job.inbox.recv()) {
-            Option::Some(next) => move next,
-            Option::None => { return served; }
+            .Some(next) => move next,
+            .None => { return served; }
         };
         Result<Audit, DbError> report = match (job.engine.upgrade()) {
-            Option::Some(engine) => audit_shards(engine.get()),
-            Option::None => Result::Err(DbError::Closed)
+            .Some(engine) => audit_shards(engine.get()),
+            .None => Err(DbError::Closed)
         };
         auto delivered = send_reply(&request.reply, move report);
         served += 1;
@@ -190,27 +190,27 @@ impl Auditor {
     pub Result<Self, DbError> start(&Database db) {
         auto pipe = channel::bounded::<AuditRequest>(1)?;
         auto executor = match (task::ThreadExecutor::new()) {
-            Result::Ok(created) => move created,
-            Result::Err(_) => { return Result::Err(DbError::Exhausted); }
+            .Ok(created) => move created,
+            .Err(_) => { return Err(DbError::Exhausted); }
         };
         auto job = AuditJob { engine: db.engine.downgrade(), inbox: move pipe.receiver };
         auto worker = match (executor.spawn_fn(audit_loop, move job, NO_DEADLINE)) {
-            Result::Ok(admitted) => move admitted,
-            Result::Err(_) => { return Result::Err(DbError::Exhausted); }
+            .Ok(admitted) => move admitted,
+            .Err(_) => { return Err(DbError::Exhausted); }
         };
-        return Result::Ok(Self { executor: move executor, requests: move pipe.sender, worker: Option::Some(move worker) });
+        return Ok(Self { executor: move executor, requests: move pipe.sender, worker: Some(move worker) });
     }
 
     @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel)
     pub Result<Audit, DbError> audit(&self) {
         auto pipe = channel::bounded::<Result<Audit, DbError>>(1)?;
         match (self.requests.send(AuditRequest { reply: move pipe.sender })) {
-            Result::Ok(_) => {},
-            Result::Err(failed) => { return Result::Err(send_failure(failed.kind)); }
-        };
+            .Ok(_) => {},
+            .Err(failed) => { return Err(send_failure(failed.kind)); }
+        }
         return match (pipe.receiver.recv()) {
-            Option::Some(report) => report,
-            Option::None => Result::Err(DbError::Failed)
+            .Some(report) => report,
+            .None => Err(DbError::Failed)
         };
     }
 
@@ -219,14 +219,14 @@ impl Auditor {
     @finishes @effects(write_memory, free_memory, ffi, poll, park, cancel)
     pub Result<u64, DbError> stop(move self) {
         self.requests.close();
-        auto outcome = match (mem::replace(&mut self.worker, Option::None)) {
-            Option::Some(worker) => worker.join(),
-            Option::None => { return Result::Err(DbError::Failed); }
+        auto outcome = match (mem::replace(&mut self.worker, None)) {
+            .Some(worker) => worker.join(),
+            .None => { return Err(DbError::Failed); }
         };
-        if (self.executor.shutdown().is_err()) { return Result::Err(DbError::Failed); }
+        if (self.executor.shutdown().is_err()) { return Err(DbError::Failed); }
         return match (outcome) {
-            Result::Ok(served) => Result::Ok(served),
-            Result::Err(_) => Result::Err(DbError::Failed)
+            .Ok(served) => Ok(served),
+            .Err(_) => Err(DbError::Failed)
         };
     }
 }

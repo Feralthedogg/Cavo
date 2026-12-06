@@ -46,6 +46,37 @@ struct CachePlan {
     previous: outputs::BuildReceipt,
 }
 
+impl CachePlan {
+    fn cached_warnings(&self, invocation: &Invocation, graph: &Graph) -> Option<String> {
+        let input = self.previous.input?;
+        if input == self.input {
+            return Some(String::new());
+        }
+        // Warningful receipts also bind the diagnostic paths and require the
+        // transcript before the executable can bypass checking.
+        let key = incremental::frontend::warning_key(graph, self.input);
+        if input != key {
+            return None;
+        }
+        let path = invocation.store.warning_receipt(&invocation.path).ok()?;
+        incremental::read_build_warnings(&path, key)
+    }
+
+    fn record_input(
+        &self,
+        invocation: &Invocation,
+        graph: &Graph,
+        compilation: &Compilation,
+    ) -> Option<Digest> {
+        if compilation.warnings.is_empty() {
+            return Some(self.input);
+        }
+        let path = invocation.store.warning_receipt(&invocation.path).ok()?;
+        let key = incremental::frontend::warning_key(graph, self.input);
+        incremental::save_build_warnings(&path, key, compilation).then_some(key)
+    }
+}
+
 pub(super) fn package_build(
     options: &options::Options,
     graph: &Graph,
@@ -63,21 +94,32 @@ pub(super) fn package_build(
         return Ok(None);
     };
     incremental::timing("prepare", "native", started.elapsed());
-    if cache.previous.input == Some(cache.input) {
+    if let Some(warnings) = cache.cached_warnings(&invocation, graph) {
         if incremental::trace() {
             writeln!(error, "cavo cache: executable hit")?;
         }
+        error.write_all(warnings.as_bytes())?;
         if let Err(problem) = publish_output(&invocation) {
             return report(problem, None, error).map(Some);
         }
         return finish(options.mode, &invocation, output, error).map(Some);
     }
-    if let Some(receipt) = separate_build(&invocation, graph, &cache, options.no_std, error)? {
-        record_build(&invocation, receipt).map_err(io::Error::other)?;
-        if let Err(problem) = publish_output(&invocation) {
-            return report(problem, None, error).map(Some);
+    match separate_build(&invocation, graph, &cache, options.no_std) {
+        Ok(receipt) => {
+            record_build(&invocation, receipt).map_err(io::Error::other)?;
+            if let Err(problem) = publish_output(&invocation) {
+                return report(problem, None, error).map(Some);
+            }
+            return finish(options.mode, &invocation, output, error).map(Some);
         }
-        return finish(options.mode, &invocation, output, error).map(Some);
+        Err(incremental::native::BuildError::Native(problem)) => {
+            return report(*problem, None, error).map(Some);
+        }
+        Err(incremental::native::BuildError::Retry(reason)) => {
+            if incremental::trace() {
+                writeln!(error, "cavo cache: separate native fallback ({reason})")?;
+            }
+        }
     }
     let started = std::time::Instant::now();
     let Some((mut compilation, _)) = load_inputs(options, Some(graph), None, output, error)? else {
@@ -105,11 +147,8 @@ fn separate_build(
     graph: &Graph,
     cache: &CachePlan,
     no_std: bool,
-    error: &mut dyn Write,
-) -> io::Result<Option<outputs::BuildReceipt>> {
-    let Ok(interfaces) = invocation.store.cache_directory("incremental") else {
-        return Ok(None);
-    };
+) -> Result<outputs::BuildReceipt, incremental::native::BuildError> {
+    let interfaces = invocation.store.cache_directory("incremental")?;
     let build = incremental::native::Build {
         compiler: &invocation.compiler,
         graph,
@@ -120,21 +159,12 @@ fn separate_build(
         previous_link: cache.previous.link,
         no_std,
     };
-    match build.execute() {
-        Ok(link) => {
-            incremental::frontend::record_native_check(&interfaces, graph, no_std);
-            Ok(Some(outputs::BuildReceipt {
-                input: Some(cache.input),
-                link,
-            }))
-        }
-        Err(message) => {
-            if incremental::trace() {
-                writeln!(error, "cavo cache: separate native fallback ({message})")?;
-            }
-            Ok(None)
-        }
-    }
+    let link = build.execute()?;
+    incremental::frontend::record_native_check(&interfaces, graph, no_std);
+    Ok(outputs::BuildReceipt {
+        input: Some(cache.input),
+        link,
+    })
 }
 
 fn can_cache(options: &options::Options) -> bool {
@@ -240,21 +270,23 @@ fn build_checked(
         root: &graph.packages[graph.root].namespace,
         previous_link: config.previous.link,
     });
-    let input = cached
-        .filter(|_| compilation.warnings.is_empty())
-        .map(|(_, config)| config.input);
     let emitted = emit_artifact(
         invocation,
         &mut program,
         &compilation.symbols,
         options.emit,
         package,
-        input,
     );
     if options.contract_report.is_some() {
         retain_contract_report(compilation, program);
     }
-    if let Err(problem) = emitted {
+    let link = match emitted {
+        Ok(link) => link,
+        Err(problem) => return report(problem, Some(compilation), error),
+    };
+    let input =
+        cached.and_then(|(graph, config)| config.record_input(invocation, graph, compilation));
+    if let Err(problem) = record_build(invocation, outputs::BuildReceipt { input, link }) {
         return report(problem, Some(compilation), error);
     }
     if let Err(problem) = publish_output(invocation) {
@@ -442,9 +474,8 @@ fn emit_artifact(
     symbols: &crate::symbol::Interner,
     emit: Emit,
     package: Option<backend::PackageBuild<'_>>,
-    input: Option<Digest>,
-) -> Result<(), backend::Error> {
-    let link = if emit == Emit::LlvmIr {
+) -> Result<Option<Digest>, backend::Error> {
+    Ok(if emit == Emit::LlvmIr {
         let text = invocation.compiler.llvm_ir(program, symbols)?;
         outputs::atomic_text(&invocation.path, &text)
             .map_err(|message| native_error("E-NATIVE-OUTPUT", message))?;
@@ -459,8 +490,7 @@ fn emit_artifact(
             .compiler
             .build_cached(program, symbols, kind, &invocation.path, package)?
             .1
-    };
-    record_build(invocation, outputs::BuildReceipt { input, link })
+    })
 }
 
 fn record_build(

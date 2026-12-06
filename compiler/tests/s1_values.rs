@@ -48,8 +48,16 @@ fn zero_size_storage_still_requires_logical_initialization() {
         "void f() { void uninitialized; void used = uninitialized; }",
         "E-INIT-READ",
     );
-    rejected("type Unit = ();", "E-PARSE-001");
+    accepted("type Unit = void; Unit f() { return (); }", false);
+    rejected(
+        "type Unit = void; void f() { Unit uninitialized; Unit used = uninitialized; }",
+        "E-INIT-READ",
+    );
     rejected("void f() { auto tuple = (1, 2); }", "E-PARSE-001");
+    rejected(
+        "type Unit = void; extern \"C\" { @effects(*) void invalid(Unit value); }",
+        "E-C-ABI-VOID",
+    );
     rejected(
         "extern \"C\" { @effects(*) void invalid(void value); }",
         "E-C-ABI-VOID",

@@ -1,15 +1,131 @@
 use super::eval::{Binding, Bindings, Evaluator};
 use super::*;
-use crate::types::{ConstId, ConstKind, ConstValue, Ty};
+use crate::types::{ConstError, ConstId, ConstKind, ConstValue, Ty};
 
 pub fn evaluate_term(
     program: &mut hir::Program,
     term: ConstId,
     limits: Limits,
 ) -> Result<ConstId, Error> {
-    require_type_target(program, limits)?;
-    program.constants.validate(program)?;
-    let value = Evaluator::new(program, limits).term(term, &Bindings::default(), 0)?;
+    TypeQueries::new(program, limits).evaluate(term)
+}
+
+pub fn check_assertions(
+    program: &mut hir::Program,
+    owner: hir::DefId,
+    arguments: &[GenericArg],
+    limits: Limits,
+) -> Result<(), Error> {
+    TypeQueries::new(program, limits).check_assertions(owner, arguments)
+}
+
+/// A batch of queries over unchanged declarations and constant bodies. Type
+/// substitution and result interning only append to the type and term arenas.
+pub(crate) struct TypeQueries<'a> {
+    program: &'a mut hir::Program,
+    limits: Limits,
+    validated: bool,
+}
+
+impl<'a> TypeQueries<'a> {
+    fn new(program: &'a mut hir::Program, limits: Limits) -> Self {
+        Self {
+            program,
+            limits,
+            validated: false,
+        }
+    }
+
+    pub fn checked(
+        program: &'a mut hir::Program,
+        limits: Limits,
+    ) -> Result<Self, hir::InvariantError> {
+        program.validate()?;
+        Ok(Self {
+            program,
+            limits,
+            validated: true,
+        })
+    }
+
+    pub fn program(&self) -> &hir::Program {
+        self.program
+    }
+
+    pub fn substitute_type(
+        &mut self,
+        ty: TyId,
+        owner: hir::DefId,
+        arguments: &[GenericArg],
+    ) -> Result<TyId, ConstError> {
+        self.program.types.substitute_generics(ty, owner, arguments)
+    }
+
+    pub fn substitute_term(
+        &mut self,
+        term: ConstId,
+        owner: hir::DefId,
+        arguments: &[GenericArg],
+    ) -> Result<ConstId, ConstError> {
+        self.program.types.const_substitute(term, owner, arguments)
+    }
+
+    fn validate(&mut self) -> Result<(), Error> {
+        if !self.validated {
+            self.program.constants.validate(self.program)?;
+            self.validated = true;
+        }
+        Ok(())
+    }
+
+    pub fn evaluate(&mut self, term: ConstId) -> Result<ConstId, Error> {
+        require_type_target(self.program, self.limits)?;
+        self.validate()?;
+        let value =
+            Evaluator::new(self.program, self.limits).term(term, &Bindings::default(), 0)?;
+        intern_result(self.program, value)
+    }
+
+    pub fn evaluate_global(&mut self, definition: hir::DefId) -> Result<Value, Error> {
+        self.validate()?;
+        Evaluator::new(self.program, self.limits).global(definition)
+    }
+
+    pub fn check_assertions(
+        &mut self,
+        owner: hir::DefId,
+        arguments: &[GenericArg],
+    ) -> Result<(), Error> {
+        require_type_target(self.program, self.limits)?;
+        let assertions: Vec<_> = self
+            .program
+            .constants
+            .assertions
+            .iter()
+            .filter(|assertion| assertion.owner == owner)
+            .cloned()
+            .collect();
+        for assertion in assertions {
+            let term = self
+                .substitute_term(assertion.condition, owner, arguments)
+                .map_err(|error| Error::new("E-CONST-EVAL", error.to_string(), assertion.span))?;
+            let term = self.evaluate(term)?;
+            if !matches!(
+                self.program.types.const_term(term).kind,
+                ConstKind::Value(ConstValue::Bool(true))
+            ) {
+                return Err(Error::new(
+                    "E-CONST-ASSERT",
+                    assertion.message,
+                    assertion.span,
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn intern_result(program: &mut hir::Program, value: Value) -> Result<ConstId, Error> {
     match value.kind {
         ValueKind::Bool(value) => Ok(program.types.const_bool(value)),
         ValueKind::Integer {
@@ -44,40 +160,6 @@ pub fn evaluate_term(
             fallback(program),
         )),
     }
-}
-
-pub fn check_assertions(
-    program: &mut hir::Program,
-    owner: hir::DefId,
-    arguments: &[GenericArg],
-    limits: Limits,
-) -> Result<(), Error> {
-    require_type_target(program, limits)?;
-    let assertions: Vec<_> = program
-        .constants
-        .assertions
-        .iter()
-        .filter(|assertion| assertion.owner == owner)
-        .cloned()
-        .collect();
-    for assertion in assertions {
-        let term = program
-            .types
-            .const_substitute(assertion.condition, owner, arguments)
-            .map_err(|error| Error::new("E-CONST-EVAL", error.to_string(), assertion.span))?;
-        let term = evaluate_term(program, term, limits)?;
-        if !matches!(
-            program.types.const_term(term).kind,
-            ConstKind::Value(ConstValue::Bool(true))
-        ) {
-            return Err(Error::new(
-                "E-CONST-ASSERT",
-                assertion.message,
-                assertion.span,
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn fallback(program: &hir::Program) -> Span {
@@ -219,8 +301,7 @@ impl Evaluator<'_> {
         let term = self
             .program
             .types
-            .constant_terms()
-            .get(id.0 as usize)
+            .active_const_term(id)
             .ok_or_else(|| Error::new("E-CONST-CONTEXT", "invalid constant term ID", span))?;
         let value = self.term_value(term, bindings, depth, span)?;
         if !self.program.types.compatible(value.ty, term.ty) {

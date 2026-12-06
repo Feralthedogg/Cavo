@@ -113,6 +113,9 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
             unreachable!("switch transfer")
         };
         let value = self.consume(condition, &mut state);
+        if !R::FOLLOW_EDGES {
+            return Vec::new();
+        }
         if let Some(test) = value.index_test {
             let other = state.clone();
             if state.distinct_indices.len() < ORIGIN_LIMIT {
@@ -125,7 +128,7 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
             };
         }
         let Some(test) = value.admission_test else {
-            return edges(exit, state);
+            return edges::<R>(exit, state);
         };
         let mut yes_state = state.clone();
         self.refine_admission(test.admission, test.variant, &mut yes_state);
@@ -145,11 +148,14 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
         } else {
             admission.rejected
         };
-        for value in state.values.iter_mut().chain(&mut state.memory) {
-            if value.admission == Some(admission) {
-                value.clear(&[Key::Variant(discard)]);
-                value.admission = Some(admission);
-            }
+        let matches = |value: &Value| value.admission == Some(admission);
+        for value in state
+            .values
+            .matching_mut(matches)
+            .chain(state.memory.matching_mut(matches))
+        {
+            value.clear(&[Key::Variant(discard)]);
+            value.admission = Some(admission);
         }
         let site = admission.site;
         if rejected && state.task_slots.get(&site) == Some(&TaskCount::AtMostOne) {
@@ -166,14 +172,22 @@ impl State {
     pub(super) fn forget_admission(&mut self, site: TaskSlot) {
         // A static spawn site can execute again. Its old result/test must never
         // reject a newly admitted child from another dynamic execution.
-        for value in self.values.iter_mut().chain(&mut self.memory) {
-            if value.admission.is_some_and(|origin| origin.site == site) {
-                value.admission = None;
-            }
-            if value
+        let origin = |value: &Value| value.admission.is_some_and(|origin| origin.site == site);
+        let test = |value: &Value| {
+            value
                 .admission_test
                 .is_some_and(|test| test.admission.site == site)
-            {
+        };
+        let matches = |value: &Value| origin(value) || test(value);
+        for value in self
+            .values
+            .matching_mut(matches)
+            .chain(self.memory.matching_mut(matches))
+        {
+            if origin(value) {
+                value.admission = None;
+            }
+            if test(value) {
                 value.admission_test = None;
             }
         }
@@ -244,10 +258,10 @@ mod tests {
             observed_tasks: BTreeSet::new(),
             task_slots: BTreeMap::from([(admission.site, TaskCount::AtMostOne)]),
             values: vec![value(Some(admission), 1)].into(),
-            memory: vec![value(Some(admission), 2)],
+            memory: vec![value(Some(admission), 2)].into(),
             captures: super::super::slots::Slots::new(0),
             loans: super::super::slots::Slots::new(0),
-            live: BTreeSet::new(),
+            live: Rc::default(),
             writes: BTreeMap::new(),
             distinct_indices: BTreeSet::new(),
         };
@@ -256,7 +270,7 @@ mod tests {
             state.task_slots.get(&admission.site),
             Some(&TaskCount::AtMostOne)
         );
-        for value in state.values.iter().chain(&state.memory) {
+        for value in state.values.iter().chain(state.memory.iter()) {
             assert!(value.admission.is_none());
             assert!(value.admission_test.is_none());
             assert!(!value.loans().is_empty());

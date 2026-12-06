@@ -56,7 +56,6 @@ fn derived_enum_and_generic_fields_borrow_without_copy_bounds() {
 #[test]
 fn permission_derives_invalid_targets_and_duplicate_requests_are_rejected() {
     for (source, code) in [
-        ("@derive(Copy) struct X {}", "E-DERIVE-TRAIT"),
         ("@derive(Send) struct X {}", "E-DERIVE-TRAIT"),
         ("@derive(Debug, Debug) struct X {}", "E-DERIVE-DUPLICATE"),
         ("@derive(Debug) union X { i32 x; }", "E-DERIVE-TARGET"),
@@ -71,6 +70,59 @@ fn permission_derives_invalid_targets_and_duplicate_requests_are_rejected() {
         assert!(
             compilation.diagnostics.iter().any(|d| d.code == code),
             "{source}\n{:#?}",
+            compilation.diagnostics
+        );
+    }
+}
+
+#[test]
+fn derive_copy_uses_the_normal_permission_and_only_bounds_fields() {
+    let accepted = typed(
+        r#"
+        @derive(Copy) struct Pair<T> { T value; }
+        @derive(Copy) enum Event<T> { Empty, Item(T), Named { T value; } }
+        struct Owned { i32 value; }
+        @derive(Copy) struct View<'a, T> { &'a T value; }
+        i32 use_copy() {
+            Pair<i32> pair = Pair { value: 1 };
+            auto second = pair;
+            Event<i32> event = Event::Item(second.value);
+            auto spare = event;
+            Owned owned = Owned { value: 40 };
+            View<Owned> view = View { value: &owned };
+            auto also = view;
+            return pair.value + view.value.value + also.value.value;
+        }
+    "#,
+    );
+    assert!(
+        accepted.diagnostics.is_empty(),
+        "{:#?}",
+        accepted.diagnostics
+    );
+    for (source, code) in [
+        (
+            "@derive(Copy) struct Bad { Vec<i32> data; }",
+            "E-DERIVE-BOUND",
+        ),
+        (
+            "@derive(Copy) struct Bad {} impl Drop for Bad { void drop(&mut self) {} }",
+            "E-COPY-IMPL",
+        ),
+        (
+            "@derive(Copy) struct Bad<'a, T> { &'a mut T item; }",
+            "E-COPY-IMPL",
+        ),
+        ("@derive(Copy, Copy) struct Bad {}", "E-DERIVE-DUPLICATE"),
+        (
+            "@derive(Copy) struct Bad {} impl Copy for Bad {}",
+            "E-IMPL-OVERLAP",
+        ),
+    ] {
+        let compilation = typed(source);
+        assert!(
+            compilation.diagnostics.iter().any(|d| d.code == code),
+            "{source}: {:#?}",
             compilation.diagnostics
         );
     }

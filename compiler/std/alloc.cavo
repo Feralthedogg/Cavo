@@ -18,7 +18,7 @@ impl BumpAllocator {
     pub Result<Self, AllocError> with_capacity(usize capacity) {
         auto bytes = std::vec::zeroed_bytes(capacity)?;
         auto identity = sync::Arc::new(0u8)?;
-        return Result::Ok(Self { bytes: move bytes, identity: move identity, end: 0, generation: 0 });
+        return Ok(Self { bytes: move bytes, identity: move identity, end: 0, generation: 0 });
     }
 
     @effects() @bounded
@@ -30,15 +30,15 @@ impl BumpAllocator {
     // Alignment applies to the byte offset. A returned slice contains bytes.
     @effects(write_memory, free_memory, poll, cancel)
     pub Option<BumpBlock> allocate(&mut self, usize size, usize alignment) {
-        if (alignment == 0 || (alignment & (alignment - 1)) != 0) { return none; }
+        if (alignment == 0 || (alignment & (alignment - 1)) != 0) { return None; }
         usize mask = alignment - 1;
-        if (mask > usize::MAX - self.end) { return none; }
+        if (mask > usize::MAX - self.end) { return None; }
         usize offset = (self.end + mask) & ~mask;
         usize capacity = self.bytes.len();
-        if (offset > capacity || size > capacity - offset) { return none; }
+        if (offset > capacity || size > capacity - offset) { return None; }
         auto identity = self.identity.clone();
         self.end = offset + size;
-        return some(BumpBlock { identity: move identity, offset, size, generation: self.generation });
+        return Some(BumpBlock { identity: move identity, offset, size, generation: self.generation });
     }
 
     @effects() @bounded
@@ -49,20 +49,20 @@ impl BumpAllocator {
 
     @effects() @bounded
     pub Option<&'a [u8]> get<'a>(&'a self, &BumpBlock block) {
-        if (!self.owns(block)) { return none; }
+        if (!self.owns(block)) { return None; }
         return slice::range(self.bytes.as_slice(), block.offset, block.offset + block.size);
     }
 
     @effects(write_memory) @bounded
     pub Option<&'a mut [u8]> get_mut<'a>(&'a mut self, &BumpBlock block) {
-        if (!self.owns(block)) { return none; }
+        if (!self.owns(block)) { return None; }
         auto first = match (slice::split_at_mut(self.bytes.as_mut_slice(), block.offset)) {
-            Option::Some(first) => move first,
-            Option::None => { return none; },
+            .Some(first) => move first,
+            .None => { return None; },
         };
         return match (slice::split_at_mut(move first.right, block.size)) {
-            Option::Some(value) => some(move value.left),
-            Option::None => none,
+            .Some(value) => Some(move value.left),
+            .None => None,
         };
     }
 
@@ -80,7 +80,7 @@ pub struct FixedPool<T> { arena::Arena<T> arena; usize limit; usize count; }
 impl<T> FixedPool<T> {
     @effects(alloc, free_memory, write_memory, poll, cancel, drop(T))
     pub Result<Self, AllocError> new(usize capacity) {
-        return Result::Ok(Self { arena: arena::Arena::with_capacity(capacity)?, limit: capacity, count: 0 });
+        return Ok(Self { arena: arena::Arena::with_capacity(capacity)?, limit: capacity, count: 0 });
     }
 
     @effects() @bounded
@@ -91,10 +91,10 @@ impl<T> FixedPool<T> {
 
     @effects(alloc, free_memory, write_memory, poll, cancel, drop(T))
     pub Result<arena::Handle, AllocFailed<T>> insert(&mut self, T value) {
-        if (self.count == self.limit) { return Result::Err(AllocFailed { value: move value }); }
+        if (self.count == self.limit) { return Err(AllocFailed { value: move value }); }
         auto handle = self.arena.insert(move value)?;
         self.count += 1;
-        return Result::Ok(move handle);
+        return Ok(move handle);
     }
 
     @effects() @bounded

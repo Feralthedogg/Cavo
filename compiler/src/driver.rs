@@ -1,7 +1,8 @@
 use crate::{Compilation, syntax::lexer};
 use std::{
     ffi::OsString,
-    io::{self, Write},
+    fmt,
+    io::{self, BufWriter, Write},
     path::PathBuf,
     process::ExitCode,
 };
@@ -42,7 +43,7 @@ Usage: cavoite [check|parse|lex] [--emit=ast|hir|mir|mono|local|tokens|interface
 check  Check types, ownership, regions, contracts, effects and scoped tasks (default).
 parse  Parse the language grammar and dump AST.
 lex    Dump tokens with original UTF-8 byte spans.
-build  Emit native code using pinned LLVM and LLAM 3.0.1.
+build  Emit native code using the pinned LLVM and LLAM SDK.
 run    Build and run; propagate the program's exit status.
 fmt    Format source indentation; use --check in CI and --write to update files.
 test   Run standalone files or the package's tests/ sources without keeping executables.
@@ -399,8 +400,10 @@ fn compile_output(
                 }
                 hir
             })
-        } else {
+        } else if emit == Emit::Local {
             compilation.check()
+        } else {
+            compilation.check_semantics()
         }
     } else {
         None
@@ -420,10 +423,7 @@ fn compile_output(
             writeln!(error, "cavoite: MIR emission missing typed HIR")?;
             return Ok(2);
         };
-        output.write_all(mir.dump(hir, &compilation.symbols).as_bytes())?;
-        if let Some(analysis) = &compilation.mir_analysis {
-            output.write_all(analysis.dump().as_bytes())?;
-        }
+        emit_mir(compilation, &mir, hir, output)?;
         return Ok(0);
     }
     emit_success(
@@ -435,6 +435,24 @@ fn compile_output(
         output,
         error,
     )
+}
+
+fn emit_mir(
+    compilation: &Compilation,
+    mir: &crate::mir::Program,
+    hir: &crate::hir::Program,
+    output: &mut dyn Write,
+) -> io::Result<()> {
+    let dump = fmt::from_fn(|formatter| {
+        mir.write_dump(hir, &compilation.symbols, formatter)?;
+        if let Some(analysis) = &compilation.mir_analysis {
+            analysis.write_dump(formatter)?;
+        }
+        Ok(())
+    });
+    let mut output = BufWriter::new(output);
+    write!(output, "{dump}")?;
+    output.flush()
 }
 
 fn emit_monomorphized(

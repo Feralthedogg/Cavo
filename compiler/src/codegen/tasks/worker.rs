@@ -13,10 +13,7 @@ impl Emitter<'_, '_> {
             "llam_channel_try_send",
             "declare i32 @llam_channel_try_send(ptr, ptr)",
         )?;
-        self.module.runtime_import(
-            "cavo_rt_abort",
-            "declare void @cavo_rt_abort() cold noreturn nounwind",
-        )?;
+        let abort = self.module.abort_sequence()?;
         let name = format!("@__cavo_child_{}", self.module.children);
         self.module.children += 1;
         let completion = self.child_completion(result)?;
@@ -53,8 +50,7 @@ impl Emitter<'_, '_> {
              \x20 %ok = icmp eq i32 %sent, 0\n\
              \x20 br i1 %ok, label %done, label %fatal\n\
              fatal:\n\
-             \x20 call void @cavo_rt_abort()\n\
-             \x20 unreachable\n\
+             {abort}\
              done:\n\
              \x20 ret void\n}}\n\n"
         );

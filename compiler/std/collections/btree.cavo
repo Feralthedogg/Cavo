@@ -74,18 +74,18 @@ impl<K: cmp::Ord, V> BTreeMap<K, V> {
 
     @effects() @bounded
     Option<&'a TreeEntry<K, V>> row<'a>(&'a self, usize index) {
-        if (index >= self.rows.len()) { return none; }
+        if (index >= self.rows.len()) { return None; }
         return match (self.rows.as_slice()[index]) {
-            TreeRow::Live(ref value) => some(value),
-            TreeRow::Free(_) => none,
+            TreeRow::Live(ref value) => Some(value),
+            TreeRow::Free(_) => None,
         };
     }
 
     @effects(*)
     cmp::Ordering compare_row(&self, usize row, &K key) {
         return match (self.row(row)) {
-            Option::Some(entry) => cmp::compare(&entry.key, key),
-            Option::None => cmp::Ordering::Greater,
+            .Some(entry) => cmp::compare(&entry.key, key),
+            .None => cmp::Ordering::Greater,
         };
     }
 
@@ -116,21 +116,21 @@ impl<K: cmp::Ord, V> BTreeMap<K, V> {
         while (index != TREE_NONE) {
             auto node = &self.nodes.as_slice()[index];
             usize slot = self.lower_slot(node, key);
-            if (self.equal_slot(node, slot, key)) { return some(node.rows[slot]); }
-            if (node.leaf) { return none; }
+            if (self.equal_slot(node, slot, key)) { return Some(node.rows[slot]); }
+            if (node.leaf) { return None; }
             index = node.children[slot];
         }
-        return none;
+        return None;
     }
 
     @effects(*)
     pub Option<&'a V> get<'a>(&'a self, &K key) {
         return match (self.find(key)) {
-            Option::Some(row) => match (self.row(row)) {
-                Option::Some(entry) => some(&entry.value),
-                Option::None => none,
+            .Some(row) => match (self.row(row)) {
+                .Some(entry) => Some(&entry.value),
+                .None => None,
             },
-            Option::None => none,
+            .None => None,
         };
     }
 
@@ -143,11 +143,11 @@ impl<K: cmp::Ord, V> BTreeMap<K, V> {
             usize index = self.free_node;
             self.free_node = self.nodes.as_slice()[index].rows[0];
             self.nodes.as_mut_slice()[index] = node;
-            return Result::Ok(index);
+            return Ok(index);
         }
         usize index = self.nodes.len();
         self.nodes.push(node)?;
-        return Result::Ok(index);
+        return Ok(index);
     }
 
     @effects(write_memory) @bounded
@@ -173,7 +173,7 @@ impl<K: cmp::Ord, V> BTreeMap<K, V> {
         insert_slot(&mut top, slot, left.rows[TREE_MIN], right_index);
         self.nodes.as_mut_slice()[child] = left;
         self.nodes.as_mut_slice()[parent] = top;
-        return Result::Ok(());
+        return Ok(());
     }
 
     @effects(alloc, write_memory, free_memory, poll, cancel)
@@ -187,7 +187,7 @@ impl<K: cmp::Ord, V> BTreeMap<K, V> {
             self.split_child(next, 0)?;
             self.root = next;
         }
-        return Result::Ok(());
+        return Ok(());
     }
 
     @effects(*)
@@ -197,7 +197,7 @@ impl<K: cmp::Ord, V> BTreeMap<K, V> {
         while (index != TREE_NONE) {
             auto node = self.nodes.as_slice()[index];
             usize slot = self.lower_slot(&node, key);
-            if (node.leaf) { return Result::Ok(TreePosition { node: index, slot }); }
+            if (node.leaf) { return Ok(TreePosition { node: index, slot }); }
             usize child = node.children[slot];
             if (self.nodes.as_slice()[child].used == TREE_MAX) {
                 self.split_child(index, slot)?;
@@ -206,7 +206,7 @@ impl<K: cmp::Ord, V> BTreeMap<K, V> {
             }
             index = child;
         }
-        return Result::Err(AllocError {});
+        return Err(AllocError {});
     }
 
     @effects(*)
@@ -219,16 +219,16 @@ impl<K: cmp::Ord, V> BTreeMap<K, V> {
                 TreeRow::Live(_) => TREE_NONE,
             };
             auto previous = mem::replace(&mut self.rows.as_mut_slice()[index], TreeRow::Live(move entry));
-            return Result::Ok(index);
+            return Ok(index);
         }
         usize index = self.rows.len();
         return match (self.rows.push(TreeRow::Live(move entry))) {
-            Result::Ok(_) => Result::Ok(index),
-            Result::Err(AllocFailed { value: TreeRow::Live(entry) }) =>
-                Result::Err(InsertError { key: move entry.key, value: move entry.value }),
-            Result::Err(AllocFailed { value: TreeRow::Free(_) }) => {
+            .Ok(_) => Ok(index),
+            .Err(AllocFailed { value: TreeRow::Live(entry) }) =>
+                Err(InsertError { key: move entry.key, value: move entry.value }),
+            .Err(AllocFailed { value: TreeRow::Free(_) }) => {
                 panic("BTreeMap failed to insert a live row");
-                Result::Ok(index)
+                Ok(index)
             },
         };
     }
@@ -236,18 +236,18 @@ impl<K: cmp::Ord, V> BTreeMap<K, V> {
     @effects(*)
     pub Result<Option<V>, InsertError<K, V>> insert(&mut self, K key, V value) {
         match (self.find(&key)) {
-            Option::Some(index) => {
+            .Some(index) => {
                 match (self.rows.as_mut_slice()[index]) {
                     TreeRow::Live(ref mut entry) =>
-                        { return Result::Ok(some(mem::replace(&mut entry.value, move value))); },
+                    { return Ok(Some(mem::replace(&mut entry.value, move value))); },
                     TreeRow::Free(_) => {},
                 };
             },
-            Option::None => {},
-        };
+            .None => {},
+        }
         auto position = match (self.insertion_leaf(&key)) {
-            Result::Ok(position) => position,
-            Result::Err(_) => { return Result::Err(InsertError { key: move key, value: move value }); },
+            .Ok(position) => position,
+            .Err(_) => { return Err(InsertError { key: move key, value: move value }); },
         };
         auto leaf = self.nodes.as_slice()[position.node];
         insert_slot(&mut leaf, position.slot, 0, 0);
@@ -255,7 +255,7 @@ impl<K: cmp::Ord, V> BTreeMap<K, V> {
         leaf.rows[position.slot] = row;
         self.nodes.as_mut_slice()[position.node] = leaf;
         self.count += 1;
-        return Result::Ok(none);
+        return Ok(None);
     }
 
     // Descend toward a child with room to delete. Rotations and merges
@@ -351,16 +351,16 @@ impl<K: cmp::Ord, V> BTreeMap<K, V> {
         auto node = self.nodes.as_slice()[leaf.node];
         usize removed = remove_slot(&mut node, leaf.slot);
         usize row = match (replacement) {
-            Option::Some(slot) => mem::replace(&mut self.nodes.as_mut_slice()[slot.node].rows[slot.slot], removed),
-            Option::None => removed,
+            .Some(slot) => mem::replace(&mut self.nodes.as_mut_slice()[slot.node].rows[slot.slot], removed),
+            .None => removed,
         };
         self.nodes.as_mut_slice()[leaf.node] = node;
         auto old = mem::replace(&mut self.rows.as_mut_slice()[row], TreeRow::Free(self.free_row));
         self.free_row = row;
         self.count -= 1;
         return match (move old) {
-            TreeRow::Live(entry) => some(move entry.value),
-            TreeRow::Free(_) => none,
+            TreeRow::Live(entry) => Some(move entry.value),
+            TreeRow::Free(_) => None,
         };
     }
 
@@ -371,25 +371,25 @@ impl<K: cmp::Ord, V> BTreeMap<K, V> {
             auto node = self.nodes.as_slice()[index];
             usize slot = self.lower_slot(&node, key);
             if (!self.equal_slot(&node, slot, key)) {
-                if (node.leaf) { return none; }
+                if (node.leaf) { return None; }
                 index = self.prepare_delete(index, slot);
             } else {
                 auto target = TreePosition { node: index, slot };
-                if (node.leaf) { return self.delete_row(target, none); }
+                if (node.leaf) { return self.delete_row(target, None); }
                 usize left = node.children[slot];
                 usize right = node.children[slot + 1];
                 if (self.nodes.as_slice()[left].used > TREE_MIN) {
                     auto leaf = self.extreme_leaf(left, true);
-                    return self.delete_row(leaf, some(target));
+                    return self.delete_row(leaf, Some(target));
                 }
                 if (self.nodes.as_slice()[right].used > TREE_MIN) {
                     auto leaf = self.extreme_leaf(right, false);
-                    return self.delete_row(leaf, some(target));
+                    return self.delete_row(leaf, Some(target));
                 }
                 index = self.merge_children(index, slot);
             }
         }
-        return none;
+        return None;
     }
 
     @effects(*)
@@ -397,8 +397,8 @@ impl<K: cmp::Ord, V> BTreeMap<K, V> {
         while (index < self.nodes.len()) {
             auto node = &self.nodes.as_slice()[index];
             usize slot = match (bound) {
-                Option::Some(key) => self.lower_slot(node, key),
-                Option::None => 0,
+                .Some(key) => self.lower_slot(node, key),
+                .None => 0,
             };
             cursor.path[cursor.depth] = TreePosition { node: index, slot };
             cursor.depth += 1;
@@ -412,15 +412,15 @@ impl<K: cmp::Ord, V> BTreeMap<K, V> {
         while (cursor.depth != 0) {
             usize top = cursor.depth - 1;
             auto position = cursor.path[top];
-            if (position.node >= self.nodes.len()) { cursor.depth = 0; return none; }
+            if (position.node >= self.nodes.len()) { cursor.depth = 0; return None; }
             auto node = &self.nodes.as_slice()[position.node];
             if (position.slot >= node.used) { cursor.depth = top; continue; }
             usize successor = position.slot + 1;
             cursor.path[top].slot = successor;
-            if (!node.leaf) { self.descend(cursor, node.children[successor], none); }
-            return some(node.rows[position.slot]);
+            if (!node.leaf) { self.descend(cursor, node.children[successor], None); }
+            return Some(node.rows[position.slot]);
         }
-        return none;
+        return None;
     }
 
     @effects() @bounded
@@ -429,7 +429,7 @@ impl<K: cmp::Ord, V> BTreeMap<K, V> {
     }
 
     @effects() @bounded
-    pub BTreeRange<'a, K, V> entries<'a>(&'a self) { return self.range(none, none); }
+    pub BTreeRange<'a, K, V> entries<'a>(&'a self) { return self.range(None, None); }
 }
 
 // Half-open range. A fresh cursor seeks the lower bound once, then traverses
@@ -469,20 +469,20 @@ Option<EntryRef<'a, K, V>> range_next<'a, K: cmp::Ord, V>(
         tree.descend(cursor, tree.root, lower);
     }
     auto position = match (tree.next_row(cursor)) {
-        Option::Some(row) => row,
-        Option::None => { cursor.depth = 0; return none; },
+        .Some(row) => row,
+        .None => { cursor.depth = 0; return None; },
     };
     auto entry = match (tree.row(position)) {
-        Option::Some(value) => value,
-        Option::None => { return none; },
+        .Some(value) => value,
+        .None => { return None; },
     };
     match (upper) {
-        Option::Some(limit) => {
-            if (!cmp::is_less(cmp::compare(&entry.key, limit))) { cursor.depth = 0; return none; }
+        .Some(limit) => {
+            if (!cmp::is_less(cmp::compare(&entry.key, limit))) { cursor.depth = 0; return None; }
         },
-        Option::None => {},
-    };
-    return some(EntryRef { key: &entry.key, value: &entry.value });
+        .None => {},
+    }
+    return Some(EntryRef { key: &entry.key, value: &entry.value });
 }
 
 pub struct BTreeSet<T> { BTreeMap<T, bool> map; }
@@ -503,8 +503,8 @@ impl<T: cmp::Ord> BTreeSet<T> {
     @effects(*)
     pub Result<bool, AllocFailed<T>> insert(&mut self, T value) {
         return match (self.map.insert(move value, true)) {
-            Result::Ok(old) => Result::Ok(old.is_none()),
-            Result::Err(error) => Result::Err(AllocFailed { value: move error.key }),
+            .Ok(old) => Ok(old.is_none()),
+            .Err(error) => Err(AllocFailed { value: move error.key }),
         };
     }
 

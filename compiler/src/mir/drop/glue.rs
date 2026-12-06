@@ -3,33 +3,41 @@ use crate::types::{ConstKind, ConstValue};
 
 pub(super) struct Glues<'a> {
     pub(super) hir: &'a mut hir::Program,
-    pub(super) properties: &'a Properties,
+    pub(super) properties: &'a Structural,
     pub(super) entries: Vec<Glue>,
     pub(super) indices: HashMap<TyId, GlueId>,
-    pub(super) structural: HashMap<TyId, GlueId>,
-    pub(super) destructors: HashMap<TyId, GlueId>,
-    pub(super) tails: HashMap<TyId, GlueId>,
+    destructors: HashMap<TyId, GlueId>,
+    tails: HashMap<TyId, GlueId>,
 }
-impl Glues<'_> {
+impl<'a> Glues<'a> {
+    pub(super) fn new(hir: &'a mut hir::Program, properties: &'a Structural) -> Self {
+        Self {
+            hir,
+            properties,
+            entries: Vec::new(),
+            indices: HashMap::new(),
+            destructors: HashMap::new(),
+            tails: HashMap::new(),
+        }
+    }
+
     pub(super) fn resolve(&mut self, ty: TyId, depth: usize) -> Result<GlueId, Error> {
         if let Some(&id) = self.indices.get(&ty) {
             return Ok(id);
         }
         self.check_limit(depth)?;
         let structural = self.structure(ty, depth + 1)?;
-        let kind = if let Some(destructor) = self.destructor_selection(ty)? {
+        let Some(destructor) = self.destructor_selection(ty)? else {
+            return Ok(structural);
+        };
+        self.insert(
+            ty,
             GlueKind::User {
                 concrete: concrete_arguments(self.hir, &destructor.type_arguments),
                 destructor,
                 fields: structural,
-            }
-        } else {
-            self.indices.insert(ty, structural);
-            return Ok(structural);
-        };
-        let id = self.insert(ty, kind)?;
-        self.indices.insert(ty, id);
-        Ok(id)
+            },
+        )
     }
     pub(super) fn destructor(&mut self, ty: TyId) -> Result<Option<GlueId>, Error> {
         if let Some(&id) = self.destructors.get(&ty) {
@@ -46,7 +54,6 @@ impl Glues<'_> {
                 concrete,
             },
         )?;
-        self.destructors.insert(ty, id);
         Ok(Some(id))
     }
     fn destructor_selection(
@@ -75,19 +82,12 @@ impl Glues<'_> {
             }
         };
         let element = self.resolve(inner, 0)?;
-        let id = self.insert(ty, GlueKind::ArrayTail { element, count })?;
-        self.tails.insert(ty, id);
-        Ok(id)
+        self.insert(ty, GlueKind::ArrayTail { element, count })
     }
     fn structure(&mut self, ty: TyId, depth: usize) -> Result<GlueId, Error> {
-        if let Some(&id) = self.structural.get(&ty) {
-            return Ok(id);
-        }
         self.check_limit(depth)?;
         let kind = self.structural_kind(ty, depth + 1)?;
-        let id = self.insert(ty, kind)?;
-        self.structural.insert(ty, id);
-        Ok(id)
+        self.insert(ty, kind)
     }
     fn structural_kind(&mut self, ty: TyId, depth: usize) -> Result<GlueKind, Error> {
         if let Some(inner) = crate::vector::element(self.hir, ty) {
@@ -217,9 +217,21 @@ impl Glues<'_> {
     }
     fn insert(&mut self, ty: TyId, kind: GlueKind) -> Result<GlueId, Error> {
         self.check_limit(0)?;
+        Ok(self.append(Glue { ty, kind }))
+    }
+
+    /// Record the table entry and its lookup together, including when the
+    /// editor restores a canonical segment at the same table position.
+    pub(super) fn append(&mut self, glue: Glue) -> GlueId {
         let id = GlueId(self.entries.len() as u32);
-        self.entries.push(Glue { ty, kind });
-        Ok(id)
+        let lookup = match glue.kind {
+            GlueKind::Destructor { .. } => &mut self.destructors,
+            GlueKind::ArrayTail { .. } => &mut self.tails,
+            _ => &mut self.indices,
+        };
+        lookup.insert(glue.ty, id);
+        self.entries.push(glue);
+        id
     }
     fn check_limit(&self, depth: usize) -> Result<(), Error> {
         if depth >= 64 || self.entries.len() >= LIMIT {

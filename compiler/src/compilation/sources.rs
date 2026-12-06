@@ -1,12 +1,29 @@
 //! Parse inputs and install bundled or verified source modules.
-use super::Compilation;
-use crate::{external, source::FileId, stdlib, syntax};
+use super::{Compilation, bundled};
+use crate::{
+    external,
+    source::FileId,
+    stdlib,
+    symbol::{Interner, Symbol},
+    syntax::{self, ast::Module, token::Token},
+};
+use std::collections::BTreeSet;
 
 impl Compilation {
     /// Compiler fixtures may use `default()` to supply isolated language items.
     /// Normal programs load the exact bundled sources, without filesystem search.
     pub fn with_std() -> Self {
         let mut compilation = Self::default();
+        compilation.load_std();
+        compilation
+    }
+
+    pub(crate) fn with_editor_std(symbols: Option<&Interner>) -> Self {
+        let mut compilation = Self {
+            symbols: symbols.cloned().unwrap_or_default(),
+            reuse_bundled_tokens: true,
+            ..Self::default()
+        };
         compilation.load_std();
         compilation
     }
@@ -33,32 +50,40 @@ impl Compilation {
     }
 
     pub(crate) fn load_bundled(&mut self, name: &str, text: &str) {
-        match self.sources.add(name, text.into()) {
-            Ok(file) => {
-                self.stdlib_files.insert(file);
-                let first = self.ast.items.len();
-                self.parse(file);
-                for interface in &self.bundled_interfaces {
-                    interface.bind(
-                        name,
-                        file,
-                        &mut self.ast.items[first..],
-                        &mut self.verified_modules,
-                    );
-                }
-            }
-            Err(message) => panic!("invalid bundled standard library: {message}"),
+        let cached = self
+            .reuse_bundled_tokens
+            .then(|| bundled::lexed(name, text))
+            .flatten();
+        let file = match cached {
+            Some(lexed) => self.sources.add_embedded(name, &lexed.source),
+            None => self.sources.add(name, text.into()),
+        }
+        .unwrap_or_else(|message| panic!("invalid bundled standard library: {message}"));
+        self.stdlib_files.insert(file);
+        let first = self.ast.items.len();
+        if let Some(lexed) = cached {
+            let tokens = lexed.tokens(file, &mut self.symbols);
+            self.parse_tokens(file, &tokens);
+        } else {
+            self.parse(file);
+        }
+        for interface in &self.bundled_interfaces {
+            interface.bind(
+                name,
+                file,
+                &mut self.ast.items[first..],
+                &mut self.verified_modules,
+            );
         }
     }
 
     pub(crate) fn imports_std_module(&self, expected: &str) -> bool {
-        self.ast.modules.iter().any(|parsed| {
-            parsed.imports.iter().any(|import| {
-                matches!(import.path.as_slice(), [root, leaf]
-                    if self.symbols.get(root.symbol) == "std"
-                        && self.symbols.get(leaf.symbol) == expected)
-            })
-        })
+        let (Some(root), Some(expected)) =
+            (self.symbols.lookup("std"), self.symbols.lookup(expected))
+        else {
+            return false;
+        };
+        std_imports(&self.ast.modules, root).any(|module| module == expected)
     }
 
     pub(crate) fn load_std_module(&mut self, module: &'static str) {
@@ -85,12 +110,25 @@ impl Compilation {
         if !self.stdlib_loaded {
             return;
         }
-        loop {
-            let wanted: std::collections::BTreeSet<_> = stdlib::IMPORTED
+        let Some(root) = self.symbols.lookup("std") else {
+            return;
+        };
+        let mut first = 0;
+        while first < self.ast.modules.len() {
+            let imports: BTreeSet<_> = std_imports(&self.ast.modules[first..], root).collect();
+            first = self.ast.modules.len();
+            if imports.is_empty() {
+                return;
+            }
+            let wanted: BTreeSet<_> = stdlib::IMPORTED
                 .iter()
                 .map(|entry| entry.0)
                 .filter(|module| {
-                    !self.stdlib_imported.contains(module) && self.imports_std_module(module)
+                    !self.stdlib_imported.contains(module)
+                        && self
+                            .symbols
+                            .lookup(module)
+                            .is_some_and(|id| imports.contains(&id))
                 })
                 .collect();
             if wanted.is_empty() {
@@ -107,14 +145,33 @@ impl Compilation {
     }
 
     pub fn parse(&mut self, file: FileId) {
-        let tokens = syntax::lexer::lex(
+        let tokens = self.lex(file);
+        self.parse_tokens(file, &tokens);
+    }
+
+    pub(crate) fn parse_editor(&mut self, file: FileId) -> syntax::parser::ArgumentLists {
+        let tokens = self.lex(file);
+        syntax::parser::parse_for_editor(
+            file,
+            &tokens,
+            &mut self.symbols,
+            &mut self.ast,
+            &mut self.diagnostics,
+        )
+    }
+
+    fn lex(&mut self, file: FileId) -> Vec<Token> {
+        syntax::lexer::lex(
             self.sources.file(file),
             &mut self.symbols,
             &mut self.diagnostics,
-        );
+        )
+    }
+
+    fn parse_tokens(&mut self, file: FileId, tokens: &[Token]) {
         syntax::parser::parse(
             file,
-            &tokens,
+            tokens,
             &mut self.symbols,
             &mut self.ast,
             &mut self.diagnostics,
@@ -132,4 +189,16 @@ impl Compilation {
     pub fn trust_summary(&mut self, digest: external::Digest) {
         self.external_summaries.trust(digest);
     }
+}
+
+fn std_imports(modules: &[Module], std_root: Symbol) -> impl Iterator<Item = Symbol> + '_ {
+    modules.iter().flat_map(move |module| {
+        module
+            .imports
+            .iter()
+            .filter_map(move |import| match import.path.as_slice() {
+                [root, leaf] if root.symbol == std_root => Some(leaf.symbol),
+                _ => None,
+            })
+    })
 }

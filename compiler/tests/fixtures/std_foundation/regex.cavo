@@ -3,17 +3,17 @@ import std::regex;
 
 bool matches(&str pattern, &str text) {
     auto regex = match (regex::compile(pattern)) {
-        Result::Ok(regex) => move regex, _ => { return false; },
+        .Ok(regex) => move regex, _ => { return false; },
     };
-    return match (regex.is_match(text)) { Result::Ok(found) => found, _ => false };
+    return match (regex.is_match(text)) { .Ok(found) => found, _ => false };
 }
 
 bool finds(&str pattern, &str text, usize start, usize end) {
     auto compiled = match (regex::compile(pattern)) {
-        Result::Ok(compiled) => move compiled, _ => { return false; },
+        .Ok(compiled) => move compiled, _ => { return false; },
     };
     return match (compiled.find(text)) {
-        Result::Ok(Option::Some(found)) => found.start == start && found.end == end,
+        .Ok(.Some(found)) => found.start == start && found.end == end,
         _ => false,
     };
 }
@@ -36,8 +36,11 @@ i32 main() {
     if (!finds("a*", "aa!aaaa", 0, 2) || !finds("a*", "!aa", 0, 0)) { return 12; }
     if (!finds("^(a|aa)*b$", long.as_str(), 0, 4097)) { return 13; }
     auto absent = match (regex::compile("없음")) {
-        Result::Ok(compiled) => move compiled, _ => { return 14; },
+        .Ok(compiled) => move compiled, _ => { return 14; },
     };
-    if (!match (absent.find("다름")) { Result::Ok(Option::None) => true, _ => false }) { return 15; }
+    if (!match (absent.find("다름")) { .Ok(.None) => true, _ => false }) { return 15; }
+    if (regex::compile("\\D").is_ok() || regex::compile("[\\W]").is_ok() ||
+        regex::compile("\\bword").is_ok() || regex::compile("(a)\\1").is_ok()) { return 16; }
+    if (!matches("^\\(a\\/b\\)$", "(a/b)") || !matches("^[\\-\\]]+$", "-]")) { return 17; }
     return 0;
 }

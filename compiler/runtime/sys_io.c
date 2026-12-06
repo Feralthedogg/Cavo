@@ -121,14 +121,21 @@ int32_t cavo_rt_sys_prepare_path(const char *path, uint64_t len, char *out, uint
 
 int32_t cavo_rt_sys_open_flags(int32_t mode)
 {
-    if (mode == 0) return O_RDONLY;
-    if (mode == 1) return O_WRONLY | O_CREAT | O_TRUNC;
-    if (mode == 2) return O_WRONLY | O_CREAT | O_APPEND;
+    int flags;
+    switch (mode) {
+    case 0: flags = O_RDONLY; break;
+    case 1: flags = O_WRONLY | O_CREAT | O_TRUNC; break;
+    case 2: flags = O_WRONLY | O_CREAT | O_APPEND; break;
 #if !defined(_WIN32)
-    if (mode == 3) return O_RDWR | O_CLOEXEC;
-    if (mode == 4) return O_RDWR | O_CREAT | O_CLOEXEC;
+    case 3: flags = O_RDWR; break;
+    case 4: flags = O_RDWR | O_CREAT; break;
 #endif
-    return -1;
+    default: return -1;
+    }
+#if !defined(_WIN32)
+    flags |= O_CLOEXEC;
+#endif
+    return flags;
 }
 
 int32_t cavo_rt_sys_errno(void)
@@ -156,6 +163,19 @@ int32_t cavo_rt_sys_net_disconnected(int32_t error)
         error == WSAENOTCONN || error == WSAESHUTDOWN) return 1;
 #endif
     return error == EPIPE || error == ECONNRESET || error == ECONNABORTED || error == ENOTCONN;
+}
+
+int32_t cavo_rt_sys_net_transient_accept(int32_t error)
+{
+    enum { ACCEPT_FAIL, ACCEPT_RETRY, ACCEPT_BACKOFF };
+    if (error == EMFILE || error == ENFILE || error == ENOBUFS || error == ENOMEM) return ACCEPT_BACKOFF;
+    if (error == EINTR || error == EAGAIN || error == EWOULDBLOCK ||
+        error == ECONNABORTED || error == ECONNRESET) return ACCEPT_RETRY;
+#if defined(__linux__)
+    if (error == ENETDOWN || error == EPROTO || error == ENOPROTOOPT ||
+        error == EHOSTDOWN || error == ENONET || error == EHOSTUNREACH || error == ENETUNREACH) return ACCEPT_RETRY;
+#endif
+    return ACCEPT_FAIL;
 }
 
 void cavo_rt_sys_unpack_stat(const void *stat_buf, uint64_t *out_size, uint32_t *out_kind)
@@ -253,8 +273,8 @@ static int set_fd_flags(int fd, int flags)
     return status == 0 ? 0 : cavo_rt_sys_errno();
 }
 
-int32_t cavo_rt_sys_write_sync(int64_t fd, const void *buf, uint64_t len, int32_t has_deadline,
-                               uint64_t deadline_ns, uint64_t *out_n)
+static int32_t write_sync(int64_t fd, const void *buf, uint64_t len, uint64_t deadline,
+                          uint64_t *out_n, bool stream)
 {
     if (out_n == NULL) return EINVAL;
     *out_n = 0;
@@ -262,13 +282,12 @@ int32_t cavo_rt_sys_write_sync(int64_t fd, const void *buf, uint64_t len, int32_
     if (len == 0) return 0;
     if (buf == NULL) return EINVAL;
     size_t chunk = (size_t)(len > UINT64_C(1048576) ? UINT64_C(1048576) : len);
-    uint64_t deadline = has_deadline ? deadline_ns : UINT64_MAX;
     int flags = 0;
 #if defined(MSG_NOSIGNAL)
     flags |= MSG_NOSIGNAL;
 #endif
     for (;;) {
-        if (has_deadline != 0) {
+        if (deadline != UINT64_MAX) {
             uint64_t now;
             int error = host_now_ns(&now);
             if (error != 0) return error;
@@ -276,18 +295,29 @@ int32_t cavo_rt_sys_write_sync(int64_t fd, const void *buf, uint64_t len, int32_
         }
         // A stream keeps O_NONBLOCK for its lifetime. A successful short
         // write is returned immediately, including after a readiness wait.
-        ssize_t n = has_deadline ? send((int)fd, buf, chunk, flags)
-                                 : write((int)fd, buf, chunk);
+        ssize_t n = stream ? send((int)fd, buf, chunk, flags) : write((int)fd, buf, chunk);
         if (n >= 0) {
             *out_n = (uint64_t)n;
             return 0;
         }
         int error = cavo_rt_sys_errno();
         if (error == EINTR) continue;
-        if (!stream_would_block((int)fd, error, has_deadline != 0)) return error;
+        if (!stream_would_block((int)fd, error, stream)) return error;
         int wait_err = wait_socket((int)fd, POLLOUT, deadline);
         if (wait_err != 0) return wait_err;
     }
+}
+
+int32_t cavo_rt_sys_write_sync(int64_t fd, const void *buf, uint64_t len, int32_t has_deadline,
+                               uint64_t deadline, uint64_t *out_n)
+{
+    return write_sync(fd, buf, len, has_deadline ? deadline : UINT64_MAX, out_n, has_deadline != 0);
+}
+
+int32_t cavo_rt_sys_net_write_sync(int64_t fd, const void *buf, uint64_t len, int32_t has_deadline,
+                                   uint64_t deadline, uint64_t *out_n)
+{
+    return write_sync(fd, buf, len, has_deadline ? deadline : UINT64_MAX, out_n, true);
 }
 
 int32_t cavo_rt_sys_close_sync(int64_t fd)
@@ -331,12 +361,24 @@ int32_t cavo_rt_sys_fs_remove(const char *cpath)
     return unlink(cpath) == 0 ? 0 : cavo_rt_sys_errno();
 }
 
+static int32_t sync_fd(int fd)
+{
+    int status;
+    do { status = fsync(fd); } while (status < 0 && errno == EINTR);
+    return status == 0 ? 0 : cavo_rt_sys_errno();
+}
+
 int32_t cavo_rt_sys_fs_sync(int64_t fd)
 {
     if (fd < 0 || fd > INT_MAX) return EBADF;
+#ifdef F_FULLFSYNC
+    // Flush the device cache when the filesystem supports it.
     int status;
-    do { status = fsync((int)fd); } while (status < 0 && errno == EINTR);
-    return status == 0 ? 0 : cavo_rt_sys_errno();
+    do { status = fcntl((int)fd, F_FULLFSYNC); } while (status < 0 && errno == EINTR);
+    if (status == 0) return 0;
+    if (errno != ENOTSUP && errno != EINVAL) return cavo_rt_sys_errno();
+#endif
+    return sync_fd((int)fd);
 }
 
 /* These job layouts match the 64-bit native emitter's stack records. */
@@ -440,7 +482,7 @@ int32_t cavo_rt_sys_fs_sync_dir(const void *arg)
     int fd;
     do { fd = open(arg, O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return cavo_rt_sys_errno();
-    int32_t status = cavo_rt_sys_fs_sync(fd);
+    int32_t status = sync_fd(fd);
     int32_t closed = cavo_rt_sys_close_sync(fd);
     return status != 0 ? status : closed;
 }
@@ -557,6 +599,34 @@ void *cavo_rt_sys_blocking_cb(int32_t op)
     }
 }
 
+#if !defined(__linux__)
+static int set_cloexec(int fd)
+{
+    int status;
+    do { status = fcntl(fd, F_SETFD, FD_CLOEXEC); } while (status < 0 && errno == EINTR);
+    return status == 0 ? 0 : cavo_rt_sys_errno();
+}
+
+static int finish_socket_open(int fd)
+{
+    if (fd < 0) return -1;
+    int error = set_cloexec(fd);
+    if (error == 0) return fd;
+    (void)close(fd);
+    errno = error;
+    return -1;
+}
+#endif
+
+static int open_socket(int family, int type)
+{
+#if defined(__linux__)
+    return socket(family, type | SOCK_CLOEXEC, 0);
+#else
+    return finish_socket_open(socket(family, type, 0));
+#endif
+}
+
 void cavo_rt_sys_net_configure_stream(int32_t fd)
 {
     if (fd < 0) return;
@@ -618,7 +688,7 @@ int32_t cavo_rt_sys_net_bind(const uint8_t *ip, uint64_t ip_len, uint16_t port,
     union cavo_socket_addr addr;
     socklen_t len = fill_socket_addr(&addr, ip, ip_len, port, scope);
     if (len == 0) return EINVAL;
-    int fd = socket(addr.generic.sa_family, SOCK_STREAM, 0);
+    int fd = open_socket(addr.generic.sa_family, SOCK_STREAM);
     if (fd < 0) return cavo_rt_sys_errno();
     int one = 1;
     (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
@@ -661,7 +731,7 @@ int32_t cavo_rt_sys_net_prepare_connect(const uint8_t *ip, uint64_t ip_len, uint
     union cavo_socket_addr addr;
     socklen_t len = fill_socket_addr(&addr, ip, ip_len, port, scope);
     if (len == 0) return EINVAL;
-    int fd = socket(addr.generic.sa_family, SOCK_STREAM, 0);
+    int fd = open_socket(addr.generic.sa_family, SOCK_STREAM);
     if (fd < 0) return cavo_rt_sys_errno();
     cavo_rt_sys_net_configure_stream(fd);
     _Static_assert(sizeof addr <= 64, "socket address exceeds native connect scratch buffer");
@@ -673,7 +743,11 @@ int32_t cavo_rt_sys_net_prepare_connect(const uint8_t *ip, uint64_t ip_len, uint
 
 int32_t cavo_rt_sys_net_accept_try(int32_t listener)
 {
-    return accept(listener, NULL, NULL);
+#if defined(__linux__)
+    return accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+#else
+    return finish_socket_open(accept(listener, NULL, NULL));
+#endif
 }
 
 int32_t cavo_rt_sys_net_accept_sync(int64_t listener, uint64_t deadline, int64_t *out_stream)
@@ -761,7 +835,7 @@ int32_t cavo_rt_sys_net_unix_bind(const char *path, uint64_t length, int64_t *ou
     uint32_t used;
     int error = unix_address(&address, path, length, &used);
     if (error != 0) return error;
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = open_socket(AF_UNIX, SOCK_STREAM);
     if (fd < 0) return cavo_rt_sys_errno();
     error = cavo_rt_sys_net_set_nonblocking(fd);
     if (error == 0 && (bind(fd, (const struct sockaddr *)&address, used) != 0 ||
@@ -779,7 +853,7 @@ int32_t cavo_rt_sys_net_unix_prepare(const char *path, uint64_t length, void *ad
     struct sockaddr_un endpoint;
     int error = unix_address(&endpoint, path, length, used);
     if (error != 0) return error;
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = open_socket(AF_UNIX, SOCK_STREAM);
     if (fd < 0) return cavo_rt_sys_errno();
     cavo_rt_sys_net_configure_stream(fd);
     memcpy(address, &endpoint, *used);
@@ -821,7 +895,7 @@ int32_t cavo_rt_sys_udp_bind(const uint8_t *ip, uint64_t ip_len, uint16_t port,
     union cavo_socket_addr addr;
     socklen_t len = fill_socket_addr(&addr, ip, ip_len, port, scope);
     if (len == 0) return EINVAL;
-    int fd = socket(addr.generic.sa_family, SOCK_DGRAM, 0);
+    int fd = open_socket(addr.generic.sa_family, SOCK_DGRAM);
     if (fd < 0) return cavo_rt_sys_errno();
     if (bind(fd, &addr.generic, len) != 0) {
         int error = cavo_rt_sys_errno();
@@ -1254,10 +1328,9 @@ static int process_wait(pid_t child, uint32_t *kind, int32_t *status)
 // pipe creation cannot set CLOEXEC atomically. Waiting never holds this lock.
 static pthread_mutex_t spawn_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static bool has_config(const ProcessOptions *options)
+static bool redirects_stdin(const ProcessOptions *options)
 {
-    return (options->cwd != NULL && *options->cwd != 0)
-        || (options->stdin_path != NULL && *options->stdin_path != 0);
+    return options->stdin_path != NULL && *options->stdin_path != 0;
 }
 
 static int add_process_actions(posix_spawn_file_actions_t *actions, const ProcessOptions *options)
@@ -1273,7 +1346,7 @@ static int add_process_actions(posix_spawn_file_actions_t *actions, const Proces
         return ENOTSUP;
 #endif
     }
-    if (options->stdin_path != NULL && *options->stdin_path != 0)
+    if (redirects_stdin(options))
         return posix_spawn_file_actions_addopen(actions, STDIN_FILENO, options->stdin_path, O_RDONLY, 0);
     return 0;
 }
@@ -1304,7 +1377,11 @@ static void close_process_fd(int *fd)
 static int prepare_spawn_fd(int *fd)
 {
     if (*fd > STDERR_FILENO) {
-        return fcntl(*fd, F_SETFD, FD_CLOEXEC) < 0 ? cavo_rt_sys_errno() : 0;
+#if defined(__linux__)
+        return 0; // pipe2 already marked it close-on-exec.
+#else
+        return set_cloexec(*fd);
+#endif
     }
     int replacement = fcntl(*fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
     if (replacement < 0) return cavo_rt_sys_errno();
@@ -1335,24 +1412,56 @@ static int open_process_pipe(ProcessPipe *stream, bool input)
     return 0;
 }
 
+static int add_stream_action(posix_spawn_file_actions_t *actions, int fd, int child)
+{
+    if (child >= 0) return posix_spawn_file_actions_adddup2(actions, child, fd);
+#if defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
+    int flags;
+    do { flags = fcntl(fd, F_GETFD); } while (flags < 0 && errno == EINTR);
+    if (flags < 0 && errno != EBADF) return cavo_rt_sys_errno();
+    if (flags >= 0 && (flags & FD_CLOEXEC) == 0)
+        return posix_spawn_file_actions_addinherit_np(actions, fd);
+#endif
+    return 0;
+}
+
+static int spawn_with_actions(pid_t *child, char *const argv[], char *const environment[],
+                              const posix_spawn_file_actions_t *actions)
+{
+#if defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
+    // Darwin has no atomic close-on-exec socket creation. Keep other
+    // descriptors out of the child even during socket/accept setup.
+    posix_spawnattr_t attributes;
+    int error = posix_spawnattr_init(&attributes);
+    if (error != 0) return error;
+    error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    if (error == 0) error = posix_spawn(child, argv[0], actions, &attributes, argv, environment);
+    posix_spawnattr_destroy(&attributes);
+    return error;
+#else
+    return posix_spawn(child, argv[0], actions, NULL, argv, environment);
+#endif
+}
+
 static int spawn_configured(pid_t *child, char *const argv[], const ProcessOptions *options,
                             const ProcessPipe streams[3])
 {
     char **environment = options->environment == NULL ? environ : options->environment;
-    if (!has_config(options) && streams[0].child < 0 && streams[1].child < 0) {
+#if !defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
+    if ((options->cwd == NULL || *options->cwd == 0) && !redirects_stdin(options) &&
+        streams[0].child < 0 && streams[1].child < 0) {
         return posix_spawn(child, argv[0], NULL, NULL, argv, environment);
     }
+#endif
     posix_spawn_file_actions_t actions;
     int error = posix_spawn_file_actions_init(&actions);
     if (error != 0) return error;
     error = add_process_actions(&actions, options);
-    const int descriptors[] = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO};
-    for (size_t index = 0; index < 3 && error == 0; ++index) {
-        if (streams[index].child >= 0) {
-            error = posix_spawn_file_actions_adddup2(&actions, streams[index].child, descriptors[index]);
-        }
+    for (int fd = STDIN_FILENO; fd <= STDERR_FILENO && error == 0; ++fd) {
+        if (fd == STDIN_FILENO && streams[fd].child < 0 && redirects_stdin(options)) continue;
+        error = add_stream_action(&actions, fd, streams[fd].child);
     }
-    if (error == 0) error = posix_spawn(child, argv[0], &actions, NULL, argv, environment);
+    if (error == 0) error = spawn_with_actions(child, argv, environment, &actions);
     posix_spawn_file_actions_destroy(&actions);
     return error;
 }
@@ -1411,10 +1520,10 @@ static int write_process_input(int fd, const uint8_t *bytes, size_t length, ssiz
     *written = write(fd, bytes, length);
     int error = *written < 0 ? cavo_rt_sys_errno() : 0;
 #ifndef F_SETNOSIGPIPE
-    if (error == EPIPE && !already_pending && sigpending(&pending) == 0 &&
-        sigismember(&pending, SIGPIPE) == 1) {
+    if (error == EPIPE && !already_pending) {
+        const struct timespec immediate = {0};
         int discarded;
-        (void)sigwait(&mask, &discarded);
+        do { discarded = sigtimedwait(&mask, NULL, &immediate); } while (discarded < 0 && errno == EINTR);
     }
     mask_error = pthread_sigmask(SIG_SETMASK, &previous, NULL);
     if (mask_error != 0) return mask_error;

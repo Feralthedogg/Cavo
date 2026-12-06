@@ -69,10 +69,11 @@ impl<'m, 'p> Emitter<'m, 'p> {
         } else {
             "internal "
         };
-        let protected = preempt_body.is_some()
-            || exported
-            || self.module.runtime == Runtime::Llam && !self.supports_inline_frame()?;
-        let attributes = if protected { 2 } else { 0 };
+        let attributes = if preempt_body.is_some() || exported {
+            2
+        } else {
+            0
+        };
         let symbol = match preempt_body {
             Some(body) => format!("@{body}"),
             None => self.module.function(self.core.definition),
@@ -99,107 +100,6 @@ impl<'m, 'p> Emitter<'m, 'p> {
                 .line(format!("store i1 false, ptr %flag{index}, align 1"));
         }
         Ok(())
-    }
-
-    fn supports_inline_frame(&self) -> Result<bool, Error> {
-        for local in &self.core.locals {
-            let supported = match local.kind {
-                mir::LocalKind::TaskRegistry | mir::LocalKind::ArrayIterator => false,
-                mir::LocalKind::Address => {
-                    self.storage(local)?.0 <= 8
-                        || matches!(self.module.program.hir.types.get(local.ty), Ty::Slice(_))
-                }
-                _ => self.supports_inline_value(local.ty)?,
-            };
-            if !supported {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    fn supports_inline_value(&self, ty: TyId) -> Result<bool, Error> {
-        let layout = self.module.layout(ty)?;
-        Ok(match self.module.program.hir.types.get(ty) {
-            Ty::Named { .. } => self.supports_inline_aggregate(layout)?,
-            Ty::Array { .. }
-            | Ty::SymbolicArray { .. }
-            | Ty::Slice(_)
-            | Ty::Dynamic { .. }
-            | Ty::Str => false,
-            Ty::Integer { bits: 128, .. } => layout.size <= 16,
-            _ => layout.size <= 8 || self.is_shared_slice_reference(ty),
-        })
-    }
-
-    fn is_shared_slice_reference(&self, ty: TyId) -> bool {
-        let types = &self.module.program.hir.types;
-        matches!(types.get(ty), Ty::Reference { mutable: false, inner, .. }
-            if matches!(types.get(*inner), Ty::Slice(_)))
-    }
-
-    fn supports_inline_aggregate(&self, layout: &layout::Layout) -> Result<bool, Error> {
-        // The pinned producer can validate small, unpacked scalar state such
-        // as a closure environment or iterator cursor and its Option result.
-        // Isolate larger or resource-owning frames before optimization.
-        let drops = &self.module.program.analysis.drops;
-        // Drop elaboration records glue for every non-address local that may drop.
-        // Plain data normally has no entry unless another use requested its glue.
-        if layout.size > 24
-            || layout.alignment > 8
-            || drops
-                .value_glue(layout.ty)
-                .is_some_and(|id| !matches!(drops.glue(id).kind, cleanup::GlueKind::Trivial))
-        {
-            return Ok(false);
-        }
-        match &layout.kind {
-            layout::Kind::Record {
-                fields,
-                packed: false,
-            } if fields.len() <= 2 => self.supports_inline_record(fields, layout.size),
-            layout::Kind::Enum { .. } if layout.size <= 16 => {
-                let Some(payload) =
-                    crate::vector::option_value(&self.module.program.hir, layout.ty)
-                else {
-                    return Ok(false);
-                };
-                self.is_inline_field(payload)
-            }
-            _ => Ok(false),
-        }
-    }
-
-    fn supports_inline_record(&self, fields: &[layout::Field], size: u64) -> Result<bool, Error> {
-        if size > 16 {
-            // A borrowed slice cursor consists of the two-word view and a usize.
-            let types = &self.module.program.hir.types;
-            return Ok(
-                matches!(fields, [slice, index] if self.is_shared_slice_reference(slice.ty)
-                && matches!(types.get(index.ty), Ty::Integer { signed: false, bits: 0 })),
-            );
-        }
-        if fields.is_empty() {
-            return Ok(size == 0);
-        }
-        for field in fields {
-            if !self.is_inline_field(field.ty)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    fn is_inline_field(&self, ty: TyId) -> Result<bool, Error> {
-        Ok(matches!(
-            self.module.program.hir.types.get(ty),
-            Ty::Void
-                | Ty::Bool
-                | Ty::Char
-                | Ty::Integer { .. }
-                | Ty::Reference { .. }
-                | Ty::Pointer { .. }
-        ) && self.module.layout(ty)?.size <= 8)
     }
 
     fn storage(&self, local: &mir::Local) -> Result<(u64, u64), Error> {

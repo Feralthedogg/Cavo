@@ -1,20 +1,23 @@
 //! Separate immutable runtime format descriptors from the executable code.
 //! The checked code sees an opaque static string before MIR is built.
 mod context;
-use super::{PackageSession, functions::Bodies};
+use super::{BuildResult, PackageSession, functions::Bodies, timing};
 use crate::{
     Compilation,
     build_cache::compiler_identity as identity,
     external::Digest,
     hir::{self, linked_text_symbol},
-    modular::capsule::{NativeView, Source, VerifiedImport},
+    modular::capsule::{NativeView, VerifiedImport},
     native::PackageObject,
-    source::{FileId, Span},
+    packages::Graph,
+    source::{FileId, SourceMap, Span},
     syntax::ast::{ExprKind, ItemKind, LiteralKind},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
+    sync::Arc,
+    time::Instant,
 };
 
 const MAX_SLOTS: usize = 256;
@@ -30,29 +33,51 @@ pub(in crate::driver::incremental) struct Plan {
     pub shape: Digest,
     pub contexts: Vec<Digest>,
     pub source_shape: Digest,
-    pub view: NativeView,
+    pub view: Arc<NativeView>,
     pub bodies: Bodies,
     sites: BTreeMap<String, BTreeMap<u32, u32>>,
     functions: BTreeMap<String, BTreeSet<u32>>,
     text: Vec<String>,
 }
 
-impl Plan {
-    pub fn read(graph: &crate::packages::Graph, scope: BodyScope) -> Option<Self> {
+/// All partition choices use the same validated root syntax and generic view.
+pub(in crate::driver::incremental) struct RootSyntax<'a> {
+    compilation: Compilation,
+    view: Arc<NativeView>,
+    version: &'a str,
+}
+
+impl<'a> RootSyntax<'a> {
+    pub fn read(graph: &'a Graph) -> Option<Self> {
+        let started = Instant::now();
         let package = &graph.packages[graph.root];
         let sources = graph.package_sources(graph.root).ok()?;
-        let mut syntax = Compilation::default();
-        for Source { name, text } in sources {
-            let file = syntax.sources.add(name, text).ok()?;
-            syntax.parse(file);
+        let mut compilation = Compilation::default();
+        for source in sources {
+            let file = source.add_to(&mut compilation.sources).ok()?;
+            compilation.parse(file);
         }
-        if !syntax.diagnostics.is_empty() {
+        if !compilation.diagnostics.is_empty() {
             return None;
         }
-        let view = NativeView::root(&syntax).ok()?;
-        let mut sites = format_sites(&syntax);
+        let view = Arc::new(NativeView::root(&compilation).ok()?);
+        timing("plan-syntax", &package.manifest.name, started.elapsed());
+        Some(Self {
+            compilation,
+            view,
+            version: &package.manifest.version,
+        })
+    }
+
+    pub fn into_sources(self) -> SourceMap {
+        self.compilation.sources
+    }
+
+    pub fn plan(&self, scope: BodyScope) -> Option<Plan> {
+        let syntax = &self.compilation;
+        let mut sites = format_sites(syntax);
         let mut functions = BTreeMap::<_, BTreeSet<_>>::new();
-        for span in view.bodies() {
+        for span in self.view.bodies() {
             let file = syntax.sources.file(span.file).path.to_str()?;
             functions
                 .entry(file.to_owned())
@@ -61,8 +86,8 @@ impl Plan {
             sites.push((span, Replacement::Body));
         }
         let bodies = match scope {
-            BodyScope::EntryAndHandlers => Bodies::select(&syntax, &view, true),
-            BodyScope::Handlers => Bodies::select(&syntax, &view, false),
+            BodyScope::EntryAndHandlers => Bodies::select(syntax, &self.view, true),
+            BodyScope::Handlers => Bodies::select(syntax, &self.view, false),
             BodyScope::Image => Bodies::default(),
         };
         // A separate body owns its own format descriptors. Its source digest
@@ -78,7 +103,6 @@ impl Plan {
             return None;
         }
         sites.sort_unstable_by_key(|(span, _)| (span.file, span.start));
-        let version = &package.manifest.version;
         // A source check may reuse only the handler holes. Scalar templates
         // and original format strings still need checking when they change.
         let handlers: Vec<_> = sites
@@ -89,22 +113,24 @@ impl Plan {
         let source_shape = if handlers.is_empty() {
             Digest([0; 32])
         } else {
-            shape(&syntax, &handlers, version)?.0
+            shape(syntax, &handlers, self.version)?.0
         };
-        let (shape, format_sites, text) = shape(&syntax, &sites, version)?;
-        let contexts = context::keys(&syntax, &bodies, &sites, version, shape);
-        Some(Self {
+        let (shape, format_sites, text) = shape(syntax, &sites, self.version)?;
+        let contexts = context::keys(syntax, &bodies, &sites, self.version, shape);
+        Some(Plan {
             shape,
             contexts,
             source_shape,
-            view,
+            view: Arc::clone(&self.view),
             bodies,
             sites: format_sites,
             functions,
             text,
         })
     }
+}
 
+impl Plan {
     pub fn has_bodies(&self) -> bool {
         !self.bodies.entries.is_empty()
     }
@@ -180,7 +206,7 @@ impl Plan {
         })
     }
 
-    pub fn object(&self, session: &PackageSession<'_>) -> Result<Option<PackageObject>, String> {
+    pub fn object(&self, session: &PackageSession<'_>) -> BuildResult<Option<PackageObject>> {
         if self.text.is_empty() {
             return Ok(None);
         }
@@ -201,10 +227,7 @@ impl Plan {
                 "@{name} = hidden constant {{ ptr, i64 }} {{ ptr @bytes_{slot}, i64 {n} }}, align 8"
             );
         }
-        session
-            .compile_data("root-format-text", &ir)
-            .map(Some)
-            .map_err(|error| error.to_string())
+        Ok(Some(session.compile_data("root-format-text", &ir)?))
     }
 
     pub fn links(

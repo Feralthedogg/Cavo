@@ -22,7 +22,7 @@ pub(crate) struct TypedSource<'a> {
 
 pub(crate) fn source_interface(source: TypedSource<'_>, target: &str) -> Result<Interface> {
     let functions = collect_functions(source.hir, source.symbols)?;
-    let properties = crate::local::properties::Properties::compute(source.hir);
+    let properties = hir::properties::Structural::compute(source.hir);
     let mut pending: Vec<_> = functions
         .iter()
         .flat_map(|function| function.parameters.iter().copied().chain([function.result]))

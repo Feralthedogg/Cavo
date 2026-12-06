@@ -8,13 +8,13 @@ const u8 TCP_NO_STREAM_REPLY = 0;
 Result<TcpReply, TcpError> receive_tcp_reply(&mut net::TcpStream stream, u8 expected_stream) {
     auto reply = read_tcp_frame(stream)?;
     if (reply.tag == TCP_PAGE_STREAM) {
-        if (expected_stream != TCP_PAGE_STREAM) { return Result::Err(TcpError::Protocol); }
-        return Result::Ok(TcpReply::Page(read_tcp_large_page(stream, reply.body.as_slice())?));
+        if (expected_stream != TCP_PAGE_STREAM) { return Err(TcpError::Protocol); }
+        return Ok(TcpReply::Page(read_tcp_large_page(stream, reply.body.as_slice())?));
     }
     if (reply.tag == TCP_VALUE_STREAM) {
-        if (expected_stream != TCP_VALUE_STREAM) { return Result::Err(TcpError::Protocol); }
+        if (expected_stream != TCP_VALUE_STREAM) { return Err(TcpError::Protocol); }
         usize len = tcp_sized_stream_len(reply.body.as_slice(), TCP_MAX_POINT_BYTES)?;
-        return Result::Ok(TcpReply::Value(read_tcp_chunks(stream, len)?));
+        return Ok(TcpReply::Value(read_tcp_chunks(stream, len)?));
     }
     return decode_tcp_reply(move reply);
 }
@@ -24,7 +24,7 @@ Result<TcpReply, TcpError> tcp_exchange(&mut net::TcpStream stream, &TcpOutbound
     match (*request) {
         TcpOutbound::Frame(ref frame) => { stream.write_all(frame.as_slice())?; },
         TcpOutbound::Scan(ref body) => { send_tcp_scan_request(stream, body.as_slice())?; },
-    };
+    }
     return receive_tcp_reply(stream, expected_stream);
 }
 
@@ -33,7 +33,7 @@ Result<TcpReply, TcpError> tcp_exchange_large_point(&mut net::TcpStream stream, 
     if (tag == TCP_PUT_STREAM) {
         send_tcp_point_put(stream, key, value)?;
     } else {
-        send_tcp_sized_stream(stream, tag, key, Option::None)?;
+        send_tcp_sized_stream(stream, tag, key, None)?;
     }
     u8 reply = if (tag == TCP_GET_STREAM) { TCP_VALUE_STREAM } else { TCP_NO_STREAM_REPLY };
     return receive_tcp_reply(stream, reply);
@@ -43,14 +43,14 @@ impl TcpClient {
     @effects(StoreIo)
     pub Result<Self, TcpError> connect(net::SocketAddr address) {
         auto stream = net::TcpStream::connect(address)?;
-        return Result::Ok(Self { stream: Option::Some(move stream) });
+        return Ok(Self { stream: Some(move stream) });
     }
 
     @effects(StoreIo)
     Result<TcpReply, TcpError> exchange(&mut self, TcpOutbound request, u8 expected_stream) {
         auto reply = match (self.stream) {
-            Option::Some(ref mut stream) => tcp_exchange(stream, &request, expected_stream),
-            Option::None => { return Result::Err(TcpError::Closed); },
+            .Some(ref mut stream) => tcp_exchange(stream, &request, expected_stream),
+            .None => { return Err(TcpError::Closed); },
         };
         return self.finish_exchange(move reply);
     }
@@ -58,8 +58,8 @@ impl TcpClient {
     @effects(StoreIo)
     Result<TcpReply, TcpError> exchange_large_point(&mut self, u8 tag, &[u8] key, &[u8] value) {
         auto reply = match (self.stream) {
-            Option::Some(ref mut stream) => tcp_exchange_large_point(stream, tag, key, value),
-            Option::None => { return Result::Err(TcpError::Closed); },
+            .Some(ref mut stream) => tcp_exchange_large_point(stream, tag, key, value),
+            .None => { return Err(TcpError::Closed); },
         };
         return self.finish_exchange(move reply);
     }
@@ -67,44 +67,44 @@ impl TcpClient {
     @effects(StoreIo)
     Result<TcpReply, TcpError> finish_exchange(&mut self, Result<TcpReply, TcpError> reply) {
         return match (move reply) {
-            Result::Err(error) => {
-                auto closed_stream = mem::replace(&mut self.stream, Option::None);
-                Result::Err(move error)
+            .Err(error) => {
+                auto closed_stream = mem::replace(&mut self.stream, None);
+                Err(move error)
             },
-            Result::Ok(TcpReply::Rejected(error)) => Result::Err(move error),
-            Result::Ok(valid) => Result::Ok(move valid),
+            .Ok(TcpReply::Rejected(error)) => Err(move error),
+            .Ok(valid) => Ok(move valid),
         };
     }
 
     @effects(StoreIo)
     TcpError unexpected_reply(&mut self) {
-        auto closed_stream = mem::replace(&mut self.stream, Option::None);
+        auto closed_stream = mem::replace(&mut self.stream, None);
         return TcpError::Protocol;
     }
 
     @effects(StoreIo)
     Result<u64, TcpError> version_request(&mut self, u8 tag, &[u8] body) {
         return match (self.exchange(TcpOutbound::Frame(encode_tcp_frame(tag, body)?), TCP_NO_STREAM_REPLY)?) {
-            TcpReply::Stamp(version) => Result::Ok(version),
-            _ => Result::Err(self.unexpected_reply()),
+            TcpReply::Stamp(version) => Ok(version),
+            _ => Err(self.unexpected_reply()),
         };
     }
 
     @effects(StoreIo)
     Result<TcpWrite, TcpError> write_reply(&mut self, TcpReply reply) {
         return match (move reply) {
-            TcpReply::Unit => Result::Ok(TcpWrite::Staged),
-            TcpReply::Stamp(version) => Result::Ok(TcpWrite::Committed(version)),
-            _ => Result::Err(self.unexpected_reply()),
+            TcpReply::Unit => Ok(TcpWrite::Staged),
+            TcpReply::Stamp(version) => Ok(TcpWrite::Committed(version)),
+            _ => Err(self.unexpected_reply()),
         };
     }
 
     @effects(StoreIo)
     Result<TcpReply, TcpError> key_request(&mut self, u8 tag, u8 stream_tag, &[u8] key) {
         usize len = slice::len(key);
-        if (len > TCP_MAX_POINT_BYTES) { return Result::Err(TcpError::FrameTooLarge); }
+        if (len > TCP_MAX_POINT_BYTES) { return Err(TcpError::FrameTooLarge); }
         if (len > TCP_MAX_FRAME_BYTES) {
-            return self.exchange_large_point(stream_tag, key, std::str::as_bytes(""));
+            return self.exchange_large_point(stream_tag, key, b"");
         }
         u8 reply = if (tag == TCP_GET) { TCP_VALUE_STREAM } else { TCP_NO_STREAM_REPLY };
         return self.exchange(TcpOutbound::Frame(encode_tcp_frame(tag, key)?), reply);
@@ -113,9 +113,9 @@ impl TcpClient {
     @effects(StoreIo)
     pub Result<Option<Vec<u8>>, TcpError> get_bytes(&mut self, &[u8] key) {
         return match (self.key_request(TCP_GET, TCP_GET_STREAM, key)?) {
-            TcpReply::Value(bytes) => Result::Ok(Option::Some(move bytes)),
-            TcpReply::Missing => Result::Ok(Option::None),
-            _ => Result::Err(self.unexpected_reply()),
+            TcpReply::Value(bytes) => Ok(Some(move bytes)),
+            TcpReply::Missing => Ok(None),
+            _ => Err(self.unexpected_reply()),
         };
     }
 
@@ -123,7 +123,7 @@ impl TcpClient {
     pub Result<TcpWrite, TcpError> put_bytes(&mut self, &[u8] key, &[u8] value) {
         usize key_len = slice::len(key);
         usize value_len = slice::len(value);
-        if (!tcp_point_fits(key_len, value_len)) { return Result::Err(TcpError::FrameTooLarge); }
+        if (!tcp_point_fits(key_len, value_len)) { return Err(TcpError::FrameTooLarge); }
         auto reply = if (key_len + value_len > TCP_MAX_FRAME_BYTES - 4) {
             self.exchange_large_point(TCP_PUT_STREAM, key, value)?
         } else {
@@ -144,23 +144,23 @@ impl TcpClient {
     // Outside a transaction each request uses a fresh committed snapshot.
     @effects(StoreIo)
     pub Result<TcpScanPage, TcpError> scan_bytes(&mut self, ScanBounds bounds, usize limit) {
-        return self.scan_tcp_query(ScanQuery { bounds, after: Option::None }, limit);
+        return self.scan_tcp_query(ScanQuery { bounds, after: None }, limit);
     }
 
     // Continue the same bounds strictly after the previous page's cursor key.
     @effects(StoreIo)
     pub Result<TcpScanPage, TcpError> scan_after_bytes(&mut self, ScanBounds bounds, &[u8] after, usize limit) {
-        return self.scan_tcp_query(ScanQuery { bounds, after: Option::Some(after) }, limit);
+        return self.scan_tcp_query(ScanQuery { bounds, after: Some(after) }, limit);
     }
 
     @effects(StoreIo)
     Result<TcpScanPage, TcpError> scan_tcp_query(&mut self, ScanQuery query, usize limit) {
         return match (self.exchange(TcpOutbound::Scan(encode_tcp_scan_body(query, limit)?), TCP_PAGE_STREAM)?) {
             TcpReply::Page(page) => {
-                if (page.rows.len() > limit) { return Result::Err(self.unexpected_reply()); }
-                Result::Ok(move page)
+                if (page.rows.len() > limit) { return Err(self.unexpected_reply()); }
+                Ok(move page)
             },
-            _ => Result::Err(self.unexpected_reply()),
+            _ => Err(self.unexpected_reply()),
         };
     }
 
@@ -171,23 +171,23 @@ impl TcpClient {
     }
 
     @effects(StoreIo)
-    pub Result<u64, TcpError> commit(&mut self) { return self.version_request(TCP_COMMIT, std::str::as_bytes("")); }
+    pub Result<u64, TcpError> commit(&mut self) { return self.version_request(TCP_COMMIT, b""); }
 
     @effects(StoreIo)
     pub Result<void, TcpError> rollback(&mut self) {
-        auto request = encode_tcp_frame(TCP_ROLLBACK, std::str::as_bytes(""))?;
+        auto request = encode_tcp_frame(TCP_ROLLBACK, b"")?;
         return match (self.exchange(TcpOutbound::Frame(move request), TCP_NO_STREAM_REPLY)?) {
-            TcpReply::Unit => Result::Ok(()),
-            _ => Result::Err(self.unexpected_reply()),
+            TcpReply::Unit => Ok(()),
+            _ => Err(self.unexpected_reply()),
         };
     }
 
     @effects(StoreIo)
     pub Result<void, TcpError> close(move self) {
         match (move self.stream) {
-            Option::Some(stream) => { stream.close()?; },
-            Option::None => {},
-        };
-        return Result::Ok(());
+            .Some(stream) => { stream.close()?; },
+            .None => {},
+        }
+        return Ok(());
     }
 }

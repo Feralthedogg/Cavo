@@ -78,22 +78,11 @@ impl Emitter<'_, '_> {
             mir::Operand::Constant {
                 value: hir::Constant::String(value),
                 ..
-            } => {
-                let bytes = value.as_bytes().to_vec();
-                let next = self.module.strings.len();
-                let name = self
-                    .module
-                    .strings
-                    .entry(bytes)
-                    .or_insert_with(|| format!("@__cavo_string_{next}"))
-                    .clone();
-                self.ir
-                    .line(format!("store ptr {name}, ptr {destination}, align 1"));
-                let length = self.ir.offset(destination, 8);
-                self.ir
-                    .line(format!("store i64 {}, ptr {length}, align 1", value.len()));
-                Ok(())
-            }
+            } => self.copy_static_bytes(destination, value.as_bytes()),
+            mir::Operand::Constant {
+                value: hir::Constant::Bytes(value),
+                ..
+            } => self.copy_static_bytes(destination, value),
             mir::Operand::Constant {
                 value: hir::Constant::LinkedText(slot),
                 ..
@@ -103,6 +92,21 @@ impl Emitter<'_, '_> {
                 self.store_scalar(destination, ty, &value)
             }
         }
+    }
+
+    fn copy_static_bytes(&mut self, destination: &str, bytes: &[u8]) -> Result<(), Error> {
+        let name = self.static_bytes_address(bytes);
+        self.store_slice_descriptor(destination, &name, &bytes.len().to_string());
+        Ok(())
+    }
+
+    pub(super) fn static_bytes_address(&mut self, bytes: &[u8]) -> String {
+        if let Some(name) = self.module.strings.get(bytes) {
+            return name.clone();
+        }
+        let name = format!("@__cavo_string_{}", self.module.strings.len());
+        self.module.strings.insert(bytes.to_vec(), name.clone());
+        name
     }
 
     fn copy_linked_text(&mut self, destination: &str, slot: u32) -> Result<(), Error> {

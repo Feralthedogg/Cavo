@@ -332,12 +332,6 @@ impl Emitter<'_, '_> {
     }
 
     pub fn abort(&mut self) -> Result<(), Error> {
-        self.module.runtime_import(
-            "cavo_rt_abort",
-            "declare void @cavo_rt_abort() cold noreturn nounwind",
-        )?;
-        self.ir.line("call void @cavo_rt_abort()".into());
-        self.ir.line("unreachable".into());
-        Ok(())
+        self.module.abort(&mut self.ir)
     }
 }

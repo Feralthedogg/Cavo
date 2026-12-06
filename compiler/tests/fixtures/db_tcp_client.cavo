@@ -3,8 +3,8 @@ import std::net;
 
 bool bytes_are(Option<Vec<u8>> result, &[u8] expected) {
     return match (move result) {
-        Option::Some(bytes) => slice::eq_bytes(bytes.as_slice(), expected),
-        Option::None => false,
+        .Some(bytes) => slice::eq_bytes(bytes.as_slice(), expected),
+        .None => false,
     };
 }
 
@@ -20,47 +20,47 @@ Result<bool, db::TcpError> snapshot_conflict(&mut db::TcpClient first, &mut db::
     u8[3] key = [255, 0, 254];
     u8[3] before = [0, 255, 128];
     u8[2] after = [253, 0];
-    if (!committed(peer.put_bytes(&key, &before)?, 1)) { return Result::Ok(false); }
-    if (first.begin(db::Isolation::Snapshot)? != 1) { return Result::Ok(false); }
-    if (!committed(peer.put_bytes(&key, &after)?, 2)) { return Result::Ok(false); }
-    if (!bytes_are(first.get_bytes(&key)?, &before)) { return Result::Ok(false); }
-    if (!staged(first.put_bytes(&key, &after)?)) { return Result::Ok(false); }
+    if (!committed(peer.put_bytes(&key, &before)?, 1)) { return Ok(false); }
+    if (first.begin(db::Isolation::Snapshot)? != 1) { return Ok(false); }
+    if (!committed(peer.put_bytes(&key, &after)?, 2)) { return Ok(false); }
+    if (!bytes_are(first.get_bytes(&key)?, &before)) { return Ok(false); }
+    if (!staged(first.put_bytes(&key, &after)?)) { return Ok(false); }
     match (first.begin(db::Isolation::Snapshot)) {
-        Result::Err(db::TcpError::SessionActive) => {},
-        _ => { return Result::Ok(false); },
-    };
+        .Err(db::TcpError::SessionActive) => {},
+        _ => { return Ok(false); },
+    }
     match (first.commit()) {
-        Result::Err(db::TcpError::Database(db::DbError::Conflict { version: 2 })) => {},
-        _ => { return Result::Ok(false); },
-    };
-    return Result::Ok(bytes_are(first.get_bytes(&key)?, &after));
+        .Err(db::TcpError::Database(db::DbError::Conflict { version: 2 })) => {},
+        _ => { return Ok(false); },
+    }
+    return Ok(bytes_are(first.get_bytes(&key)?, &after));
 }
 
 Result<bool, db::TcpError> empty_and_delete(&mut db::TcpClient first, &mut db::TcpClient peer) {
-    auto empty = std::str::as_bytes("");
-    if (!committed(first.put_bytes(empty, empty)?, 3)) { return Result::Ok(false); }
-    if (first.begin(db::Isolation::Snapshot)? != 3) { return Result::Ok(false); }
-    if (!staged(first.delete_bytes(empty)?)) { return Result::Ok(false); }
+    auto empty = b"";
+    if (!committed(first.put_bytes(empty, empty)?, 3)) { return Ok(false); }
+    if (first.begin(db::Isolation::Snapshot)? != 3) { return Ok(false); }
+    if (!staged(first.delete_bytes(empty)?)) { return Ok(false); }
     if (first.get_bytes(empty)?.is_some() || !bytes_are(peer.get_bytes(empty)?, empty)) {
-        return Result::Ok(false);
+        return Ok(false);
     }
     first.rollback()?;
-    if (!bytes_are(first.get_bytes(empty)?, empty)) { return Result::Ok(false); }
+    if (!bytes_are(first.get_bytes(empty)?, empty)) { return Ok(false); }
     if (!committed(first.delete_bytes(empty)?, 4) || peer.get_bytes(empty)?.is_some()) {
-        return Result::Ok(false);
+        return Ok(false);
     }
-    return Result::Ok(match (first.rollback()) { Result::Err(db::TcpError::NoSession) => true, _ => false });
+    return Ok(match (first.rollback()) { .Err(db::TcpError::NoSession) => true, _ => false });
 }
 
 Result<bool, db::TcpError> serializable_conflict(&mut db::TcpClient first, &mut db::TcpClient peer) {
-    if (first.begin(db::Isolation::Serializable)? != 4) { return Result::Ok(false); }
-    if (!staged(first.put_bytes(&[42u8], &[255u8])?)) { return Result::Ok(false); }
-    if (!committed(peer.put_bytes(&[7u8], &[8u8])?, 5)) { return Result::Ok(false); }
+    if (first.begin(db::Isolation::Serializable)? != 4) { return Ok(false); }
+    if (!staged(first.put_bytes(&[42u8], &[255u8])?)) { return Ok(false); }
+    if (!committed(peer.put_bytes(&[7u8], &[8u8])?, 5)) { return Ok(false); }
     match (first.commit()) {
-        Result::Err(db::TcpError::Database(db::DbError::Serialization { version: 5 })) => {},
-        _ => { return Result::Ok(false); },
-    };
-    return Result::Ok(peer.get_bytes(&[42u8])?.is_none());
+        .Err(db::TcpError::Database(db::DbError::Serialization { version: 5 })) => {},
+        _ => { return Ok(false); },
+    }
+    return Ok(peer.get_bytes(&[42u8])?.is_none());
 }
 
 Result<i32, db::TcpError> exercise() {
@@ -71,31 +71,31 @@ Result<i32, db::TcpError> exercise() {
 
     auto first = db::TcpClient::connect(address)?;
     auto peer = db::TcpClient::connect(address)?;
-    if (!snapshot_conflict(&mut first, &mut peer)?) { return Result::Ok(81); }
-    if (!empty_and_delete(&mut first, &mut peer)?) { return Result::Ok(82); }
-    if (!serializable_conflict(&mut first, &mut peer)?) { return Result::Ok(83); }
+    if (!snapshot_conflict(&mut first, &mut peer)?) { return Ok(81); }
+    if (!empty_and_delete(&mut first, &mut peer)?) { return Ok(82); }
+    if (!serializable_conflict(&mut first, &mut peer)?) { return Ok(83); }
     first.begin(db::Isolation::Snapshot)?;
     if (!staged(first.put_bytes(&[99u8], &[255u8])?) || first.commit()? != 6
-        || !bytes_are(peer.get_bytes(&[99u8])?, &[255u8])) { return Result::Ok(84); }
+        || !bytes_are(peer.get_bytes(&[99u8])?, &[255u8])) { return Ok(84); }
 
     first.begin(db::Isolation::Snapshot)?;
     peer.begin(db::Isolation::Snapshot)?;
-    if (!staged(first.put_bytes(&[42u8], &[255u8])?)) { return Result::Ok(85); }
-    if (store.stats()?.readers != 2) { return Result::Ok(86); }
+    if (!staged(first.put_bytes(&[42u8], &[255u8])?)) { return Ok(85); }
+    if (store.stats()?.readers != 2) { return Ok(86); }
     server.shutdown()?;
     first.close()?;
-    if (store.stats()?.readers != 0 || store.get_bytes(&[42u8])?.is_some()) { return Result::Ok(87); }
-    return Result::Ok(0);
+    if (store.stats()?.readers != 0 || store.get_bytes(&[42u8])?.is_some()) { return Ok(87); }
+    return Ok(0);
 }
 
 i32 main() {
     return match (exercise()) {
-        Result::Ok(code) => code,
-        Result::Err(error) => {
+        .Ok(code) => code,
+        .Err(error) => {
             match (fmt::try_format::<128>(f"{&error:?}")) {
-                Result::Ok(message) => { message.eprintln(); },
-                Result::Err(_) => {},
-            };
+                .Ok(message) => { message.eprintln(); },
+                .Err(_) => {},
+            }
             88
         },
     };

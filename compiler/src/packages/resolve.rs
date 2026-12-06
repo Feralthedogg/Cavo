@@ -1,44 +1,57 @@
 use super::{Dependency, Manifest, manifest};
 use crate::{
-    external::{digest::sha256, json},
+    external::{
+        digest::{Sha256, sha256},
+        json,
+    },
     modular::capsule::Source,
 };
 use std::{
     collections::BTreeMap,
     fmt::Write,
     io::Read,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::Command,
 };
+mod sources;
+pub(crate) use sources::EditorInputs;
+pub(super) use sources::{SourceInputs, collect_tests};
 
 #[derive(Debug)]
-pub struct Package {
+pub struct Package<Content = String> {
     pub manifest: Manifest,
     pub directory: PathBuf,
     pub id: String,
     pub namespace: String,
-    pub digest: String,
+    pub digest: Content,
     pub sources: Vec<Source>,
     pub dependencies: BTreeMap<String, usize>,
 }
 #[derive(Debug)]
-pub struct Graph {
-    pub packages: Vec<Package>,
+pub struct Graph<Content = String> {
+    pub packages: Vec<Package<Content>>,
     pub root: usize,
     pub lock_path: PathBuf,
 }
-struct Resolver {
-    packages: Vec<Package>,
+struct Resolver<'a, Content, Fingerprint> {
+    packages: Vec<Package<Content>>,
     visited: BTreeMap<PathBuf, usize>,
     active: Vec<PathBuf>,
     root: PathBuf,
     offline: bool,
     bytes: usize,
+    inputs: SourceInputs<'a>,
+    fingerprint: Fingerprint,
 }
 
-pub(super) fn load(path: &Path, offline: bool) -> Result<Graph, String> {
-    let path = path
-        .canonicalize()
+pub(super) fn load<Content>(
+    path: &Path,
+    offline: bool,
+    mut inputs: SourceInputs<'_>,
+    fingerprint: impl Fn(&str, &[Source]) -> Content,
+) -> Result<Graph<Content>, String> {
+    let path = inputs
+        .canonical_manifest(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let root = path.parent().ok_or("manifest has no parent")?.to_owned();
     let lock_path = root.join("Cavo.lock");
@@ -49,6 +62,8 @@ pub(super) fn load(path: &Path, offline: bool) -> Result<Graph, String> {
         root,
         offline,
         bytes: 0,
+        inputs,
+        fingerprint,
     };
     let root = resolver.visit(path, None, None)?;
     Ok(Graph {
@@ -58,7 +73,10 @@ pub(super) fn load(path: &Path, offline: bool) -> Result<Graph, String> {
     })
 }
 
-impl Resolver {
+impl<Content, Fingerprint> Resolver<'_, Content, Fingerprint>
+where
+    Fingerprint: Fn(&str, &[Source]) -> Content,
+{
     fn visit(
         &mut self,
         path: PathBuf,
@@ -77,11 +95,11 @@ impl Resolver {
         self.active.push(path.clone());
         let directory = path.parent().ok_or("manifest has no directory")?;
         let (manifest, text) = manifest::read(&path)?;
-        let sources = collect_sources(directory, &manifest.sources)?;
+        let sources = self.inputs.collect(directory, &manifest.sources)?;
         self.bytes = self
             .bytes
             .saturating_add(sources.iter().map(|s| s.text.len()).sum::<usize>());
-        if self.bytes > 8 * 1024 * 1024 {
+        if self.bytes > self.inputs.byte_limit() {
             return Err("package graph exceeds its source byte budget".into());
         }
         let source_id =
@@ -91,7 +109,7 @@ impl Resolver {
             "__cavo_pkg_{}",
             &sha256(identity.as_bytes()).to_string()[7..31]
         );
-        let digest = content_digest(&text, &sources);
+        let digest = (self.fingerprint)(&text, &sources);
         let mut dependencies = BTreeMap::new();
         for (alias, dependency) in &manifest.dependencies {
             let (path, id, inherited_boundary) =
@@ -114,17 +132,17 @@ impl Resolver {
     }
 
     fn dependency(
-        &self,
+        &mut self,
         directory: &Path,
         dependency: &Dependency,
         boundary: Option<&Path>,
     ) -> Result<(PathBuf, Option<String>, Option<PathBuf>), String> {
         match dependency {
             Dependency::Path(path) => {
-                let path = directory
-                    .join(path)
-                    .join("Cavo.toml")
-                    .canonicalize()
+                let requested = directory.join(path).join("Cavo.toml");
+                let path = self
+                    .inputs
+                    .canonical_manifest(&requested)
                     .map_err(|e| e.to_string())?;
                 if boundary.is_some_and(|root| !path.starts_with(root)) {
                     return Err("a Git package path dependency escapes its pinned checkout".into());
@@ -133,11 +151,9 @@ impl Resolver {
             }
             Dependency::Git { url, revision } => {
                 let path = git_checkout(&self.root, url, revision, self.offline)?;
-                Ok((
-                    path.join("Cavo.toml"),
-                    Some(format!("git:{url}#{revision}")),
-                    Some(path),
-                ))
+                let manifest = path.join("Cavo.toml");
+                self.inputs.watch_git_checkout(&path, &manifest);
+                Ok((manifest, Some(format!("git:{url}#{revision}")), Some(path)))
             }
         }
     }
@@ -180,132 +196,6 @@ impl Graph {
     }
 }
 
-fn collect_sources(root: &Path, requested: &[String]) -> Result<Vec<Source>, String> {
-    let paths = if requested.is_empty() {
-        discover(&root.join("src"))?
-    } else {
-        requested
-            .iter()
-            .map(|name| {
-                let path = Path::new(name);
-                if path
-                    .components()
-                    .any(|c| !matches!(c, Component::Normal(_)))
-                    || name.contains('\\')
-                {
-                    return Err(
-                        "package source paths must stay inside the package directory".into(),
-                    );
-                }
-                checked_source(root, &root.join(path))
-            })
-            .collect::<Result<Vec<_>, String>>()?
-    };
-    if paths.is_empty() || paths.len() > 1024 {
-        return Err("package must contain 1..1024 Cavo sources".into());
-    }
-    read_sources(root, paths)
-}
-
-pub(super) fn collect_tests(root: &Path) -> Result<Vec<Source>, String> {
-    let path = root.join("tests");
-    match std::fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.to_string()),
-        Ok(_) => {}
-    }
-    let paths = discover(&path)?;
-    if paths.len() > 1024 {
-        return Err("package contains more than 1024 Cavo tests".into());
-    }
-    read_sources(root, paths)
-}
-
-fn read_sources(root: &Path, paths: Vec<PathBuf>) -> Result<Vec<Source>, String> {
-    let mut sources = BTreeMap::new();
-    let mut bytes = 0usize;
-    for path in paths {
-        let path = checked_source(root, &path)?;
-        let name = path
-            .strip_prefix(root)
-            .map_err(|e| e.to_string())?
-            .to_str()
-            .ok_or("source path must be UTF-8")?
-            .replace('\\', "/");
-        let text = read_bounded(&path, 1024 * 1024)?;
-        bytes = bytes.saturating_add(text.len());
-        if bytes > 8 * 1024 * 1024 {
-            return Err("package exceeds its source byte budget".into());
-        }
-        if sources.insert(name, text).is_some() {
-            return Err("duplicate package source".into());
-        }
-    }
-    Ok(sources
-        .into_iter()
-        .map(|(name, text)| Source { name, text })
-        .collect())
-}
-
-fn checked_source(root: &Path, path: &Path) -> Result<PathBuf, String> {
-    if path.extension().and_then(|e| e.to_str()) != Some("cavo") {
-        return Err("package sources must use .cavo".into());
-    }
-    let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
-    let mut current = root.to_owned();
-    for part in relative.components() {
-        if !matches!(part, Component::Normal(_)) {
-            return Err("source path escapes package root".into());
-        }
-        current.push(part);
-        if std::fs::symlink_metadata(&current)
-            .map_err(|e| e.to_string())?
-            .file_type()
-            .is_symlink()
-        {
-            return Err("package sources cannot follow symlinks".into());
-        }
-    }
-    let canonical = path.canonicalize().map_err(|e| e.to_string())?;
-    if !canonical.starts_with(root) || !canonical.is_file() {
-        return Err("package source is not a regular contained file".into());
-    }
-    Ok(canonical)
-}
-
-fn discover(root: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut pending = vec![(root.to_owned(), 0)];
-    let mut files = Vec::new();
-    let mut entries = 0;
-    while let Some((directory, depth)) = pending.pop() {
-        if depth > 64 {
-            return Err("source directory nesting limit exceeded".into());
-        }
-        if std::fs::symlink_metadata(&directory)
-            .map_err(|e| e.to_string())?
-            .file_type()
-            .is_symlink()
-        {
-            return Err("source directories cannot be symlinks".into());
-        }
-        for entry in std::fs::read_dir(&directory).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            entries += 1;
-            if entries > 16384 {
-                return Err("source discovery entry limit exceeded".into());
-            }
-            let kind = entry.file_type().map_err(|e| e.to_string())?;
-            if kind.is_dir() {
-                pending.push((entry.path(), depth + 1));
-            } else if entry.path().extension().and_then(|e| e.to_str()) == Some("cavo") {
-                files.push(entry.path());
-            }
-        }
-    }
-    files.sort();
-    Ok(files)
-}
-
 pub(super) fn read_bounded(path: &Path, limit: usize) -> Result<String, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut text = String::new();
@@ -318,16 +208,17 @@ pub(super) fn read_bounded(path: &Path, limit: usize) -> Result<String, String> 
     Ok(text)
 }
 
-fn content_digest(manifest: &str, sources: &[Source]) -> String {
-    let mut bytes = manifest.as_bytes().to_vec();
-    bytes.push(0);
+pub(super) fn content_digest(manifest: &str, sources: &[Source]) -> String {
+    let mut hash = Sha256::default();
+    hash.update(manifest.as_bytes());
+    hash.update(&[0]);
     for source in sources {
-        bytes.extend_from_slice(source.name.as_bytes());
-        bytes.push(0);
-        bytes.extend_from_slice(source.text.as_bytes());
-        bytes.push(0);
+        hash.update(source.name.as_bytes());
+        hash.update(&[0]);
+        hash.update(source.text.as_bytes());
+        hash.update(&[0]);
     }
-    sha256(&bytes).to_string()
+    hash.finish().to_string()
 }
 
 fn relative(root: &Path, target: &Path) -> String {

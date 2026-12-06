@@ -7,7 +7,7 @@ pub struct App { i32 code; }
 impl http::Handler for App {
     @effects(*)
     Result<http::Handled, http::Error> handle(&self, &http::Request request, http::ResponseWriter writer) {
-        return Result::Ok(writer.abort());
+        return Ok(writer.abort());
     }
 }
 
@@ -18,8 +18,8 @@ i32 handle_stream(&App app, net::TcpStream stream) {
     auto options = http::ServerOptions::defaults();
     options.connections = 1;
     return match (http::serve_stream(move stream, app, &stop, options)) {
-        Result::Ok(_) => 31,
-        Result::Err(http::Error::Admission) => 37,
+        .Ok(_) => 31,
+        .Err(http::Error::Admission) => 37,
         _ => 3,
     };
 }
@@ -40,16 +40,16 @@ impl Dispatch for App {
 @effects(*)
 i32 main() {
     auto listener = match (net::TcpListener::bind_loopback(0)) {
-        Result::Ok(l) => move l, _ => { return 4; },
+        .Ok(l) => move l, _ => { return 4; },
     };
     auto address = match (listener.local_addr()) {
-        Result::Ok(a) => a, _ => { return 5; },
+        .Ok(a) => a, _ => { return 5; },
     };
     auto peer = match (net::TcpStream::connect(address)) {
-        Result::Ok(s) => move s, _ => { return 6; },
+        .Ok(s) => move s, _ => { return 6; },
     };
     auto stream = match (listener.accept()) {
-        Result::Ok(s) => move s, _ => { return 7; },
+        .Ok(s) => move s, _ => { return 7; },
     };
     auto app = App { code: 11 };
     if (app.route_independent() != 11) { return 8; }

@@ -1,6 +1,7 @@
 //! A guard reads provisional bindings. Reference-source propagation is a may
 //! analysis: joins never erase an origin merely because another branch is safe.
 use super::*;
+use crate::hir::properties::Structural;
 
 enum Work {
     Expression(ExprId),
@@ -84,7 +85,7 @@ impl Guard {
                 self.exits.push(*value);
                 pending.push(Work::Expression(*value));
             }
-            S::Expression(value) => pending.push(Work::Expression(*value)),
+            S::Expression(value) | S::Discard(value) => pending.push(Work::Expression(*value)),
             S::Assume(assumption) => pending.push(Work::Expression(assumption.predicate)),
             S::Defer { captures, body, .. } => {
                 for &(local, value) in captures {
@@ -164,24 +165,20 @@ fn bindings(root: &Pattern) -> Vec<LocalId> {
 }
 
 impl Body<'_, '_> {
-    pub(super) fn check_guard_view(
-        &mut self,
-        root: ExprId,
-        pattern: &Pattern,
-        properties: &Properties,
-    ) {
+    pub(super) fn check_guard_view(&mut self, root: ExprId, pattern: &Pattern) {
         let Some(mut guard) = Guard::collect(&self.function, root) else {
             self.guard_limit(root);
             return;
         };
         let protected: HashSet<_> = bindings(pattern).into_iter().collect();
         guard.locals.extend(&protected);
-        self.guard_writes(&guard, &protected, pattern, properties);
-        let Some(sources) = self.guard_sources(&guard, &protected, properties) else {
+        self.guard_writes(&guard, &protected, pattern);
+        let properties = self.context.structural();
+        let Some(sources) = self.guard_sources(&guard, &protected, &properties) else {
             self.guard_limit(root);
             return;
         };
-        self.guard_escapes(&guard, &sources, properties);
+        self.guard_escapes(&guard, &sources, &properties);
     }
 
     fn guard_limit(&mut self, root: ExprId) {
@@ -192,19 +189,13 @@ impl Body<'_, '_> {
         );
     }
 
-    fn guard_writes(
-        &mut self,
-        graph: &Guard,
-        protected: &HashSet<LocalId>,
-        pattern: &Pattern,
-        properties: &Properties,
-    ) {
+    fn guard_writes(&mut self, graph: &Guard, protected: &HashSet<LocalId>, pattern: &Pattern) {
         let moved = extended::binding_locals(pattern, &self.function.locals, BindingMode::Move);
         let exclusive =
             extended::binding_locals(pattern, &self.function.locals, BindingMode::Mutable);
         let mut writes: HashSet<_> = graph.stores.iter().map(|(target, _)| *target).collect();
         for &id in &graph.expressions {
-            self.guard_move(id, &moved, &exclusive, properties);
+            self.guard_move(id, &moved, &exclusive);
             self.guard_write_operands(id, &mut writes);
         }
         let mut writes: Vec<_> = writes.into_iter().collect();
@@ -223,13 +214,7 @@ impl Body<'_, '_> {
         }
     }
 
-    fn guard_move(
-        &mut self,
-        id: ExprId,
-        moved: &HashSet<LocalId>,
-        exclusive: &HashSet<LocalId>,
-        properties: &Properties,
-    ) {
+    fn guard_move(&mut self, id: ExprId, moved: &HashSet<LocalId>, exclusive: &HashSet<LocalId>) {
         let H::Unary {
             op: U::Move,
             operand,
@@ -237,24 +222,24 @@ impl Body<'_, '_> {
         else {
             return;
         };
-        if properties.get(self.ty(operand)).copy {
-            return;
-        }
         let Some(local) = self.guard_place_root(operand) else {
             return;
         };
-        if moved.contains(&local) {
-            self.context.error(
+        let (code, message) = if moved.contains(&local) {
+            (
                 "E-MATCH-GUARD-MOVE",
                 "a guard cannot consume a candidate pattern binding",
-                self.expr(id).span,
-            );
+            )
         } else if exclusive.contains(&local) {
-            self.context.error(
+            (
                 "E-MATCH-GUARD-WRITE",
                 "a guard cannot activate a mutable candidate binding",
-                self.expr(id).span,
-            );
+            )
+        } else {
+            return;
+        };
+        if !self.context.is_copy(self.ty(operand)) {
+            self.context.error(code, message, self.expr(id).span);
         }
     }
 
@@ -323,7 +308,7 @@ impl Body<'_, '_> {
         &self,
         graph: &Guard,
         protected: &HashSet<LocalId>,
-        properties: &Properties,
+        properties: &Structural,
     ) -> Option<HashSet<ExprId>> {
         let mut locals = protected.clone();
         let mut sources = HashSet::new();
@@ -375,7 +360,7 @@ impl Body<'_, '_> {
         &self,
         id: ExprId,
         sources: &HashSet<ExprId>,
-        properties: &Properties,
+        properties: &Structural,
     ) -> bool {
         sources.contains(&id) && properties.get(self.ty(id)).references
     }
@@ -438,7 +423,7 @@ impl Body<'_, '_> {
         }
     }
 
-    fn guard_retainer(&self, ty: TyId, properties: &Properties) -> bool {
+    fn guard_retainer(&self, ty: TyId, properties: &Structural) -> bool {
         matches!(self.type_kind(ty),Ty::Reference { mutable:true,inner,.. } if properties.get(*inner).references)
     }
 
@@ -460,7 +445,7 @@ impl Body<'_, '_> {
         &self,
         graph: &Guard,
         sources: &HashSet<ExprId>,
-        properties: &Properties,
+        properties: &Structural,
         locals: &mut HashSet<LocalId>,
     ) {
         for &id in &graph.expressions {
@@ -483,7 +468,7 @@ impl Body<'_, '_> {
         }
     }
 
-    fn guard_escapes(&mut self, graph: &Guard, sources: &HashSet<ExprId>, properties: &Properties) {
+    fn guard_escapes(&mut self, graph: &Guard, sources: &HashSet<ExprId>, properties: &Structural) {
         let mut escapes = HashSet::new();
         for &(target, value) in &graph.stores {
             if self.guard_internal_place(target, &graph.locals).is_none()

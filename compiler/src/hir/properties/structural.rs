@@ -1,15 +1,29 @@
 use crate::{
     hir,
-    types::{Ty, TyId},
+    types::{Ty, TyId, TypeContext},
 };
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Shape {
     pub raw_pointers: bool,
     pub references: bool,
     pub may_drop: bool,
 }
 
+impl Shape {
+    const SCALAR: Self = Self {
+        raw_pointers: false,
+        references: false,
+        may_drop: false,
+    };
+    const UNKNOWN: Self = Self {
+        references: true,
+        may_drop: true,
+        ..Self::SCALAR
+    };
+}
+
+#[derive(PartialEq, Eq)]
 pub(crate) struct Structural {
     values: Vec<Option<Shape>>,
     fields: Vec<Option<Vec<TyId>>>,
@@ -60,19 +74,17 @@ impl Structural {
         self.resolve(ty, program, &mut Vec::new());
     }
 
-    pub fn covers_items(&self, program: &hir::Program) -> bool {
+    fn covers_items(&self, program: &hir::Program) -> bool {
         self.definitions_len == program.definitions.len()
             && self.implementations_len == program.implementations.len()
     }
 
     pub fn covers(&self, program: &hir::Program) -> bool {
-        self.covers_items(program) && self.resolved_types >= program.types.values().len()
+        self.covers_items(program) && self.resolved_types >= program.types.interned_type_count()
     }
 
     pub fn sync(&mut self, program: &mut hir::Program) {
-        if self.definitions_len != program.definitions.len()
-            || self.implementations_len != program.implementations.len()
-        {
+        if !self.covers_items(program) {
             *self = Self::compute(program);
             return;
         }
@@ -82,10 +94,9 @@ impl Structural {
 
     fn resolve_pending(&mut self, program: &mut hir::Program) {
         let mut active = Vec::new();
-        while self.resolved_types < program.types.values().len() {
-            let index = self.resolved_types;
+        while let Some(ty) = program.types.type_in_intern_order(self.resolved_types) {
             self.resolved_types += 1;
-            self.resolve(TyId(index as u32), program, &mut active);
+            self.resolve(ty, program, &mut active);
         }
     }
 
@@ -94,16 +105,22 @@ impl Structural {
             .get(ty.0 as usize)
             .copied()
             .flatten()
-            .unwrap_or(Shape {
-                raw_pointers: false,
-                references: true,
-                may_drop: true,
-            })
+            .unwrap_or(Shape::UNKNOWN)
     }
 
     pub fn user_drop(&self, ty: TyId) -> bool {
         self.user_drop.get(ty.0 as usize).copied().unwrap_or(false)
     }
+
+    pub fn carries_origins(&self, ty: TyId) -> bool {
+        let shape = self.get(ty);
+        shape.references || shape.raw_pointers
+    }
+
+    pub fn raw_pointers(&self, ty: TyId) -> bool {
+        self.get(ty).raw_pointers
+    }
+
     pub fn union(&self, ty: TyId) -> bool {
         self.unions.contains(&ty)
     }
@@ -133,20 +150,53 @@ impl Structural {
         self.enum_variants.get(definition.0 as usize)?.as_deref()
     }
 
+    /// Compare the storage facts read by Drop for types retained by both
+    /// revisions. The caller separately proves the retained type identities.
+    pub(crate) fn same_drop_facts(
+        &self,
+        previous: &Self,
+        types: &TypeContext,
+        previous_types: &TypeContext,
+    ) -> bool {
+        self.variant_ranges == previous.variant_ranges
+            && previous_types
+                .interned_types()
+                .map(|(ty, _)| ty)
+                .filter(|&ty| types.active_type(ty))
+                .all(|ty| {
+                    let index = ty.0 as usize;
+                    self.get(ty) == previous.get(ty)
+                        && self.fields(ty) == previous.fields(ty)
+                        && self.enum_fields.get(index).and_then(Option::as_ref)
+                            == previous.enum_fields.get(index).and_then(Option::as_ref)
+                })
+    }
+
     fn resolve(&mut self, ty: TyId, program: &mut hir::Program, active: &mut Vec<TyId>) -> Shape {
         if self.remaining == 0 || active.len() >= 64 || active.contains(&ty) {
-            return Shape {
-                raw_pointers: false,
-                references: true,
-                may_drop: true,
-            };
+            return Shape::UNKNOWN;
         }
         if let Some(Some(value)) = self.values.get(ty.0 as usize) {
             return *value;
         }
         self.remaining -= 1;
         active.push(ty);
-        let result = match program.types.get(ty).clone() {
+        let result = self.resolve_shape(ty, program, active);
+        active.pop();
+        if let Some(shape) = result {
+            self.values.resize(program.types.values().len(), None);
+            self.values[ty.0 as usize] = Some(shape);
+        }
+        result.unwrap_or(Shape::UNKNOWN)
+    }
+
+    fn resolve_shape(
+        &mut self,
+        ty: TyId,
+        program: &mut hir::Program,
+        active: &mut Vec<TyId>,
+    ) -> Option<Shape> {
+        let shape = match *program.types.get(ty) {
             Ty::Void
             | Ty::Bool
             | Ty::Char
@@ -156,109 +206,20 @@ impl Structural {
             | Ty::ForAll { .. }
             // str contains UTF-8 bytes, not nested references or owned values.
             // Its surrounding &str descriptor retains the reference capability.
-            | Ty::Str => Shape {
-                raw_pointers: false,
-                references: false,
-                may_drop: false,
-            },
+            | Ty::Str => Shape::SCALAR,
             Ty::Pointer { .. } => Shape {
                 raw_pointers: true,
-                references: false,
-                may_drop: false,
+                ..Shape::SCALAR
             },
             Ty::Reference { .. } => Shape {
-                raw_pointers: false,
                 references: true,
-                may_drop: false,
+                ..Shape::SCALAR
             },
             Ty::Array { inner, .. } | Ty::SymbolicArray { inner, .. } | Ty::Slice(inner) => {
                 self.resolve(inner, program, active)
             }
-            Ty::Named {
-                definition,
-                arguments,
-            } => {
-                if crate::owned::dynamic_element(program, ty).is_some() {
-                    active.pop();
-                    let shape = Shape {
-                        raw_pointers: false,
-                        references: false,
-                        may_drop: true,
-                    };
-                    self.values.resize(program.types.values().len(), None);
-                    self.values[ty.0 as usize] = Some(shape);
-                    return shape;
-                }
-                let storage = crate::channel::element(program,ty).or_else(||crate::shared::logical_element(program, ty))
-                    .filter(|_| crate::locks::guard(program,ty).is_none())
-                    .or_else(||crate::vector::element(program,ty));
-                if let Some(element)=storage {
-                    let inner = self.resolve(element, program, active);
-                    active.pop();
-                    let shape = Shape {
-                        may_drop: true,
-                        ..inner
-                    };
-                    self.values.resize(program.types.values().len(), None);
-                    self.values[ty.0 as usize] = Some(shape);
-                    return shape;
-                }
-                let Some(fields) = self.fields[definition.0 as usize].clone() else {
-                    active.pop();
-                    return Shape {
-                        raw_pointers: false,
-                        references: true,
-                        may_drop: true,
-                    };
-                };
-                let mut result = Shape {
-                    raw_pointers: false,
-                    references: false,
-                    may_drop: false,
-                };
-                let builtin_drop =
-                    crate::locks::storage(program, ty) || crate::supervised::affine(program, ty);
-                let user_drop = !builtin_drop && hir::traits::has_drop(program, ty);
-                self.user_drop.resize(program.types.values().len(), false);
-                self.user_drop[ty.0 as usize] = user_drop;
-                let mut resolved_fields = Vec::with_capacity(fields.len());
-                for field in fields {
-                    if program.types.nesting(field) > 128 {
-                        result.references = true;
-                        result.may_drop = true;
-                        resolved_fields.push(field);
-                        continue;
-                    }
-                    let field = program.types.substitute(field, definition, &arguments);
-                    resolved_fields.push(field);
-                    let property = self.resolve(field, program, active);
-                    result.references |= property.references;
-                    result.raw_pointers |= property.raw_pointers;
-                    result.may_drop |= property.may_drop;
-                }
-                if matches!(
-                    program.definitions[definition].kind,
-                    hir::DefinitionKind::Record | hir::DefinitionKind::Union
-                ) {
-                    self.record_fields
-                        .resize(program.types.values().len(), None);
-                    self.record_fields[ty.0 as usize] = Some(resolved_fields);
-                } else if program.definitions[definition].kind == hir::DefinitionKind::Enum {
-                    self.enum_fields.resize(program.types.values().len(), None);
-                    self.enum_fields[ty.0 as usize] = Some((definition, resolved_fields));
-                }
-                if program.definitions[definition].kind == hir::DefinitionKind::Union {
-                    self.unions.insert(ty);
-                }
-                if user_drop || builtin_drop {
-                    result.may_drop = true;
-                }
-                if crate::tasks::task_arguments(program, ty).is_some() {
-                    self.record_fields[ty.0 as usize] = None;
-                    result.references = true;
-                    result.may_drop = true;
-                }
-                result
+            Ty::Named { definition, .. } => {
+                return self.resolve_named(ty, definition, program, active);
             }
             Ty::Parameter { owner, index } => Shape {
                 raw_pointers: false,
@@ -270,16 +231,109 @@ impl Structural {
                     hir::traits::LanguageItem::Copy,
                 ),
             },
-            Ty::Error | Ty::Dynamic { .. } => Shape {
-                raw_pointers: false,
-                references: true,
-                may_drop: true,
-            },
+            Ty::Error | Ty::Dynamic { .. } => Shape::UNKNOWN,
         };
-        active.pop();
-        self.values.resize(program.types.values().len(), None);
-        self.values[ty.0 as usize] = Some(result);
-        result
+        Some(shape)
+    }
+
+    fn resolve_named(
+        &mut self,
+        ty: TyId,
+        definition: hir::DefId,
+        program: &mut hir::Program,
+        active: &mut Vec<TyId>,
+    ) -> Option<Shape> {
+        if crate::owned::dynamic_element(program, ty).is_some() {
+            return Some(Shape {
+                may_drop: true,
+                ..Shape::SCALAR
+            });
+        }
+        let storage = crate::channel::element(program, ty)
+            .or_else(|| crate::shared::logical_element(program, ty))
+            .filter(|_| crate::locks::guard(program, ty).is_none())
+            .or_else(|| crate::vector::element(program, ty));
+        if let Some(element) = storage {
+            return Some(Shape {
+                may_drop: true,
+                ..self.resolve(element, program, active)
+            });
+        }
+        self.resolve_fields(ty, definition, program, active)
+    }
+
+    fn resolve_fields(
+        &mut self,
+        ty: TyId,
+        definition: hir::DefId,
+        program: &mut hir::Program,
+        active: &mut Vec<TyId>,
+    ) -> Option<Shape> {
+        let definition_index = definition.0 as usize;
+        let count = self.fields[definition_index].as_ref()?.len();
+        let Ty::Named { arguments, .. } = program.types.get(ty) else {
+            unreachable!("named field storage");
+        };
+        let arguments = arguments.clone();
+        let builtin_drop =
+            crate::locks::storage(program, ty) || crate::supervised::affine(program, ty);
+        let user_drop = !builtin_drop && hir::traits::has_drop(program, ty);
+        self.user_drop.resize(program.types.values().len(), false);
+        self.user_drop[ty.0 as usize] = user_drop;
+        let mut result = Shape {
+            may_drop: user_drop || builtin_drop,
+            ..Shape::SCALAR
+        };
+        let mut fields = Vec::with_capacity(count);
+        for index in 0..count {
+            let declared = self.fields[definition_index]
+                .as_ref()
+                .expect("declared fields")[index];
+            if program.types.nesting(declared) > 128 {
+                result.references = true;
+                result.may_drop = true;
+                fields.push(declared);
+                continue;
+            }
+            let field = program.types.substitute(declared, definition, &arguments);
+            fields.push(field);
+            let shape = self.resolve(field, program, active);
+            result.references |= shape.references;
+            result.raw_pointers |= shape.raw_pointers;
+            result.may_drop |= shape.may_drop;
+        }
+        self.remember_fields(ty, definition, fields, program);
+        if crate::tasks::task_arguments(program, ty).is_some() {
+            self.record_fields[ty.0 as usize] = None;
+            result.references = true;
+            result.may_drop = true;
+        }
+        Some(result)
+    }
+
+    fn remember_fields(
+        &mut self,
+        ty: TyId,
+        definition: hir::DefId,
+        fields: Vec<TyId>,
+        program: &hir::Program,
+    ) {
+        let kind = program.definitions[definition].kind;
+        let types = program.types.values().len();
+        match kind {
+            hir::DefinitionKind::Record | hir::DefinitionKind::Union => {
+                self.record_fields.resize(types, None);
+                self.record_fields[ty.0 as usize] = Some(fields);
+            }
+            hir::DefinitionKind::Enum => {
+                self.enum_fields.resize(types, None);
+                self.enum_fields[ty.0 as usize] = Some((definition, fields));
+            }
+            _ => {}
+        }
+        if kind == hir::DefinitionKind::Union {
+            self.unions.insert(ty);
+        }
     }
 }
 

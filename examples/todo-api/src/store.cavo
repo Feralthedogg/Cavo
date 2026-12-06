@@ -38,49 +38,49 @@ pub Result<String, AllocError> todo_key(u64 id) {
     // Zero-pad up to 12 digits so byte-lexicographical scan preserves numeric ID order.
     usize start = if (pos > 8) { 8 } else { pos };
     auto tail = match (slice::range(&digits, start, 20)) {
-        Option::Some(bytes) => bytes,
-        _ => std::str::as_bytes("0"),
+        .Some(bytes) => bytes,
+        _ => b"0",
     };
     auto suffix = match (std::str::from_utf8(tail)) {
-        Result::Ok(text) => text,
+        .Ok(text) => text,
         _ => "0",
     };
     out.push_str(suffix)?;
-    return Result::Ok(move out);
+    return Ok(move out);
 }
 
 @effects(*)
 Result<String, db::DbError> encode_record_string(&TodoRecord record) {
     auto bytes = match (encode_todo(record)) {
-        Result::Ok(bytes) => move bytes,
-        _ => { return Result::Err(db::DbError::Failed); },
+        .Ok(bytes) => move bytes,
+        _ => { return Err(db::DbError::Failed); },
     };
     return match (String::from_utf8(move bytes)) {
-        Result::Ok(text) => Result::Ok(move text),
-        _ => Result::Err(db::DbError::NotUtf8),
+        .Ok(text) => Ok(move text),
+        _ => Err(db::DbError::NotUtf8),
     };
 }
 
 @effects(*)
 Result<TodoRecord, db::DbError> stage_create(
-&mut db::Transaction tx,
-&str title,
-bool done,
-i64 now
+    &mut db::Transaction tx,
+    &str title,
+    bool done,
+    i64 now
 ) {
     u64 id = match (tx.get(NEXT_ID_KEY)?) {
-        Option::Some(raw) => match (num::parse_u64(raw.as_str(), 10)) {
-            Result::Ok(next) => if (next > 0) { next } else { 1 },
-            _ => { return Result::Err(db::DbError::Corrupt); },
+        .Some(raw) => match (num::parse_u64(raw.as_str(), 10)) {
+            .Ok(next) => if (next > 0) { next } else { 1 },
+            _ => { return Err(db::DbError::Corrupt); },
         },
-        Option::None => 1,
+        .None => 1,
     };
     if (id == u64::MAX) {
-        return Result::Err(db::DbError::Capacity);
+        return Err(db::DbError::Capacity);
     }
     auto owned_title = match (String::from_str(title)) {
-        Result::Ok(text) => move text,
-        _ => { return Result::Err(db::DbError::Exhausted); },
+        .Ok(text) => move text,
+        _ => { return Err(db::DbError::Exhausted); },
     };
     auto record = TodoRecord {
         id,
@@ -90,41 +90,41 @@ i64 now
         updated_at: now,
     };
     auto key = match (todo_key(id)) {
-        Result::Ok(k) => move k,
-        _ => { return Result::Err(db::DbError::Exhausted); },
+        .Ok(k) => move k,
+        _ => { return Err(db::DbError::Exhausted); },
     };
     auto payload = encode_record_string(&record)?;
     auto next_id = match (f"{id + 1}".to_string()) {
-        Result::Ok(s) => move s,
-        _ => { return Result::Err(db::DbError::Exhausted); },
+        .Ok(s) => move s,
+        _ => { return Err(db::DbError::Exhausted); },
     };
     tx.put(NEXT_ID_KEY, next_id.as_str())?;
     tx.put(key.as_str(), payload.as_str())?;
-    return Result::Ok(move record);
+    return Ok(move record);
 }
 
 @effects(*)
 Result<PatchOutcome, db::DbError> stage_patch(
-&mut db::Transaction tx,
-&str key,
-bool has_title,
-&str title,
-bool has_done,
-bool done,
-i64 now
+    &mut db::Transaction tx,
+    &str key,
+    bool has_title,
+    &str title,
+    bool has_done,
+    bool done,
+    i64 now
 ) {
     auto existing_raw = match (tx.get(key)?) {
-        Option::Some(raw) => move raw,
-        Option::None => { return Result::Ok(PatchOutcome::NotFound); },
+        .Some(raw) => move raw,
+        .None => { return Ok(PatchOutcome::NotFound); },
     };
     auto current = match (decode_todo_record(existing_raw.as_bytes())) {
-        Option::Some(record) => move record,
-        _ => { return Result::Err(db::DbError::Corrupt); },
+        .Some(record) => move record,
+        _ => { return Err(db::DbError::Corrupt); },
     };
     auto next_title = if (has_title) {
         match (String::from_str(title)) {
-            Result::Ok(text) => move text,
-            _ => { return Result::Err(db::DbError::Exhausted); },
+            .Ok(text) => move text,
+            _ => { return Err(db::DbError::Exhausted); },
         }
     } else {
         move current.title
@@ -138,40 +138,40 @@ i64 now
     };
     auto payload = encode_record_string(&updated)?;
     tx.put(key, payload.as_str())?;
-    return Result::Ok(PatchOutcome::Updated(move updated));
+    return Ok(PatchOutcome::Updated(move updated));
 }
 
 @effects(*)
 Result<bool, db::DbError> stage_delete(&mut db::Transaction tx, &str key) {
     if (tx.get(key)?.is_none()) {
-        return Result::Ok(false);
+        return Ok(false);
     }
     tx.delete(key)?;
-    return Result::Ok(true);
+    return Ok(true);
 }
 
 @effects(*)
 Result<void, db::DbError> ensure_directory(&str path) {
     if (fs::metadata(path).is_err()) {
         if (fs::create_dir(path).is_err() && fs::metadata(path).is_err()) {
-            return Result::Err(db::DbError::Invalid);
+            return Err(db::DbError::Invalid);
         }
     }
-    return Result::Ok(());
+    return Ok(());
 }
 
 impl Store {
     @effects(*)
     pub Result<Self, db::DbError> open(Option<&str> data_dir) {
         return match (data_dir) {
-            Option::None => Result::Ok(Store::Memory(db::Database::new()?)),
-            Option::Some(dir) => {
+            .None => Ok(Store::Memory(db::Database::new()?)),
+            .Some(dir) => {
                 ensure_directory(dir)?;
                 auto policy = db::MaintenancePolicy {
                     checkpoint_every: 32,
                     compact_after_checkpoint: true,
                 };
-                Result::Ok(Store::Disk(db::PersistentDatabase::open_with_maintenance(dir, policy)?))
+                Ok(Store::Disk(db::PersistentDatabase::open_with_maintenance(dir, policy)?))
             },
         };
     }
@@ -220,46 +220,46 @@ impl Store {
     pub Result<TodoRecord, db::DbError> create_todo(&self, &str title, bool done, i64 now) {
         return match (*self) {
             Store::Memory(ref mem_db) => mem_db.transact_with(
-            db::Isolation::Serializable,
-            [move title, move done, move now](&mut db::Transaction tx) -> Result<TodoRecord, db::DbError> {
-                return stage_create(tx, title, done, now);
-            }
+                db::Isolation::Serializable,
+                [move title, move done, move now](&mut db::Transaction tx) -> Result<TodoRecord, db::DbError> {
+                    return stage_create(tx, title, done, now);
+                }
             ),
             Store::Disk(ref wal_db) => wal_db.transact_with(
-            db::Isolation::Serializable,
-            [move title, move done, move now](&mut db::Transaction tx) -> Result<TodoRecord, db::DbError> {
-                return stage_create(tx, title, done, now);
-            }
+                db::Isolation::Serializable,
+                [move title, move done, move now](&mut db::Transaction tx) -> Result<TodoRecord, db::DbError> {
+                    return stage_create(tx, title, done, now);
+                }
             ),
         };
     }
 
     @effects(*)
     pub Result<PatchOutcome, db::DbError> patch_todo(
-    &self,
-    &str key,
-    bool has_title,
-    &str title,
-    bool has_done,
-    bool done,
-    i64 now
+        &self,
+        &str key,
+        bool has_title,
+        &str title,
+        bool has_done,
+        bool done,
+        i64 now
     ) {
         return match (*self) {
             Store::Memory(ref mem_db) => mem_db.transact_with(
-            db::Isolation::Serializable,
-            [move key, move has_title, move title, move has_done, move done, move now](
-            &mut db::Transaction tx
-            ) -> Result<PatchOutcome, db::DbError> {
-                return stage_patch(tx, key, has_title, title, has_done, done, now);
-            }
+                db::Isolation::Serializable,
+                [move key, move has_title, move title, move has_done, move done, move now](
+                    &mut db::Transaction tx
+                ) -> Result<PatchOutcome, db::DbError> {
+                    return stage_patch(tx, key, has_title, title, has_done, done, now);
+                }
             ),
             Store::Disk(ref wal_db) => wal_db.transact_with(
-            db::Isolation::Serializable,
-            [move key, move has_title, move title, move has_done, move done, move now](
-            &mut db::Transaction tx
-            ) -> Result<PatchOutcome, db::DbError> {
-                return stage_patch(tx, key, has_title, title, has_done, done, now);
-            }
+                db::Isolation::Serializable,
+                [move key, move has_title, move title, move has_done, move done, move now](
+                    &mut db::Transaction tx
+                ) -> Result<PatchOutcome, db::DbError> {
+                    return stage_patch(tx, key, has_title, title, has_done, done, now);
+                }
             ),
         };
     }
@@ -268,16 +268,16 @@ impl Store {
     pub Result<bool, db::DbError> delete_todo(&self, &str key) {
         return match (*self) {
             Store::Memory(ref mem_db) => mem_db.transact_with(
-            db::Isolation::Serializable,
-            [move key](&mut db::Transaction tx) -> Result<bool, db::DbError> {
-                return stage_delete(tx, key);
-            }
+                db::Isolation::Serializable,
+                [move key](&mut db::Transaction tx) -> Result<bool, db::DbError> {
+                    return stage_delete(tx, key);
+                }
             ),
             Store::Disk(ref wal_db) => wal_db.transact_with(
-            db::Isolation::Serializable,
-            [move key](&mut db::Transaction tx) -> Result<bool, db::DbError> {
-                return stage_delete(tx, key);
-            }
+                db::Isolation::Serializable,
+                [move key](&mut db::Transaction tx) -> Result<bool, db::DbError> {
+                    return stage_delete(tx, key);
+                }
             ),
         };
     }
@@ -285,7 +285,7 @@ impl Store {
     @effects(*)
     pub Result<void, db::DbError> close(&self) {
         return match (*self) {
-            Store::Memory(_) => Result::Ok(()),
+            Store::Memory(_) => Ok(()),
             Store::Disk(ref wal_db) => wal_db.close(),
         };
     }

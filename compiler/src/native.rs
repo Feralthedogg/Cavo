@@ -5,11 +5,9 @@ mod doctor;
 #[cfg(test)]
 mod format_tests;
 mod frames;
-mod intrinsics;
 #[cfg(test)]
 mod io_tests;
 mod linker;
-mod machine;
 mod managed_libraries;
 pub(crate) use linker::{LinkOptimization, Lto};
 mod pipeline;
@@ -23,7 +21,6 @@ mod task_tests;
 mod tools;
 #[cfg(test)]
 mod wide_tests;
-mod x86_ir;
 pub(crate) use doctor::diagnose_with_selector;
 pub use doctor::{Doctor, diagnose};
 
@@ -161,6 +158,15 @@ impl fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+impl Error {
+    pub(crate) fn may_need_wider_unit(&self) -> bool {
+        // A C bridge needs its owning program. Qualification and machine frame
+        // sizes can change with inlining and the current object boundaries.
+        self.stack_frame.is_some()
+            || matches!(self.code, "E-NATIVE-PACKAGE" | "E-LLVM-QUALIFICATION")
+    }
+}
+
 impl From<codegen::Error> for Error {
     fn from(error: codegen::Error) -> Self {
         Self {

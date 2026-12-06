@@ -1,5 +1,9 @@
 use super::*;
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    rc::Rc,
+};
+mod active;
 mod admissions;
 mod calls;
 mod capture;
@@ -13,7 +17,9 @@ mod split;
 mod task_scopes;
 mod vector;
 use super::summary::Step as Key;
-use slots::Slots;
+pub(super) use active::ActiveLoans;
+pub(super) use capture::CaptureError;
+use slots::{SlotValue, Slots};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Root {
@@ -62,7 +68,48 @@ struct Value {
     functions: BTreeSet<hir::DefId>,
     vtables: BTreeSet<u32>,
 }
-impl Value {
+impl SlotValue for Value {
+    const CAN_JOIN_TO_DEFAULT: bool = true;
+
+    fn has_must_facts(&self) -> bool {
+        !self.empty_sequences.is_empty()
+            || !self.variants.is_empty()
+            || self.constant.is_some()
+            || self.index_parameter.is_some()
+            || self.index_test.is_some()
+            || self.admission.is_some()
+            || self.admission_test.is_some()
+    }
+
+    fn merge(&mut self, other: Self) -> bool {
+        let mut changed = retain_set(&mut self.empty_sequences, &other.empty_sequences);
+        let before = self.variants.len();
+        self.variants
+            .retain(|path, variant| other.variants.get(path) == Some(variant));
+        changed |= self.variants.len() != before;
+        // These are must-facts, unlike possible loans and callable origins.
+        // A value from an unrelated/unknown branch cannot inherit an admission.
+        changed |= clear_if_diff(&mut self.constant, &other.constant);
+        changed |= clear_if_diff(&mut self.index_parameter, &other.index_parameter);
+        changed |= clear_if_diff(&mut self.index_test, &other.index_test);
+        changed |= clear_if_diff(&mut self.admission, &other.admission);
+        changed |= clear_if_diff(&mut self.admission_test, &other.admission_test);
+        changed |= set_or(&mut self.opaque, other.opaque);
+        changed |= merge_set_map(&mut self.parameters, other.parameters);
+        changed |= extend_set(&mut self.tasks, other.tasks);
+        changed |= merge_set_map(&mut self.task_paths, other.task_paths);
+        changed |= merge_set_map(&mut self.task_fields, other.task_fields);
+        changed |= set_or(&mut self.unknown, other.unknown);
+        changed |= extend_set(&mut self.functions, other.functions);
+        changed |= extend_set(&mut self.vtables, other.vtables);
+        changed |= merge_set_map(&mut self.fields, other.fields);
+        changed
+    }
+
+    fn unchanged_from_default(&self) -> bool {
+        !self.has_must_facts()
+    }
+
     fn weight(&self) -> usize {
         self.empty_sequences
             .iter()
@@ -100,6 +147,36 @@ impl Value {
                 .sum::<usize>()
     }
 
+    fn bounded(&self) -> bool {
+        self.tasks.len() <= ORIGIN_LIMIT
+            && self.task_fields.len() <= ORIGIN_LIMIT
+            && self.task_paths.len() <= ORIGIN_LIMIT
+            && self
+                .task_fields
+                .values()
+                .chain(self.task_paths.values())
+                .all(|paths| {
+                    paths.len() <= ORIGIN_LIMIT && paths.iter().all(|path| path.len() <= 128)
+                })
+            && self.parameters.len() <= ORIGIN_LIMIT
+            && self.parameters.iter().all(|(path, sources)| {
+                path.len() <= 128
+                    && sources.len() <= ORIGIN_LIMIT
+                    && sources.iter().all(|source| source.path.len() <= 128)
+            })
+            && self.functions.len() <= ORIGIN_LIMIT
+            && self.vtables.len() <= ORIGIN_LIMIT
+            && self.fields.len() <= ORIGIN_LIMIT
+            && self.variants.len() <= ORIGIN_LIMIT
+            && self.variants.keys().all(|path| path.len() <= 128)
+            && self
+                .fields
+                .iter()
+                .all(|(path, loans)| path.len() <= 128 && loans.len() <= ORIGIN_LIMIT)
+    }
+}
+
+impl Value {
     fn loan(loan: LoanId) -> Self {
         Self {
             fields: BTreeMap::from([(Vec::new(), Loans::from([loan]))]),
@@ -119,31 +196,10 @@ impl Value {
         }
     }
     fn loans(&self) -> Loans {
-        self.fields.values().flatten().copied().collect()
+        self.loan_ids().collect()
     }
-    fn merge(&mut self, other: Self) -> bool {
-        let mut changed = retain_set(&mut self.empty_sequences, &other.empty_sequences);
-        let before = self.variants.len();
-        self.variants
-            .retain(|path, variant| other.variants.get(path) == Some(variant));
-        changed |= self.variants.len() != before;
-        // These are must-facts, unlike possible loans and callable origins.
-        // A value from an unrelated/unknown branch cannot inherit an admission.
-        changed |= clear_if_diff(&mut self.constant, &other.constant);
-        changed |= clear_if_diff(&mut self.index_parameter, &other.index_parameter);
-        changed |= clear_if_diff(&mut self.index_test, &other.index_test);
-        changed |= clear_if_diff(&mut self.admission, &other.admission);
-        changed |= clear_if_diff(&mut self.admission_test, &other.admission_test);
-        changed |= set_or(&mut self.opaque, other.opaque);
-        changed |= merge_set_map(&mut self.parameters, other.parameters);
-        changed |= extend_set(&mut self.tasks, other.tasks);
-        changed |= merge_set_map(&mut self.task_paths, other.task_paths);
-        changed |= merge_set_map(&mut self.task_fields, other.task_fields);
-        changed |= set_or(&mut self.unknown, other.unknown);
-        changed |= extend_set(&mut self.functions, other.functions);
-        changed |= extend_set(&mut self.vtables, other.vtables);
-        changed |= merge_set_map(&mut self.fields, other.fields);
-        changed
+    fn loan_ids(&self) -> impl Iterator<Item = LoanId> + '_ {
+        self.fields.values().flatten().copied()
     }
     fn project(&self, path: &[Key]) -> Self {
         let mut fields: BTreeMap<Vec<Key>, Loans> = BTreeMap::new();
@@ -385,6 +441,11 @@ fn location_subsumes(general: &Location, specific: &Location) -> bool {
 }
 
 fn merge_locations(target: &mut Locations, incoming: Locations) -> bool {
+    // A singleton cannot contain a location subsumed by another incoming one.
+    if target.is_empty() && incoming.len() == 1 {
+        *target = incoming;
+        return true;
+    }
     let mut changed = false;
     for location in incoming {
         if target
@@ -498,26 +559,42 @@ struct Resolved {
     permissions: Loans,
     unknown: bool,
 }
+impl SlotValue for Resolved {
+    const CAN_JOIN_TO_DEFAULT: bool = false;
+
+    fn merge(&mut self, other: Self) -> bool {
+        let mut changed = merge_locations(&mut self.locations, other.locations);
+        changed |= extend_set(&mut self.via, other.via);
+        changed |= extend_set(&mut self.permissions, other.permissions);
+        changed |= set_or(&mut self.unknown, other.unknown);
+        changed
+    }
+
+    fn unchanged_from_default(&self) -> bool {
+        self.locations.len() <= 1
+    }
+
+    fn weight(&self) -> usize {
+        location_weight(&self.locations) + self.via.len() + self.permissions.len()
+    }
+
+    fn bounded(&self) -> bool {
+        self.locations.len() <= ORIGIN_LIMIT
+            && self.via.len() <= ORIGIN_LIMIT
+            && self.permissions.len() <= ORIGIN_LIMIT
+            && self
+                .locations
+                .iter()
+                .all(|location| location.path.len() <= 128)
+    }
+}
+
 impl Resolved {
     fn local(local: LocalId) -> Self {
         Self {
             locations: Locations::from([Location::root(Root::Local(local.0))]),
             ..Self::default()
         }
-    }
-    fn merge(&mut self, other: Self) -> bool {
-        let mut changed = merge_locations(&mut self.locations, other.locations);
-        let before = self.via.len();
-        self.via.extend(other.via);
-        changed |= self.via.len() != before;
-        let before = self.permissions.len();
-        self.permissions.extend(other.permissions);
-        changed |= self.permissions.len() != before;
-        if other.unknown && !self.unknown {
-            self.unknown = true;
-            changed = true;
-        }
-        changed
     }
     fn project(&mut self, key: Key) {
         self.locations = std::mem::take(&mut self.locations)
@@ -549,6 +626,30 @@ struct LoanState {
     parents: Loans,
     unknown: bool,
 }
+impl SlotValue for LoanState {
+    const CAN_JOIN_TO_DEFAULT: bool = false;
+
+    fn merge(&mut self, other: Self) -> bool {
+        let mut changed = merge_locations(&mut self.targets, other.targets);
+        changed |= extend_set(&mut self.parents, other.parents);
+        changed |= set_or(&mut self.unknown, other.unknown);
+        changed
+    }
+
+    fn unchanged_from_default(&self) -> bool {
+        self.targets.len() <= 1
+    }
+
+    fn weight(&self) -> usize {
+        location_weight(&self.targets) + self.parents.len()
+    }
+
+    fn bounded(&self) -> bool {
+        self.targets.len() <= ORIGIN_LIMIT
+            && self.parents.len() <= ORIGIN_LIMIT
+            && self.targets.iter().all(|target| target.path.len() <= 128)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct State {
@@ -558,8 +659,10 @@ pub(super) struct State {
     values: Slots<Value>,
     captures: Slots<Resolved>,
     loans: Slots<LoanState>,
-    live: BTreeSet<usize>,
-    memory: Vec<Value>,
+    // Most MIR edges carry the same storage lifetimes. Detach the set when
+    // StorageLive, StorageDead, or a join changes its contents.
+    live: Rc<BTreeSet<usize>>,
+    memory: Slots<Value>,
     writes: BTreeMap<Location, bool>,
 }
 
@@ -585,8 +688,8 @@ impl State {
             values: Slots::new(context.body.locals.len()),
             captures: Slots::new(context.body.locals.len()),
             loans: Slots::new(context.loans.len()),
-            live: BTreeSet::new(),
-            memory: vec![Value::default(); frame.inputs.len()],
+            live: Rc::default(),
+            memory: Slots::new(frame.inputs.len()),
             writes: BTreeMap::new(),
         };
         for (index, input) in frame.inputs.iter().enumerate() {
@@ -627,28 +730,31 @@ impl State {
             changed |= old != Some(merged);
             self.task_slots.insert(site, merged);
         }
-        for (old, new) in self.memory.iter_mut().zip(other.memory) {
-            changed |= old.merge(new);
-        }
-        changed |= self.values.merge(other.values, Value::merge);
-        changed |= self.captures.merge(other.captures, Resolved::merge);
-        changed |= self.loans.merge(other.loans, |old, new| {
-            let targets_changed = merge_locations(&mut old.targets, new.targets);
-            let parents_before = old.parents.len();
-            old.parents.extend(new.parents);
-            let unknown_changed = new.unknown && !old.unknown;
-            old.unknown |= new.unknown;
-            targets_changed || old.parents.len() != parents_before || unknown_changed
-        });
-        let before = self.live.len();
-        self.live.extend(other.live);
-        changed |= before != self.live.len();
+        changed |= self.memory.merge(other.memory);
+        changed |= self.values.merge(other.values);
+        changed |= self.captures.merge(other.captures);
+        changed |= self.loans.merge(other.loans);
+        changed |= self.merge_live_storage(other.live);
         changed
     }
+
+    fn merge_live_storage(&mut self, incoming: Rc<BTreeSet<usize>>) -> bool {
+        if Rc::ptr_eq(&self.live, &incoming) || incoming.is_subset(&self.live) {
+            return false;
+        }
+        if self.live.is_empty() {
+            self.live = incoming;
+        } else {
+            Rc::make_mut(&mut self.live).extend(incoming.iter().copied());
+        }
+        true
+    }
+
     pub fn canonicalize(&mut self) {
         self.values.canonicalize();
         self.captures.canonicalize();
         self.loans.canonicalize();
+        self.memory.canonicalize();
     }
     fn merge_writes(&mut self, other: &BTreeMap<Location, bool>) -> bool {
         let mut changed = false;
@@ -673,50 +779,10 @@ impl State {
                 .iter()
                 .all(|origin| origin.path.len() <= 128)
             && self.task_slots.len() <= ORIGIN_LIMIT
-            && self.values.iter().chain(&self.memory).all(|value| {
-                value.tasks.len() <= ORIGIN_LIMIT
-                    && value.task_fields.len() <= ORIGIN_LIMIT
-                    && value.task_fields.values().all(|paths| {
-                        paths.len() <= ORIGIN_LIMIT && paths.iter().all(|path| path.len() <= 128)
-                    })
-                    && value.task_paths.len() <= ORIGIN_LIMIT
-                    && value.task_paths.values().all(|paths| {
-                        paths.len() <= ORIGIN_LIMIT && paths.iter().all(|path| path.len() <= 128)
-                    })
-                    && value.parameters.len() <= ORIGIN_LIMIT
-                    && value.parameters.iter().all(|(path, sources)| {
-                        path.len() <= 128
-                            && sources.len() <= ORIGIN_LIMIT
-                            && sources.iter().all(|source| source.path.len() <= 128)
-                    })
-                    && value.functions.len() <= ORIGIN_LIMIT
-                    && value.vtables.len() <= ORIGIN_LIMIT
-                    && value.fields.len() <= ORIGIN_LIMIT
-                    && value.variants.len() <= ORIGIN_LIMIT
-                    && value.variants.keys().all(|path| path.len() <= 128)
-                    && value.fields.keys().all(|path| path.len() <= 128)
-                    && value
-                        .fields
-                        .values()
-                        .all(|loans| loans.len() <= ORIGIN_LIMIT)
-            })
-            && self.captures.iter().all(|capture| {
-                capture.locations.len() <= ORIGIN_LIMIT
-                    && capture.via.len() <= ORIGIN_LIMIT
-                    && capture.permissions.len() <= ORIGIN_LIMIT
-                    && capture
-                        .locations
-                        .iter()
-                        .all(|location| location.path.len() <= 128)
-            })
-            && self.loans.iter().all(|loan| {
-                loan.targets.len() <= ORIGIN_LIMIT
-                    && loan.parents.len() <= ORIGIN_LIMIT
-                    && loan
-                        .targets
-                        .iter()
-                        .all(|location| location.path.len() <= 128)
-            })
+            && self.values.bounded()
+            && self.memory.bounded()
+            && self.captures.bounded()
+            && self.loans.bounded()
     }
     pub fn weight(&self) -> usize {
         1 + self.values.len()
@@ -724,7 +790,7 @@ impl State {
             + self.captures.len()
             + self.live.len()
             + self.distinct_indices.len()
-            + self.memory.len()
+            + self.memory.capacity()
             + self.task_slots.len()
             + self
                 .observed_tasks
@@ -736,56 +802,10 @@ impl State {
                 .keys()
                 .map(|location| 1 + location.path.len())
                 .sum::<usize>()
-            + self
-                .values
-                .iter()
-                .chain(&self.memory)
-                .map(Value::weight)
-                .sum::<usize>()
-            + self
-                .captures
-                .iter()
-                .map(|capture| {
-                    location_weight(&capture.locations)
-                        + capture.via.len()
-                        + capture.permissions.len()
-                })
-                .sum::<usize>()
-            + self
-                .loans
-                .iter()
-                .map(|loan| location_weight(&loan.targets) + loan.parents.len())
-                .sum::<usize>()
-    }
-    fn active(&self, live: &live::Live, context: &Context<'_>) -> Loans {
-        let mut active = Loans::new();
-        for (&local, usage) in live {
-            active.extend(match usage {
-                live::Use::Access => self.values[local].loans(),
-                live::Use::Drop => {
-                    drop_uses::roots(&self.values[local], context.body.locals[local].ty, context)
-                }
-            });
-            active.extend(&self.captures[local].via);
-        }
-        // A reference to a reference-bearing place keeps the inner capability
-        // alive too, including hidden defer captures and record projections.
-        let mut queue: VecDeque<_> = active.iter().copied().collect();
-        while let Some(loan) = queue.pop_front() {
-            let state = &self.loans[loan.0 as usize];
-            let mut nested = state.parents.clone();
-            for target in &state.targets {
-                if let Some(stored) = target.stored(self) {
-                    nested.extend(stored.loans());
-                }
-            }
-            for child in nested {
-                if active.insert(child) {
-                    queue.push_back(child);
-                }
-            }
-        }
-        active
+            + self.values.weight()
+            + self.memory.weight()
+            + self.captures.weight()
+            + self.loans.weight()
     }
 }
 
@@ -816,7 +836,7 @@ pub(super) struct Evaluator<'a, 'b, R> {
     context: &'a Context<'a>,
     reporter: &'b mut R,
     point: Point,
-    active: Loans,
+    active: Option<&'b ActiveLoans>,
 }
 
 impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
@@ -824,8 +844,7 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
         context: &'a Context<'a>,
         reporter: &'b mut R,
         point: Point,
-        live: &live::Live,
-        state: &State,
+        active: Option<&'b ActiveLoans>,
     ) -> Self {
         // One operation owns all its operands until it commits. Moving an early
         // argument must not end its loan before checking a later argument.
@@ -833,8 +852,12 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
             context,
             reporter,
             point,
-            active: state.active(live, context),
+            active,
         }
+    }
+    fn active_loans(&self) -> &'b ActiveLoans {
+        self.active
+            .expect("borrow access needs pre-operation loans")
     }
     fn gap(&mut self, kind: GapKind) {
         self.reporter.gap(self.point, kind);
@@ -1072,7 +1095,7 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
         let expired = matches!(access, Access::End)
             .then(|| ending_storage(self.context.body, self.point))
             .flatten();
-        for loan in self.active.clone() {
+        for &loan in self.active_loans().ids() {
             if resolved.via.contains(&loan) {
                 continue;
             }
@@ -1093,7 +1116,7 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
                 } else {
                     FindingKind::Conflict
                 };
-                self.finding(kind, Some(loan));
+                self.reporter.finding(self.point, kind, Some(loan));
                 allowed = false;
             }
         }
@@ -1119,9 +1142,10 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
         if parents.is_empty() {
             return;
         }
-        for loan in self.active.clone() {
+        for &loan in self.active_loans().ids() {
             if !state.loans[loan.0 as usize].parents.is_disjoint(&parents) {
-                self.finding(FindingKind::Conflict, Some(loan));
+                self.reporter
+                    .finding(self.point, FindingKind::Conflict, Some(loan));
             }
         }
     }
@@ -1136,10 +1160,9 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
                     ..Value::default()
                 };
             }
-            Operand::Constant {
-                value: hir::Constant::String(_) | hir::Constant::LinkedText(_),
-                ..
-            } => return Value::loan(self.context.sites.static_loan.expect("static source site")),
+            Operand::Constant { value, .. } if value.has_static_origin() => {
+                return Value::loan(self.context.sites.static_loan.expect("static source site"));
+            }
             Operand::Constant {
                 value:
                     hir::Constant::Integer {
@@ -1250,9 +1273,8 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
             .borrow_at(self.point)
             .expect("borrow site");
         let ty = self.place_type(place);
-        // A shared Cell borrow pins storage, not its old snapshot. active()
-        // follows the current payload dynamically; get/replace snapshots keep
-        // their own loans. A permanent parent here would retain stale origins.
+        // A shared Cell borrow pins storage. Its active set follows the
+        // current payload, and get/replace snapshots keep their own loans.
         let nested = if crate::cell::element(self.context.hir, ty).is_some() {
             Loans::new()
         } else {
@@ -1277,7 +1299,7 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
         // A shared loan can represent several live reads of the same abstract
         // footprint with the same ancestry. A new exclusive or differently
         // rooted generation cannot overwrite a still-live capability.
-        if self.active.contains(&loan)
+        if self.active_loans().contains(loan)
             && (self.context.loans[index].mutable
                 || origin.unknown
                 || origin.targets.is_empty()
@@ -1285,7 +1307,7 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
         {
             self.gap(GapKind::BorrowGeneration);
         }
-        state.loans[index] = origin;
+        state.loans.set(index, origin);
     }
 
     fn conflicts(&self, access: &Resolved, loan: &LoanState, state: &State) -> bool {
@@ -1394,7 +1416,9 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
 
     fn assign(&mut self, destination: &Place, value: &Rvalue, state: &mut State) {
         if let Rvalue::AddressOf(place) = value {
-            state.captures[destination.local.0 as usize] = self.resolve(place, state);
+            state
+                .captures
+                .set(destination.local.0 as usize, self.resolve(place, state));
             return;
         }
         let target = self.resolve(destination, state);
@@ -1532,9 +1556,12 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
     }
     fn end_storage(&mut self, local: LocalId, state: &mut State) {
         self.check(&Resolved::local(local), Access::End, state);
-        state.values[local.0 as usize] = Value::default();
-        state.captures[local.0 as usize] = Resolved::default();
-        state.live.remove(&(local.0 as usize));
+        let index = local.0 as usize;
+        state.values.set(index, Value::default());
+        state.captures.set(index, Resolved::default());
+        if state.live.contains(&index) {
+            Rc::make_mut(&mut state.live).remove(&index);
+        }
     }
     pub fn statement(&mut self, statement: &StatementKind, state: &mut State) {
         match statement {
@@ -1542,7 +1569,7 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
                 self.check(&Resolved::local(*local), Access::Read, state);
             }
             StatementKind::RegistryStart(local) => {
-                state.values[local.0 as usize] = Value::default()
+                state.values.set(local.0 as usize, Value::default());
             }
             StatementKind::Contract(contract) => {
                 for argument in &contract.atom.arguments {
@@ -1553,12 +1580,15 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
             StatementKind::Argument(local) => self.argument(*local, state),
             StatementKind::IteratorStart { iterator, value } => {
                 let value = self.consume(value, state);
-                state.values[iterator.0 as usize] = value;
+                state.values.set(iterator.0 as usize, value);
             }
             StatementKind::StorageLive(local) => {
-                state.live.insert(local.0 as usize);
-                state.values[local.0 as usize] = Value::default();
-                state.captures[local.0 as usize] = Resolved::default();
+                let index = local.0 as usize;
+                if !state.live.contains(&index) {
+                    Rc::make_mut(&mut state.live).insert(index);
+                }
+                state.values.set(index, Value::default());
+                state.captures.set(index, Resolved::default());
             }
             StatementKind::StorageDead(local) => self.end_storage(*local, state),
             StatementKind::EnterScope(_) | StatementKind::ExitScope(_) => {}
@@ -1574,7 +1604,11 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
             Terminator::Spawn { .. } => self.spawn(terminator, state),
             Terminator::TaskDrain { registry, next, .. } => {
                 self.drain(*registry, &mut state);
-                vec![(*next, state)]
+                if R::FOLLOW_EDGES {
+                    vec![(*next, state)]
+                } else {
+                    Vec::new()
+                }
             }
             Terminator::Call { .. } | Terminator::DynCall { .. } => self.call(terminator, state),
             Terminator::IteratorNext {
@@ -1592,13 +1626,13 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
                 let value = self.evaluate(value, &mut state);
                 let target = self.resolve(destination, &state);
                 self.check(&target, Access::Write, &state);
-                let failure = state.clone();
+                let failure = R::FOLLOW_EDGES.then(|| state.clone());
                 self.store(&target, value, &mut state);
-                vec![(*normal, state), (*trap, failure)]
+                failure.map_or_else(Vec::new, |failure| vec![(*normal, state), (*trap, failure)])
             }
             Terminator::Drop { place, .. } => {
                 self.drop_value(place, &mut state);
-                edges(terminator, state)
+                edges::<R>(terminator, state)
             }
             Terminator::Switch { .. } => self.admission_switch(terminator, state),
             Terminator::Bounds { base, index, .. } => {
@@ -1606,18 +1640,18 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
                 // actual following element operation checks its own access.
                 self.read_extent(base, &state);
                 self.consume(&Operand::Copy(Place::local(*index)), &mut state);
-                edges(terminator, state)
+                edges::<R>(terminator, state)
             }
             Terminator::Return => {
                 self.returned(&state);
-                self.reporter.exit(ExitKind::Normal, self.context, &state);
+                self.reporter.exit(ExitKind::Normal, self.context, state);
                 Vec::new()
             }
             Terminator::Resume(reason) => {
-                self.reporter.exit(*reason, self.context, &state);
+                self.reporter.exit(*reason, self.context, state);
                 Vec::new()
             }
-            _ => edges(terminator, state),
+            _ => edges::<R>(terminator, state),
         }
     }
     fn iterator_next(
@@ -1628,7 +1662,7 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
         mut state: State,
     ) -> Vec<(BlockId, State)> {
         let mut exhausted = state.clone();
-        exhausted.values[iterator.0 as usize] = Value::default();
+        exhausted.values.set(iterator.0 as usize, Value::default());
         if matches!(
             self.context
                 .hir
@@ -1652,10 +1686,10 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
                 target.parents.extend(&state.loans[loan.0 as usize].parents);
                 target.parents.insert(loan);
             }
-            if self.active.contains(&fresh) {
+            if self.active_loans().contains(fresh) {
                 self.gap(GapKind::BorrowGeneration);
             }
-            state.loans[fresh.0 as usize] = target;
+            state.loans.set(fresh.0 as usize, target);
             value.clear(path);
             value.insert(path, Value::loan(fresh));
         }
@@ -1689,7 +1723,7 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
                 // builtin observation drop does not touch the future result.
                 return;
             }
-            let roots = drop_uses::roots(value, ty, self.context);
+            let roots = drop_uses::loan_ids(value, ty, self.context).collect();
             let kind = self.drop_kind(value, ty);
             for loan in drop_loans(roots, state) {
                 let via = ancestors(loan, state);
@@ -1949,6 +1983,13 @@ fn retain_set<T: Ord>(target: &mut BTreeSet<T>, other: &BTreeSet<T>) -> bool {
 }
 
 fn extend_set<T: Ord>(target: &mut BTreeSet<T>, other: BTreeSet<T>) -> bool {
+    if other.is_empty() {
+        return false;
+    }
+    if target.is_empty() {
+        *target = other;
+        return true;
+    }
     let before = target.len();
     target.extend(other);
     target.len() != before
@@ -1958,13 +1999,22 @@ fn merge_set_map<K: Ord, V: Ord>(
     target: &mut BTreeMap<K, BTreeSet<V>>,
     other: BTreeMap<K, BTreeSet<V>>,
 ) -> bool {
+    if other.is_empty() {
+        return false;
+    }
+    if target.is_empty() {
+        *target = other;
+        return true;
+    }
     let mut changed = false;
     for (key, values) in other {
-        let had = target.contains_key(&key);
-        let entry = target.entry(key).or_default();
-        let before = entry.len();
-        entry.extend(values);
-        changed |= !had || entry.len() != before;
+        match target.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(values);
+                changed = true;
+            }
+            Entry::Occupied(mut slot) => changed |= extend_set(slot.get_mut(), values),
+        }
     }
     changed
 }
@@ -1985,12 +2035,16 @@ fn set_or(target: &mut bool, incoming: bool) -> bool {
     false
 }
 
-fn edges(terminator: &Terminator, state: State) -> Vec<(BlockId, State)> {
-    let mut targets = live::successors(terminator).into_iter();
+fn edges<R: Reporter>(terminator: &Terminator, state: State) -> Vec<(BlockId, State)> {
+    if !R::FOLLOW_EDGES {
+        return Vec::new();
+    }
+    let mut targets = terminator.successors();
     let Some(last) = targets.next_back() else {
         return Vec::new();
     };
-    let mut result: Vec<_> = targets.map(|target| (target, state.clone())).collect();
+    let mut result = Vec::with_capacity(targets.len() + 1);
+    result.extend(targets.map(|target| (target, state.clone())));
     result.push((last, state));
     result
 }

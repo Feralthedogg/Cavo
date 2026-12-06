@@ -8,7 +8,6 @@ pub(super) fn expand(
     ast: &mut Ast,
     symbols: &mut Interner,
     id: ItemId,
-    kind: DerivedTrait,
     origin: Span,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<ItemId> {
@@ -18,13 +17,9 @@ pub(super) fn expand(
         symbols,
         origin,
     };
-    let trait_type = b.path_type(&["std", "prelude", kind.name()], Vec::new());
+    let trait_type = b.path_type(&["std", "prelude", "PartialEq"], Vec::new());
     data.constrain_fields(trait_type, origin);
-    let methods = if kind == DerivedTrait::PartialEq {
-        vec![method(&mut b, &data)]
-    } else {
-        Vec::new()
-    };
+    let methods = vec![method(&mut b, &data)];
     let target = b.target(data.name, &data.generics);
     Some(b.implementation(data.generics, target, trait_type, methods, data.predicates))
 }
@@ -158,6 +153,7 @@ fn enumeration(b: &mut Builder<'_>, owner: Name, variants: &[(Name, Payload)]) -
                         pattern: other,
                         guard: None,
                         value: yes,
+                        binding_span: b.origin,
                     },
                     MatchArm {
                         pattern: Pattern {
@@ -166,6 +162,7 @@ fn enumeration(b: &mut Builder<'_>, owner: Name, variants: &[(Name, Payload)]) -
                         },
                         guard: None,
                         value: no,
+                        binding_span: b.origin,
                     },
                 ],
             },
@@ -175,6 +172,7 @@ fn enumeration(b: &mut Builder<'_>, owner: Name, variants: &[(Name, Payload)]) -
             pattern,
             guard: None,
             value,
+            binding_span: b.origin,
         });
     }
     let value = dereference(b, "self");

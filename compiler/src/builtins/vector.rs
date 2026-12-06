@@ -51,6 +51,7 @@ pub(crate) fn intrinsic(role: Intrinsic) -> bool {
             | VectorCapacity
             | VectorExtendBytes
             | VectorReserve
+            | VectorReserveExactBytes
             | VectorPush
             | VectorPop
             | VectorIterNext
@@ -93,7 +94,7 @@ pub(crate) fn effects(role: Intrinsic) -> Option<Vec<crate::mir::effects::Effect
         VectorNew | VectorLength | VectorCapacity | VectorGet | VectorGetMut | VectorSlice
         | VectorSliceMut => Vec::new(),
         VectorWithCapacity => vec![E::Allocate],
-        VectorReserve | VectorPush | VectorExtendBytes => {
+        VectorReserve | VectorReserveExactBytes | VectorPush | VectorExtendBytes => {
             vec![E::Allocate, E::MemoryWrite, E::MemoryFree]
         }
         VectorPop | VectorIterNext => vec![E::MemoryWrite],

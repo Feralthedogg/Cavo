@@ -11,6 +11,7 @@ use crate::{
 #[derive(Default)]
 pub(crate) struct Cache {
     memory: bool,
+    layouts: Option<Arc<MemoryLayouts>>,
     bodies: Vec<Fragment>,
 }
 
@@ -36,6 +37,7 @@ pub(crate) struct Checked {
     pub diagnostics: Vec<Diagnostic>,
     pub permissions: FramePermissions,
     pub checked: usize,
+    pub layout_reused: bool,
 }
 
 pub(crate) fn analyze(
@@ -46,6 +48,10 @@ pub(crate) fn analyze(
     previous: Option<(&Cache, &Reuse)>,
 ) -> Result<Checked, AnalysisError> {
     let (cache, dirty) = check_memory(mir, hir, symbols, sources, previous)?;
+    let layout_reused = previous
+        .and_then(|(old, _)| old.layouts.as_ref())
+        .zip(cache.layouts.as_ref())
+        .is_some_and(|(old, new)| Arc::ptr_eq(old, new));
     let mut diagnostics = Vec::new();
     let mut permissions = FramePermissions::new();
     for (index, fragment) in cache.bodies.iter().enumerate() {
@@ -63,6 +69,7 @@ pub(crate) fn analyze(
         diagnostics,
         permissions,
         checked: dirty.into_iter().filter(|&body| body).count(),
+        layout_reused,
     })
 }
 
@@ -74,12 +81,21 @@ fn check_memory(
     previous: Option<(&Cache, &Reuse)>,
 ) -> Result<(Cache, Vec<bool>), AnalysisError> {
     let enabled = needs_memory_analysis(hir);
-    let memory = enabled
-        .then(|| Memory::new(mir, hir, symbols, sources, &[]))
-        .transpose()?;
     let previous = previous.filter(|(old, _)| old.memory == enabled);
+    // Reuse is admitted only for unchanged declaration and CTFE inputs. Layout
+    // also requires the exact active type and constant snapshot.
+    let layouts = previous
+        .filter(|(_, reuse)| reuse.same_layout_types)
+        .and_then(|(old, _)| old.layouts.as_ref());
+    let memory = enabled
+        .then(|| Memory::new(mir, hir, symbols, sources, &[], layouts))
+        .transpose()?;
     let mut cache = Cache {
         memory: enabled,
+        layouts: memory
+            .as_ref()
+            .filter(|memory| memory.layouts.reusable)
+            .map(|memory| Arc::clone(&memory.layouts)),
         bodies: Vec::with_capacity(mir.functions.len()),
     };
     let mut dirty = Vec::with_capacity(cache.bodies.capacity());
@@ -185,7 +201,7 @@ impl Reads {
             layouts: keys
                 .layouts
                 .into_iter()
-                .map(|ty| (ty, current.layouts.get(&ty).copied()))
+                .map(|ty| (ty, current.layouts.sizes.get(&ty).copied()))
                 .collect(),
             names: keys
                 .names
@@ -213,7 +229,7 @@ impl Reads {
             || !self
                 .layouts
                 .iter()
-                .all(|(ty, size)| current.layouts.get(ty) == size.as_ref())
+                .all(|(ty, size)| current.layouts.sizes.get(ty) == size.as_ref())
         {
             return None;
         }

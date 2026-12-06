@@ -2,8 +2,9 @@ use crate::{
     hir::{DefId, Definition},
     symbol::{Interner, Symbol},
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 mod consts;
+mod editor;
 mod effect_bounds;
 mod effect_rows;
 mod effects;
@@ -13,6 +14,7 @@ pub(crate) use outlives::{RegionObligation, region_outlives};
 mod region_map;
 mod regions;
 pub use consts::{ConstError, ConstId, ConstKind, ConstTerm, ConstValue};
+pub(crate) use editor::{InternReads, TypeCompatibility};
 pub use effects::CallableEffects;
 pub(crate) use effects::ExecutionClass;
 
@@ -41,7 +43,7 @@ pub enum GenericParamKind {
     Effect,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum GenericArg {
     Type(TyId),
     Const(ConstId),
@@ -125,18 +127,34 @@ pub enum Ty {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct TypeContext {
-    values: Vec<Ty>,
-    indices: HashMap<Ty, TyId>,
-    depths: Vec<u16>,
-    bound_regions: Vec<bool>,
+    interned: Arc<InternedTypes>,
+    editor_slots: Option<Arc<editor::Slots>>,
+    editor_intern_reads: Option<InternReads>,
     next_region: u32,
     constants: consts::Constants,
     generic_parameters: HashMap<DefId, Vec<(Symbol, GenericParamKind)>>,
     declaration_callables: HashMap<(DefId, TyId), TyId>,
     effect_rows: effect_rows::Rows,
     outlives: HashMap<DefId, Vec<(Region, Region)>>,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct InterningState {
+    types: usize,
+    constants: usize,
+    effect_rows: usize,
+    regions: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct InternedTypes {
+    values: Vec<Ty>,
+    indices: HashMap<Ty, TyId>,
+    depths: Vec<u16>,
+    bound_regions: Vec<bool>,
+    insertion_order: Option<Vec<TyId>>,
 }
 impl Default for TypeContext {
     fn default() -> Self {
@@ -146,10 +164,9 @@ impl Default for TypeContext {
 impl TypeContext {
     pub fn new() -> Self {
         let mut context = Self {
-            values: Vec::new(),
-            indices: HashMap::new(),
-            depths: Vec::new(),
-            bound_regions: Vec::new(),
+            interned: Arc::default(),
+            editor_slots: None,
+            editor_intern_reads: None,
             next_region: 0,
             constants: consts::Constants::default(),
             generic_parameters: HashMap::new(),
@@ -178,19 +195,43 @@ impl TypeContext {
             effects.requires_outlives.sort_unstable();
             effects.requires_outlives.dedup();
         }
-        if let Some(&id) = self.indices.get(&ty) {
+        if let Some(&id) = self.interned.indices.get(&ty) {
+            self.record_type_intern(id);
             return id;
         }
-        let id = TyId(self.values.len().try_into().expect("type table exhausted"));
-        self.depths.push(self.depth(&ty));
-        self.bound_regions.push(self.contains_bound(&ty));
-        self.values.push(ty.clone());
-        self.indices.insert(ty, id);
+        let reserved = self.editor_slot(&ty);
+        let id = reserved.unwrap_or_else(|| {
+            TyId(
+                self.values()
+                    .len()
+                    .try_into()
+                    .expect("type table exhausted"),
+            )
+        });
+        let depth = self.depth(&ty);
+        let contains_bound = self.contains_bound(&ty);
+        let interned = Arc::make_mut(&mut self.interned);
+        if reserved.is_some() {
+            let index = id.0 as usize;
+            interned.depths[index] = depth;
+            interned.bound_regions[index] = contains_bound;
+            interned.values[index] = ty.clone();
+        } else {
+            interned.depths.push(depth);
+            interned.bound_regions.push(contains_bound);
+            interned.values.push(ty.clone());
+        }
+        interned.indices.insert(ty, id);
+        if let Some(order) = &mut interned.insertion_order {
+            order.push(id);
+        }
+        self.record_type_intern(id);
         id
     }
     fn contains_bound(&self, ty: &Ty) -> bool {
         let child = |id: TyId| {
-            self.bound_regions
+            self.interned
+                .bound_regions
                 .get(id.0 as usize)
                 .copied()
                 .unwrap_or(false)
@@ -229,7 +270,13 @@ impl TypeContext {
         }
     }
     fn depth(&self, ty: &Ty) -> u16 {
-        let child = |id: TyId| self.depths.get(id.0 as usize).copied().unwrap_or(0);
+        let child = |id: TyId| {
+            self.interned
+                .depths
+                .get(id.0 as usize)
+                .copied()
+                .unwrap_or(0)
+        };
         let depth = match ty {
             Ty::Named { arguments, .. } | Ty::Dynamic { arguments, .. } => arguments
                 .iter()
@@ -265,7 +312,7 @@ impl TypeContext {
         depth.saturating_add(1)
     }
     pub(crate) fn nesting(&self, ty: TyId) -> u16 {
-        self.depths[ty.0 as usize]
+        self.interned.depths[ty.0 as usize]
     }
     pub(crate) fn instantiate_alias(
         &mut self,
@@ -288,11 +335,40 @@ impl TypeContext {
             .ok_or_else(|| instantiation.error.unwrap_or(ConstError::Limit))
     }
     pub fn get(&self, id: TyId) -> &Ty {
-        &self.values[id.0 as usize]
+        &self.values()[id.0 as usize]
     }
     pub fn values(&self) -> &[Ty] {
-        &self.values
+        &self.interned.values
     }
+
+    pub(crate) fn interned_type_count(&self) -> usize {
+        self.interned.indices.len()
+    }
+
+    /// Type queries can append to these tables, including activating reserved
+    /// editor slots. Compare the counts to detect that state change.
+    pub(crate) fn interning_state(&self) -> InterningState {
+        InterningState {
+            types: self.interned_type_count(),
+            constants: self.constants.indices.len(),
+            effect_rows: self.effect_rows().len(),
+            regions: self.next_region,
+        }
+    }
+
+    pub(crate) fn type_in_intern_order(&self, index: usize) -> Option<TyId> {
+        if let Some(order) = &self.interned.insertion_order {
+            return order.get(index).copied();
+        }
+        (index < self.values().len()).then_some(TyId(index as u32))
+    }
+
+    pub(crate) fn interned_types(&self) -> impl Iterator<Item = (TyId, &Ty)> {
+        (0..self.interned_type_count())
+            .filter_map(|index| self.type_in_intern_order(index))
+            .map(|id| (id, self.get(id)))
+    }
+
     pub fn fresh_region(&mut self) -> Region {
         let region = Region::Infer(self.next_region);
         self.next_region += 1;
@@ -328,6 +404,27 @@ impl TypeContext {
     }
     pub fn integer(&self, ty: TyId) -> bool {
         matches!(self.get(ty), Ty::Integer { .. })
+    }
+    pub(crate) fn byte_slice_element(&self, ty: TyId) -> Option<TyId> {
+        let Ty::Reference {
+            mutable: false,
+            inner,
+            ..
+        } = *self.get(ty)
+        else {
+            return None;
+        };
+        let Ty::Slice(element) = *self.get(inner) else {
+            return None;
+        };
+        matches!(
+            self.get(element),
+            Ty::Integer {
+                signed: false,
+                bits: 8
+            }
+        )
+        .then_some(element)
     }
     pub fn compatible(&self, actual: TyId, expected: TyId) -> bool {
         if actual == expected || actual == TyId::ERROR || expected == TyId::ERROR {
@@ -605,7 +702,8 @@ impl TypeContext {
         true
     }
     pub fn display(&self, ty: TyId, symbols: &Interner, definitions: &[Definition]) -> String {
-        match self.get(ty) {
+        let kind = self.get(ty);
+        match kind {
             Ty::Error => "<error>".into(),
             Ty::Void => "void".into(),
             Ty::Bool => "bool".into(),
@@ -625,13 +723,22 @@ impl TypeContext {
             Ty::Named {
                 definition,
                 arguments,
+            }
+            | Ty::Dynamic {
+                trait_definition: definition,
+                arguments,
             } => {
                 let name = symbols.get(definitions[definition].name);
+                let prefix = if matches!(kind, Ty::Dynamic { .. }) {
+                    "dyn "
+                } else {
+                    ""
+                };
                 if arguments.is_empty() {
-                    name.to_owned()
+                    format!("{prefix}{name}")
                 } else {
                     format!(
-                        "{name}<{}>",
+                        "{prefix}{name}<{}>",
                         arguments
                             .iter()
                             .map(|&arg| self.display_argument(arg, symbols, definitions))
@@ -663,33 +770,10 @@ impl TypeContext {
             ),
             Ty::Slice(inner) => format!("[{}]", self.display(*inner, symbols, definitions)),
             Ty::Array { inner, length } => {
-                format!(
-                    "{}[{length}]",
-                    self.display_postfix_inner(*inner, symbols, definitions)
-                )
+                self.display_array(*inner, *length, symbols, definitions)
             }
-            Ty::SymbolicArray { inner, length } => format!(
-                "{}[{}]",
-                self.display_postfix_inner(*inner, symbols, definitions),
-                self.display_const(*length)
-            ),
-            Ty::Dynamic {
-                trait_definition,
-                arguments,
-            } => {
-                let name = symbols.get(definitions[trait_definition].name);
-                if arguments.is_empty() {
-                    format!("dyn {name}")
-                } else {
-                    format!(
-                        "dyn {name}<{}>",
-                        arguments
-                            .iter()
-                            .map(|&arg| self.display_argument(arg, symbols, definitions))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                }
+            Ty::SymbolicArray { inner, length } => {
+                self.display_array(*inner, self.display_const(*length), symbols, definitions)
             }
             Ty::Function {
                 parameters,
@@ -716,9 +800,10 @@ impl TypeContext {
         }
     }
 
-    fn display_postfix_inner(
+    fn display_array(
         &self,
         ty: TyId,
+        length: impl std::fmt::Display,
         symbols: &Interner,
         definitions: &[Definition],
     ) -> String {
@@ -729,9 +814,9 @@ impl TypeContext {
             self.get(ty),
             Ty::Function { .. } | Ty::ForAll { .. } | Ty::Reference { .. }
         ) {
-            format!("({inner})")
+            format!("({inner})[{length}]")
         } else {
-            inner
+            format!("{inner}[{length}]")
         }
     }
 
@@ -880,7 +965,7 @@ impl AliasInstantiation<'_> {
         }
     }
     fn visit(&mut self, ty: TyId) -> Option<TyId> {
-        if self.types.depths[ty.0 as usize] > 128 {
+        if self.types.nesting(ty) > 128 {
             return None;
         }
         if let Some(&resolved) = self.memo.get(&(ty, self.binders)) {
@@ -890,7 +975,7 @@ impl AliasInstantiation<'_> {
         let resolved = match self.types.get(ty).clone() {
             Ty::Parameter { owner, index } if owner == self.owner => {
                 let argument = self.arguments.get(index as usize)?.ty()?;
-                if self.types.depths[argument.0 as usize] > 128 {
+                if self.types.nesting(argument) > 128 {
                     return None;
                 }
                 return self.types.shift_bound_regions(argument, self.binders);
@@ -1018,4 +1103,27 @@ pub(crate) fn builtin_kind(name: &str) -> Option<Ty> {
         }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloned_type_contexts_share_existing_types_and_isolate_new_types() {
+        let original = TypeContext::new();
+        let mut fork = original.clone();
+        assert_eq!(fork.intern(Ty::Bool), TyId::BOOL);
+        assert!(Arc::ptr_eq(&original.interned, &fork.interned));
+
+        let ty = Ty::Array {
+            inner: TyId::BOOL,
+            length: 17,
+        };
+        let new = fork.intern(ty.clone());
+        assert_eq!(fork.get(new), &ty);
+        assert_eq!(fork.intern(ty), new);
+        assert_eq!(new.0 as usize, original.values().len());
+        assert!(!Arc::ptr_eq(&original.interned, &fork.interned));
+    }
 }

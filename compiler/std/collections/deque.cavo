@@ -33,10 +33,10 @@ impl<T> VecDeque<T> {
 
     @effects() @bounded
     pub Option<&'a T> get<'a>(&'a self, usize index) {
-        if (index >= self.length) { return none; }
+        if (index >= self.length) { return None; }
         return match (self.slots.as_slice()[self.slot(index)]) {
-            Option::Some(ref item) => some(item),
-            Option::None => none,
+            .Some(ref item) => Some(item),
+            .None => None,
         };
     }
 
@@ -45,7 +45,7 @@ impl<T> VecDeque<T> {
 
     @effects() @bounded
     pub Option<&'a T> back<'a>(&'a self) {
-        if (self.length == 0) { return none; }
+        if (self.length == 0) { return None; }
         return self.get(self.length - 1);
     }
 
@@ -65,46 +65,46 @@ impl<T> VecDeque<T> {
 
     @effects(alloc, free_memory, write_memory, poll, cancel, drop(T))
     Result<void, AllocError> grow(&mut self) {
-        if (self.limit > usize::MAX / 2) { return Result::Err(AllocError {}); }
+        if (self.limit > usize::MAX / 2) { return Err(AllocError {}); }
         usize target = if (self.limit == 0) { 4 } else { self.limit * 2 };
         usize additional = target - self.slots.len();
         self.slots.reserve(additional)?;
         while (self.slots.len() < target) {
-            if (self.slots.push(none).is_err()) { return Result::Err(AllocError {}); }
+            if (self.slots.push(None).is_err()) { return Err(AllocError {}); }
         }
         self.finish_growth();
-        return Result::Ok(());
+        return Ok(());
     }
 
     @effects(alloc, free_memory, write_memory, poll, cancel, drop(T))
     pub Result<void, AllocFailed<T>> push_back(&mut self, T value) {
         if (self.length == self.limit && self.grow().is_err()) {
-            return Result::Err(AllocFailed { value: move value });
+            return Err(AllocFailed { value: move value });
         }
         usize index = self.slot(self.length);
-        auto previous = mem::replace(&mut self.slots.as_mut_slice()[index], some(move value));
+        auto previous = mem::replace(&mut self.slots.as_mut_slice()[index], Some(move value));
         self.length += 1;
-        return Result::Ok(());
+        return Ok(());
     }
 
     @effects(alloc, free_memory, write_memory, poll, cancel, drop(T))
     pub Result<void, AllocFailed<T>> push_front(&mut self, T value) {
         if (self.length == self.limit && self.grow().is_err()) {
-            return Result::Err(AllocFailed { value: move value });
+            return Err(AllocFailed { value: move value });
         }
         usize index = if (self.head == 0) { self.limit - 1 } else { self.head - 1 };
-        auto previous = mem::replace(&mut self.slots.as_mut_slice()[index], some(move value));
+        auto previous = mem::replace(&mut self.slots.as_mut_slice()[index], Some(move value));
         self.head = index;
         self.length += 1;
-        return Result::Ok(());
+        return Ok(());
     }
 
     @effects(write_memory, free_memory, poll, cancel, drop(T))
     pub Option<T> pop_front(&mut self) {
-        if (self.length == 0) { return none; }
+        if (self.length == 0) { return None; }
         if (self.relocated != 0) { self.finish_growth(); }
         usize index = self.head;
-        auto value = mem::replace(&mut self.slots.as_mut_slice()[index], none);
+        auto value = mem::replace(&mut self.slots.as_mut_slice()[index], None);
         self.head = if (index + 1 == self.limit) { 0 } else { index + 1 };
         self.length -= 1;
         return move value;
@@ -112,10 +112,10 @@ impl<T> VecDeque<T> {
 
     @effects(write_memory, free_memory, poll, cancel, drop(T))
     pub Option<T> pop_back(&mut self) {
-        if (self.length == 0) { return none; }
+        if (self.length == 0) { return None; }
         if (self.relocated != 0) { self.finish_growth(); }
         usize index = self.slot(self.length - 1);
-        auto value = mem::replace(&mut self.slots.as_mut_slice()[index], none);
+        auto value = mem::replace(&mut self.slots.as_mut_slice()[index], None);
         self.length -= 1;
         return move value;
     }
@@ -126,7 +126,7 @@ pub struct HashSet<T> { HashMap<T, bool> entries; }
 impl<T: Hash> HashSet<T> {
     @effects(*)
     pub Result<Self, io::Error> new() {
-        return Result::Ok(Self { entries: HashMap::<T, bool>::new()? });
+        return Ok(Self { entries: HashMap::<T, bool>::new()? });
     }
 
     @effects(*)
@@ -146,8 +146,8 @@ impl<T: Hash> HashSet<T> {
     @effects(*)
     pub Result<bool, AllocFailed<T>> insert(&mut self, T value) {
         return match (self.entries.insert(move value, true)) {
-            Result::Ok(old) => Result::Ok(old.is_none()),
-            Result::Err(error) => Result::Err(AllocFailed { value: move error.key }),
+            .Ok(old) => Ok(old.is_none()),
+            .Err(error) => Err(AllocFailed { value: move error.key }),
         };
     }
 
@@ -157,8 +157,8 @@ impl<T: Hash> HashSet<T> {
     @effects(write_memory, poll, cancel)
     pub Option<&'a T> next<'a>(&'a self, &mut usize cursor) {
         return match (self.entries.next_entry(cursor)) {
-            Option::Some(entry) => some(entry.key),
-            Option::None => none,
+            .Some(entry) => Some(entry.key),
+            .None => None,
         };
     }
 }

@@ -25,26 +25,26 @@ i32 output_raw(&[u8] argv, &[u8] input, bool feed_input, &mut u32 kind, &mut i32
 Result<void, Error> append_argument(&mut Vec<u8> output, &str argument, usize index) {
     auto bytes = std::str::as_bytes(argument);
     usize length = slice::len(bytes);
-    if (length >= MAX_ARGUMENT_BYTES - output.len()) { return Result::Err(Error::ArgumentBytes); }
+    if (length >= MAX_ARGUMENT_BYTES - output.len()) { return Err(Error::ArgumentBytes); }
     for (usize position = 0; position < length; position += 1) {
-        if (bytes[position] == 0) { return Result::Err(Error::InteriorNul(index)); }
+        if (bytes[position] == 0) { return Err(Error::InteriorNul(index)); }
     }
     std::vec::extend_bytes(output, bytes, 0, length)?;
     std::vec::extend_bytes(output, &[0u8], 0, 1)?;
-    return Result::Ok(());
+    return Ok(());
 }
 
 @effects(alloc, write_memory, free_memory, poll, cancel)
 Result<Vec<u8>, Error> encode_arguments(&str program, &[&str] arguments) {
-    if (std::str::is_empty(program)) { return Result::Err(Error::EmptyProgram); }
+    if (std::str::is_empty(program)) { return Err(Error::EmptyProgram); }
     usize count = slice::len(arguments);
-    if (count > MAX_ARGUMENTS) { return Result::Err(Error::TooManyArguments); }
+    if (count > MAX_ARGUMENTS) { return Err(Error::TooManyArguments); }
     auto argv = Vec::<u8>::new();
     append_argument(&mut argv, program, 0)?;
     for (usize index = 0; index < count; index += 1) {
         append_argument(&mut argv, arguments[index], index + 1)?;
     }
-    return Result::Ok(move argv);
+    return Ok(move argv);
 }
 
 @effects() @bounded
@@ -58,7 +58,7 @@ ExitStatus exit_status(u32 kind, i32 value) {
 @effects(io::OsStream, alloc, free_memory)
 pub Result<ExitStatus, Error> status(&str program, &[&str] arguments) {
     auto argv = encode_arguments(program, arguments)?;
-    return status_encoded(argv.as_slice(), std::str::as_bytes(""), false);
+    return status_encoded(argv.as_slice(), b"", false);
 }
 
 @effects(io::OsStream)
@@ -66,8 +66,8 @@ Result<ExitStatus, Error> status_encoded(&[u8] argv, &[u8] input, bool feed_inpu
     u32 kind = 0;
     i32 value = 0;
     i32 code = status_raw(argv, input, feed_input, &mut kind, &mut value);
-    if (code != 0) { return Result::Err(Error::Os(io::Error { code, written: 0 })); }
-    return Result::Ok(exit_status(kind, value));
+    if (code != 0) { return Err(Error::Os(io::Error { code, written: 0 })); }
+    return Ok(exit_status(kind, value));
 }
 
 @effects(io::OsStream, alloc, free_memory)
@@ -79,9 +79,9 @@ pub Result<Output, Error> output(&str program, &[&str] arguments) {
 // the direct child and report OutputLimit. Stdin and the environment are inherited.
 @effects(io::OsStream, alloc, free_memory)
 pub Result<Output, Error> output_with_limit(&str program, &[&str] arguments, usize limit) {
-    if (limit > MAX_CAPTURE_BYTES) { return Result::Err(Error::OutputLimit); }
+    if (limit > MAX_CAPTURE_BYTES) { return Err(Error::OutputLimit); }
     auto argv = encode_arguments(program, arguments)?;
-    return output_encoded(argv.as_slice(), std::str::as_bytes(""), false, limit);
+    return output_encoded(argv.as_slice(), b"", false, limit);
 }
 
 @effects(io::OsStream, alloc, free_memory)
@@ -94,9 +94,9 @@ Result<Output, Error> output_encoded(&[u8] argv, &[u8] input, bool feed_input, u
     usize stderr_count = 0;
     i32 code = output_raw(argv, input, feed_input, &mut kind, &mut value, stdout.as_mut_slice(), stderr.as_mut_slice(),
                           &mut stdout_count, &mut stderr_count);
-    if (code == CAPTURE_LIMIT) { return Result::Err(Error::OutputLimit); }
-    if (code != 0) { return Result::Err(Error::Os(io::Error { code, written: 0 })); }
+    if (code == CAPTURE_LIMIT) { return Err(Error::OutputLimit); }
+    if (code != 0) { return Err(Error::Os(io::Error { code, written: 0 })); }
     stdout.truncate(stdout_count);
     stderr.truncate(stderr_count);
-    return Result::Ok(Output { status: exit_status(kind, value), stdout: move stdout, stderr: move stderr });
+    return Ok(Output { status: exit_status(kind, value), stdout: move stdout, stderr: move stderr });
 }

@@ -1,5 +1,5 @@
 //! Check source and MIR, then instantiate the requested concrete roots.
-use super::Compilation;
+use super::{Cancelled, Compilation};
 use crate::{
     contracts,
     diagnostic::Diagnostic,
@@ -7,30 +7,64 @@ use crate::{
     source::{self, FileId},
     stdlib,
 };
+use std::{
+    collections::{BTreeSet, HashSet},
+    sync::atomic::AtomicBool,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AnalysisPath {
     SourceCfg,
     ExecutionMir,
 }
+
+enum MirCheck {
+    Audit,
+    Plain,
+    Reference,
+}
+
 struct CheckedInput {
     program: hir::Program,
     summaries: Vec<external::SummaryReport>,
     path: AnalysisPath,
 }
 
+pub(crate) struct CheckedPackage {
+    pub hir: hir::Program,
+    pub mir: mir::Program,
+    pub frames: Result<BTreeSet<hir::DefId>, String>,
+}
+
 impl Compilation {
+    /// Check with the compatibility report used by `--emit=local`.
     pub fn check(&mut self) -> Option<hir::Program> {
-        let mut input = self.prepare_input()?;
-        if input.path == AnalysisPath::ExecutionMir {
-            self.build_mir(&mut input.program, &input.summaries)?;
+        let mut input = self.prepare_input_with_report(true)?;
+        match input.path {
+            AnalysisPath::ExecutionMir => {
+                self.build_mir(&mut input.program, &input.summaries)?;
+            }
+            AnalysisPath::SourceCfg => {
+                self.check_mir_borrow_budget(&mut input.program, &input.summaries)?;
+            }
         }
         Some(input.program)
     }
 
+    pub(crate) fn check_semantics(&mut self) -> Option<hir::Program> {
+        let mut input = self.prepare_input()?;
+        let mir = self.analyze_mir(&mut input.program, &input.summaries, MirCheck::Plain)?;
+        self.report_mir_coverage(&mir, &input.program);
+        Some(input.program)
+    }
+
     fn prepare_input(&mut self) -> Option<CheckedInput> {
+        self.prepare_input_with_report(false)
+    }
+
+    fn prepare_input_with_report(&mut self, legacy_report: bool) -> Option<CheckedInput> {
         let mut program = self.check_types()?;
-        let (summaries, path) = self.prepare_program(&mut program)?;
+        let (summaries, path) = self.prepare_program(&mut program, legacy_report)?;
         Some(CheckedInput {
             program,
             summaries,
@@ -41,6 +75,7 @@ impl Compilation {
     fn prepare_program(
         &mut self,
         program: &mut hir::Program,
+        legacy_report: bool,
     ) -> Option<(Vec<external::SummaryReport>, AnalysisPath)> {
         stdlib::reachability::retain(self, program);
         if let Some(input) = self.primary_input_span() {
@@ -59,20 +94,15 @@ impl Compilation {
         if !self.diagnostics.is_empty() {
             return None;
         }
-        let path = if sema::requires_execution_mir(program) {
+        let path = if !legacy_report || local::requires_execution_mir(program) {
             sema::validate_moves(program, &self.ast, &mut self.diagnostics);
-            sema::suggest_copy(program, &self.symbols, &mut self.diagnostics);
+            self.suggest_copy(program);
             AnalysisPath::ExecutionMir
         } else {
             AnalysisPath::SourceCfg
         };
         let summaries = if path == AnalysisPath::ExecutionMir {
-            local::external_reports(
-                program,
-                bindings,
-                &self.external_summaries,
-                &mut self.diagnostics,
-            )
+            bindings.qualify(program, &self.external_summaries, &mut self.diagnostics)
         } else {
             let _ = self.check_local(program, bindings);
             self.local_analysis
@@ -86,49 +116,95 @@ impl Compilation {
         self.diagnostics.is_empty().then_some((summaries, path))
     }
 
-    /// Keep typed source locations available after diagnostics. A body-only
-    /// result is never passed to the full MIR analysis as a certificate.
+    /// Return navigation HIR, the check status and the input body count.
+    /// The workspace has loaded its standard imports before choosing `full`.
     pub(crate) fn check_editor(
         &mut self,
-        body: Option<source::Span>,
+        bodies: Option<&HashSet<source::Span>>,
         full: bool,
         cache: Option<&mut Option<Box<mir::editor::Cache>>>,
-    ) -> (hir::Program, bool) {
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(hir::Program, bool, usize), Cancelled> {
+        Cancelled::checkpoint(cancel)?;
+        self.warnings.clear();
         self.editor_effects = None;
         self.mir_analysis = None;
-        self.load_imported_std();
         let mut recovery = std::mem::take(&mut self.diagnostics);
         let _ = self
             .validate_input_modules()
             .and_then(|()| self.expand_derives());
         recovery.append(&mut self.diagnostics);
-        let mut program = self.resolve_source(body);
+        let types = cache
+            .as_deref()
+            .and_then(|saved| saved.as_deref())
+            .and_then(mir::editor::Cache::editor_context);
+        let resolved = self.resolve_editor_source(bodies, types, cancel);
         recovery.append(&mut self.diagnostics);
         self.diagnostics = recovery;
+        let mut program = resolved?;
+        let body_count = program.functions.len();
+        let navigable = |function: &hir::Function| {
+            self.navigation
+                .as_ref()
+                .is_none_or(|navigation| navigation.tracks_source(function.body.span.file))
+        };
         if !full {
             if self.diagnostics.is_empty() {
                 sema::validate_moves(&mut program, &self.ast, &mut self.diagnostics);
             }
-            return (program, false);
+            program.functions.retain(navigable);
+            return Ok((program, false, body_count));
         }
+        // Queries need all declarations and only bodies of sources the editor
+        // can address. MIR receives the original, complete program.
+        let mut navigation = program.clone_with_bodies(
+            program
+                .functions
+                .iter()
+                .filter(|body| navigable(body))
+                .cloned()
+                .collect(),
+        );
+        navigation.types.forget_editor_slots();
+        let checked = self.check_full_editor_program(program, cache, cancel)?;
+        Ok((navigation, checked, body_count))
+    }
+
+    fn check_full_editor_program(
+        &mut self,
+        program: hir::Program,
+        cache: Option<&mut Option<Box<mir::editor::Cache>>>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, Cancelled> {
+        Cancelled::checkpoint(cancel)?;
         if !self.validate_hir(&program) {
-            return (program, false);
+            return Ok(false);
         }
-        let Some(mut checked) = self.finish_types(program.clone()) else {
-            return (program, false);
+        Cancelled::checkpoint(cancel)?;
+        let Some(mut checked) = self.finish_types(program) else {
+            return Ok(false);
         };
-        let valid = self
-            .prepare_program(&mut checked)
-            .is_some_and(|(summaries, _)| {
-                if let Some(cache) = cache.filter(|_| {
-                    summaries.is_empty() && std::env::var_os("CAVO_LSP_FULL_MIR").is_none()
-                }) {
-                    self.check_editor_mir(&mut checked, cache)
-                } else {
-                    self.analyze_mir(&mut checked, &summaries, false).is_some()
-                }
-            });
-        (program, valid)
+        Cancelled::checkpoint(cancel)?;
+        let Some((summaries, _)) = self.prepare_program(&mut checked, false) else {
+            return Ok(false);
+        };
+        // MIR analysis takes ownership of the previous verified cache. Once
+        // admitted, it finishes and can seed even a newer workspace revision.
+        Cancelled::checkpoint(cancel)?;
+        let reference = std::env::var_os("CAVO_LSP_FULL_MIR").is_some();
+        if let Some(cache) = cache.filter(|_| summaries.is_empty() && !reference) {
+            return Ok(self.check_editor_mir(&mut checked, cache));
+        }
+        let check = if reference {
+            MirCheck::Reference
+        } else {
+            MirCheck::Plain
+        };
+        let Some(mir) = self.analyze_mir(&mut checked, &summaries, check) else {
+            return Ok(false);
+        };
+        self.report_mir_coverage(&mir, &checked);
+        Ok(true)
     }
 
     fn check_editor_mir(
@@ -137,9 +213,10 @@ impl Compilation {
         cache: &mut Option<Box<mir::editor::Cache>>,
     ) -> bool {
         use mir::editor::Failure;
-        match mir::editor::analyze(hir, &self.symbols, &self.sources, cache) {
+        match mir::editor::analyze(hir, &self.symbols, &self.sources, &self.stdlib_files, cache) {
             Ok(analysis) => {
                 self.diagnostics.extend(analysis.diagnostics);
+                self.warnings.extend(analysis.warnings);
                 self.editor_effects = Some(analysis.effects);
                 return self.diagnostics.is_empty();
             }
@@ -177,8 +254,16 @@ impl Compilation {
             );
         }
         self.local_analysis = Some(report);
-        sema::suggest_copy(program, &self.symbols, &mut self.diagnostics);
+        self.suggest_copy(program);
         self.diagnostics.is_empty().then_some(())
+    }
+
+    fn suggest_copy(&mut self, program: &mut hir::Program) {
+        let copy_derive = self
+            .derives
+            .core_traits
+            .contains_key(&crate::derive::DerivedTrait::Copy);
+        sema::suggest_copy(program, &self.symbols, &mut self.diagnostics, copy_derive);
     }
 
     /// Structured expressions are checked on their actual execution CFG. The
@@ -190,11 +275,30 @@ impl Compilation {
         Some((input.program, mir))
     }
 
-    pub(crate) fn check_cached_interface(&mut self) -> Option<(hir::Program, mir::Program)> {
+    fn prepare_package(&mut self) -> Option<CheckedInput> {
         self.capture_interface_effects = true;
-        let mut input = self.prepare_input()?;
-        let mir = self.analyze_mir(&mut input.program, &input.summaries, false)?;
-        Some((input.program, mir))
+        self.prepare_input()
+    }
+
+    pub(crate) fn check_package_templates(&mut self) -> Option<hir::Program> {
+        let mut input = self.prepare_package()?;
+        self.analyze_mir(&mut input.program, &input.summaries, MirCheck::Plain)?;
+        Some(input.program)
+    }
+
+    pub(crate) fn check_package_interface(&mut self) -> Option<CheckedPackage> {
+        let mut input = self.prepare_package()?;
+        let (mir, frames) = self.inspect_mir(
+            &mut input.program,
+            &input.summaries,
+            MirCheck::Plain,
+            |analysis, symbols| analysis.package_frames(symbols),
+        )?;
+        Some(CheckedPackage {
+            hir: input.program,
+            mir,
+            frames,
+        })
     }
 
     pub(crate) fn check_native_function_templates(
@@ -231,7 +335,7 @@ impl Compilation {
                 .filter(|f| live[f.definition.0 as usize])
                 .cloned(),
         );
-        self.analyze_mir(&mut input.program, &input.summaries, false)?;
+        self.analyze_mir(&mut input.program, &input.summaries, MirCheck::Plain)?;
         // Concrete selection must still see the original impls, implicit
         // drops and generated bodies when specializing the changed callers.
         for id in opaque {
@@ -323,32 +427,63 @@ impl Compilation {
         hir: &mut hir::Program,
         summaries: &[external::SummaryReport],
     ) -> Option<mir::Program> {
-        self.analyze_mir(hir, summaries, true)
+        self.analyze_mir(hir, summaries, MirCheck::Audit)
+    }
+
+    fn check_mir_borrow_budget(
+        &mut self,
+        hir: &mut hir::Program,
+        summaries: &[external::SummaryReport],
+    ) -> Option<()> {
+        // Source CFG still supplies the detailed ownership diagnostics on
+        // this path. A check receipt also requires MIR borrow analysis to fit
+        // its budget, regardless of which path reports semantic diagnostics.
+        let mir = self.checked_mir(hir)?;
+        let borrows = mir::borrow::analyze_validated(&mir, hir, summaries);
+        if let Some(diagnostic) = borrows.limit_diagnostic(hir, &self.symbols) {
+            self.diagnostics.push(diagnostic);
+            return None;
+        }
+        Some(())
     }
 
     fn analyze_mir(
         &mut self,
         hir: &mut hir::Program,
         summaries: &[external::SummaryReport],
-        audit_snapshot: bool,
+        check: MirCheck,
     ) -> Option<mir::Program> {
+        self.inspect_mir(hir, summaries, check, |_, _| ())
+            .map(|(mir, ())| mir)
+    }
+
+    fn inspect_mir<T>(
+        &mut self,
+        hir: &mut hir::Program,
+        summaries: &[external::SummaryReport],
+        check: MirCheck,
+        inspect: impl FnOnce(&mut mir::BoundAnalysis<'_>, &crate::symbol::Interner) -> T,
+    ) -> Option<(mir::Program, T)> {
         let mir = self.checked_mir(hir)?;
-        match mir::analyze(&mir, hir, &self.symbols, summaries, &self.sources) {
-            Ok(analysis) => {
-                self.contract_audit
-                    .dependencies(&analysis.contracts, hir, &self.symbols);
-                if audit_snapshot {
-                    self.contract_context.snapshot = Some(contracts::audit_snapshot(
-                        &mir,
-                        hir,
-                        &self.sources,
-                        &self.symbols,
-                        summaries,
-                    ));
-                }
-                analysis.diagnostics(&mut self.diagnostics);
-                self.mir_analysis = Some(analysis);
-            }
+        let borrow_check = match check {
+            MirCheck::Reference => mir::BorrowCheck::Separate,
+            MirCheck::Audit | MirCheck::Plain => mir::BorrowCheck::Shared,
+        };
+        let lifetime = if matches!(check, MirCheck::Audit) {
+            mir::ReportLifetime::Detached
+        } else {
+            mir::ReportLifetime::Borrowed
+        };
+        let mut bound = match mir::analyze_bound(
+            &mir,
+            hir,
+            &self.symbols,
+            summaries,
+            &self.sources,
+            borrow_check,
+            lifetime,
+        ) {
+            Ok(bound) => bound,
             Err(error) => {
                 if let Some(span) = error.span.or_else(|| self.primary_input_span()) {
                     self.diagnostics
@@ -356,8 +491,37 @@ impl Compilation {
                 }
                 return None;
             }
+        };
+        self.contract_audit
+            .dependencies(&bound.analysis().contracts, bound.hir(), &self.symbols);
+        if matches!(check, MirCheck::Audit) {
+            self.contract_context.snapshot = Some(contracts::audit_snapshot(
+                &mir,
+                bound.hir(),
+                &self.sources,
+                &self.symbols,
+                summaries,
+            ));
         }
-        self.diagnostics.is_empty().then_some(mir)
+        bound.analysis().diagnostics(&mut self.diagnostics);
+        let inspected = self
+            .diagnostics
+            .is_empty()
+            .then(|| inspect(&mut bound, &self.symbols));
+        self.mir_analysis = Some(bound.into_analysis());
+        Some((mir, inspected?))
+    }
+
+    pub(crate) fn report_mir_coverage(&mut self, mir: &mir::Program, hir: &hir::Program) {
+        if let Some(analysis) = &self.mir_analysis {
+            self.warnings.extend(mir::coverage_warnings(
+                mir,
+                hir,
+                &analysis.borrows,
+                &analysis.effects,
+                &self.stdlib_files,
+            ));
+        }
     }
 
     fn checked_mir(&mut self, hir: &mut hir::Program) -> Option<mir::Program> {
@@ -418,5 +582,46 @@ impl Compilation {
             self.diagnostics
                 .push(Diagnostic::error(code, message, span));
         }
+    }
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+
+    #[test]
+    fn editor_checks_bodies_outside_the_navigation_sources() {
+        let mut compilation = Compilation::default();
+        compilation.load_bundled(
+            "<std/editor_test.cavo>",
+            "module std::editor_test; i32 invalid_bundled() { i32 x = 1; auto loan = &x; x = 2; return *loan; }",
+        );
+        let file = compilation
+            .sources
+            .add("main.cavo", "module app; i32 main() { return 0; }".into())
+            .unwrap();
+        compilation.parse(file);
+        compilation.navigation = Some(sema::Navigation::for_editor([file]));
+
+        let (navigation, checked, bodies) = compilation
+            .check_editor(None, true, Some(&mut None), None)
+            .unwrap();
+        assert!(!checked);
+        assert_eq!(bodies, 2);
+        assert_eq!(navigation.functions.len(), 1);
+        assert_eq!(navigation.functions[0].body.span.file, file);
+        assert!(
+            navigation.definitions.iter().any(|definition| {
+                compilation.symbols.get(definition.name) == "invalid_bundled"
+            })
+        );
+        assert!(
+            compilation
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "E-BORROW-CONFLICT"),
+            "{:?}",
+            compilation.diagnostics
+        );
     }
 }

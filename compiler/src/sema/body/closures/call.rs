@@ -67,9 +67,20 @@ impl Body<'_, '_> {
         span: Span,
     ) -> ExprId {
         if kind == ClosureKind::FnOnce {
-            if borrowed.is_some() || self.closure_place(callee) {
-                report(self.context.diagnostics, Diagnostic::error("E-CLOSURE-MOVE", "calling this closure consumes its environment", span)
-                    .help("call a stored closure as `(move closure)(...)`; a borrowed closure cannot be consumed"));
+            if borrowed.is_some() {
+                report(
+                    self.context.diagnostics,
+                    Diagnostic::error(
+                        "E-CLOSURE-MOVE",
+                        "calling this closure consumes its environment",
+                        span,
+                    )
+                    .help("call the owned closure directly; a borrowed closure cannot be consumed"),
+                );
+                return callee;
+            }
+            if self.closure_place(callee) {
+                return self.consume_receiver(callee, span);
             }
             return callee;
         }

@@ -1,4 +1,4 @@
-use super::{Context, literal};
+use super::{Context, LoopState, literal, navigation::EditorBody};
 mod atomic;
 mod calls;
 mod comparison;
@@ -25,6 +25,7 @@ use std::collections::{HashMap, HashSet};
 mod callable_bounds;
 mod closures;
 mod deferred;
+mod editor_scopes;
 mod format;
 mod function_values;
 mod methods;
@@ -46,9 +47,15 @@ pub(super) fn check_function(
         _ => Vec::new(),
     };
     let mut checker = Body::new(context, module, definition, body.span);
+    let first_clause = source
+        .clauses
+        .first()
+        .map(|clause| checker.context.ast.expr(clause.predicate).span);
+    checker.start_editor_body(body.span, first_clause);
     let result = checker.function.result;
     for (parameter, ty) in source.parameters.iter().zip(parameters) {
         let local = checker.bind(parameter.name, ty, true, Init::Initialized);
+        checker.record_editor_binding(local, parameter.name.span.end);
         checker.function.parameters.push(local);
     }
     for clause in &source.clauses {
@@ -63,6 +70,7 @@ pub(super) fn check_function(
         .insert(definition, checker.function.clone());
     let (checked, falls_through) = checker.block(body);
     checker.function.body = checked;
+    checker.finish_editor_body();
     if falls_through && result != TyId::VOID && result != TyId::ERROR {
         checker.context.error(
             "E-RETURN-MISSING",
@@ -113,8 +121,10 @@ struct Body<'a, 'b> {
     definition: DefId,
     generic_types: HashMap<Symbol, TyId>,
     scopes: Vec<HashMap<Symbol, LocalId>>,
+    editor_body: Option<EditorBody>,
     states: Vec<Init>,
-    loop_locals: Vec<usize>,
+    loops: Vec<LoopState>,
+    divergent_loops: HashSet<StmtId>,
     depth: usize,
     expression_frames: usize,
     in_contract: bool,
@@ -150,8 +160,10 @@ impl<'a, 'b> Body<'a, 'b> {
             definition,
             generic_types,
             scopes: vec![HashMap::new()],
+            editor_body: None,
             states: Vec::new(),
-            loop_locals: Vec::new(),
+            loops: Vec::new(),
+            divergent_loops: HashSet::new(),
             depth: 0,
             expression_frames: 0,
             in_contract: false,
@@ -182,21 +194,21 @@ impl<'a, 'b> Body<'a, 'b> {
     fn clause(&mut self, clause: &ast::Clause) -> hir::Clause {
         self.in_contract = true;
         self.old_allowed = clause.kind == ast::ClauseKind::Ensures;
-        self.scopes.push(HashMap::new());
+        let span = self.context.ast.expr(clause.predicate).span;
+        self.enter_name_scope(span);
         let result_local =
             if clause.kind == ast::ClauseKind::Ensures && self.function.result != TyId::VOID {
                 self.context.symbols.lookup("result").map(|symbol| {
-                    let name = ast::Name {
-                        symbol,
-                        span: self.context.ast.expr(clause.predicate).span,
-                    };
-                    self.bind(name, self.function.result, false, Init::Initialized)
+                    let name = ast::Name { symbol, span };
+                    let local = self.bind(name, self.function.result, false, Init::Initialized);
+                    self.record_editor_binding(local, span.start);
+                    local
                 })
             } else {
                 None
             };
         let predicate = self.expression(clause.predicate, Some(TyId::BOOL));
-        self.scopes.pop();
+        self.leave_name_scope();
         self.in_contract = false;
         self.old_allowed = false;
         hir::Clause {
@@ -409,15 +421,9 @@ impl<'a, 'b> Body<'a, 'b> {
         self.add_expr(H::Error, TyId::ERROR, span)
     }
     fn block(&mut self, source: &ast::Block) -> (hir::Block, bool) {
-        self.scopes.push(HashMap::new());
-        let mut statements = Vec::new();
-        let mut falls_through = true;
-        for &statement in &source.statements {
-            let (statement, falls) = self.statement(statement);
-            statements.push(statement);
-            falls_through &= falls;
-        }
-        self.scopes.pop();
+        self.enter_name_scope(source.span);
+        let (statements, falls_through) = self.statements(&source.statements);
+        self.leave_name_scope();
         (
             hir::Block {
                 statements,
@@ -425,6 +431,24 @@ impl<'a, 'b> Body<'a, 'b> {
             },
             falls_through,
         )
+    }
+    fn statements(&mut self, source: &[ast::StmtId]) -> (Vec<StmtId>, bool) {
+        let mut statements = Vec::with_capacity(source.len());
+        let mut falls = true;
+        for &id in source {
+            let saved = self
+                .loops
+                .last()
+                .filter(|_| !falls)
+                .map(|state| state.has_break);
+            let (statement, next) = self.statement(id);
+            if let Some(saved) = saved {
+                self.loops.last_mut().expect("enclosing loop").has_break = saved;
+            }
+            statements.push(statement);
+            falls &= next;
+        }
+        (statements, falls)
     }
     fn check_contract_loop(&mut self, source: &ast::Stmt) {
         if self.contract_depth == 0
@@ -480,21 +504,21 @@ impl<'a, 'b> Body<'a, 'b> {
                         Init::Uninitialized
                     },
                 );
+                self.record_editor_binding(local, source.span.end);
                 if let Some(value) = constant {
                     self.constant_values.insert(local, value);
                 }
                 S::Declare { local, initializer }
             }
-            StmtKind::Expression(expression) => {
-                let value = self.expression(*expression, None);
-                if super::tasks::contains_task(&self.context.program, self.ty(value), 0) {
-                    self.context.error("E-TASK-MUST-USE", "task admission and observation handles must be bound or explicitly ignored", source.span);
-                }
-                falls = !self.expression_diverges(value);
-                S::Expression(value)
+            StmtKind::Expression(expression) | StmtKind::Discard(expression) => {
+                let discard = matches!(source.kind, StmtKind::Discard(_));
+                let (statement, continues) =
+                    self.expression_statement(*expression, discard, source.span);
+                falls = continues;
+                statement
             }
             StmtKind::Assign { target, op, value } => {
-                let target = self.place_expression(*target, op.is_some());
+                let target = self.place_expression(*target);
                 let ty = self.ty(target);
                 let value = self.expression(*value, Some(ty));
                 if op.is_some_and(|op| !self.valid_operator(op, ty)) && ty != TyId::ERROR {
@@ -509,7 +533,7 @@ impl<'a, 'b> Body<'a, 'b> {
                     let binding = &self.function.locals[slot];
                     if !binding.mutable
                         && (self.states[slot] != Init::Uninitialized
-                            || self.loop_locals.iter().any(|&base| slot < base))
+                            || self.loops.iter().any(|state| slot < state.first_local))
                     {
                         self.context.error(
                             "E-ASSIGN-CONST",
@@ -581,9 +605,9 @@ impl<'a, 'b> Body<'a, 'b> {
             StmtKind::While { condition, body } => {
                 let condition = self.expression(*condition, Some(TyId::BOOL));
                 let before = self.states.clone();
-                self.loop_locals.push(self.function.locals.len());
+                self.loops.push(LoopState::new(self.function.locals.len()));
                 let (body, _) = self.block(body);
-                self.loop_locals.pop();
+                self.loops.pop();
                 self.merge_loop(&before);
                 S::While { condition, body }
             }
@@ -593,22 +617,10 @@ impl<'a, 'b> Body<'a, 'b> {
                 update,
                 body,
             } => {
-                self.scopes.push(HashMap::new());
-                let initialize = initialize.map(|id| self.statement(id).0);
-                let condition = condition.map(|id| self.expression(id, Some(TyId::BOOL)));
-                let before = self.states.clone();
-                self.loop_locals.push(self.function.locals.len());
-                let (body, _) = self.block(body);
-                let update = update.map(|id| self.statement(id).0);
-                self.loop_locals.pop();
-                self.merge_loop(&before);
-                self.scopes.pop();
-                S::For {
-                    initialize,
-                    condition,
-                    update,
-                    body,
-                }
+                let (statement, continues) =
+                    self.for_statement(*initialize, *condition, *update, body, source.span);
+                falls = continues;
+                statement
             }
             StmtKind::ForIn {
                 variable,
@@ -616,7 +628,10 @@ impl<'a, 'b> Body<'a, 'b> {
                 body,
             } => self.iteration(variable, *iterable, body, source.span),
             StmtKind::Break | StmtKind::Continue => {
-                if self.loop_locals.is_empty() {
+                let is_break = matches!(source.kind, StmtKind::Break);
+                if let Some(state) = self.loops.last_mut() {
+                    state.has_break |= is_break;
+                } else {
                     self.context.error(
                         "E-CONTROL-LOOP",
                         "break/continue requires a loop",
@@ -624,11 +639,7 @@ impl<'a, 'b> Body<'a, 'b> {
                     );
                 }
                 falls = false;
-                if matches!(source.kind, StmtKind::Break) {
-                    S::Break
-                } else {
-                    S::Continue
-                }
+                if is_break { S::Break } else { S::Continue }
             }
             StmtKind::StaticAssert(assertion) => self.static_assertion(assertion),
             StmtKind::Empty => S::Empty,
@@ -651,8 +662,66 @@ impl<'a, 'b> Body<'a, 'b> {
             StmtKind::Defer { when, body } => self.deferred(body, *when),
             StmtKind::Error => S::Error,
         };
-        (self.add_stmt(kind, source.span), falls)
+        let diverging_loop = !falls && matches!(kind, S::For { .. });
+        let id = self.add_stmt(kind, source.span);
+        if diverging_loop {
+            self.divergent_loops.insert(id);
+        }
+        (id, falls)
     }
+
+    fn expression_statement(
+        &mut self,
+        source: ast::ExprId,
+        discard: bool,
+        span: Span,
+    ) -> (S, bool) {
+        let value = self.expression(source, None);
+        if !discard && super::tasks::contains_task(&self.context.program, self.ty(value), 0) {
+            self.context.error(
+                "E-TASK-MUST-USE",
+                "task admission and observation handles must be bound or explicitly ignored",
+                span,
+            );
+        }
+        let statement = if discard {
+            S::Discard(value)
+        } else {
+            S::Expression(value)
+        };
+        (statement, !self.expression_diverges(value))
+    }
+
+    fn for_statement(
+        &mut self,
+        initialize: Option<ast::StmtId>,
+        condition: Option<ast::ExprId>,
+        update: Option<ast::StmtId>,
+        body: &ast::Block,
+        span: Span,
+    ) -> (S, bool) {
+        self.enter_name_scope(span);
+        let initialize = initialize.map(|id| self.statement(id).0);
+        let condition = condition.map(|id| self.expression(id, Some(TyId::BOOL)));
+        let before = self.states.clone();
+        self.loops.push(LoopState::new(self.function.locals.len()));
+        let (body, _) = self.block(body);
+        let update = update.map(|id| self.statement(id).0);
+        let state = self.loops.pop().expect("checked loop body");
+        self.merge_loop(&before);
+        self.leave_name_scope();
+        let falls = condition.is_some() || state.has_break;
+        (
+            S::For {
+                initialize,
+                condition,
+                update,
+                body,
+            },
+            falls,
+        )
+    }
+
     fn restore(&mut self, before: &[Init]) {
         self.states[..before.len()].copy_from_slice(before);
     }
@@ -743,7 +812,7 @@ impl<'a, 'b> Body<'a, 'b> {
                 if path.len() == 1
                     && let Some(local) = self.find_local(path[0].symbol)
                 {
-                    return self.read_local(local, source.span);
+                    return self.local_expression(local, source.span);
                 }
                 if path.len() == 1 && self.uncaptured.contains(&path[0].symbol) {
                     self.context.error(
@@ -1088,7 +1157,7 @@ impl<'a, 'b> Body<'a, 'b> {
                         .program
                         .types
                         .substitute(ty, definition, &arguments);
-                    self.context.field_reference(name.span, span, ty, false);
+                    self.context.field_reference(name.span, span, ty);
                     (H::Field { base, index }, ty)
                 } else {
                     self.context.error(
@@ -1226,31 +1295,31 @@ impl<'a, 'b> Body<'a, 'b> {
         false
     }
 
-    fn read_local(&mut self, local: LocalId, span: Span) -> ExprId {
-        // Initialization at uses is checked on the CFG, including loop backedges.
-        self.add_expr(H::Local(local), self.function.locals[local].ty, span)
-    }
-    fn place_expression(&mut self, id: ast::ExprId, read: bool) -> ExprId {
-        if let A::Group(inner) = self.context.ast.expr(id).kind {
-            let inner = self.place_expression(inner, read);
-            return self.add_expr(
-                H::Group(inner),
-                self.ty(inner),
-                self.context.ast.expr(id).span,
+    fn local_expression(&mut self, local: LocalId, span: Span) -> ExprId {
+        let binding = &self.function.locals[local];
+        if let Some(navigation) = &mut self.context.navigation {
+            navigation.locals.insert(
+                span,
+                super::LocalReference {
+                    definition: binding.span,
+                    ty: binding.ty,
+                },
             );
         }
-        if let A::Path(path) = &self.context.ast.expr(id).kind
-            && path.len() == 1
-            && let Some(local) = self.find_local(path[0].symbol)
+        // Initialization at uses is checked on the CFG, including loop backedges.
+        self.add_expr(H::Local(local), binding.ty, span)
+    }
+    fn place_expression(&mut self, id: ast::ExprId) -> ExprId {
+        let source = self.context.ast.expr(id);
+        if let A::Group(inner) = source.kind {
+            let inner = self.place_expression(inner);
+            return self.add_expr(H::Group(inner), self.ty(inner), source.span);
+        }
+        if let A::Path(path) = &source.kind
+            && let [name] = path.as_slice()
+            && let Some(local) = self.find_local(name.symbol)
         {
-            if read {
-                return self.read_local(local, self.context.ast.expr(id).span);
-            }
-            return self.add_expr(
-                H::Local(local),
-                self.function.locals[local].ty,
-                self.context.ast.expr(id).span,
-            );
+            return self.local_expression(local, source.span);
         }
         self.expression(id, None)
     }

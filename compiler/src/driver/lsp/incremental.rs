@@ -1,12 +1,28 @@
-use super::{BTreeMap, Document, Event, FileId, SourceFile, Span, workspace::Workspace};
-use crate::mir::editor::Cache;
-use crate::syntax::ast::ItemKind;
+use super::{
+    BTreeMap, Document, Event, FileId, SourceFile, Span,
+    projects::{Documents, ProjectId},
+    workspace::{SourceSnapshot, Workspace},
+};
+use crate::{
+    compilation::Cancelled,
+    diagnostic,
+    mir::editor::Cache,
+    source::changes::{self, Revision, TextEdit},
+};
 use std::{
+    collections::HashSet,
     io,
     ops::Range,
-    sync::mpsc::{Receiver, RecvTimeoutError, SyncSender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, SyncSender},
+    },
     time::{Duration, Instant},
 };
+
+mod body_edits;
+use body_edits::BodyEdits;
 
 const ANALYSIS_DELAY: Duration = Duration::from_millis(450);
 
@@ -14,8 +30,16 @@ const ANALYSIS_DELAY: Duration = Duration::from_millis(450);
 pub(super) struct Background {
     generation: u64,
     deadline: Option<Instant>,
-    running: bool,
+    last_revision: Option<Instant>,
+    running: Option<Running>,
     cache: Option<Stored>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+    None,
+    Debounced,
+    CachedBody,
 }
 
 struct Stored {
@@ -23,20 +47,108 @@ struct Stored {
     cache: Box<Cache>,
 }
 
+struct Running {
+    cancel: Option<Arc<AtomicBool>>,
+}
+
 pub(super) struct Completed {
     generation: u64,
-    workspace: Option<Box<Workspace>>,
+    workspace: Result<Option<Box<Workspace>>, Cancelled>,
     cache: Option<Stored>,
+    elapsed: Duration,
+}
+
+impl Completed {
+    fn check(
+        generation: u64,
+        anchor: String,
+        documents: Arc<Documents>,
+        mut cache: Option<Box<Cache>>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        let start = Instant::now();
+        if std::env::var_os("CAVO_LSP_TRACE").is_some() {
+            eprintln!("cavo-lsp idle-start revision={generation}");
+        }
+        let workspace =
+            Workspace::load_background(&anchor, &documents, &mut cache, cancel.as_deref());
+        Self {
+            generation,
+            workspace,
+            cache: cache.map(|cache| Stored { anchor, cache }),
+            elapsed: start.elapsed(),
+        }
+    }
 }
 
 impl Background {
-    pub fn reschedule(&mut self, needed: bool) {
-        self.generation = self.generation.wrapping_add(1);
-        self.deadline = needed.then(|| Instant::now() + ANALYSIS_DELAY);
+    pub fn workspace_changed(&mut self, workspace: Option<&Workspace>) {
+        let check = match workspace {
+            Some(workspace) if workspace.needs_idle_check() => {
+                if workspace.reused.is_some()
+                    && self
+                        .cache
+                        .as_ref()
+                        .is_some_and(|previous| previous.anchor == workspace.anchor)
+                {
+                    Check::CachedBody
+                } else {
+                    Check::Debounced
+                }
+            }
+            _ => Check::None,
+        };
+        self.schedule(check, Instant::now());
     }
 
-    pub fn receive(&self, events: &Receiver<Event>) -> io::Result<Option<Event>> {
-        let deadline = self.deadline.filter(|_| !self.running);
+    pub fn files_changed(&mut self) {
+        self.schedule(Check::Debounced, Instant::now());
+    }
+
+    pub fn cancel_incremental(&self) {
+        if let Some(cancel) = self.running.as_ref().and_then(|job| job.cancel.as_deref()) {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn schedule(&mut self, check: Check, now: Instant) {
+        self.cancel_incremental();
+        // A settled workspace or a quiet period permits a leading check.
+        // Revisions arriving during work wait for the trailing edge.
+        let quiet = self
+            .last_revision
+            .replace(now)
+            .is_none_or(|previous| now.duration_since(previous) >= ANALYSIS_DELAY);
+        let immediate = check == Check::CachedBody
+            && quiet
+            && self.deadline.is_none()
+            && self.running.is_none();
+        self.generation = self.generation.wrapping_add(1);
+        self.deadline = match check {
+            Check::None => None,
+            _ if immediate => Some(now),
+            _ => Some(now + ANALYSIS_DELAY),
+        };
+        if self.deadline.is_some() && std::env::var_os("CAVO_LSP_TRACE").is_some() {
+            eprintln!(
+                "cavo-lsp idle-schedule revision={} immediate={immediate}",
+                self.generation
+            );
+        }
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    pub(super) fn check_pending(&self) -> bool {
+        self.deadline.is_some() || self.running.is_some()
+    }
+
+    pub fn receive(
+        deadline: Option<Instant>,
+        events: &Receiver<Event>,
+    ) -> io::Result<Option<Event>> {
         match deadline {
             Some(at) => match events.recv_timeout(at.saturating_duration_since(Instant::now())) {
                 Ok(event) => Ok(Some(event)),
@@ -49,73 +161,75 @@ impl Background {
 
     pub fn start(
         &mut self,
+        project: ProjectId,
         events: &SyncSender<Event>,
-        workspace: Option<&Workspace>,
-        documents: &BTreeMap<String, Document>,
+        workspace: &Workspace,
+        documents: &Arc<Documents>,
     ) -> io::Result<()> {
         self.deadline = None;
-        let Some(workspace) = workspace else {
-            return Ok(());
-        };
         let anchor = workspace.anchor.clone();
         let generation = self.generation;
-        let documents = documents.clone();
+        let documents = Arc::clone(documents);
         let events = events.clone();
-        let mut cache = self
+        let cache = self
             .cache
             .take()
             .filter(|cached| cached.anchor == anchor)
             .map(|stored| stored.cache);
+        // A first complete check seeds incremental analysis for later edits.
+        let cancel = cache.as_ref().map(|_| Arc::new(AtomicBool::new(false)));
+        let running = Running {
+            cancel: cancel.clone(),
+        };
         std::thread::Builder::new()
             .name("cavo-lsp-check".into())
             .spawn(move || {
-                if std::env::var_os("CAVO_LSP_TRACE").is_some() {
-                    eprintln!("cavo-lsp idle-start revision={generation}");
-                }
-                let workspace = Workspace::load_background(&anchor, &documents, &mut cache);
-                let cache = cache.map(|cache| Stored { anchor, cache });
-                let _ = events.send(Event::Checked(Box::new(Completed {
-                    generation,
-                    workspace,
-                    cache,
-                })));
+                let checked = Completed::check(generation, anchor, documents, cache, cancel);
+                let _ = events.send(Event::Checked(project, Box::new(checked)));
             })?;
-        self.running = true;
+        self.running = Some(running);
         Ok(())
     }
 
-    pub fn finish(&mut self, completed: Completed, ready: bool) -> Option<Box<Workspace>> {
-        self.running = false;
+    pub fn finish(&mut self, completed: Completed, ready: bool) -> Option<Option<Box<Workspace>>> {
+        self.running = None;
         // A superseded computation can still seed the next check. Each reuse
         // proves its inputs again. Its diagnostics and navigation stay private.
         self.cache = completed.cache;
         let current = ready && completed.generation == self.generation;
+        let cancelled = completed.workspace.is_err();
+        let workspace = completed.workspace.ok().filter(|_| current);
+        let published = workspace.as_ref().is_some_and(Option::is_some);
+        if published {
+            self.last_revision = None;
+        }
         if std::env::var_os("CAVO_LSP_TRACE").is_some() {
             eprintln!(
-                "cavo-lsp idle-finish revision={} published={}",
+                "cavo-lsp idle-finish revision={} published={published} cancelled={cancelled} elapsed_ms={:.2}",
                 completed.generation,
-                current && completed.workspace.is_some()
+                completed.elapsed.as_secs_f64() * 1_000.0,
             );
         }
-        current.then_some(completed.workspace).flatten()
+        workspace
     }
 }
 
 pub(super) struct Reuse {
     baseline: Box<Workspace>,
-    edit: BodyEdit,
-}
-
-struct BodyEdit {
-    uri: String,
-    old: Range<u32>,
-    new: Range<u32>,
+    edits: BTreeMap<String, Vec<TextEdit>>,
 }
 
 impl Workspace {
+    /// Preview only the edited body when the declarations and other source
+    /// inputs still match the completely checked snapshot.
+    pub(super) fn preview_body(&self, original: &Self, uri: &str) -> Option<HashSet<Span>> {
+        let edits = BodyEdits::detect(original, self)?;
+        (edits.roots.len() == 1 && edits.files.len() == 1 && edits.files.contains_key(uri))
+            .then_some(edits.roots)
+    }
+
     pub(super) fn update(
-        anchor: &str,
-        uri: &str,
+        snapshot: &SourceSnapshot,
         documents: &BTreeMap<String, Document>,
         previous: Option<Box<Self>>,
     ) -> Option<Box<Self>> {
@@ -132,24 +246,61 @@ impl Workspace {
                         .then_some(previous)
                 })
         });
-        let mut current = Self::inputs(anchor, documents)?;
-        let baseline = baseline.filter(|baseline| current.unchanged_inputs(baseline, uri));
-        if baseline.as_ref().is_some_and(|baseline| {
-            current
-                .file(uri)
-                .zip(baseline.file(uri))
-                .is_some_and(|(file, old)| current.same_source(file, baseline, old))
-        }) {
-            return baseline;
-        }
+        let mut current = snapshot.inputs(documents)?;
         let scope = baseline
             .as_ref()
-            .and_then(|baseline| BodyEdit::detect(baseline, &current, uri));
-        current.check(scope.as_ref().map(|(name, _)| *name), false);
-        if let (Some(baseline), Some((_, edit))) = (baseline, scope) {
-            current.reused = Some(Reuse { baseline, edit });
+            .and_then(|baseline| BodyEdits::detect(baseline, &current));
+        if scope.as_ref().is_some_and(|edits| edits.roots.is_empty()) {
+            return baseline;
+        }
+        current.check(scope.as_ref().map(|edits| &edits.roots), false);
+        if let (Some(baseline), Some(edits)) = (baseline, scope) {
+            current.reused = Some(Reuse {
+                baseline,
+                edits: edits.files,
+            });
+            current.retain_warnings();
         }
         Some(current)
+    }
+
+    fn retain_warnings(&mut self) {
+        let Some(reuse) = &self.reused else {
+            return;
+        };
+        let baseline = &reuse.baseline;
+        let mut warnings = std::mem::take(&mut self.compilation.warnings);
+        for warning in &baseline.compilation.warnings {
+            // These lints depend on the typed body and unchanged declarations.
+            if !matches!(warning.code, "W-MATCH-VARIANT-BINDING" | "W-MUST-USE") {
+                continue;
+            }
+            if let Some(warning) = warning
+                .clone()
+                .project(|span| self.project_warning_span(baseline, span))
+                && !warnings.contains(&warning)
+            {
+                diagnostic::report(&mut warnings, warning);
+            }
+        }
+        self.compilation.warnings = warnings;
+    }
+
+    fn project_warning_span(&self, baseline: &Self, span: Span) -> Option<Span> {
+        if let Some((uri, _, original)) = self.project(baseline, span) {
+            return self.mapped_span(self.file(uri)?, original.start, original.end);
+        }
+        if !baseline.compilation.stdlib_files.contains(&span.file) {
+            return None;
+        }
+        let path = &baseline.compilation.sources.file(span.file).path;
+        let file = self
+            .compilation
+            .stdlib_files
+            .iter()
+            .copied()
+            .find(|&file| self.compilation.sources.file(file).path == *path)?;
+        Some(Span::new(file, span.start, span.end))
     }
 
     /// The edited body always uses current results, including partial results
@@ -167,19 +318,12 @@ impl Workspace {
         std::iter::once(self).chain(self.reused.iter().map(|reuse| reuse.baseline.as_ref()))
     }
 
-    pub(super) fn point_for_current(
-        &self,
-        current: &Self,
-        file: FileId,
-        offset: u32,
-    ) -> Option<u32> {
-        let uri = self.uri(file)?;
-        let current_file = current.file(uri)?;
-        let point = current.mapped_span(current_file, offset, offset)?;
-        if std::ptr::eq(self, current) {
-            return Some(point.start);
+    pub(super) fn span_in_view(&self, view: &Self, uri: &str, span: Span) -> Option<Span> {
+        let current = self.mapped_span(self.file(uri)?, span.start, span.end)?;
+        if std::ptr::eq(self, view) {
+            return Some(current);
         }
-        Some(current.reused.as_ref()?.old_span(current, point)?.start)
+        self.reused.as_ref()?.old_span(self, current)
     }
 
     /// Convert a result from either semantic snapshot to today's document.
@@ -196,11 +340,7 @@ impl Workspace {
         let reuse = self.reused.as_ref()?;
         let file = self.file(uri)?;
         let source = self.source(file)?;
-        let offsets = if uri == reuse.edit.uri {
-            translate(span.start..span.end, &reuse.edit.old, &reuse.edit.new)?
-        } else {
-            span.start..span.end
-        };
+        let offsets = reuse.translate(uri, span, Revision::Baseline)?;
         Some((
             uri,
             source,
@@ -213,103 +353,148 @@ impl Reuse {
     fn old_span(&self, current: &Workspace, span: Span) -> Option<Span> {
         let (uri, _, original) = current.original_span(span)?;
         let file = self.baseline.file(uri)?;
-        let offsets = if uri == self.edit.uri {
-            translate(original.start..original.end, &self.edit.new, &self.edit.old)?
-        } else {
-            original.start..original.end
-        };
+        let offsets = self.translate(uri, original, Revision::Current)?;
         self.baseline.mapped_span(file, offsets.start, offsets.end)
     }
+
+    fn translate(&self, uri: &str, span: Span, from: Revision) -> Option<Range<u32>> {
+        let range = span.start..span.end;
+        if let Some(edits) = self.edits.get(uri) {
+            changes::translate(range, edits, from)
+        } else {
+            Some(range)
+        }
+    }
 }
 
-impl BodyEdit {
-    fn detect(old: &Workspace, new: &Workspace, uri: &str) -> Option<(Span, Self)> {
-        let old_file = old.file(uri)?;
-        let new_file = new.file(uri)?;
-        let old_text = old.source(old_file)?.text();
-        let new_text = new.source(new_file)?.text();
-        let (start, end) = difference(old_text, new_text)?;
-        let (name, old_body) =
-            bodies(old, old_file).find(|(_, body)| body.start < start && end < body.end)?;
-        let old_range = old_body.start..old_body.end;
-        let new_end =
-            u32::try_from(new_text.len() - (old_text.len() - old_body.end as usize)).ok()?;
-        let new_range = old_body.start..new_end;
-        let (new_name, _) =
-            bodies(new, new_file).find(|(_, body)| (body.start..body.end) == new_range)?;
-        if old.original_span(name)?.2.start != new.original_span(new_name)?.2.start {
-            return None;
-        }
-        if outside_body(old, old_file, &old_range)? != outside_body(new, new_file, &new_range)? {
-            return None;
-        }
-        Some((
-            new_name,
-            Self {
-                uri: uri.into(),
-                old: old_range,
-                new: new_range,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unfinished_edit_bursts_delay_followup_checks() {
+        let mut background = Background::default();
+        let first = Instant::now();
+        background.schedule(Check::Debounced, first);
+        assert_eq!(background.deadline, Some(first + ANALYSIS_DELAY));
+
+        background.deadline = None;
+        let isolated = first + ANALYSIS_DELAY;
+        background.schedule(Check::CachedBody, isolated);
+        assert_eq!(background.deadline, Some(isolated));
+
+        background.deadline = None;
+        let next = isolated + Duration::from_millis(1);
+        background.schedule(Check::CachedBody, next);
+        assert_eq!(background.deadline, Some(next + ANALYSIS_DELAY));
+
+        background.deadline = None;
+        background.running = Some(Running { cancel: None });
+        let later = next + ANALYSIS_DELAY;
+        background.schedule(Check::CachedBody, later);
+        assert_eq!(background.deadline, Some(later + ANALYSIS_DELAY));
+    }
+
+    #[test]
+    fn a_published_check_allows_the_next_cached_edit_to_start_immediately() {
+        let uri = "untitled:cavo-checked.cavo";
+        let documents = Arc::new(BTreeMap::from([(
+            uri.into(),
+            Document {
+                source: Arc::new("i32 value() { return 1; }".into()),
+                version: 1,
             },
-        ))
-    }
-}
+        )]));
+        let mut background = Background::default();
+        let first = Instant::now();
+        background.schedule(Check::CachedBody, first);
+        background.deadline = None;
+        background.running = Some(Running { cancel: None });
+        let checked = Completed::check(background.generation, uri.into(), documents, None, None);
+        assert!(background.finish(checked, true).is_some());
 
-fn outside_body<'a>(
-    workspace: &'a Workspace,
-    file: FileId,
-    range: &Range<u32>,
-) -> Option<(&'a str, &'a str)> {
-    let span = workspace.mapped_span(file, range.start, range.end)?;
-    let text = workspace.compilation.sources.file(file).text();
-    Some((
-        text.get(..span.start as usize)?,
-        text.get(span.end as usize..)?,
-    ))
-}
-
-fn bodies(workspace: &Workspace, file: FileId) -> impl Iterator<Item = (Span, Span)> + '_ {
-    let ast = &workspace.compilation.ast;
-    ast.items
-        .iter()
-        .filter(move |item| item.span.file == file)
-        .filter_map(move |item| {
-            let ItemKind::Function(f) = &item.kind else {
-                return None;
-            };
-            // Const functions participate in declarations and evaluating a
-            // contract can depend on more than a runtime call's signature.
-            if f.constant || !f.clauses.is_empty() {
-                return None;
-            }
-            let (_, _, body) = workspace.original_span(f.body.as_ref()?.span)?;
-            Some((item.name?.span, body))
-        })
-}
-
-fn difference(old: &str, new: &str) -> Option<(u32, u32)> {
-    let prefix = old
-        .bytes()
-        .zip(new.bytes())
-        .take_while(|(a, b)| a == b)
-        .count();
-    if prefix == old.len() && prefix == new.len() {
-        return None;
+        let next = first + Duration::from_millis(1);
+        background.schedule(Check::CachedBody, next);
+        assert_eq!(background.deadline, Some(next));
     }
-    let suffix = old.as_bytes()[prefix..]
-        .iter()
-        .rev()
-        .zip(new.as_bytes()[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    Some((prefix as u32, (old.len() - suffix) as u32))
-}
 
-fn translate(span: Range<u32>, from: &Range<u32>, to: &Range<u32>) -> Option<Range<u32>> {
-    if span.end <= from.start && span.start < from.start {
-        return Some(span);
+    #[test]
+    fn superseded_incremental_check_returns_the_previous_verified_cache() {
+        let uri = "untitled:cavo-cancel.cavo";
+        let documents = Arc::new(BTreeMap::from([(
+            uri.into(),
+            Document {
+                source: Arc::new("module cancel; i32 value() { return 1; }".into()),
+                version: 1,
+            },
+        )]));
+        let seeded = Completed::check(1, uri.into(), documents.clone(), None, None);
+        assert!(seeded.workspace.unwrap().unwrap().checked);
+        let cache = seeded.cache.unwrap().cache;
+        let original = std::ptr::from_ref(cache.as_ref());
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut background = Background {
+            generation: 2,
+            running: Some(Running {
+                cancel: Some(Arc::clone(&cancel)),
+            }),
+            ..Background::default()
+        };
+        let latest = Instant::now();
+        background.schedule(Check::Debounced, latest);
+        let stopped = Completed::check(2, uri.into(), documents, Some(cache), Some(cancel));
+        assert!(stopped.workspace.is_err());
+        assert!(background.finish(stopped, true).is_none());
+        assert_eq!(background.last_revision, Some(latest));
+        assert_eq!(
+            std::ptr::from_ref(background.cache.unwrap().cache.as_ref()),
+            original
+        );
     }
-    if span.start < from.end {
-        return None;
+
+    #[test]
+    fn background_checks_keep_the_captured_source_when_documents_change() {
+        let uri = "untitled:edited.cavo";
+        let unrelated = "untitled:unchanged.cavo";
+        let mut live = Arc::new(BTreeMap::from([
+            (
+                uri.into(),
+                Document {
+                    source: Arc::new("i32 value() { return true; }".into()),
+                    version: 1,
+                },
+            ),
+            (
+                unrelated.into(),
+                Document {
+                    source: Arc::new("i32 other() { return 0; }".into()),
+                    version: 1,
+                },
+            ),
+        ]));
+        let snapshot = Arc::clone(&live);
+        let edited = Arc::make_mut(&mut live).get_mut(uri).unwrap();
+        let text = Arc::make_mut(&mut edited.source);
+        let start = text.find("true").unwrap();
+        text.replace_range(start..start + 4, "42");
+        edited.version = 2;
+
+        assert_eq!(snapshot[uri].version, 1);
+        assert!(Arc::ptr_eq(
+            &live[unrelated].source,
+            &snapshot[unrelated].source
+        ));
+        let old = Completed::check(1, uri.into(), snapshot, None, None);
+        let old = old.workspace.unwrap().unwrap();
+        assert!(
+            old.compilation
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "E-TYPE-MISMATCH")
+        );
+
+        let latest = Completed::check(2, uri.into(), live, None, None);
+        assert!(latest.workspace.unwrap().unwrap().checked);
     }
-    Some((span.start - from.end + to.end)..(span.end - from.end + to.end))
 }

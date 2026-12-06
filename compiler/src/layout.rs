@@ -4,6 +4,7 @@
 mod attributes;
 
 use crate::{
+    ctfe::{Limits, TypeQueries},
     hir,
     source::{SourceMap, Span},
     symbol::Interner,
@@ -134,10 +135,7 @@ pub fn compute(
     roots: &[TyId],
 ) -> Result<Table, Error> {
     target.validate()?;
-    program
-        .validate()
-        .map_err(|error| Error::new(TyId::ERROR, &format!("invalid layout input: {error}")))?;
-    let mut query = Query::new(program, target, symbols, sources);
+    let mut query = Query::new(program, target, symbols, sources)?;
     for &root in roots {
         query.resolve(root, 0)?;
     }
@@ -152,10 +150,7 @@ pub(crate) fn available(
     sources: &SourceMap,
     roots: &[TyId],
 ) -> Result<Table, Error> {
-    program
-        .validate()
-        .map_err(|error| Error::new(TyId::ERROR, &format!("invalid layout input: {error}")))?;
-    let mut query = Query::new(program, TargetLayout::LP64, symbols, sources);
+    let mut query = Query::new(program, TargetLayout::LP64, symbols, sources)?;
     for &root in roots {
         // Retain the old per-root work allowance, independent of root order.
         // Cached entries represent only completed, checked layouts.
@@ -166,7 +161,7 @@ pub(crate) fn available(
 }
 
 struct Query<'a> {
-    program: &'a mut hir::Program,
+    constants: TypeQueries<'a>,
     symbols: &'a Interner,
     sources: &'a SourceMap,
     table: Table,
@@ -181,7 +176,16 @@ impl<'a> Query<'a> {
         target: TargetLayout,
         symbols: &'a Interner,
         sources: &'a SourceMap,
-    ) -> Self {
+    ) -> Result<Self, Error> {
+        let constants = TypeQueries::checked(
+            program,
+            Limits {
+                pointer_bits: target.pointer_bits,
+                ..Limits::default()
+            },
+        )
+        .map_err(|error| Error::new(TyId::ERROR, &format!("invalid layout input: {error}")))?;
+        let program = constants.program();
         let mut records = vec![None; program.definitions.len()];
         let mut enumerations = vec![None; program.definitions.len()];
         for (index, record) in program.records.iter().enumerate() {
@@ -190,8 +194,8 @@ impl<'a> Query<'a> {
         for (index, enumeration) in program.enums.iter().enumerate() {
             enumerations[enumeration.definition.0 as usize] = Some(index);
         }
-        Self {
-            program,
+        Ok(Self {
+            constants,
             symbols,
             sources,
             records,
@@ -203,7 +207,7 @@ impl<'a> Query<'a> {
             },
             active: HashSet::new(),
             remaining: 200_000,
-        }
+        })
     }
     fn resolve(&mut self, ty: TyId, depth: usize) -> Result<usize, Error> {
         if let Some(&index) = self.table.indices.get(&ty) {
@@ -226,8 +230,8 @@ impl<'a> Query<'a> {
         Ok(index)
     }
     fn layout(&mut self, ty: TyId, depth: usize) -> Result<Layout, Error> {
-        let kind = self
-            .program
+        let program = self.constants.program();
+        let kind = program
             .types
             .values()
             .get(ty.0 as usize)
@@ -249,8 +253,8 @@ impl<'a> Query<'a> {
                 definition,
                 arguments,
             } => {
-                if let Some(element) = crate::atomic::element(self.program, ty) {
-                    if !crate::atomic::scalar(&self.program.types, element) {
+                if let Some(element) = crate::atomic::element(program, ty) {
+                    if !crate::atomic::scalar(&program.types, element) {
                         return Err(Error::new(
                             ty,
                             "atomic storage requires bool or an integer up to 64 bits",
@@ -268,7 +272,7 @@ impl<'a> Query<'a> {
                             packed: false,
                         },
                     })
-                } else if crate::supervised::storage(self.program, ty) {
+                } else if crate::supervised::storage(program, ty) {
                     Ok(Layout {
                         ty,
                         size: 8,
@@ -276,7 +280,7 @@ impl<'a> Query<'a> {
                         c_compatible: false,
                         kind: Kind::Pointer { words: 1 },
                     })
-                } else if crate::task_local::element(self.program, ty).is_some() {
+                } else if crate::task_local::element(program, ty).is_some() {
                     Ok(Layout {
                         ty,
                         size: 8,
@@ -284,7 +288,7 @@ impl<'a> Query<'a> {
                         c_compatible: false,
                         kind: Kind::Scalar,
                     })
-                } else if let Some(element) = crate::channel::element(self.program, ty) {
+                } else if let Some(element) = crate::channel::element(program, ty) {
                     self.resolve(element, depth + 1)?;
                     Ok(Layout {
                         ty,
@@ -293,7 +297,7 @@ impl<'a> Query<'a> {
                         c_compatible: false,
                         kind: Kind::Pointer { words: 1 },
                     })
-                } else if crate::locks::condvar(self.program, ty) {
+                } else if crate::locks::condvar(program, ty) {
                     Ok(Layout {
                         ty,
                         size: 8,
@@ -301,8 +305,8 @@ impl<'a> Query<'a> {
                         c_compatible: false,
                         kind: Kind::Pointer { words: 1 },
                     })
-                } else if Some(definition) == self.program.vector {
-                    let element = crate::vector::element(self.program, ty)
+                } else if Some(definition) == program.vector {
+                    let element = crate::vector::element(program, ty)
                         .ok_or_else(|| Error::new(ty, "vector has no element type"))?;
                     self.resolve(element, depth + 1)?;
                     Ok(Layout {
@@ -312,16 +316,16 @@ impl<'a> Query<'a> {
                         c_compatible: false,
                         kind: Kind::Pointer { words: 3 },
                     })
-                } else if Some(definition) == self.program.owned
-                    || Some(definition) == self.program.mutex
-                    || Some(definition) == self.program.arc
-                    || Some(definition) == self.program.weak
+                } else if Some(definition) == program.owned
+                    || Some(definition) == program.mutex
+                    || Some(definition) == program.arc
+                    || Some(definition) == program.weak
                 {
-                    let element = crate::shared::logical_element(self.program, ty)
+                    let element = crate::shared::logical_element(program, ty)
                         .ok_or_else(|| Error::new(ty, "owned storage has no payload type"))?;
                     // An erased Box stores its data address and vtable. A thin
                     // owner still needs the concrete layout for access and drop.
-                    let words = if crate::owned::dynamic_element(self.program, ty).is_some() {
+                    let words = if crate::owned::dynamic_element(program, ty).is_some() {
                         2
                     } else {
                         self.resolve(element, depth + 1)?;
@@ -334,7 +338,7 @@ impl<'a> Query<'a> {
                         c_compatible: false,
                         kind: Kind::Pointer { words },
                     })
-                } else if Some(definition) == self.program.tasks.task {
+                } else if Some(definition) == program.tasks.task {
                     Ok(Layout {
                         ty,
                         size: 16,
@@ -378,7 +382,8 @@ impl<'a> Query<'a> {
     }
     fn pointer(&self, ty: TyId, inner: TyId, raw: bool) -> Result<Layout, Error> {
         let pointee = self
-            .program
+            .constants
+            .program()
             .types
             .values()
             .get(inner.0 as usize)
@@ -429,18 +434,14 @@ impl<'a> Query<'a> {
         length: crate::types::ConstId,
         depth: usize,
     ) -> Result<Layout, Error> {
-        let limits = crate::ctfe::Limits {
-            pointer_bits: self.table.target.pointer_bits,
-            ..crate::ctfe::Limits::default()
-        };
-        let length =
-            crate::ctfe::evaluate_term(self.program, length, limits).map_err(|error| Error {
-                ty,
-                span: Some(error.span),
-                message: error.message,
-            })?;
+        let length = self.constants.evaluate(length).map_err(|error| Error {
+            ty,
+            span: Some(error.span),
+            message: error.message,
+        })?;
         let length = self
-            .program
+            .constants
+            .program()
             .types
             .const_usize(length)
             .ok_or_else(|| Error::new(ty, "array length is not a concrete usize"))?;
@@ -453,10 +454,10 @@ impl<'a> Query<'a> {
         arguments: &[GenericArg],
         depth: usize,
     ) -> Result<Layout, Error> {
-        let declaration = self.program.definitions[definition].clone();
+        let declaration = self.constants.program().definitions[definition].clone();
         let union = declaration.kind == hir::DefinitionKind::Union;
         let options = attributes::parse(
-            self.program,
+            &mut self.constants,
             attributes::Instance {
                 owner: definition,
                 declaration: &declaration,
@@ -470,19 +471,15 @@ impl<'a> Query<'a> {
             error.ty = ty;
             error
         })?;
-        let limits = crate::ctfe::Limits {
-            pointer_bits: self.table.target.pointer_bits,
-            ..crate::ctfe::Limits::default()
-        };
-        crate::ctfe::check_assertions(self.program, definition, arguments, limits).map_err(
-            |error| Error {
+        self.constants
+            .check_assertions(definition, arguments)
+            .map_err(|error| Error {
                 ty,
                 span: Some(error.span),
                 message: error.message,
-            },
-        )?;
+            })?;
         if let Some(index) = self.records[definition.0 as usize] {
-            let source: Vec<_> = self.program.records[index]
+            let source: Vec<_> = self.constants.program().records[index]
                 .fields
                 .iter()
                 .map(|field| field.ty)
@@ -507,9 +504,8 @@ impl<'a> Query<'a> {
         fields
             .iter()
             .map(|&ty| {
-                self.program
-                    .types
-                    .substitute_generics(ty, owner, arguments)
+                self.constants
+                    .substitute_type(ty, owner, arguments)
                     .map_err(|error| Error::new(ty, &error.to_string()))
             })
             .collect()
@@ -602,12 +598,8 @@ impl<'a> Query<'a> {
                 "packed tagged-enum representation is not supported",
             ));
         }
-        let declarations = self.program.enums[index].variants.clone();
-        let limits = crate::ctfe::Limits {
-            pointer_bits: self.table.target.pointer_bits,
-            ..crate::ctfe::Limits::default()
-        };
-        let discriminants = crate::sema::enum_discriminants(self.program, owner, arguments, limits)
+        let declarations = self.constants.program().enums[index].variants.clone();
+        let discriminants = crate::sema::enum_discriminants(&mut self.constants, owner, arguments)
             .map_err(|error| Error {
                 ty,
                 span: Some(error.span),
@@ -660,8 +652,9 @@ impl<'a> Query<'a> {
         owner: hir::DefId,
         arguments: &[GenericArg],
     ) -> Result<Vec<TyId>, Error> {
-        let ty = self.program.definitions[variant].ty;
-        let fields = match self.program.types.get(ty) {
+        let program = self.constants.program();
+        let ty = program.definitions[variant].ty;
+        let fields = match program.types.get(ty) {
             Ty::Function { parameters, .. } => parameters.clone(),
             _ => Vec::new(),
         };

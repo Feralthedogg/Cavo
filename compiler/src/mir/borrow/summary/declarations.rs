@@ -57,7 +57,7 @@ pub(crate) fn declared(
     contract: &crate::modular::Contract,
     frame: &Frame,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
 ) -> Option<FunctionSummary> {
     let signature = hir.types.callable(hir.definitions[definition].ty)?;
     let Ty::Function {
@@ -83,7 +83,7 @@ pub(super) fn from_signature(
     frame: &Frame,
     result: TyId,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
 ) -> Option<FunctionSummary> {
     // Read-only reference paths do not describe shared interior writes. Until
     // the abstract frame has Cell-specific alias identities, no row allowing
@@ -165,7 +165,7 @@ fn returns(
     frame: &Frame,
     result: TyId,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
 ) -> Option<()> {
     if let Some(paths) = &contract.returns {
         explicit_return_origins(outcome, paths, frame, hir, properties)?;
@@ -187,7 +187,7 @@ fn explicit_return_origins(
     paths: &[String],
     frame: &Frame,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
 ) -> Option<()> {
     for source in paths {
         if let Some(origin) = external::origin(source, frame) {
@@ -219,7 +219,7 @@ fn default_return_origins(
     outcome: &mut Outcome,
     frame: &Frame,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
 ) -> Option<()> {
     for requirement in &frame.result {
         if requirement.path.contains(&Step::Deref) {
@@ -260,7 +260,7 @@ fn add_reference_return(
     requirement: &Requirement,
     frame: &Frame,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
 ) -> Option<()> {
     if requirement.kind == RequirementKind::TaskScope {
         return add_task_return(outcome, origin, requirement, frame, hir);
@@ -334,7 +334,7 @@ fn fresh_return(
     Some(Origin::Fresh(id))
 }
 
-fn byte_view(root: TyId, target: TyId, hir: &hir::Program, properties: &Properties) -> bool {
+fn byte_view(root: TyId, target: TyId, hir: &hir::Program, properties: &Structural) -> bool {
     if target != TyId::STR
         && !matches!(hir.types.get(target), Ty::Slice(inner) if byte(*inner, hir))
     {
@@ -412,7 +412,7 @@ fn return_targets(
     root: TyId,
     target: TyId,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
 ) -> Option<Vec<Vec<Step>>> {
     let mut pending = vec![(root, Vec::new())];
     let mut result = Vec::new();
@@ -442,7 +442,7 @@ fn writes(
     contract: &crate::modular::Contract,
     frame: &Frame,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
 ) -> Option<Vec<Write>> {
     let mut result = Vec::new();
     let specified: BTreeSet<_> = stores
@@ -494,7 +494,7 @@ fn reference_store_sources(
     input: &Input,
     frame: &Frame,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
 ) -> Value {
     let mut origins: BTreeSet<_> = (0..frame.inputs.len())
         .map(|source| source as u32)
@@ -517,7 +517,7 @@ fn havoc_pointees(
     contract: &crate::modular::Contract,
     frame: &Frame,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
 ) {
     for (index, input) in frame.inputs.iter().enumerate() {
         if external::writable(index as u32, frame).is_none() {
@@ -552,7 +552,7 @@ fn havoc_pointees(
 fn typed_record_fields(
     ty: TyId,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
 ) -> Option<Vec<(Vec<Step>, TyId)>> {
     let mut pending = vec![(Vec::new(), ty)];
     let mut fields = Vec::new();
@@ -587,7 +587,7 @@ fn typed_record_fields(
     Some(fields)
 }
 
-fn shared_plain_view(ty: TyId, hir: &hir::Program, properties: &Properties) -> bool {
+fn shared_plain_view(ty: TyId, hir: &hir::Program, properties: &Structural) -> bool {
     let Ty::Reference {
         inner,
         mutable: false,

@@ -1,7 +1,6 @@
 use super::*;
 use crate::{
-    hir::{ExprKind as H, StmtKind as S},
-    local::properties::Properties,
+    hir::{ExprKind as H, StmtKind as S, properties::Properties},
     types::Ty,
 };
 use std::{
@@ -50,7 +49,6 @@ pub fn lower(program: &mut hir::Program) -> Result<Program, LowerError> {
 
 pub(super) struct Prepared<'a> {
     pub program: &'a hir::Program,
-    properties: Properties,
     usize_ty: TyId,
     cleanup: super::effects::CleanupCandidates,
 }
@@ -69,7 +67,7 @@ impl Prepared<'_> {
         let mut builder = Builder::new(
             self.program,
             function,
-            &self.properties,
+            self.cleanup.properties(),
             self.usize_ty,
             self.polls(function.definition),
         );
@@ -95,14 +93,14 @@ pub(super) fn prepare(program: &mut hir::Program) -> Result<Prepared<'_>, LowerE
         signed: false,
         bits: 0,
     });
-    let properties = Properties::compute(program);
-    let cleanup = super::effects::cleanup_candidates(program).map_err(|error| LowerError {
-        span: program
-            .functions
-            .first()
-            .map_or(Span::new(crate::source::FileId(0), 0, 0), |f| f.body.span),
-        message: error.to_string(),
-    })?;
+    let cleanup =
+        super::effects::cleanup_candidates_validated(program).map_err(|error| LowerError {
+            span: program
+                .functions
+                .first()
+                .map_or(Span::new(crate::source::FileId(0), 0, 0), |f| f.body.span),
+            message: error.to_string(),
+        })?;
     // Direct MIR callers still need to prove defers against the current HIR.
     // Use the same effect candidates that determine checkpoint placement.
     if let Some(error) = super::effects::defer_errors(program, &cleanup).next() {
@@ -113,7 +111,6 @@ pub(super) fn prepare(program: &mut hir::Program) -> Result<Prepared<'_>, LowerE
     }
     Ok(Prepared {
         program,
-        properties,
         usize_ty,
         cleanup,
     })
@@ -593,7 +590,7 @@ impl<'a> Builder<'a> {
                     self.leave(span)?;
                 }
             }
-            S::Expression(value) => {
+            S::Expression(value) | S::Discard(value) => {
                 self.enter(span)?;
                 self.eval(*value)?;
                 self.leave(span)?;

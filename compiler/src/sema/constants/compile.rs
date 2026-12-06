@@ -40,7 +40,7 @@ struct Compiler<'a, 'b> {
     expressions: Vec<Expr>,
     result: TyId,
     phase: Phase,
-    loops: Vec<usize>,
+    loops: Vec<LoopState>,
     depth: usize,
     remaining: usize,
 }
@@ -78,7 +78,7 @@ pub(super) fn function(
     };
     let empty = ConstBindings::new();
     let mut compiler = Compiler::new(context, module, owner, types.clone(), &empty, result);
-    compiler.check_scalar_signature(&parameters, result)?;
+    compiler.check_signature(&parameters, result)?;
     for (parameter, &ty) in source.parameters.iter().zip(&parameters) {
         compiler.bind(parameter.name, ty, false, Init::Yes)?;
     }
@@ -133,19 +133,21 @@ impl<'a, 'b> Compiler<'a, 'b> {
             remaining: 200_000,
         }
     }
-    fn check_scalar_signature(&self, parameters: &[TyId], result: TyId) -> Result<(), Error> {
-        let scalar = |ty| {
+    fn check_signature(&self, parameters: &[TyId], result: TyId) -> Result<(), Error> {
+        let types = &self.context.program.types;
+        let supported = |ty| {
             matches!(
-                self.context.program.types.get(ty),
+                types.get(ty),
                 Ty::Integer { .. } | Ty::Bool | Ty::Char | Ty::Parameter { .. }
-            )
+            ) || types.byte_slice_element(ty).is_some()
         };
-        if parameters.iter().all(|&ty| scalar(ty)) && (result == TyId::VOID || scalar(result)) {
+        if parameters.iter().copied().all(supported) && (result == TyId::VOID || supported(result))
+        {
             return Ok(());
         }
         Err(self.context.constant_error(
             self.owner,
-            "const functions require integer, bool or char values and may return void",
+            "const functions support integer, bool, char and shared byte slices and may return unit",
         ))
     }
     fn clauses(&mut self, clauses: &[ast::Clause]) -> Result<(Vec<ExprId>, Vec<ExprId>), Error> {

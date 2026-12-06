@@ -17,13 +17,13 @@ impl<T: cmp::Ord> BinaryHeap<T> {
     pub Option<&'a T> peek<'a>(&'a self) {
         auto values = self.items.as_slice();
         usize length = slice::len(values);
-        if (length == 0) { return none; }
-        if (self.ordered) { return some(&values[0]); }
+        if (length == 0) { return None; }
+        if (self.ordered) { return Some(&values[0]); }
         usize largest = 0;
         for (usize index = 1; index < length; index += 1) {
             if (cmp::is_less(cmp::compare(&values[largest], &values[index]))) { largest = index; }
         }
-        return some(&values[largest]);
+        return Some(&values[largest]);
     }
 
     @effects(*)
@@ -34,12 +34,12 @@ impl<T: cmp::Ord> BinaryHeap<T> {
         self.ordered = false;
         self.sift_up(index);
         self.ordered = true;
-        return Result::Ok(());
+        return Ok(());
     }
 
     @effects(*)
     pub Option<T> pop(&mut self) {
-        if (self.items.is_empty()) { return none; }
+        if (self.items.is_empty()) { return None; }
         self.repair();
         usize last = self.items.len() - 1;
         slice::swap(self.items.as_mut_slice(), 0, last);

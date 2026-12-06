@@ -1,5 +1,8 @@
 module std::db;
 
+@intrinsic(vector_reserve_exact_bytes) @effects(alloc, write_memory, free_memory) @bounded
+Result<void, AllocError> reserve_tcp_bytes(&mut Vec<u8> body, usize additional);
+
 impl TcpServerOptions {
     @effects() @bounded
     pub Self defaults() {
@@ -13,16 +16,16 @@ impl TcpServerOptions {
 @effects(ffi) @bounded
 Result<time::Deadline, TcpError> tcp_deadline(time::Duration timeout) {
     return match (time::Deadline::after(timeout)) {
-        Option::Some(deadline) => Result::Ok(deadline),
-        Option::None => Result::Err(TcpError::Database(DbError::Invalid)),
+        .Some(deadline) => Ok(deadline),
+        .None => Err(TcpError::Database(DbError::Invalid)),
     };
 }
 
 @effects(ffi) @bounded
 Result<void, TcpError> check_tcp_deadline(Option<time::Deadline> deadline) {
     return match (deadline) {
-        Option::Some(end) if (end.elapsed()) => Result::Err(TcpError::Database(DbError::Timeout)),
-        _ => Result::Ok(()),
+        .Some(end) if (end.elapsed()) => Err(TcpError::Database(DbError::Timeout)),
+        _ => Ok(()),
     };
 }
 
@@ -39,8 +42,7 @@ struct TcpReassemblyBudget {
     atomic::Atomic<usize> used;
 }
 
-// One guard per request, declared before the body it accounts for. After
-// admission, the receiver allocates exactly that capacity and appends in place.
+// One guard per request, declared before the body it accounts for.
 struct TcpReassembly<'a> {
     &'a TcpReassemblyBudget budget;
     usize reserved;
@@ -48,19 +50,34 @@ struct TcpReassembly<'a> {
 
 impl<'a> TcpReassembly<'a> {
     @effects(StoreAlloc)
-    Result<Vec<u8>, TcpError> allocate(&mut self, usize size) {
+    bool reserve(&mut self, usize size) {
         auto used = &self.budget.used;
         usize current = used.load(atomic::Ordering::Relaxed);
         while (size <= self.budget.capacity - current) {
             match (used.compare_exchange(current, current + size, atomic::Ordering::Relaxed, atomic::Ordering::Relaxed)) {
-                Result::Ok(_) => {
-                    self.reserved = size;
-                    return Result::Ok(Vec::<u8>::with_capacity(size)?);
+                .Ok(_) => {
+                    self.reserved += size;
+                    return true;
                 },
-                Result::Err(observed) => { current = observed; },
-            };
+                .Err(observed) => { current = observed; },
+            }
         }
-        return Result::Err(TcpError::Database(DbError::Busy));
+        return false;
+    }
+
+    @effects(StoreAlloc)
+    Result<void, TcpError> grow(&mut self, &mut Vec<u8> body, usize required, usize total) {
+        usize before = body.capacity();
+        if (required <= before) { return Ok(()); }
+        usize next = if (before < total - before) { 2 * before } else { total };
+        if (next < required) { next = required; }
+        if (!self.reserve(next - before)) {
+            next = required;
+            if (!self.reserve(next - before)) { return Err(TcpError::Database(DbError::Busy)); }
+        }
+        usize additional = next - body.len();
+        reserve_tcp_bytes(body, additional)?;
+        return Ok(());
     }
 }
 

@@ -1,7 +1,6 @@
 use super::*;
 use crate::{
     hir::{BindingMode, Pattern, PatternKind},
-    local::properties::Properties,
     syntax::token::TokenKind,
     types::{GenericArg, GenericParamKind},
 };
@@ -153,8 +152,16 @@ impl Body<'_, '_> {
             return None;
         };
         if self.find_local(name.symbol).is_some()
-            || self.context.names[self.module.0 as usize].contains_key(&name.symbol)
-            || self.context.imports[self.module.0 as usize].contains_key(&name.symbol)
+            || self
+                .context
+                .module_lookup
+                .definition(self.module, name.symbol)
+                .is_some()
+            || self
+                .context
+                .module_lookup
+                .aliases(self.module)
+                .contains_key(&name.symbol)
         {
             return None;
         }
@@ -239,24 +246,25 @@ impl Body<'_, '_> {
         {
             self.mismatch(success, expected, span);
         }
-        let properties = self.context.properties();
+        let success_mode = self.value_binding_mode(success);
+        let failure_mode = self.value_binding_mode(failure);
         let temporary = self.pattern_temporary(subject_ty, span);
         let successful = self.pattern_temporary(success, span);
         let failed = self.pattern_temporary(failure, span);
-        let ok_value = self.propagation_binding(successful, &properties, span);
-        let error_value = self.propagation_binding(failed, &properties, span);
+        let ok_value = self.propagation_binding(successful, success_mode, span);
+        let error_value = self.propagation_binding(failed, failure_mode, span);
         let Some(propagated) = self.propagate_error_arm(error_value, failure, success, site, span)
         else {
             return self.add_expr(H::Error, TyId::ERROR, span);
         };
         let arms = vec![
             hir::MatchArm {
-                pattern: self.result_pattern(ok, subject_ty, successful, &properties, span),
+                pattern: self.result_pattern(ok, subject_ty, successful, success_mode, span),
                 guard: None,
                 value: ok_value,
             },
             hir::MatchArm {
-                pattern: self.result_pattern(err, subject_ty, failed, &properties, span),
+                pattern: self.result_pattern(err, subject_ty, failed, failure_mode, span),
                 guard: None,
                 value: propagated,
             },
@@ -411,15 +419,10 @@ impl Body<'_, '_> {
         report(self.context.diagnostics, diagnostic);
     }
 
-    fn propagation_binding(
-        &mut self,
-        local: LocalId,
-        properties: &Properties,
-        span: Span,
-    ) -> ExprId {
+    fn propagation_binding(&mut self, local: LocalId, mode: BindingMode, span: Span) -> ExprId {
         let ty = self.function.locals[local].ty;
         let value = self.add_expr(H::Local(local), ty, span);
-        if properties.get(ty).copy {
+        if mode == BindingMode::Copy {
             value
         } else {
             self.add_expr(
@@ -438,15 +441,10 @@ impl Body<'_, '_> {
         variant: DefId,
         subject: TyId,
         local: LocalId,
-        properties: &Properties,
+        mode: BindingMode,
         span: Span,
     ) -> Pattern {
         let ty = self.function.locals[local].ty;
-        let mode = if properties.get(ty).copy {
-            BindingMode::Copy
-        } else {
-            BindingMode::Move
-        };
         let pattern = Pattern {
             kind: PatternKind::Binding { local, mode },
             ty,

@@ -100,8 +100,9 @@ fn mutation(program: &hir::Program, role: Intrinsic, parameters: &[TyId], output
                 && usize_type(program, *count)
                 && result(program, output, TyId::VOID)
         }
-        (VectorReserve, [value, count]) => {
-            receiver(program, *value, true).is_some()
+        (VectorReserve | VectorReserveExactBytes, [value, count]) => {
+            receiver(program, *value, true)
+                .is_some_and(|(_, inner)| role == VectorReserve || byte(program, inner))
                 && usize_type(program, *count)
                 && result(program, output, TyId::VOID)
         }

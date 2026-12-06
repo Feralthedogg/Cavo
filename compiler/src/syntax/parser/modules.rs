@@ -7,15 +7,19 @@ enum Section {
 }
 
 impl Parser<'_> {
-    pub(super) fn module(&mut self) {
-        let name = if self.eat_kw(K::Module) {
-            self.module_path().unwrap_or_else(|()| {
-                self.recover(false);
-                Vec::new()
-            })
+    pub(super) fn module_name(&mut self) -> Parsed<Vec<Name>> {
+        if self.eat_kw(K::Module) {
+            self.module_path()
         } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub(super) fn module(&mut self) {
+        let name = self.module_name().unwrap_or_else(|()| {
+            self.recover(false);
             Vec::new()
-        };
+        });
         let mut imports = Vec::new();
         let mut items = Vec::new();
         let mut section = Section::Imports;

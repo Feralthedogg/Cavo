@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     diagnostic::Diagnostic,
-    local::properties::Properties,
+    hir::properties::Properties,
     mir::{
         self,
         borrow::summary::{self, Frame, FunctionSummary, Origin, Outcome, Step, Value},

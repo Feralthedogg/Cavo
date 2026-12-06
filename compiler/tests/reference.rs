@@ -47,6 +47,31 @@ fn integer(value: Outcome) -> i32 {
 }
 
 #[test]
+fn byte_strings_preserve_the_same_static_data_in_mir_and_llvm() {
+    let source = include_str!("fixtures/byte-literals.cavo");
+    let (compilation, mut program) = standard_program(source);
+    let outcome = Machine::new(&program, &compilation.symbols)
+        .run("main", vec![])
+        .unwrap();
+    assert_eq!(integer(outcome), 42);
+    let artifact = cavo_compiler::codegen::emit_with_runtime(
+        &mut program,
+        &compilation.symbols,
+        "x86_64-unknown-linux-gnu",
+        native::Runtime::None,
+    )
+    .unwrap();
+    assert_eq!(
+        artifact
+            .llvm_ir
+            .matches(r#"constant [4 x i8] c"\FF\00\5C\22""#)
+            .count(),
+        1
+    );
+    assert!(!artifact.llvm_ir.contains("@cavo_rt_alloc("));
+}
+
+#[test]
 fn standard_scalar_intrinsics_match_reference_values() {
     let source = r#"
         import std::bit;

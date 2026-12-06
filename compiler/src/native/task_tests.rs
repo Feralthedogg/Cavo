@@ -35,7 +35,7 @@ mod task_local;
 mod vector;
 use std::{
     fmt::Write,
-    process::Command,
+    process::{Command, ExitStatus},
     time::{Duration, Instant},
 };
 
@@ -105,10 +105,20 @@ impl Image {
     }
 
     fn execute(&self, artifact: codegen::Artifact, expected: i32) {
-        assert_eq!(self.status(artifact).code(), Some(expected));
+        let (status, pid) = self.run_artifact(artifact);
+        assert_eq!(
+            status.code(),
+            Some(expected),
+            "{:?} native task {pid} exited with {status}",
+            self.compiler.options.optimization,
+        );
     }
 
-    fn status(&self, artifact: codegen::Artifact) -> std::process::ExitStatus {
+    fn status(&self, artifact: codegen::Artifact) -> ExitStatus {
+        self.run_artifact(artifact).0
+    }
+
+    fn run_artifact(&self, artifact: codegen::Artifact) -> (ExitStatus, u32) {
         let output = self
             .scratch
             .file(if cfg!(windows) { "task.exe" } else { "task" });
@@ -122,15 +132,19 @@ impl Image {
         )
         .unwrap();
         let mut child = Command::new(output).spawn().unwrap();
+        let pid = child.id();
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(status) = child.try_wait().unwrap() {
-                return status;
+                return (status, pid);
             }
             if Instant::now() >= deadline {
                 child.kill().unwrap();
                 child.wait().unwrap();
-                panic!("task fault/cancellation program did not terminate");
+                panic!(
+                    "{:?} native task {pid} did not terminate within 15 seconds",
+                    self.compiler.options.optimization,
+                );
             }
             std::thread::sleep(Duration::from_millis(10));
         }

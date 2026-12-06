@@ -48,17 +48,18 @@ impl Body<'_, '_> {
             );
         }
         let before = self.states.clone();
-        self.scopes.push(HashMap::new());
+        self.enter_name_scope(body.span);
         let local = self.bind(
             variable.name,
             element,
             !variable.constant,
             Init::Initialized,
         );
-        self.loop_locals.push(self.function.locals.len());
+        self.record_editor_binding(local, body.span.start);
+        self.loops.push(LoopState::new(self.function.locals.len()));
         let (body, _) = self.block(body);
-        self.loop_locals.pop();
-        self.scopes.pop();
+        self.loops.pop();
+        self.leave_name_scope();
         self.merge_loop(&before);
         (local, body)
     }

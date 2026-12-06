@@ -91,7 +91,7 @@ jobs:
           GIT_CONFIG_VALUE_0: "false"
         with:
           repository: Feralthedogg/LLAM
-          ref: 15aa2f73aa4f737dfbd177d781a47a35b7ea934b # 3.0.1 / ABI 2.7
+          ref: 9f285eb35a9dde063dd036d26e4eea7e0afd53e2 # 3.1.0 / ABI 2.7
           path: target/cavo-ci/llam
           persist-credentials: false
           clean: false
@@ -108,7 +108,7 @@ jobs:
         shell: bash
         run: bash .github/scripts/native-check.sh prepare
       - name: Qualify the published LLAM SDK
-        if: runner.os == 'Linux'
+        if: runner.os != 'Windows'
         shell: bash
         run: bash .github/scripts/native-check.sh check-release-sdk
       - name: Qualify the pinned LLAM runtime and the host runtime race

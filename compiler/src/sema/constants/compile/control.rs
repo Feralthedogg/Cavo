@@ -10,13 +10,7 @@ impl Compiler<'_, '_> {
     ) -> Result<ExprId, Error> {
         self.scopes.push(HashMap::new());
         let start = self.locals.len();
-        let mut body = Vec::new();
-        let mut falls = true;
-        for &statement in &block.statements {
-            let (statement, next) = self.statement(statement)?;
-            body.push(statement);
-            falls &= next;
-        }
+        let (body, falls) = self.statements(&block.statements)?;
         let value = tail
             .map(|value| self.expression(value, expected))
             .transpose()?;
@@ -46,14 +40,26 @@ impl Compiler<'_, '_> {
     }
     pub(super) fn block(&mut self, block: &ast::Block) -> Result<(Vec<Statement>, bool), Error> {
         self.scopes.push(HashMap::new());
-        let mut statements = Vec::with_capacity(block.statements.len());
+        let result = self.statements(&block.statements);
+        self.scopes.pop();
+        result
+    }
+    fn statements(&mut self, source: &[ast::StmtId]) -> Result<(Vec<Statement>, bool), Error> {
+        let mut statements = Vec::with_capacity(source.len());
         let mut falls = true;
-        for &statement in &block.statements {
-            let (statement, current_falls) = self.statement(statement)?;
+        for &id in source {
+            let saved = self
+                .loops
+                .last()
+                .filter(|_| !falls)
+                .map(|state| state.has_break);
+            let (statement, current_falls) = self.statement(id)?;
+            if let Some(saved) = saved {
+                self.loops.last_mut().expect("enclosing loop").has_break = saved;
+            }
             statements.push(statement);
             falls &= current_falls;
         }
-        self.scopes.pop();
         Ok((statements, falls))
     }
     fn statement(&mut self, id: ast::StmtId) -> Result<(Statement, bool), Error> {
@@ -82,7 +88,7 @@ impl Compiler<'_, '_> {
             ast::StmtKind::Assign { target, op, value } => self
                 .assign(*target, *op, *value, span)
                 .map(|kind| (kind, true)),
-            ast::StmtKind::Expression(value) => {
+            ast::StmtKind::Expression(value) | ast::StmtKind::Discard(value) => {
                 Ok((S::Evaluate(self.expression(*value, None)?), true))
             }
             ast::StmtKind::Return(value) => self.return_statement(*value, span),
@@ -132,22 +138,17 @@ impl Compiler<'_, '_> {
         }
         Ok((S::Return(value), false))
     }
-    fn loop_exit(&self, statement: &ast::StmtKind, span: Span) -> Result<(S, bool), Error> {
-        if self.loops.is_empty() {
+    fn loop_exit(&mut self, statement: &ast::StmtKind, span: Span) -> Result<(S, bool), Error> {
+        let Some(state) = self.loops.last_mut() else {
             return Err(Error::new(
                 "E-CONST-CONTEXT",
                 "constant loop exit has no enclosing loop",
                 span,
             ));
-        }
-        Ok((
-            if matches!(statement, ast::StmtKind::Break) {
-                S::Break
-            } else {
-                S::Continue
-            },
-            false,
-        ))
+        };
+        let is_break = matches!(statement, ast::StmtKind::Break);
+        state.has_break |= is_break;
+        Ok((if is_break { S::Break } else { S::Continue }, false))
     }
     fn declare(&mut self, variable: &ast::Variable) -> Result<S, Error> {
         let hint = if matches!(self.context.ast.ty(variable.ty).kind, TypeKind::Infer) {
@@ -219,7 +220,10 @@ impl Compiler<'_, '_> {
         let initialized = self.initialized[local.id as usize];
         if local.constant
             && (initialized != Init::No
-                || self.loops.iter().any(|&base| (local.id as usize) < base))
+                || self
+                    .loops
+                    .iter()
+                    .any(|state| (local.id as usize) < state.first_local))
         {
             return Err(Error::new(
                 "E-ASSIGN-CONST",
@@ -297,7 +301,7 @@ impl Compiler<'_, '_> {
             .map(|condition| self.expression(condition, Some(TyId::BOOL)))
             .transpose()?;
         let before = self.initialized.clone();
-        self.loops.push(self.locals.len());
+        self.loops.push(LoopState::new(self.locals.len()));
         let (body, _) = self.block(body)?;
         let update = update
             .map(|statement| {
@@ -306,7 +310,8 @@ impl Compiler<'_, '_> {
             })
             .transpose()?
             .unwrap_or_default();
-        self.loops.pop();
+        let state = self.loops.pop().expect("checked loop body");
+        let falls = condition.is_some() || state.has_break;
         let after = self.initialized.clone();
         self.merge(&before, &after);
         self.scopes.pop();
@@ -317,7 +322,7 @@ impl Compiler<'_, '_> {
                 update,
                 body,
             },
-            true,
+            falls,
         ))
     }
     fn static_assert(&mut self, assertion: &ast::StaticAssert) -> Result<S, Error> {

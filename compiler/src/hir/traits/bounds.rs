@@ -47,7 +47,7 @@ pub(crate) fn parameter_owners(types: &TypeContext, root: TyId) -> Option<BTreeS
     Some(owners)
 }
 
-fn type_children(kind: &Ty, pending: &mut Vec<GenericArg>) {
+pub(super) fn type_children(kind: &Ty, pending: &mut Vec<GenericArg>) {
     match kind {
         Ty::Reference { inner, region, .. } => {
             pending.extend([GenericArg::Type(*inner), GenericArg::Lifetime(*region)])

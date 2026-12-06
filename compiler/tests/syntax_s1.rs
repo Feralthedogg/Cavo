@@ -1,6 +1,6 @@
 use cavo_compiler::{
     Compilation,
-    syntax::ast::{ItemKind, TypeKind},
+    syntax::ast::{ExprKind, ItemKind, StmtKind, TypeKind},
 };
 
 fn parse(source: &str) -> Compilation {
@@ -246,6 +246,93 @@ fn missing_parentheses_recover_inside_match_and_keep_the_ast_invalid() {
         ));
     }
     assert!(compilation.check_types().is_none());
+}
+
+#[test]
+fn incomplete_qualified_arguments_preserve_siblings_and_report_at_the_separator() {
+    for fragment in ["module_name::Slot::", "Slot::<Vec<i32>>::"] {
+        let source = format!("i32 broken(i32 keep) {{ return call(/* 한 */ {fragment}, keep); }}");
+        let mut compilation = parse(&source);
+        let [diagnostic] = compilation.diagnostics.as_slice() else {
+            panic!("{:?}", compilation.diagnostics);
+        };
+        let end = (source.find(fragment).unwrap() + fragment.len()) as u32;
+        assert_eq!(diagnostic.code, "E-PARSE-001");
+        assert_eq!(
+            (diagnostic.primary.start, diagnostic.primary.end),
+            (end, end)
+        );
+
+        let ast = &compilation.ast;
+        let [id] = ast.modules[0].items.as_slice() else {
+            panic!("expected the recovered function");
+        };
+        let ItemKind::Function(function) = &ast.item(*id).kind else {
+            panic!("expected a function");
+        };
+        let body = function.body.as_ref().unwrap();
+        let StmtKind::Return(Some(call)) = ast.stmt(body.statements[0]).kind else {
+            panic!("expected the tail return");
+        };
+        let ExprKind::Call { arguments, .. } = &ast.expr(call).kind else {
+            panic!("expected the recovered call");
+        };
+        assert_eq!(arguments.len(), 2);
+        assert!(matches!(ast.expr(arguments[0]).kind, ExprKind::Error));
+        let ExprKind::Path(path) = &ast.expr(arguments[1]).kind else {
+            panic!("expected the later argument");
+        };
+        assert_eq!(compilation.symbols.get(path[0].symbol), "keep");
+        assert!(compilation.check_types().is_none());
+    }
+}
+
+#[test]
+fn statement_and_tail_blocks_keep_later_declarations_after_an_error() {
+    for source in [
+        "i32 bad() { auto broken = ; i32 kept = 1; return kept; } void after() {}",
+        "i32 bad() { auto call = []() -> i32 { auto broken = ; i32 kept = 1; kept }; return call(); } void after() {}",
+    ] {
+        let compilation = parse(source);
+        let ast = &compilation.ast;
+        assert_eq!(
+            compilation.diagnostics.len(),
+            1,
+            "{:?}",
+            compilation.diagnostics
+        );
+        let [bad, after] = ast.modules[0].items.as_slice() else {
+            panic!("expected two functions, got {:?}", ast.modules[0].items);
+        };
+        assert_eq!(
+            compilation
+                .symbols
+                .get(ast.item(*after).name.unwrap().symbol),
+            "after"
+        );
+        let ItemKind::Function(function) = &ast.item(*bad).kind else {
+            panic!("expected the recovered function");
+        };
+        let body = ast
+            .expressions
+            .iter()
+            .find_map(|expression| {
+                if let ExprKind::Closure { body, .. } = &expression.kind {
+                    Some(body)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| function.body.as_ref().unwrap());
+        let [variable, ret] = body.statements.as_slice() else {
+            panic!("expected the declarations after the error");
+        };
+        let StmtKind::Variable(variable) = &ast.stmt(*variable).kind else {
+            panic!("expected the recovered declaration");
+        };
+        assert_eq!(compilation.symbols.get(variable.name.symbol), "kept");
+        assert!(matches!(ast.stmt(*ret).kind, StmtKind::Return(Some(_))));
+    }
 }
 
 #[test]

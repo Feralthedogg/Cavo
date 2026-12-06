@@ -360,8 +360,8 @@ impl Compiler<'_, '_> {
         span: Span,
     ) -> Result<ExprId, Error> {
         let operand = self.expression(operand, expected)?;
-        // CTFE values are immutable data; concrete function arguments are checked
-        // to be scalar. Runtime HIR retains the original ownership transfer.
+        // CTFE values are immutable data. Runtime HIR retains the original
+        // ownership transfer.
         if op == UnaryOp::Move {
             return Ok(operand);
         }
@@ -647,10 +647,10 @@ impl Compiler<'_, '_> {
         span: Span,
     ) -> Result<ExprId, Error> {
         let base = self.expression(base, None)?;
-        let Ty::Array { inner, .. } = *self.context.program.types.get(self.ty(base)) else {
+        let Some(inner) = ctfe::index_element(&self.context.program.types, self.ty(base)) else {
             return Err(Error::new(
                 "E-CONST-CONTEXT",
-                "constant indexing requires an array",
+                "constant indexing requires an array or a byte string",
                 span,
             ));
         };

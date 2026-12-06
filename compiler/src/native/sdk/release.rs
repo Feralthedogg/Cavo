@@ -1,4 +1,4 @@
-//! Import the managed SDK from a checksum-pinned upstream Linux release.
+//! Import the managed SDK from a checksum-pinned upstream POSIX release.
 
 use super::{
     BTreeMap, Error, LLAM_RELEASE, NOTICES, Path, SOURCE_FILES, failure, install, publish,
@@ -10,22 +10,44 @@ use std::{
 };
 
 struct Archive {
+    host: (&'static str, &'static str),
     prefix: &'static str,
     digest: &'static str,
+    shared_library: (&'static str, &'static str),
 }
 
-// LLAM v3.0.1 SHA256SUMS. Bind the exact assets before extracting any files.
-const X86_64: Archive = Archive {
-    prefix: "llam-3.0.1-linux-x86_64",
-    digest: "sha256:8996d259fae895ba444c2796fa388f070f34bdfd35df991fdeef874747a3ce42",
-};
-const AARCH64: Archive = Archive {
-    prefix: "llam-3.0.1-linux-aarch64",
-    digest: "sha256:151207036d380be194228624dd9b25f58dc501fe4a52e6d5dd80ee486d431976",
-};
+const ELF_SHARED: (&str, &str) = ("lib/libllam_runtime.so.3.1.0", "lib/libllam_runtime.so.2");
+const MACHO_SHARED: (&str, &str) = ("lib/libllam_runtime.2.dylib", "lib/libllam_runtime.2.dylib");
+// LLAM v3.1.0 SHA256SUMS. Bind the exact assets before extracting any files.
+const ARCHIVES: [Archive; 4] = [
+    Archive {
+        host: ("linux", "x86_64"),
+        prefix: "llam-3.1.0-linux-x86_64",
+        digest: "sha256:cc59ab668a84a10221ed8cdc7249e36ca1719ccf634757f88469ea4be7920f59",
+        shared_library: ELF_SHARED,
+    },
+    Archive {
+        host: ("linux", "aarch64"),
+        prefix: "llam-3.1.0-linux-aarch64",
+        digest: "sha256:6b3fdfec71a6f443b604d6d0ab5e805b1bf214810d5acfdc9a97045c54d81947",
+        shared_library: ELF_SHARED,
+    },
+    Archive {
+        host: ("macos", "x86_64"),
+        prefix: "llam-3.1.0-macos-x86_64",
+        digest: "sha256:3734e72026408b4af80dd12bbb0fd2fdae54af45f09a41270044ac566027fe73",
+        shared_library: MACHO_SHARED,
+    },
+    Archive {
+        host: ("macos", "aarch64"),
+        prefix: "llam-3.1.0-macos-aarch64",
+        digest: "sha256:c7abb9772897317bef93b7263b11e60bda003d61e0f486431beddb1d9e968a02",
+        shared_library: MACHO_SHARED,
+    },
+];
 const LLVM_STAMP: &str = "lib/llam/llam_managed_pass.so.llvm-version";
 
-fn members() -> impl Iterator<Item = (&'static str, &'static str)> {
+fn members(archive: &Archive) -> impl Iterator<Item = (&'static str, &'static str)> {
     SOURCE_FILES
         .iter()
         .map(|&(_, path, _)| (path, path))
@@ -37,7 +59,7 @@ fn members() -> impl Iterator<Item = (&'static str, &'static str)> {
         )
         .chain([
             ("lib/libllam_runtime.a", "lib/libllam_runtime.a"),
-            ("lib/libllam_runtime.so.3.0.1", "lib/libllam_runtime.so.2"),
+            archive.shared_library,
             (
                 "lib/llam/llam_managed_pass.so",
                 "lib/llam/llam_managed_pass.so",
@@ -47,16 +69,13 @@ fn members() -> impl Iterator<Item = (&'static str, &'static str)> {
 }
 
 pub(crate) fn prepare(path: &Path, destination: &Path) -> Result<(), Error> {
-    let archive = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => X86_64,
-        ("linux", "aarch64") => AARCH64,
-        _ => {
-            return Err(failure(
+    let host = (std::env::consts::OS, std::env::consts::ARCH);
+    let archive = ARCHIVES.iter().find(|archive| archive.host == host).ok_or_else(|| {
+        failure(
                 "E-LLAM-SDK",
-                "published SDK import supports Linux x86_64 and aarch64. Use the pinned LLAM source build on this host",
-            ));
-        }
-    };
+                "published SDK import supports Linux and macOS x86_64 and aarch64. Use the pinned LLAM source build on this host",
+        )
+    })?;
     if destination.exists() || destination.is_symlink() {
         return Err(failure(
             "E-LLAM-SDK",
@@ -97,7 +116,7 @@ impl Archive {
         self.extract(bytes, &staging.path)?;
         let source = staging.path.join(self.prefix);
         validate_llvm_stamp(&source.join(LLVM_STAMP))?;
-        for (input, output) in members() {
+        for (input, output) in members(self) {
             let content = read(&source.join(input), 128 * 1024 * 1024)?;
             install(root, output, &content, identities)?;
         }
@@ -105,7 +124,7 @@ impl Archive {
     }
 
     fn extract(&self, bytes: &[u8], directory: &Path) -> Result<(), Error> {
-        let paths = members()
+        let paths = members(self)
             .map(|(path, _)| path)
             .chain([LLVM_STAMP])
             .map(|path| format!("{}/{path}", self.prefix));
@@ -138,7 +157,7 @@ mod tests {
 
     #[test]
     fn published_llam_rejects_unverified_archive_bytes() {
-        for archive in [X86_64, AARCH64] {
+        for archive in ARCHIVES {
             let error = archive.verify(b"not a published archive").unwrap_err();
             assert!(error.to_string().contains("SHA-256"));
         }
@@ -146,12 +165,12 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn published_llam_linux_payloads_contain_the_pinned_material() {
+    fn published_llam_posix_payloads_contain_the_pinned_material() {
         let Some(directory) = std::env::var_os("CAVO_TEST_LLAM_RELEASE_DIR") else {
             return;
         };
         let directory = Path::new(&directory);
-        for archive in [X86_64, AARCH64] {
+        for archive in ARCHIVES {
             let input = directory.join(format!("{}.tar.xz", archive.prefix));
             let bytes = read(&input, 32 * 1024 * 1024).unwrap();
             archive.verify(&bytes).unwrap();
@@ -163,8 +182,8 @@ mod tests {
             for (_, path, expected) in SOURCE_FILES {
                 assert_eq!(identities[path], expected);
             }
-            assert!(scratch.path.join("lib/libllam_runtime.so.2").is_file());
-            assert_eq!(identities.len(), members().count());
+            assert!(scratch.path.join(archive.shared_library.1).is_file());
+            assert_eq!(identities.len(), members(&archive).count());
             eprintln!("verified and extracted {}", archive.prefix);
         }
     }

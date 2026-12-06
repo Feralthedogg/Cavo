@@ -22,7 +22,7 @@ pub(crate) fn library(
     library: super::interface::Library,
     compilation: &mut Compilation,
 ) -> Result<Provider, String> {
-    let (mut hir, mir) = compilation.check_cached_interface().ok_or_else(|| {
+    let checked = compilation.check_package_interface().ok_or_else(|| {
         compilation.diagnostics.first().map_or_else(
             || "bundled standard library check failed".into(),
             |diag| {
@@ -34,6 +34,9 @@ pub(crate) fn library(
         )
     })?;
     verify_assumptions(compilation)?;
+    let mut hir = checked.hir;
+    let mir = checked.mir;
+    let frames = checked.frames?;
     let files = compilation
         .stdlib_files
         .iter()
@@ -52,8 +55,8 @@ pub(crate) fn library(
     let proofs = concrete.as_ref().map(concrete_proofs);
     let mut exported = crate::modular::capsule::bundled_exports(
         compilation,
-        &mut hir,
-        &mir,
+        &hir,
+        &frames,
         &files,
         proofs.as_ref(),
     )?;

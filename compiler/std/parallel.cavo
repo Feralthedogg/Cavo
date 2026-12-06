@@ -10,28 +10,28 @@ pub Result<void, ParallelError> parallel_for<T: Send + TaskTransfer, effect W>(
     &mut [T] values, usize midpoint, fn(&mut [T]) -> void @effects(W) job
 ) {
     auto parts = match (slice::split_at_mut(values, midpoint)) {
-        Option::Some(parts) => move parts,
-        Option::None => { return Result::Err(ParallelError::Midpoint); },
+        .Some(parts) => move parts,
+        .None => { return Err(ParallelError::Midpoint); },
     };
     scope {
         auto left = match (spawn run_slice(move parts.left, job)) {
-            Result::Ok(handle) => move handle,
-            Result::Err(_) => { return Result::Err(ParallelError::Admission); },
+            .Ok(handle) => move handle,
+            .Err(_) => { return Err(ParallelError::Admission); },
         };
         auto right = match (spawn run_slice(move parts.right, job)) {
-            Result::Ok(handle) => move handle,
-            Result::Err(_) => { return Result::Err(ParallelError::Admission); },
+            .Ok(handle) => move handle,
+            .Err(_) => { return Err(ParallelError::Admission); },
         };
         match (left.join()) {
-            Result::Ok(_) => {},
-            Result::Err(error) => { return Result::Err(ParallelError::Job(move error)); },
-        };
+            .Ok(_) => {},
+            .Err(error) => { return Err(ParallelError::Job(move error)); },
+        }
         match (right.join()) {
-            Result::Ok(_) => {},
-            Result::Err(error) => { return Result::Err(ParallelError::Job(move error)); },
-        };
+            .Ok(_) => {},
+            .Err(error) => { return Err(ParallelError::Job(move error)); },
+        }
     }
-    return Result::Ok(());
+    return Ok(());
 }
 
 @effects(W, poll, cancel)
@@ -46,7 +46,7 @@ pub Result<void, ParallelError> parallel_for_chunks<T: Send + TaskTransfer, effe
     &mut [T] values, usize chunks, fn(&mut [T]) -> void @effects(W) job
 ) {
     usize length = slice::len(&*values);
-    if (length == 0) { return Result::Ok(()); }
+    if (length == 0) { return Ok(()); }
     usize count = if (chunks < length) { chunks } else { length };
     return run_chunks(move values, count, job);
 }
@@ -57,7 +57,7 @@ Result<void, ParallelError> run_chunks<T: Send + TaskTransfer, effect W>(
 ) {
     if (count <= 1) {
         job(move values);
-        return Result::Ok(());
+        return Ok(());
     }
     usize length = slice::len(&*values);
     usize left_count = count / 2;
@@ -65,17 +65,17 @@ Result<void, ParallelError> run_chunks<T: Send + TaskTransfer, effect W>(
     usize left_extra = if (extra < left_count) { extra } else { left_count };
     usize midpoint = (length / count) * left_count + left_extra;
     auto parts = match (slice::split_at_mut(values, midpoint)) {
-        Option::Some(parts) => move parts,
-        Option::None => { return Result::Err(ParallelError::Midpoint); },
+        .Some(parts) => move parts,
+        .None => { return Err(ParallelError::Midpoint); },
     };
     scope {
         auto left = match (spawn run_chunks::<T, effect(W)>(move parts.left, left_count, job)) {
-            Result::Ok(handle) => move handle,
-            Result::Err(_) => { return Result::Err(ParallelError::Admission); },
+            .Ok(handle) => move handle,
+            .Err(_) => { return Err(ParallelError::Admission); },
         };
         auto right = match (spawn run_chunks::<T, effect(W)>(move parts.right, count - left_count, job)) {
-            Result::Ok(handle) => move handle,
-            Result::Err(_) => { return Result::Err(ParallelError::Admission); },
+            .Ok(handle) => move handle,
+            .Err(_) => { return Err(ParallelError::Admission); },
         };
         join_chunk(move left)?;
         return join_chunk(move right);
@@ -85,8 +85,8 @@ Result<void, ParallelError> run_chunks<T: Send + TaskTransfer, effect W>(
 @effects(park, poll, cancel)
 Result<void, ParallelError> join_chunk<'scope>(task::Task<'scope, Result<void, ParallelError>> handle) {
     return match (task::join_result(move handle)) {
-        Result::Ok(_) => Result::Ok(()),
-        Result::Err(task::TaskResultError::Work(error)) => Result::Err(move error),
-        Result::Err(task::TaskResultError::Task(error)) => Result::Err(ParallelError::Job(move error)),
+        .Ok(_) => Ok(()),
+        .Err(task::TaskResultError::Work(error)) => Err(move error),
+        .Err(task::TaskResultError::Task(error)) => Err(ParallelError::Job(move error)),
     };
 }

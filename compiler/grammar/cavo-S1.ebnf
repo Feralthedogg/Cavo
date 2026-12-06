@@ -1,10 +1,8 @@
-(* Cavo S1.1, 2026-11-29. Normative together with syntax.md, especially its
+(* Cavo S1.2, 2026-12-06. Normative together with syntax.md, especially its
    lexical modes and disambiguation rules. This is the target language, not
    a claim that the current compiler accepts every production: e.g.
-   pipeline_expr, callable_type extern/variadic/contract_clauses, parenthesized
-   patterns, variant attributes, and non-Fn* callable_bound paths remain
-   target-only, and closure_expr currently parses a statement block rather than
-   value_block.
+   callable_type extern/variadic/contract_clauses, variant attributes, and
+   non-Fn* callable_bound paths remain target-only.
    ISO-style notation: comma sequence, | alternatives, [] optional, {} repeat.
    The ? ... ? productions name precisely specified lexical token classes.
    Inside quoted terminals, backslash escapes quote/backslash in this file;
@@ -25,8 +23,9 @@ const_decl = "const", type, identifier, "=", expression, ";" ;
 static_assert_decl = "static_assert", "(", expression,
                      [",", [string_literal, [","]]], ")", ";" ;
 
-function_decl = ["const"], type, identifier, [generic_parameters],
-                parameters, [where_clause], {contract_clause}, (block | ";") ;
+function_decl = ["const"], type, function_head, function_conditions, (block | ";") ;
+function_head = identifier, [generic_parameters], parameters ;
+function_conditions = [where_clause], {contract_clause} ;
 parameters = "(", [parameter_sequence], ")" ;
 parameter_sequence = (receiver, [",", named_parameters] | named_parameters),
                      [",", "..."], [","] ;
@@ -103,26 +102,31 @@ effect_term = plain_path | "drop", "(", type, ")" ;
 
 block = "{", {statement}, "}" ;
 value_block = "{", {statement}, [expression], "}" ;
-statement = variable_decl, ";" | assignment, ";" | expression, ";"
-          | return_stmt | if_stmt | if_let_stmt | while_stmt | while_let_stmt
+statement = variable_decl, ";" | assignment, ";" | discard, ";" | expression, ";"
+          | braced_expression, [";"]
+          | return_stmt | if_stmt | if_let_stmt | while_stmt | while_let_stmt | loop_stmt
           | for_stmt | for_in_stmt | scope_stmt | contract_stmt | defer_stmt
           | assume_stmt | static_assert_decl | block | "break", ";"
           | "continue", ";" | ";" ;
 variable_decl = ["const"], (type | "auto"), identifier, ["=", expression] ;
 assignment = expression, assignment_operator, expression ;
+discard = "_", "=", expression ;
 assignment_operator = "=" | "+=" | "-=" | "*=" | "/=" | "%="
                     | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
 return_stmt = "return", [expression], ";" ;
+braced_expression = if_expr | match_expr | try_expr | value_block ;
 if_stmt = "if", "(", expression, ")", block,
            ["else", (block | if_stmt | if_let_stmt)] ;
-if_let_stmt = "if", "let", "(", pattern, "=", expression, ")", block,
+if_let_stmt = "if", "let", let_subject, block,
                ["else", (block | if_stmt | if_let_stmt)] ;
 while_stmt = "while", "(", expression, ")", block ;
-while_let_stmt = "while", "let", "(", pattern, "=", expression, ")", block ;
+while_let_stmt = "while", "let", let_subject, block ;
+loop_stmt = "loop", block ;
+let_subject = "(", pattern, "=", expression, ")" | pattern, "=", expression ;
 for_stmt = "for", "(", [for_initializer], ";", [expression], ";",
             [for_step], ")", block ;
-for_initializer = variable_decl | assignment | expression ;
-for_step = assignment | expression ;
+for_initializer = variable_decl | assignment | discard | expression ;
+for_step = assignment | discard | expression ;
 for_in_stmt = "for", "(", ["const"], (type | "auto"), identifier,
                "in", expression, ")", block ;
 scope_stmt = "scope", [identifier], block ;
@@ -163,7 +167,7 @@ closure_expr = "[", [capture, {",", capture}, [","]], "]",
                [effects_annotation], [bounded_annotation],
                [thread_bound_annotation], value_block ;
 capture = "move", identifier | "&", ["mut"], identifier ;
-if_expr = "if", ("(", expression, ")" | "let", "(", pattern, "=", expression, ")"),
+if_expr = "if", ("(", expression, ")" | "let", let_subject),
           value_block, "else", (value_block | if_expr) ;
 match_expr = "match", "(", expression, ")", "{",
               [match_arm, {",", match_arm}, [","]], "}" ;
@@ -178,14 +182,17 @@ plain_path = identifier, {"::", identifier} ;
 
 pattern = range_pattern, {"|", range_pattern} ;
 range_pattern = pattern_atom | pattern_endpoint, (".." | "..="), pattern_endpoint ;
-pattern_endpoint = ["-"], integer_literal | char_literal | constant_pattern ;
+pattern_endpoint = ["-"], integer_literal | char_literal | byte_literal | constant_pattern ;
 pattern_atom = "_" | identifier | "ref", ["mut"], identifier
              | signed_pattern_literal | constant_pattern | positional_pattern
-             | record_pattern | "(", pattern, ")" ;
-signed_pattern_literal = ["-"], integer_literal | char_literal | "true" | "false" ;
+             | record_pattern | contextual_pattern | "(", pattern, ")" ;
+contextual_pattern = ".", identifier, [positional_fields | record_fields] ;
+signed_pattern_literal = ["-"], integer_literal | char_literal | byte_literal | "true" | "false" ;
 constant_pattern = identifier, "::", identifier, {"::", identifier} ;
-positional_pattern = plain_path, "(", [pattern, {",", pattern}, [","]], ")" ;
-record_pattern = plain_path, "{", [record_pattern_fields], "}" ;
+positional_pattern = plain_path, positional_fields ;
+positional_fields = "(", [pattern, {",", pattern}, [","]], ")" ;
+record_pattern = plain_path, record_fields ;
+record_fields = "{", [record_pattern_fields], "}" ;
 record_pattern_fields = "..", [","]
                       | field_pattern, {",", field_pattern},
                         [",", ["..", [","]]] ;
@@ -202,6 +209,7 @@ token_group = "(", {attribute_token}, ")" | "[", {attribute_token}, "]"
 attribute_token = token_group | attribute_leaf ;
 attribute_leaf = ? one token other than an unpaired (), [] or {} delimiter or EOF ? ;
 literal = integer_literal | float_literal | string_literal | char_literal
+        | byte_literal | byte_string_literal
         | "true" | "false" | "null" ;
 identifier = ? ASCII IDENT excluding S1 reserved words and bare underscore; SYN-002 ? ;
 lifetime = ? apostrophe plus IDENT, with the separate static use rule; SYN-005 ? ;
@@ -209,3 +217,5 @@ integer_literal = ? INTEGER token, radix/separators/suffix per SYN-003 ? ;
 float_literal = ? FLOAT token, decimal exponent/suffix per SYN-003 ? ;
 string_literal = ? UTF-8 STRING token with validated escapes per SYN-003 ? ;
 char_literal = ? CHAR token containing exactly one Unicode scalar per SYN-003 ? ;
+byte_literal = ? BYTE token b'...' containing exactly one byte per SYN-003 ? ;
+byte_string_literal = ? BYTE_STRING token b"..." containing zero or more bytes per SYN-003 ? ;

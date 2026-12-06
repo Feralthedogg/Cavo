@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     diagnostic::Diagnostic,
-    local::properties::Properties,
+    hir::properties::Structural,
     mir::{
         self, Terminator,
         effects::{Effect, FunctionEffects},
@@ -31,23 +31,21 @@ pub(crate) struct AnalysisError {
 }
 
 pub(crate) fn analyze(
-    mir: &mir::Program,
-    hir: &mut hir::Program,
+    contracts: crate::contracts::BoundReport<'_>,
     symbols: &Interner,
     effects: &[FunctionEffects],
-    contracts: &crate::contracts::Report,
-) -> Result<Report, AnalysisError> {
-    let mut report = Report::default();
-    if hir.tasks.scopes.is_empty() {
-        return Ok(report);
-    }
-    contracts
-        .validate_for(mir, hir)
+) -> Result<(Report, crate::contracts::Report), AnalysisError> {
+    let (mir, hir, contracts) = contracts
+        .into_task_input()
         .map_err(|message| AnalysisError {
             message,
             span: None,
         })?;
-    let properties = Properties::compute(hir);
+    let mut report = Report::default();
+    if hir.tasks.scopes.is_empty() {
+        return Ok((report, contracts));
+    }
+    let properties = Structural::compute(hir);
     let context = Frames::new(
         hir,
         &properties,
@@ -63,7 +61,7 @@ pub(crate) fn analyze(
                 span: Some(hir.definitions[body.definition].span),
             })?;
     }
-    Ok(report)
+    Ok((report, contracts))
 }
 
 /// A hidden body must also establish its own frame obligations without relying
@@ -82,14 +80,18 @@ pub(crate) fn independent_frames(
     contracts: &crate::contracts::Report,
 ) -> Result<FrameEvidence, String> {
     contracts.validate_for(mir, hir)?;
-    let properties = Properties::compute(hir);
-    let context = Frames::new(
-        hir,
-        &properties,
-        symbols,
-        effects,
-        &contracts.frame_permissions,
-    );
+    collect_independent_frames(mir, hir, symbols, effects, &contracts.frame_permissions)
+}
+
+pub(crate) fn collect_independent_frames(
+    mir: &mir::Program,
+    hir: &mut hir::Program,
+    symbols: &Interner,
+    effects: &[FunctionEffects],
+    permissions: &FramePermissions,
+) -> Result<FrameEvidence, String> {
+    let properties = Structural::compute(hir);
+    let context = Frames::new(hir, &properties, symbols, effects, permissions);
     let mut established = BTreeSet::new();
     let mut assumptions = BTreeSet::new();
     let mut problems = BTreeMap::new();
@@ -142,7 +144,7 @@ fn protocols(body: &mir::Body, report: &mut Report) -> Result<(), String> {
 
 struct Frames<'a> {
     hir: &'a hir::Program,
-    properties: &'a Properties,
+    properties: &'a Structural,
     symbols: &'a Interner,
     effects: BTreeMap<hir::DefId, &'a FunctionEffects>,
     permissions: &'a FramePermissions,
@@ -158,7 +160,7 @@ struct FrameInput {
 impl<'a> Frames<'a> {
     fn new(
         hir: &'a hir::Program,
-        properties: &'a Properties,
+        properties: &'a Structural,
         symbols: &'a Interner,
         effects: &'a [FunctionEffects],
         permissions: &'a FramePermissions,
@@ -268,7 +270,7 @@ impl<'a> Frames<'a> {
 fn spawn_transfer_evidence(
     body: &mir::Body,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
     report: &mut Report,
 ) -> Result<(), String> {
     for block in &body.blocks {
@@ -302,7 +304,7 @@ fn spawn_callable_type(
     callee: &mir::Operand,
     body: &mir::Body,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
 ) -> Result<TyId, String> {
     use mir::Projection::*;
     let place = match callee {
@@ -369,7 +371,7 @@ fn frame_problem(
 fn frame_requirements(
     body: &mir::Body,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
     input: &FrameInput,
 ) -> Result<BTreeSet<(usize, transfer::Property)>, String> {
     let mut candidates = frame_candidates(
@@ -467,7 +469,7 @@ impl FrameNeeds {
 fn frame_candidates(
     body: &mir::Body,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
     park: bool,
     protected: bool,
 ) -> Vec<FrameNeeds> {
@@ -607,16 +609,17 @@ mod tests {
             })
             .expect("scope drain");
         *scope = mir::ScopeId(u32::MAX);
-        let mut analysis = compilation.mir_analysis.take().unwrap();
-        analysis.contracts.artifact = Some(crate::contracts::source::artifact_key(&mir, &hir));
-        let error = analyze(
+        let analysis = compilation.mir_analysis.take().unwrap();
+        let contracts = crate::contracts::analyze(
             &mir,
             &mut hir,
             &compilation.symbols,
-            &analysis.effects.functions,
-            &analysis.contracts,
+            &compilation.sources,
+            &[],
         )
-        .unwrap_err();
+        .expect("scope numbering is checked by task analysis");
+        let error =
+            analyze(contracts, &compilation.symbols, &analysis.effects.functions).unwrap_err();
         assert_eq!(error.span, Some(owner));
         assert_eq!(compilation.sources.file(file).location(owner.start).0, 2);
     }

@@ -12,7 +12,7 @@ impl Parser<'_> {
         while self.eat(T::PipeGreater) {
             let start = self.ast.expr(input).span;
             let (callee, type_arguments) = self.pipeline_callee()?;
-            let mut arguments = self.arguments()?;
+            let mut arguments = self.arguments(callee, start, true)?;
             arguments.insert(0, input);
             input = self.ast.add_expr(
                 ExprKind::Call {

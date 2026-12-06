@@ -5,9 +5,9 @@ module std::db;
 @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel)
 Result<void, channel::SendError<T>> send_reply<T: Send + TaskTransfer>(&channel::Sender<T> sender, T value) {
     return match (sender.send(move value)) {
-        Result::Ok(_) => Result::Ok(()),
-        Result::Err(failed) => match (failed.kind) {
-            channel::SendErrorKind::Closed => Result::Err(move failed),
+        .Ok(_) => Ok(()),
+        .Err(failed) => match (failed.kind) {
+            channel::SendErrorKind::Closed => Err(move failed),
             channel::SendErrorKind::Allocation => sender.send(move failed.value)
         }
     };
@@ -23,9 +23,9 @@ DbError send_failure(channel::SendErrorKind kind) {
 
 @effects(alloc, write_memory, free_memory, ffi, poll, cancel)
 Result<Service, DbError> open_local_service(usize capacity) {
-    if (capacity == 0 || capacity > 1048576) { return Result::Err(DbError::Invalid); }
+    if (capacity == 0 || capacity > 1048576) { return Err(DbError::Invalid); }
     auto pipe = channel::bounded::<Request>(capacity)?;
-    return Result::Ok(Service { client: Client { requests: move pipe.sender }, inbox: move pipe.receiver });
+    return Ok(Service { client: Client { requests: move pipe.sender }, inbox: move pipe.receiver });
 }
 
 @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel, panic, async_preempt)
@@ -33,20 +33,20 @@ Reply respond(&Database db, Command command) {
     auto engine = db.engine.get();
     Result<Reply, DbError> outcome = try {
         match (move command) {
-            Command::Get { key } => Reply::Value { value: text_value(engine.read(key.as_bytes(), Option::None)?)? },
-            Command::Put { key, value } => Reply::Written { version: db.write_one(key.as_bytes(), Option::Some(value.as_bytes()))? },
-            Command::Delete { key } => Reply::Written { version: db.write_one(key.as_bytes(), Option::None)? },
+            Command::Get { key } => Reply::Value { value: text_value(engine.read(key.as_bytes(), None)?)? },
+            Command::Put { key, value } => Reply::Written { version: db.write_one(key.as_bytes(), Some(value.as_bytes()))? },
+            Command::Delete { key } => Reply::Written { version: db.write_one(key.as_bytes(), None)? },
             Command::Scan { prefix, limit } => {
                 Everything all = Everything {};
-                Reply::Rows { rows: db.pinned_scan(prefix.as_bytes(), &all, limit, Option::None)? }
+                Reply::Rows { rows: db.pinned_scan(prefix.as_bytes(), &all, limit, None)? }
             },
             Command::Stats => Reply::Report { stats: db.stats()? },
             Command::Shutdown => Reply::Stopped
         }
     };
     return match (move outcome) {
-        Result::Ok(reply) => move reply,
-        Result::Err(error) => Reply::Failed { error }
+        .Ok(reply) => move reply,
+        .Err(error) => Reply::Failed { error }
     };
 }
 
@@ -56,18 +56,18 @@ Reply respond(&Database db, Command command) {
 @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel, panic, async_preempt)
 Result<u64, DbError> run_local_service(&Database db, channel::Receiver<Request> inbox) {
     u64 served = 0;
-    while (true) {
+    loop {
         auto request = match (inbox.recv()) {
-            Option::Some(next) => move next,
-            Option::None => { return Result::Ok(served); }
+            .Some(next) => move next,
+            .None => { return Ok(served); }
         };
         served += 1;
         bool stop = match (request.command) { Command::Shutdown => true, _ => false };
         auto reply = respond(db, move request.command);
         auto delivered = send_reply(&request.reply, move reply);
-        if (stop) { return Result::Ok(served); }
+        if (stop) { return Ok(served); }
     }
-    return Result::Ok(served);
+    return Ok(served);
 }
 
 impl Client {
@@ -75,21 +75,21 @@ impl Client {
     Result<Reply, DbError> call(&self, Command command) {
         auto pipe = channel::bounded::<Reply>(1)?;
         match (self.requests.send(Request { command: move command, reply: move pipe.sender })) {
-            Result::Ok(_) => {},
-            Result::Err(failed) => { return Result::Err(send_failure(failed.kind)); }
-        };
+            .Ok(_) => {},
+            .Err(failed) => { return Err(send_failure(failed.kind)); }
+        }
         return match (pipe.receiver.recv()) {
-            Option::Some(reply) => Result::Ok(move reply),
-            Option::None => Result::Err(DbError::Closed)
+            .Some(reply) => Ok(move reply),
+            .None => Err(DbError::Closed)
         };
     }
 
     @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel)
     pub Result<Option<String>, DbError> get(&self, &str key) {
         return match (self.call(Command::Get { key: String::from_str(key)? })?) {
-            Reply::Value { value } => Result::Ok(move value),
-            Reply::Failed { error } => Result::Err(error),
-            _ => Result::Err(DbError::Failed)
+            Reply::Value { value } => Ok(move value),
+            Reply::Failed { error } => Err(error),
+            _ => Err(DbError::Failed)
         };
     }
 
@@ -97,45 +97,45 @@ impl Client {
     pub Result<u64, DbError> put(&self, &str key, &str value) {
         auto command = Command::Put { key: String::from_str(key)?, value: String::from_str(value)? };
         return match (self.call(move command)?) {
-            Reply::Written { version } => Result::Ok(version),
-            Reply::Failed { error } => Result::Err(error),
-            _ => Result::Err(DbError::Failed)
+            Reply::Written { version } => Ok(version),
+            Reply::Failed { error } => Err(error),
+            _ => Err(DbError::Failed)
         };
     }
 
     @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel)
     pub Result<u64, DbError> delete(&self, &str key) {
         return match (self.call(Command::Delete { key: String::from_str(key)? })?) {
-            Reply::Written { version } => Result::Ok(version),
-            Reply::Failed { error } => Result::Err(error),
-            _ => Result::Err(DbError::Failed)
+            Reply::Written { version } => Ok(version),
+            Reply::Failed { error } => Err(error),
+            _ => Err(DbError::Failed)
         };
     }
 
     @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel)
     pub Result<Vec<Row>, DbError> scan(&self, &str prefix, usize limit) {
         return match (self.call(Command::Scan { prefix: String::from_str(prefix)?, limit })?) {
-            Reply::Rows { rows } => Result::Ok(move rows),
-            Reply::Failed { error } => Result::Err(error),
-            _ => Result::Err(DbError::Failed)
+            Reply::Rows { rows } => Ok(move rows),
+            Reply::Failed { error } => Err(error),
+            _ => Err(DbError::Failed)
         };
     }
 
     @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel)
     pub Result<Stats, DbError> stats(&self) {
         return match (self.call(Command::Stats)?) {
-            Reply::Report { stats } => Result::Ok(stats),
-            Reply::Failed { error } => Result::Err(error),
-            _ => Result::Err(DbError::Failed)
+            Reply::Report { stats } => Ok(stats),
+            Reply::Failed { error } => Err(error),
+            _ => Err(DbError::Failed)
         };
     }
 
     @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel)
     pub Result<void, DbError> shutdown(&self) {
         return match (self.call(Command::Shutdown)?) {
-            Reply::Stopped => Result::Ok(()),
-            Reply::Failed { error } => Result::Err(error),
-            _ => Result::Err(DbError::Failed)
+            Reply::Stopped => Ok(()),
+            Reply::Failed { error } => Err(error),
+            _ => Err(DbError::Failed)
         };
     }
 }

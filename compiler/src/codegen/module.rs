@@ -9,7 +9,7 @@ pub(super) struct Module<'a> {
     pub local_glue: BTreeSet<mir::drop::GlueId>,
     pub runtime: Runtime,
     pub windows: bool,
-    pub linux_x86_64: bool,
+    pub darwin: bool,
     pub hardware_fma: bool,
     pub io: bool,
     pub c_abi: crate::c_abi::Interface,
@@ -85,8 +85,7 @@ impl<'a> Module<'a> {
             local_glue: BTreeSet::new(),
             runtime,
             windows: triple.contains("windows"),
-            linux_x86_64: triple.starts_with("x86_64-")
-                && triple.split('-').any(|part| part == "linux"),
+            darwin: triple.contains("-apple-"),
             hardware_fma: matches!(triple.split('-').next(), Some("aarch64" | "arm64")),
             io: false,
             c_abi: crate::c_abi::Interface::collect(
@@ -315,6 +314,25 @@ impl<'a> Module<'a> {
         Ok(())
     }
 
+    pub(super) fn abort_sequence(&mut self) -> Result<&'static str, Error> {
+        // Give the foreign edge a real terminating continuation. If the abort
+        // hook ever returns, execution must trap before touching more state.
+        self.runtime_import(
+            "cavo_rt_abort",
+            "declare void @cavo_rt_abort() cold nounwind",
+        )?;
+        self.declare(
+            "llvm.ubsantrap",
+            "declare void @llvm.ubsantrap(i8 immarg) cold noreturn nounwind".into(),
+        )?;
+        Ok("  call void @cavo_rt_abort()\n  call void @llvm.ubsantrap(i8 0)\n  unreachable\n")
+    }
+
+    pub(super) fn abort(&mut self, ir: &mut ir::Writer) -> Result<(), Error> {
+        ir.text.push_str(self.abort_sequence()?);
+        Ok(())
+    }
+
     pub(super) fn package_callee(
         &mut self,
         ir: &mut ir::Writer,
@@ -457,15 +475,11 @@ impl<'a> Module<'a> {
         } else {
             " \"probe-stack\"=\"inline-asm\""
         };
-        let common = "\"frame-pointer\"=\"all\" \"disable-tail-calls\"=\"true\"";
-        for (index, attributes, tables) in [
-            (0, "", " \"no-jump-tables\"=\"true\""),
-            (1, "noinline optnone ", ""),
-            (2, "noinline ", " \"no-jump-tables\"=\"true\""),
-        ] {
+        // LLAM applies its branch and call restrictions after IR optimization.
+        for (index, attributes) in [(0, ""), (1, "noinline optnone "), (2, "noinline ")] {
             let _ = writeln!(
                 self.output,
-                "attributes #{index} = {{ {attributes}{common}{tables}{probe} \"stack-probe-size\"=\"4096\" }}"
+                "attributes #{index} = {{ {attributes}\"frame-pointer\"=\"all\"{probe} \"stack-probe-size\"=\"4096\" }}"
             );
         }
     }

@@ -1,9 +1,28 @@
 use super::*;
 use crate::{
     hir::Program,
-    types::{ConstId, ConstKind, EffectRowId, EffectTerm, Region, Ty},
+    types::{CallableEffects, ConstId, ConstKind, EffectRow, EffectRowId, EffectTerm, Region, Ty},
 };
 use std::{collections::HashSet, fmt};
+
+mod infer;
+use infer::EffectMatch;
+pub(crate) use infer::infer_trait_effects;
+
+fn effect_parameter(row: &EffectRow, owner: DefId) -> Option<u32> {
+    if row.fixed.is_empty()
+        && row.terms.len() == 1
+        && let Some(EffectTerm::Parameter {
+            owner: found,
+            index,
+        }) = row.terms.first()
+        && *found == owner
+    {
+        Some(*index)
+    } else {
+        None
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct SelectionError(pub String);
@@ -28,24 +47,36 @@ pub fn select_method(
     }) else {
         return Ok(None);
     };
+    select_declared_method(program, trait_, declaration, arguments)
+}
+
+fn select_declared_method(
+    program: &Program,
+    trait_: &Trait,
+    declaration: &TraitMethod,
+    arguments: &[GenericArg],
+) -> Result<Option<MethodSelection>, SelectionError> {
     let Some(GenericArg::Type(target)) = arguments.first() else {
         return Err(error("trait method requires a Self type argument"));
     };
     let count = declaration.inherited_parameters as usize;
-    if arguments.len() < count {
+    let Some(inherited) = arguments.get(1..count) else {
         return Err(error("trait method generic arguments are incomplete"));
-    }
+    };
     let reference = TraitRef {
         definition: trait_.definition,
-        arguments: arguments[1..count].to_vec(),
+        arguments: inherited.to_vec(),
     };
-    if let Some(selected) = closure_selection(program, *target, &reference) {
+    if let Some(selected) =
+        super::callable::closure_selection_for_role(program, *target, trait_.language_item)
+    {
         return Ok(Some(selected));
     }
     let Some((index, mut inferred)) = select_trait(program, *target, &reference)? else {
         return Ok(None);
     };
     let implementation = &program.implementations[index];
+    let method = declaration.definition;
     let Some(target) = implementation
         .methods
         .iter()
@@ -80,7 +111,7 @@ pub fn select_drop(program: &Program, ty: TyId) -> Result<Option<MethodSelection
     let Some(method) = trait_.methods.first() else {
         return Err(error("Drop trait has no destructor method"));
     };
-    select_method(program, method.definition, &[GenericArg::Type(ty)])
+    select_declared_method(program, trait_, method, &[GenericArg::Type(ty)])
 }
 
 /// Returns an implementation witness and its inferred arguments. Its bounds
@@ -90,6 +121,10 @@ pub fn select_trait(
     target: TyId,
     reference: &TraitRef,
 ) -> Result<Option<(usize, Vec<GenericArg>)>, SelectionError> {
+    let target_definition = match program.types.get(target) {
+        Ty::Named { definition, .. } => Some(*definition),
+        _ => None,
+    };
     let mut selected = None;
     for (index, implementation) in program.implementations.for_trait(reference.definition) {
         if implementation.negative {
@@ -99,6 +134,11 @@ pub fn select_trait(
             continue;
         };
         if found.arguments.len() != reference.arguments.len() {
+            continue;
+        }
+        if let Ty::Named { definition, .. } = program.types.get(implementation.target)
+            && Some(*definition) != target_definition
+        {
             continue;
         }
         let mut matcher = Matcher::new(program, implementation.definition);
@@ -133,6 +173,25 @@ pub fn check_bounds(
     checker.definition(owner, arguments, 0)
 }
 
+/// Run speculative trait obligations on declaration HIR. Signature bounds,
+/// closure shapes and transfer roles are available before bodies are checked.
+/// Any new substitutions or obligations belong to this private snapshot.
+pub(crate) struct BoundProbe(Program);
+
+impl BoundProbe {
+    pub(crate) fn new(program: &Program) -> Self {
+        Self(program.clone_with_bodies(Vec::new()))
+    }
+
+    pub(crate) fn check(
+        &mut self,
+        owner: DefId,
+        arguments: &[GenericArg],
+    ) -> Result<(), SelectionError> {
+        check_bounds(&mut self.0, owner, arguments)
+    }
+}
+
 pub fn require_trait(
     program: &mut Program,
     target: TyId,
@@ -162,6 +221,14 @@ pub fn supertraits(
     program: &mut Program,
     reference: &TraitRef,
 ) -> Result<Vec<TraitRef>, SelectionError> {
+    supertraits_in(&mut program.types, &program.traits, reference)
+}
+
+pub(crate) fn supertraits_in(
+    types: &mut crate::types::TypeContext,
+    traits: &[Trait],
+    reference: &TraitRef,
+) -> Result<Vec<TraitRef>, SelectionError> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
     let mut pending = std::collections::VecDeque::from([(reference.clone(), 0usize)]);
@@ -172,16 +239,14 @@ pub fn supertraits(
         if !seen.insert(current.clone()) {
             continue;
         }
-        let trait_ = program
-            .traits
+        let trait_ = traits
             .iter()
             .find(|trait_| trait_.definition == current.definition)
             .ok_or_else(|| error("supertrait reference does not name a trait"))?;
         let parents = trait_.supertraits.clone();
         for mut parent in parents {
             for argument in &mut parent.arguments {
-                *argument = program
-                    .types
+                *argument = types
                     .substitute_arg(*argument, current.definition, &current.arguments)
                     .map_err(|problem| error(&problem.to_string()))?;
             }
@@ -335,7 +400,7 @@ impl Bounds<'_> {
 
     fn copy_type(&mut self, target: TyId, depth: usize) -> Result<(), SelectionError> {
         self.charge(depth)?;
-        match self.program.types.get(target).clone() {
+        match self.program.types.get(target) {
             Ty::Void
             | Ty::Bool
             | Ty::Char
@@ -346,13 +411,14 @@ impl Bounds<'_> {
             | Ty::ForAll { .. }
             | Ty::Reference { mutable: false, .. } => Ok(()),
             Ty::Array { inner, .. } | Ty::SymbolicArray { inner, .. } => {
+                let inner = *inner;
                 if self.assumed_copy(target)? {
                     return Ok(());
                 }
                 self.copy_type(inner, depth + 1)
             }
             Ty::Parameter { owner, index }
-                if parameter_has_role(self.program, owner, index, LanguageItem::Copy) =>
+                if parameter_has_role(self.program, *owner, *index, LanguageItem::Copy) =>
             {
                 Ok(())
             }
@@ -441,6 +507,7 @@ pub(crate) struct Matcher<'a> {
     owner: DefId,
     inferred: Vec<Option<GenericArg>>,
     remaining: usize,
+    effect_matches: Option<Vec<EffectMatch>>,
 }
 impl<'a> Matcher<'a> {
     pub(crate) fn new(program: &'a Program, owner: DefId) -> Self {
@@ -449,6 +516,7 @@ impl<'a> Matcher<'a> {
             owner,
             inferred: vec![None; program.definitions[owner].generic_parameter_kinds.len()],
             remaining: 4096,
+            effect_matches: None,
         }
     }
     pub(crate) fn complete(self) -> Option<Vec<GenericArg>> {
@@ -464,6 +532,7 @@ impl<'a> Matcher<'a> {
             owner,
             inferred: arguments.iter().copied().map(Some).collect(),
             remaining: 4096,
+            effect_matches: None,
         }
     }
     fn bind(&mut self, index: u32, argument: GenericArg) -> bool {
@@ -511,14 +580,14 @@ impl<'a> Matcher<'a> {
     }
 
     fn effect(&mut self, pattern: EffectRowId, actual: EffectRowId) -> bool {
+        if let Some(matches) = &mut self.effect_matches {
+            matches.push(EffectMatch::Argument { pattern, actual });
+            return true;
+        }
         let types = &self.program.types;
         let mut row = types.resolved_effect_row(pattern);
-        if row.fixed.is_empty()
-            && row.terms.len() == 1
-            && let Some(EffectTerm::Parameter { owner, index }) = row.terms.first()
-            && *owner == self.owner
-        {
-            return self.bind(*index, GenericArg::Effect(actual));
+        if let Some(index) = effect_parameter(&row, self.owner) {
+            return self.bind(index, GenericArg::Effect(actual));
         }
         // A compound row cannot solve for its variables uniquely. They must
         // already be inferred from another argument, such as the receiver.
@@ -552,7 +621,7 @@ impl<'a> Matcher<'a> {
         {
             return Ok(self.bind(index, GenericArg::Type(actual)));
         }
-        if pattern == actual {
+        if pattern == actual && self.effect_matches.is_none() {
             return Ok(true);
         }
         if let Some(matches) = self.arrays(pattern, actual, depth)? {
@@ -576,6 +645,16 @@ impl<'a> Matcher<'a> {
                 },
             ) => a == b && self.arguments(aa, ba, depth + 1)?,
             (
+                Ty::Dynamic {
+                    trait_definition: a,
+                    arguments: aa,
+                },
+                Ty::Dynamic {
+                    trait_definition: b,
+                    arguments: ba,
+                },
+            ) if self.effect_matches.is_some() => a == b && self.arguments(aa, ba, depth + 1)?,
+            (
                 Ty::Reference {
                     region: a,
                     mutable: am,
@@ -598,7 +677,7 @@ impl<'a> Matcher<'a> {
                 },
             ) => a == b && self.ty(*ai, *bi, depth + 1)?,
             (Ty::Slice(a), Ty::Slice(b)) => self.ty(*a, *b, depth + 1)?,
-            _ => false,
+            _ => pattern == actual,
         };
         Ok(matches)
     }
@@ -624,7 +703,7 @@ impl<'a> Matcher<'a> {
                     effects: be,
                 },
             ) => {
-                if ap.len() != bp.len() || !be.refines(ae, &self.program.types) {
+                if ap.len() != bp.len() || !self.callable_effects_match(pattern, actual, ae, be) {
                     return Ok(Some(false));
                 }
                 for (&a, &b) in ap.iter().zip(bp) {
@@ -647,6 +726,21 @@ impl<'a> Matcher<'a> {
             _ => return Ok(None),
         };
         Ok(Some(matches))
+    }
+    fn callable_effects_match(
+        &mut self,
+        pattern: TyId,
+        actual: TyId,
+        expected: &CallableEffects,
+        found: &CallableEffects,
+    ) -> bool {
+        if expected.row.is_some()
+            && let Some(matches) = &mut self.effect_matches
+        {
+            matches.push(EffectMatch::Callable { pattern, actual });
+            return true;
+        }
+        found.refines(expected, &self.program.types)
     }
     fn arrays(
         &mut self,
@@ -701,8 +795,10 @@ impl<'a> Matcher<'a> {
         if let Some(value) = self.program.types.const_usize(pattern) {
             return value == actual;
         }
-        let value = self.program.types.constant_terms().iter().position(|term| matches!(term.kind, ConstKind::Value(crate::types::ConstValue::Usize(value)) if value == actual));
-        value.is_some_and(|index| self.constant(pattern, ConstId(index as u32)))
+        self.program
+            .types
+            .interned_const_usize(actual)
+            .is_some_and(|actual| self.constant(pattern, actual))
     }
     fn region(&mut self, pattern: Region, actual: Region) -> bool {
         if let Region::Named { owner, name } = pattern
@@ -722,4 +818,56 @@ impl<'a> Matcher<'a> {
 
 fn error(message: &str) -> SelectionError {
     SelectionError(message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speculative_callable_bounds_keep_closure_obligations_local() {
+        let source = "
+            @lang(fn) trait Call<A, R> { @effects(*) R call(&self, A argument); }
+            i32 apply<F: Call<i32, i32>>(F callback) { return callback(3); }
+            i32 example() {
+                auto callback = [](i32 value) -> i32 { return value + 1; };
+                return callback(3);
+            }
+        ";
+        let mut compilation = crate::Compilation::default();
+        let file = compilation
+            .sources
+            .add("bound-probe.cavo", source.into())
+            .unwrap();
+        compilation.parse(file);
+        let program = compilation.check_types().unwrap();
+        let owner = DefId(
+            program
+                .definitions
+                .iter()
+                .position(|definition| compilation.symbols.get(definition.name) == "apply")
+                .unwrap() as u32,
+        );
+        let closure = &program.closures[0];
+        let arguments = [GenericArg::Type(
+            program.definitions[closure.environment].ty,
+        )];
+        let mut ordinary = program.clone();
+        let mut probe = BoundProbe::new(&program);
+        assert!(probe.0.functions.is_empty());
+        assert!(probe.check(owner, &arguments).is_ok());
+        assert!(check_bounds(&mut ordinary, owner, &arguments).is_ok());
+
+        let original = program.definitions[closure.function].attributes.len();
+        assert!(ordinary.definitions[closure.function].attributes.len() > original);
+        assert_eq!(
+            ordinary.definitions[closure.function].attributes.len(),
+            probe.0.definitions[closure.function].attributes.len()
+        );
+        let invalid = [GenericArg::Type(TyId::BOOL)];
+        assert_eq!(
+            probe.check(owner, &invalid).map_err(|error| error.0),
+            check_bounds(&mut ordinary, owner, &invalid).map_err(|error| error.0)
+        );
+    }
 }

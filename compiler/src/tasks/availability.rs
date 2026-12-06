@@ -127,7 +127,7 @@ fn solve(body: &Body, slots: &Slots, inputs: &mut Inputs) -> Result<(), String> 
     while let Some(index) = queue.pop_front() {
         queued[index] = false;
         let block = &body.blocks[index];
-        let targets = crate::mir::borrow::successors(&block.terminator);
+        let targets = block.terminator.successors();
         let work = (block.statements.len() + targets.len() + 2).saturating_mul(slots.words.max(1));
         budget = budget
             .checked_sub(work)

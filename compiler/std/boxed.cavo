@@ -21,6 +21,6 @@ impl<T> Box<T> {
 impl<T: TryClone> TryClone for Box<T> {
     Result<Self, AllocError> try_clone(&self) {
         auto value = std::prelude::TryClone::try_clone(self.get())?;
-        return Result::Ok(Self::new(move value)?);
+        return Ok(Self::new(move value)?);
     }
 }

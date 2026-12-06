@@ -44,7 +44,7 @@ impl Builder {
             Scalar::I64(number) => self.formatted_number(key, f"{number}".to_string()),
             Scalar::U64(number) => self.formatted_number(key, f"{number}".to_string()),
             Scalar::F64(number) => {
-                if (math::is_nan(number) || math::is_infinite(number)) { return Result::Err(BuildError::InvalidNumber); }
+                if (math::is_nan(number) || math::is_infinite(number)) { return Err(BuildError::InvalidNumber); }
                 self.formatted_number(key, f"{number}".to_string())
             },
         };
@@ -53,102 +53,102 @@ impl Builder {
     @effects(*)
     Result<void, BuildError> add_number(&mut self, Option<&str> key, &str text) {
         usize length = std::str::len(text);
-        if (length > self.limits.text_bytes) { return Result::Err(BuildError::Limit(Limit::Text, self.document.nodes.len())); }
+        if (length > self.limits.text_bytes) { return Err(BuildError::Limit(Limit::Text, self.document.nodes.len())); }
         match (number_end(text, 0)) {
-            Result::Ok(end) => { if (end != length) { return Result::Err(BuildError::InvalidNumber); } },
-            _ => { return Result::Err(BuildError::InvalidNumber); },
-        };
+            .Ok(end) => { if (end != length) { return Err(BuildError::InvalidNumber); } },
+            _ => { return Err(BuildError::InvalidNumber); },
+        }
         return self.append(key, BuildKind::Number, text);
     }
 
     @effects(*)
     Result<void, BuildError> formatted_number(&mut self, Option<&str> key, Result<String, std::string::FormatError> number) {
         return match (move number) {
-            Result::Ok(text) => self.add_number(key, text.as_str()),
-            Result::Err(std::string::FormatError::Allocation(_)) => Result::Err(BuildError::Allocation),
-            _ => Result::Err(BuildError::InvalidNumber),
+            .Ok(text) => self.add_number(key, text.as_str()),
+            .Err(std::string::FormatError::Allocation(_)) => Err(BuildError::Allocation),
+            _ => Err(BuildError::InvalidNumber),
         };
     }
 
     @effects(*)
     pub Result<void, BuildError> end(&mut self) {
         return match (self.frames.pop()) {
-            Option::Some(frame) => { self.document.seal_container(frame); Result::Ok(()) },
-            _ => Result::Err(BuildError::InvalidState),
+            .Some(frame) => { self.document.seal_container(frame); Ok(()) },
+            _ => Err(BuildError::InvalidState),
         };
     }
 
     @effects(*)
     pub Result<Document, BuildError> finish(move self) {
-        if (!self.frames.is_empty() || self.document.nodes.is_empty()) { return Result::Err(BuildError::InvalidState); }
-        return Result::Ok(move self.document);
+        if (!self.frames.is_empty() || self.document.nodes.is_empty()) { return Err(BuildError::InvalidState); }
+        return Ok(move self.document);
     }
 
     @effects(*)
     Option<Frame> parent(&self) {
-        return if (self.frames.is_empty()) { none } else { some(self.frames.as_slice()[self.frames.len() - 1]) };
+        return if (self.frames.is_empty()) { None } else { Some(self.frames.as_slice()[self.frames.len() - 1]) };
     }
 
     @effects(*)
     Result<void, BuildError> check_slot(&self, Option<Frame> parent, Option<&str> key, bool opens) {
         usize index = self.document.nodes.len();
         match (parent) {
-            Option::Some(frame) => {
-                if (frame.object != key.is_some()) { return Result::Err(BuildError::InvalidState); }
-                if (frame.count >= self.limits.items) { return Result::Err(BuildError::Limit(Limit::Items, index)); }
+            .Some(frame) => {
+                if (frame.object != key.is_some()) { return Err(BuildError::InvalidState); }
+                if (frame.count >= self.limits.items) { return Err(BuildError::Limit(Limit::Items, index)); }
                 match (key) {
-                    Option::Some(name) => {
+                    .Some(name) => {
                         if (self.document.find_member(frame.node + 1, index, frame.member_root, name).is_some()) {
-                            return Result::Err(BuildError::DuplicateKey);
+                            return Err(BuildError::DuplicateKey);
                         }
                     }, _ => {},
                 };
             },
-            _ => { if (index != 0 || key.is_some()) { return Result::Err(BuildError::InvalidState); } },
-        };
-        if (index >= self.limits.values) { return Result::Err(BuildError::Limit(Limit::Values, index)); }
-        if (opens && self.frames.len() >= self.limits.depth) {
-            return Result::Err(BuildError::Limit(Limit::Depth, index));
+            _ => { if (index != 0 || key.is_some()) { return Err(BuildError::InvalidState); } },
         }
-        return Result::Ok(());
+        if (index >= self.limits.values) { return Err(BuildError::Limit(Limit::Values, index)); }
+        if (opens && self.frames.len() >= self.limits.depth) {
+            return Err(BuildError::Limit(Limit::Depth, index));
+        }
+        return Ok(());
     }
 
     @effects(*)
     Result<void, BuildError> reserve_text(&mut self, Option<&str> key, &str payload) {
-        usize name_bytes = match (key) { Option::Some(name) => std::str::len(name), _ => 0 };
+        usize name_bytes = match (key) { .Some(name) => std::str::len(name), _ => 0 };
         usize value_bytes = std::str::len(payload);
         if (name_bytes > self.limits.text_bytes || value_bytes > self.limits.text_bytes) {
-            return Result::Err(BuildError::Limit(Limit::Text, self.document.nodes.len()));
+            return Err(BuildError::Limit(Limit::Text, self.document.nodes.len()));
         }
         usize remaining = self.limits.input_bytes - self.document.text.len();
         if (name_bytes > remaining || value_bytes > remaining - name_bytes) {
-            return Result::Err(BuildError::Limit(Limit::Input, self.limits.input_bytes));
+            return Err(BuildError::Limit(Limit::Input, self.limits.input_bytes));
         }
         self.document.text.reserve(name_bytes + value_bytes)?;
-        return Result::Ok(());
+        return Ok(());
     }
 
     @effects(*)
     Result<Span, BuildError> store_text(&mut self, &str text) {
         usize first = self.document.text.len();
         self.document.text.push_str(text)?;
-        return Result::Ok(Span { first, end: self.document.text.len() });
+        return Ok(Span { first, end: self.document.text.len() });
     }
 
     @effects(*)
     Result<void, BuildError> append(&mut self, Option<&str> key, BuildKind kind, &str payload) {
         auto parent = self.parent();
         Option<bool> opens = match (kind) {
-            BuildKind::Object => some(true), BuildKind::Array => some(false), _ => none,
+            BuildKind::Object => Some(true), BuildKind::Array => Some(false), _ => None,
         };
         self.check_slot(parent, key, opens.is_some())?;
         // Reserve every affected store before committing a node or frame.
         self.reserve_text(key, payload)?;
         self.document.nodes.reserve(1)?;
-        match (parent) { Option::Some(frame) => { self.document.reserve_members(frame)?; }, _ => {} };
+        match (parent) { .Some(frame) => { self.document.reserve_members(frame)?; }, _ => {} }
         if (opens.is_some()) { self.frames.reserve(1)?; }
 
-        Option<Span> name = match (key) { Option::Some(text) => some(self.store_text(text)?), _ => none };
+        Option<Span> name = match (key) { .Some(text) => Some(self.store_text(text)?), _ => None };
         auto data = match (kind) {
             BuildKind::Bool(flag) => Data::Bool(flag),
             BuildKind::String => Data::String(self.store_text(payload)?),
@@ -157,26 +157,26 @@ impl Builder {
         };
         usize index = self.document.nodes.len();
         if (self.document.nodes.push(Node { data, key: name, next: index + 1 }).is_err()) {
-            return Result::Err(BuildError::Allocation);
+            return Err(BuildError::Allocation);
         }
         self.commit_frame(parent, opens, index)?;
-        return Result::Ok(());
+        return Ok(());
     }
 
     @effects(*)
     Result<void, BuildError> commit_frame(&mut self, Option<Frame> parent, Option<bool> opens, usize index) {
         match (parent) {
-            Option::Some(frame) => {
+            .Some(frame) => {
                 usize top = self.frames.len() - 1;
                 auto updated = self.document.record_child(frame, index)?;
                 self.frames.as_mut_slice()[top] = updated;
             }, _ => {},
-        };
+        }
         match (opens) {
-            Option::Some(object) => {
-                if (self.frames.push(Frame::new(index, object)).is_err()) { return Result::Err(BuildError::Allocation); }
+            .Some(object) => {
+                if (self.frames.push(Frame::new(index, object)).is_err()) { return Err(BuildError::Allocation); }
             }, _ => {},
-        };
-        return Result::Ok(());
+        }
+        return Ok(());
     }
 }

@@ -62,34 +62,34 @@ impl<T:Send+TaskTransfer> SelectSet<T> {
     pub Result<usize,SelectSendError<T>> send(&mut self,&Sender<T> sender,T value){
         usize index=self.ops.len();
         if(index>=4096){
-            return Result::Err(SelectSendError{value:move value,kind:SelectError::TooMany});
+            return Err(SelectSendError{value:move value,kind:SelectError::TooMany});
         }
-        auto op=SelectOp::Send(sender.clone(),Option::Some(move value));
+        auto op=SelectOp::Send(sender.clone(),Some(move value));
         return match(self.ops.push(move op)){
-            Result::Ok(_)=>Result::Ok(index),
-            Result::Err(e)=>match(move e.value){
-                SelectOp::Send(_,Option::Some(v))=>Result::Err(SelectSendError{value:move v,kind:SelectError::Allocation}),
-                _=>{panic("invalid pending send");return Result::Ok(index);}
+            .Ok(_)=>Ok(index),
+            .Err(e)=>match(move e.value){
+                SelectOp::Send(_,.Some(v))=>Err(SelectSendError{value:move v,kind:SelectError::Allocation}),
+                _=>{panic("invalid pending send");return Ok(index);}
             }
         };
     }
     @effects(alloc,write_memory,free_memory,ffi,poll,cancel)
     pub Result<usize,AllocError> recv(&mut self,&Receiver<T> receiver){
         usize index=self.ops.len();
-        if(index>=4096){return Result::Err(AllocError{});}
+        if(index>=4096){return Err(AllocError{});}
         match(self.ops.push(SelectOp::Recv(receiver.clone()))){
-            Result::Ok(_)=>{return Result::Ok(index);},
-            Result::Err(_)=>{return Result::Err(AllocError{});}
-        };
+            .Ok(_)=>{return Ok(index);},
+            .Err(_)=>{return Err(AllocError{});}
+        }
     }
     @effects(write_memory,free_memory,ffi,poll,cancel) @bounded
     pub Option<T> take_send(&mut self,usize index){
         return match(self.ops.get_mut(index)){
-            Option::Some(op)=>match(*op){
-                SelectOp::Send(_,ref mut value)=>mem::replace(value,Option::None),
-                _=>Option::None
+            .Some(op)=>match(*op){
+                SelectOp::Send(_,ref mut value)=>mem::replace(value,None),
+                _=>None
             },
-            Option::None=>Option::None
+            .None=>None
         };
     }
     @effects(write_memory,free_memory,ffi) @bounded

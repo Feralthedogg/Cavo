@@ -167,7 +167,7 @@ impl Body<'_, '_> {
         result: TyId,
         mode: crate::tasks::TransferMode,
     ) -> Vec<TransferFinding> {
-        let properties = self.context.properties();
+        let properties = self.context.structural();
         let mut obligations = BTreeMap::<u32, Vec<usize>>::new();
         for (index, ty) in inputs.iter().copied().chain([result]).enumerate() {
             if !self.type_is_error(ty) {

@@ -19,6 +19,7 @@ pub(crate) fn intrinsic(role: I) -> bool {
             | I::EnvVarCopy
             | I::SysRead
             | I::SysWrite
+            | I::SysNetWrite
             | I::SysClose
             | I::SysFsOpen
             | I::SysFsStat
@@ -58,6 +59,7 @@ pub(crate) fn parks(role: I) -> bool {
                 | crate::std_system::SystemOp::TlsWrite
         ) | I::SysRead
             | I::SysWrite
+            | I::SysNetWrite
             | I::SysFsOpen
             | I::SysFsStat
             | I::SysFsCreateDir
@@ -139,6 +141,7 @@ pub(crate) fn effects(role: I, summary: &mut FunctionEffects) {
         }
         I::SysRead
         | I::SysWrite
+        | I::SysNetWrite
         | I::SysFsOpen
         | I::SysFsStat
         | I::SysFsCreateDir
@@ -169,7 +172,7 @@ pub(crate) fn shape(types: &TypeContext, ty: TyId, role: I) -> bool {
         I::EnvArgsLen | I::EnvArgLen | I::EnvArgCopy | I::EnvVarLen | I::EnvVarCopy => {
             env_shape(types, parameters, *result, role)
         }
-        I::SysRead | I::SysWrite | I::SysClose | I::SysIsTimeout => {
+        I::SysRead | I::SysWrite | I::SysNetWrite | I::SysClose | I::SysIsTimeout => {
             xfer_shape(types, parameters, *result, role)
         }
         I::SysFsOpen | I::SysFsStat | I::SysFsRemove | I::SysFsSync => {
@@ -266,7 +269,7 @@ fn xfer_shape(types: &TypeContext, parameters: &[TyId], result: TyId, role: I) -
                 && is_u64(types, parameters[2])
                 && is_mut_ref(types, parameters[3], is_usize)
         }
-        I::SysWrite => {
+        I::SysWrite | I::SysNetWrite => {
             parameters.len() == 5
                 && is_i32(types, result)
                 && is_i64(types, parameters[0])

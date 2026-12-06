@@ -334,10 +334,10 @@ impl Body<'_, '_> {
                 && let Some(slot) = self.context.record_indices[construction.definition.0 as usize]
             {
                 let field = self.context.program.records[slot].fields[index].span;
-                let shorthand = self.context.ast.expr(value).span == name.span;
-                self.context
-                    .field_reference(name.span, field, ty, shorthand);
+                self.context.field_reference(name.span, field, ty);
             }
+            self.context
+                .field_shorthand(name.span, self.context.ast.expr(value).span);
             let hint = self.record_hint(ty, construction, span);
             let value = self.expression(value, hint);
             let mut slots = generics::GenericSlots::new(

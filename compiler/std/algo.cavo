@@ -26,7 +26,7 @@ Partition partition_pivot<T, effect C>(&mut [T] values, usize start, usize end,
                 upper -= 1;
                 slice::swap(values, next, upper);
             },
-        };
+        }
     }
     slice::swap(values, upper, pivot);
     return Partition { lower, upper: upper + 1 };
@@ -152,11 +152,11 @@ pub Result<usize, usize> binary_search<T: cmp::Ord>(&[T] values, &T key) {
     usize found = lower_bound(values, key);
     if (found != slice::len(values)) {
         match (cmp::compare(&values[found], key)) {
-            cmp::Ordering::Equal => { return Result::Ok(found); },
+            cmp::Ordering::Equal => { return Ok(found); },
             _ => {},
-        };
+        }
     }
-    return Result::Err(found);
+    return Err(found);
 }
 
 @effects(P, write_memory, poll, cancel)
@@ -227,8 +227,8 @@ pub &'a T max<'a, T: cmp::Ord>(&'a T left, &'a T right) {
 
 @effects(*)
 pub Option<&'a T> clamp<'a, T: cmp::Ord>(&'a T value, &'a T lower, &'a T upper) {
-    if (cmp::is_greater(cmp::compare(lower, upper))) { return none; }
-    return some(min(max(value, lower), upper));
+    if (cmp::is_greater(cmp::compare(lower, upper))) { return None; }
+    return Some(min(max(value, lower), upper));
 }
 
 @effects(E, write_memory, free_memory, poll, cancel, drop(A))
@@ -246,7 +246,7 @@ pub Result<Vec<A>, AllocError> scan<T, A: Copy, effect E>(&[T] values, A state,
     auto prefixes = Vec::<A>::with_capacity(length)?;
     for (usize index = 0; index < length; index += 1) {
         state = combine(state, &values[index]);
-        if (prefixes.push(state).is_err()) { return Result::Err(AllocError {}); }
+        if (prefixes.push(state).is_err()) { return Err(AllocError {}); }
     }
-    return Result::Ok(move prefixes);
+    return Ok(move prefixes);
 }

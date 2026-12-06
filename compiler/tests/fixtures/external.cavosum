@@ -7,7 +7,7 @@
     {
       "name": "frontend::external::external_identity",
       "abi": "C",
-      "signature": "sha256:73da4a5c3ab26ac80879d966f56d5ed5f7e732a13eddb1deed1b1a7dd0d0727a",
+      "signature": "sha256:70f0526d7942c80a3ac2c536272fe45aed9bf00dd304c40da36b36c8a5f5c1df",
       "effects": {
         "no_retain": true,
         "no_free": true,

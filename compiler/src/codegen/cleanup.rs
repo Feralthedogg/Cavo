@@ -350,7 +350,7 @@ impl GlueEmitter<'_, '_> {
             self.ir.line(format!("br label %{release}"));
             self.ir.start(&next);
         }
-        self.abort_cleanup()?;
+        self.module.abort(&mut self.ir)?;
         self.ir.start(&release);
         self.release_owned(&payload)
     }
@@ -431,12 +431,7 @@ impl GlueEmitter<'_, '_> {
         self.ir
             .line(format!("br i1 {ok}, label %{done}, label %{failed}"));
         self.ir.start(&failed);
-        self.module.runtime_import(
-            "cavo_rt_abort",
-            "declare void @cavo_rt_abort() cold noreturn nounwind",
-        )?;
-        self.ir.line("call void @cavo_rt_abort()".into());
-        self.ir.line("unreachable".into());
+        self.module.abort(&mut self.ir)?;
         self.ir.start(&done);
         Ok(())
     }
@@ -452,18 +447,8 @@ impl GlueEmitter<'_, '_> {
         self.ir.start(&abort);
         // A failed destructor must never release storage while cleanup may
         // still have access to it. This is a fatal cleanup invariant failure.
-        self.abort_cleanup()?;
+        self.module.abort(&mut self.ir)?;
         self.ir.start(&release);
-        Ok(())
-    }
-
-    fn abort_cleanup(&mut self) -> Result<(), Error> {
-        self.module.runtime_import(
-            "cavo_rt_abort",
-            "declare void @cavo_rt_abort() cold noreturn nounwind",
-        )?;
-        self.ir.line("call void @cavo_rt_abort()".into());
-        self.ir.line("unreachable".into());
         Ok(())
     }
 
@@ -588,12 +573,7 @@ impl GlueEmitter<'_, '_> {
         self.ir
             .line(format!("br i1 {empty}, label %{first}, label %{abort}"));
         self.ir.start(&abort);
-        self.module.runtime_import(
-            "cavo_rt_abort",
-            "declare void @cavo_rt_abort() cold noreturn nounwind",
-        )?;
-        self.ir.line("call void @cavo_rt_abort()".into());
-        self.ir.line("unreachable".into());
+        self.module.abort(&mut self.ir)?;
         self.ir.start(&first);
         self.ir
             .line(format!("store i32 {status}, ptr {failure}, align 1"));

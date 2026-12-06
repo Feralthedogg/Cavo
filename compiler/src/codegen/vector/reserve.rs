@@ -22,10 +22,11 @@ impl Emitter<'_, '_> {
         &mut self,
         arguments: &[mir::Operand],
         target: &Address,
+        exact_bytes: bool,
     ) -> Result<(), Error> {
         let header = self.vector_header(&arguments[0])?;
         let (_, additional) = self.scalar(&arguments[1])?;
-        let success = self.vector_ensure(&header, &additional)?;
+        let success = self.vector_ensure_capacity(&header, &additional, exact_bytes)?;
         self.vector_result(target, &success)
     }
 
@@ -33,6 +34,15 @@ impl Emitter<'_, '_> {
         &mut self,
         header: &Header,
         additional: &str,
+    ) -> Result<String, Error> {
+        self.vector_ensure_capacity(header, additional, false)
+    }
+
+    fn vector_ensure_capacity(
+        &mut self,
+        header: &Header,
+        additional: &str,
+        exact_bytes: bool,
     ) -> Result<String, Error> {
         let size = self.module.layout(header.element)?.size;
         let maximum = (i64::MAX as u64) / size.max(1);
@@ -63,8 +73,12 @@ impl Emitter<'_, '_> {
         self.ir
             .line(format!("br i1 {fits}, label %{ready}, label %{allocate}"));
         self.ir.start(&allocate);
-        let capacity = self.vector_growth_capacity(header, &needed, maximum);
-        let grown = self.vector_grow(header, &capacity)?;
+        let grown = if exact_bytes {
+            self.vector_resize_bytes(header, &needed)?
+        } else {
+            let capacity = self.vector_growth_capacity(header, &needed, maximum);
+            self.vector_grow(header, &capacity)?
+        };
         self.ir
             .line(format!("br i1 {grown}, label %{ready}, label %{fail}"));
         self.ir.start(&ready);
@@ -75,6 +89,30 @@ impl Emitter<'_, '_> {
         Ok(self
             .ir
             .temp(format!("phi i1 [true, %{ready}], [false, %{fail}]")))
+    }
+
+    fn vector_resize_bytes(&mut self, header: &Header, capacity: &str) -> Result<String, Error> {
+        self.module.runtime_import(
+            "cavo_rt_resize_bytes",
+            "declare ptr @cavo_rt_resize_bytes(ptr, i64)",
+        )?;
+        let empty = self.ir.temp(format!("icmp eq i64 {}, 0", header.capacity));
+        let old = self
+            .ir
+            .temp(format!("select i1 {empty}, ptr null, ptr {}", header.data));
+        let data = self.ir.temp(format!(
+            "call ptr @cavo_rt_resize_bytes(ptr {old}, i64 {capacity})"
+        ));
+        let success = self.ir.temp(format!("icmp ne ptr {data}, null"));
+        let publish = self.ir.fresh("byte_capacity_publish");
+        let done = self.ir.fresh("byte_capacity_done");
+        self.ir
+            .line(format!("br i1 {success}, label %{publish}, label %{done}"));
+        self.ir.start(&publish);
+        self.vector_store(&header.storage, &data, &header.length, capacity);
+        self.ir.line(format!("br label %{done}"));
+        self.ir.start(&done);
+        Ok(success)
     }
 
     pub(super) fn vector_growth_capacity(

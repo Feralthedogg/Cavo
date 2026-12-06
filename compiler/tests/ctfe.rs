@@ -51,6 +51,54 @@ fn rejects(source: &str, code: &str) {
 }
 
 #[test]
+fn constant_byte_strings_preserve_bytes_and_check_indices() {
+    let source = r#"
+        const &'static [u8] HEADER = b"\x00A\xff";
+        const u8 at(&[u8] input, usize index) { return input[index]; }
+        const u8 FIRST = at(HEADER, 0);
+        const u8 LAST = at(HEADER, 2);
+    "#;
+    let (compilation, program) = checked(source);
+    let ctfe::ValueKind::Bytes(bytes) = value(&compilation, &program, "HEADER").kind else {
+        panic!("expected static byte data");
+    };
+    assert_eq!(&*bytes, &[0, 65, 255]);
+    assert_eq!(
+        value(&compilation, &program, "FIRST").usize_value(),
+        Some(0)
+    );
+    assert_eq!(
+        value(&compilation, &program, "LAST").usize_value(),
+        Some(255)
+    );
+    rejects(r#"const u8 BAD = b""[0];"#, "E-CONST-EVAL");
+    rejects(r#"const u8 BAD = b"ab"[2];"#, "E-CONST-EVAL");
+}
+
+#[test]
+fn unconditional_const_loop_returns_without_a_dead_return() {
+    let source = r#"
+        const usize first(usize index) {
+            loop {
+                loop { break; }
+                if (index == 42) { return index; }
+                index += 1;
+            }
+        }
+        const usize RESULT = first(39);
+    "#;
+    let (compilation, program) = checked(source);
+    assert_eq!(
+        value(&compilation, &program, "RESULT").usize_value(),
+        Some(42)
+    );
+    rejects(
+        "const usize missing() { loop { break; } }",
+        "E-CONST-CONTEXT",
+    );
+}
+
+#[test]
 fn forward_constants_and_const_functions_supply_array_lengths() {
     let (compilation, program) = checked(
         "const usize SIZE = twice(BASE); const usize BASE = 5; const usize twice(usize value) { return value * 2; } void f() { byte[SIZE] data = [0; SIZE]; const usize MORE = SIZE + 2; byte[MORE] extra = [0; MORE]; }",

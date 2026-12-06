@@ -20,29 +20,29 @@ impl<T, const usize N> ArrayVec<T, N> {
 
     @effects(write_memory, free_memory, poll, cancel, drop(T))
     pub Result<void, AllocFailed<T>> push(&mut self, T value) {
-        if (self.count == N) { return Result::Err(AllocFailed { value: move value }); }
-        auto previous = mem::replace(&mut self.slots[self.count], some(move value));
+        if (self.count == N) { return Err(AllocFailed { value: move value }); }
+        auto previous = mem::replace(&mut self.slots[self.count], Some(move value));
         self.count += 1;
-        return Result::Ok(());
+        return Ok(());
     }
 
     @effects(write_memory, free_memory, poll, cancel, drop(T))
     pub Option<T> pop(&mut self) {
-        if (self.count == 0) { return none; }
+        if (self.count == 0) { return None; }
         self.count -= 1;
-        return mem::replace(&mut self.slots[self.count], none);
+        return mem::replace(&mut self.slots[self.count], None);
     }
 
     @effects() @bounded
     pub Option<&'a T> get<'a>(&'a self, usize index) {
-        if (index >= self.count) { return none; }
-        return match (self.slots[index]) { Option::Some(ref value) => some(value), Option::None => none };
+        if (index >= self.count) { return None; }
+        return match (self.slots[index]) { .Some(ref value) => Some(value), .None => None };
     }
 
     @effects(write_memory) @bounded
     pub Option<&'a mut T> get_mut<'a>(&'a mut self, usize index) {
-        if (index >= self.count) { return none; }
-        return match (self.slots[index]) { Option::Some(ref mut value) => some(value), Option::None => none };
+        if (index >= self.count) { return None; }
+        return match (self.slots[index]) { .Some(ref mut value) => Some(value), .None => None };
     }
 }
 

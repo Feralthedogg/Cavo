@@ -5,17 +5,17 @@ module std::slice;
 @effects() @bounded
 pub Option<&'a T> get<'a, T>(&'a [T] values, usize index) {
     if (index < len(values)) {
-        return some(&values[index]);
+        return Some(&values[index]);
     }
-    return none;
+    return None;
 }
 
 @effects(write_memory) @bounded
 pub Option<&'a mut T> get_mut<'a, T>(&'a mut [T] values, usize index) {
     if (index < len(&*values)) {
-        return some(&mut values[index]);
+        return Some(&mut values[index]);
     }
-    return none;
+    return None;
 }
 
 @intrinsic(slice_swap) @effects(write_memory) @bounded

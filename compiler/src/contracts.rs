@@ -15,7 +15,7 @@ mod roles;
 mod slice;
 mod utf8;
 pub(crate) use analysis::editor;
-pub(crate) use analysis::{AnalysisError, analyze};
+pub(crate) use analysis::{AnalysisError, BoundReport, analyze};
 pub(crate) use dependencies::collect as trust_dependencies;
 pub(crate) use roles::{intrinsic_hir_shape, intrinsic_shape, predicate_shape, validate_hir};
 pub(crate) mod memory;
@@ -212,6 +212,8 @@ pub enum Intrinsic {
     Allocate,
     Deallocate,
     Offset,
+    SysNetWrite,
+    VectorReserveExactBytes,
 }
 
 impl Intrinsic {

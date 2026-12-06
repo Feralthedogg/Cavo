@@ -44,7 +44,7 @@ u64 prune_chain(&mut Chain chain, u64 cutoff, &[u64] marks) {
         u64 stamp = commit_of(&items[i]);
         if (stamp == ABORTED) {
             if (items[i].stamp != ABORTED || items[i].ticket.is_some()) {
-                Version hole = Version { stamp: ABORTED, ticket: Option::None, value: Option::None };
+                Version hole = Version { stamp: ABORTED, ticket: None, value: None };
                 Version dropped = mem::replace(&mut items[i], move hole);
                 pruned += 1;
             }
@@ -52,7 +52,7 @@ u64 prune_chain(&mut Chain chain, u64 cutoff, &[u64] marks) {
         }
         if (stamp == PENDING) { continue; }
         items[i].stamp = stamp;
-        auto settled = mem::replace(&mut items[i].ticket, Option::None);
+        auto settled = mem::replace(&mut items[i].ticket, None);
     }
     // Walk newest to oldest: a committed version serves the snapshots in
     // [its stamp, the next committed stamp).
@@ -63,7 +63,7 @@ u64 prune_chain(&mut Chain chain, u64 cutoff, &[u64] marks) {
         u64 stamp = commit_of(&items[index]);
         if (stamp == ABORTED || stamp == PENDING) { continue; }
         if (stamp <= cutoff && !covered(marks, stamp, next)) {
-            Version hole = Version { stamp: ABORTED, ticket: Option::None, value: Option::None };
+            Version hole = Version { stamp: ABORTED, ticket: None, value: None };
             Version dropped = mem::replace(&mut items[index], move hole);
             pruned += 1;
         }
@@ -124,7 +124,7 @@ void insert_mark(&mut Vec<u64> marks, u64 value) {
     for (usize i = 0; i < slice::len(items); i += 1) {
         if (items[i] == value) { return; }
     }
-    match (marks.push(value)) { Result::Ok(_) => {}, Result::Err(_) => { return; } };
+    match (marks.push(value)) { .Ok(_) => {}, .Err(_) => { return; } }
     auto sorted = marks.as_mut_slice();
     usize index = slice::len(&*sorted) - 1;
     while (index > 0 && sorted[index - 1] > sorted[index]) {
@@ -144,19 +144,19 @@ struct Maintenance { sync::Weak<Engine> engine; u64 period; }
 @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel)
 u64 maintain(Maintenance job) {
     u64 rounds = 0;
-    while (true) {
+    loop {
         auto deadline = match (time::Deadline::after(time::Duration::from_nanos(job.period))) {
-            Option::Some(at) => at,
-            Option::None => { return rounds; }
+            .Some(at) => at,
+            .None => { return rounds; }
         };
         time::sleep_until(deadline);
         match (job.engine.upgrade()) {
-            Option::Some(strong) => {
+            .Some(strong) => {
                 auto pass = strong.get().compact();
                 rounds += 1;
             },
-            Option::None => { return rounds; }
-        };
+            .None => { return rounds; }
+        }
     }
     return rounds;
 }
@@ -165,41 +165,41 @@ impl Drop for Compactor {
     @effects(write_memory) @bounded
     void drop(&mut self) {
         match (self.worker) {
-            Option::Some(ref worker) => { worker.cancel(); },
-            Option::None => {}
-        };
+            .Some(ref worker) => { worker.cancel(); },
+            .None => {}
+        }
         match (self.owned) {
-            Option::Some(ref supervisor) => { supervisor.cancel(); },
-            Option::None => {}
-        };
+            .Some(ref supervisor) => { supervisor.cancel(); },
+            .None => {}
+        }
     }
 }
 
 impl Compactor {
     @effects(alloc, write_memory, free_memory, ffi, poll, cancel)
     pub Result<Self, DbError> start(&Database db, time::Duration period) {
-        if (period.as_nanos() == 0) { return Result::Err(DbError::Invalid); }
+        if (period.as_nanos() == 0) { return Err(DbError::Invalid); }
         auto supervisor = match (task::Supervisor::new()) {
-            Result::Ok(created) => move created,
-            Result::Err(_) => { return Result::Err(DbError::Exhausted); }
+            .Ok(created) => move created,
+            .Err(_) => { return Err(DbError::Exhausted); }
         };
         auto worker = Self::admit(&supervisor, db, period)?;
-        return Result::Ok(Self { owned: Option::Some(move supervisor), worker: Option::Some(move worker) });
+        return Ok(Self { owned: Some(move supervisor), worker: Some(move worker) });
     }
 
     @effects(alloc, write_memory, free_memory, ffi, poll, cancel)
     pub Result<Self, DbError> start_on(&task::Supervisor supervisor, &Database db, time::Duration period) {
-        if (period.as_nanos() == 0) { return Result::Err(DbError::Invalid); }
+        if (period.as_nanos() == 0) { return Err(DbError::Invalid); }
         auto worker = Self::admit(supervisor, db, period)?;
-        return Result::Ok(Self { owned: Option::None, worker: Option::Some(move worker) });
+        return Ok(Self { owned: None, worker: Some(move worker) });
     }
 
     @effects(alloc, write_memory, free_memory, ffi, poll, cancel)
     Result<task::Observation<u64>, DbError> admit(&task::Supervisor supervisor, &Database db, time::Duration period) {
         auto job = Maintenance { engine: db.engine.downgrade(), period: period.as_nanos() };
         return match (supervisor.spawn_fn(maintain, move job, NO_DEADLINE)) {
-            Result::Ok(worker) => Result::Ok(move worker),
-            Result::Err(_) => Result::Err(DbError::Exhausted)
+            .Ok(worker) => Ok(move worker),
+            .Err(_) => Err(DbError::Exhausted)
         };
     }
 
@@ -208,19 +208,19 @@ impl Compactor {
     // when cancelled.
     @finishes @effects(write_memory, free_memory, ffi, poll, park, cancel)
     pub Result<u64, DbError> stop(move self) {
-        auto outcome = match (mem::replace(&mut self.worker, Option::None)) {
-            Option::Some(worker) => { worker.cancel(); worker.join() },
-            Option::None => { return Result::Err(DbError::Failed); }
+        auto outcome = match (mem::replace(&mut self.worker, None)) {
+            .Some(worker) => { worker.cancel(); worker.join() },
+            .None => { return Err(DbError::Failed); }
         };
         bool quiet = match (self.owned) {
-            Option::Some(ref supervisor) => supervisor.shutdown().is_ok(),
-            Option::None => true
+            .Some(ref supervisor) => supervisor.shutdown().is_ok(),
+            .None => true
         };
-        if (!quiet) { return Result::Err(DbError::Failed); }
+        if (!quiet) { return Err(DbError::Failed); }
         return match (outcome) {
-            Result::Ok(rounds) => Result::Ok(rounds),
-            Result::Err(task::TaskError::Cancelled) => Result::Ok(0),
-            Result::Err(task::TaskError::Panicked) => Result::Err(DbError::Failed)
+            .Ok(rounds) => Ok(rounds),
+            .Err(task::TaskError::Cancelled) => Ok(0),
+            .Err(task::TaskError::Panicked) => Err(DbError::Failed)
         };
     }
 }

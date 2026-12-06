@@ -6,6 +6,7 @@ pub(super) mod frontend;
 mod generics;
 pub(super) mod native;
 mod receipt;
+pub(super) use receipt::{read_build_warnings, save_build_warnings};
 
 pub(crate) fn enabled() -> bool {
     std::env::var_os("CAVO_NO_INCREMENTAL").is_none()

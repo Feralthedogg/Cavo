@@ -1,6 +1,10 @@
 //! Resolve declarations and collect type-level obligations before ownership analysis.
-use super::Compilation;
-use crate::{contracts, diagnostic::Diagnostic, hir, mir, obligations, sema, source, stdlib};
+use super::{Cancelled, Compilation};
+use crate::{
+    contracts, diagnostic::Diagnostic, hir, mir, obligations, sema, source, stdlib,
+    types::TypeContext,
+};
+use std::{collections::HashSet, sync::atomic::AtomicBool};
 
 impl Compilation {
     /// Typed interface extraction is not borrow/effect verification.
@@ -51,11 +55,36 @@ impl Compilation {
         self.load_imported_std();
         self.validate_input_modules()?;
         self.expand_derives()?;
-        let output = self.resolve_source(None);
+        let output = self
+            .resolve_source(None, None, None)
+            .expect("ordinary source resolution has no cancellation signal");
         self.validate_hir(&output).then_some(output)
     }
 
-    pub(super) fn resolve_source(&mut self, editor_body: Option<source::Span>) -> hir::Program {
+    pub(super) fn resolve_editor_source(
+        &mut self,
+        bodies: Option<&HashSet<source::Span>>,
+        types: Option<TypeContext>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<hir::Program, Cancelled> {
+        let output = self.resolve_source(bodies, types, cancel)?;
+        if !output.types.editor_slots_over_budget() {
+            return Ok(output);
+        }
+        // Bound retained slots independently of the ordinary compiler's
+        // limits. Discard diagnostics from the oversized speculative arena.
+        drop(output);
+        self.diagnostics.clear();
+        self.warnings.clear();
+        self.resolve_source(bodies, None, cancel)
+    }
+
+    fn resolve_source(
+        &mut self,
+        editor_bodies: Option<&HashSet<source::Span>>,
+        editor_types: Option<TypeContext>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<hir::Program, Cancelled> {
         sema::check_with_modules(
             &self.ast,
             &self.sources,
@@ -67,7 +96,10 @@ impl Compilation {
                 omit_bundled_bodies: self.omit_bundled_bodies,
                 navigation: self.navigation.as_mut(),
                 native_function_roots: self.native_function_roots.as_ref(),
-                editor_body,
+                editor_bodies,
+                editor_types,
+                cancel,
+                warnings: Some(&mut self.warnings),
             },
             &self.derives,
             self.capture_interface_effects,

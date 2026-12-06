@@ -1,8 +1,8 @@
 use super::{
-    Assessment, EventId, Evidence, EvidenceId, Finding, FunctionReport, LoanId, PlaceId, Point,
-    Predicate, Reborrow, RegionContract, RegionStep, RegionTerm,
+    Assessment, EventId, Evidence, EvidenceId, Finding, FunctionReport, LoanId, MemorySummary,
+    PlaceId, Point, Predicate, Reborrow, RegionContract, RegionStep, RegionTerm,
     cfg::{BlockId, Exit, Graph, Operation},
-    memory::{Calls, Inferred, MemorySummary},
+    memory::{Calls, Inferred},
     nll::{Live, Liveness},
     place::Places,
     properties::Properties,
@@ -1311,10 +1311,7 @@ impl<R: Reporter> Evaluator<'_, R> {
         match &node.kind {
             H::Constant(value) => {
                 let mut result = Value::scalar();
-                if matches!(
-                    value,
-                    hir::Constant::String(_) | hir::Constant::LinkedText(_)
-                ) {
+                if value.has_static_origin() {
                     result.origins.insert(Origin::Static);
                 }
                 result

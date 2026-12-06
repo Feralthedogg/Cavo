@@ -2,61 +2,26 @@
 //! verification and does not authorize LLVM alias or lifetime assumptions.
 
 pub mod cfg;
+mod compatibility;
 mod flow;
 mod memory;
 mod nll;
 mod place;
-pub(crate) mod properties;
 mod regions;
 
+pub use crate::external::memory::summary::{
+    MemoryLoan, MemoryOrigin, MemoryPlace, MemorySummary, MemoryValue, MemoryWrite,
+};
 use crate::external::{AssumptionId, Bindings, Summaries, SummaryReport, SummaryStatus};
+pub use crate::hir::regions::{RegionContract, RegionInput, RegionStep, RegionTerm};
 use crate::{
     diagnostic::Diagnostic,
-    hir,
+    hir::{self, properties},
     source::{SourceMap, Span},
 };
-pub use memory::{MemoryLoan, MemoryOrigin, MemoryPlace, MemorySummary, MemoryValue, MemoryWrite};
+pub(crate) use compatibility::requires_execution_mir;
 pub use nll::NllReport;
 pub use place::{FieldProjection, Place, PlaceId};
-pub use regions::{RegionContract, RegionInput, RegionStep, RegionTerm};
-
-/// Reuse the schema's declaration checks without building the obsolete source
-/// CFG for functions that are analyzed on execution MIR.
-pub(crate) fn external_reports(
-    program: &mut hir::Program,
-    mut bindings: Bindings,
-    summaries: &Summaries,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Vec<SummaryReport> {
-    let properties = properties::Properties::compute(program);
-    let mut contracts = vec![None; program.definitions.len()];
-    for record in &bindings.reports {
-        let definition = &program.definitions[record.function];
-        let crate::types::Ty::Function {
-            parameters, result, ..
-        } = program.types.get(definition.ty)
-        else {
-            continue;
-        };
-        let (contract, problem) = regions::signature(
-            regions::Signature {
-                definition: record.function,
-                parameters,
-                result: *result,
-                span: definition.span,
-                has_body: false,
-            },
-            program,
-            &properties,
-        );
-        if let Some(problem) = problem {
-            diagnostics.push(problem.diagnostic());
-        }
-        contracts[record.function.0 as usize] = Some(contract);
-    }
-    bindings.apply(&mut contracts, program, diagnostics, summaries);
-    bindings.reports
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EventId(pub u32);
@@ -475,10 +440,7 @@ pub(crate) fn analyze_validated(
     analyze_with_summaries(
         program,
         diagnostics,
-        Bindings {
-            functions: (0..program.definitions.len()).map(|_| None).collect(),
-            reports: Vec::new(),
-        },
+        Bindings::default(),
         &Summaries::default(),
         None,
     )
@@ -491,7 +453,7 @@ pub(crate) fn analyze_with_summaries(
     summaries: &Summaries,
     sources: Option<&SourceMap>,
 ) -> Report {
-    if crate::sema::requires_execution_mir(program) {
+    if requires_execution_mir(program) {
         if let Some(function) = program.functions.first() {
             crate::diagnostic::report(
                 diagnostics,

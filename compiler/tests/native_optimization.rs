@@ -62,13 +62,7 @@ fn cancellation_reads_retain_every_mir_checkpoint_and_the_loop_interval() {
         ir.matches("call void @llam_task_safepoint()").count(),
         loops
     );
-    assert_eq!(
-        ir.lines()
-            .filter(|line| line.contains("icmp eq i16") && line.ends_with(", 64512"))
-            .count(),
-        loops
-    );
-    assert_eq!(ir.matches("call void @llam_yield()").count(), loops);
+    assert!(!ir.contains("call void @llam_yield()"));
 
     let arm = codegen::emit(&mut program, &compilation.symbols, "arm64-apple-darwin")
         .unwrap()
@@ -159,14 +153,10 @@ fn internal_inlining_does_not_erase_native_abi_or_callback_boundaries() {
         .find(|line| line.starts_with("attributes #0 ="))
         .unwrap();
     assert!(!ordinary.contains("noinline") && !ordinary.contains("alwaysinline"));
-    for preserved in [
-        "frame-pointer",
-        "disable-tail-calls",
-        "no-jump-tables",
-        "probe-stack",
-    ] {
+    for preserved in ["frame-pointer", "probe-stack"] {
         assert!(ordinary.contains(preserved));
     }
+    assert!(!ordinary.contains("disable-tail-calls") && !ordinary.contains("no-jump-tables"));
     assert!(
         ir.lines()
             .any(|line| line.starts_with("attributes #2 =") && line.contains("noinline"))
@@ -180,4 +170,61 @@ fn internal_inlining_does_not_erase_native_abi_or_callback_boundaries() {
             .any(|line| line.starts_with("define void @__cavo_child_") && line.ends_with("#2 {"))
     );
     assert!(ir.contains("define void @cavo_program_entry(ptr %cell) #2 {"));
+}
+
+#[test]
+fn managed_inlining_leaves_aggregate_frames_to_the_optimizer() {
+    let (compilation, mut program) = checked(
+        r#"
+        struct Point { f64 x; f64 y; f64 z; }
+        struct Flags { u32 a; u32 b; u32 c; u32 d; }
+        @packed struct Packed { u8 tag; u32 value; }
+        struct Owner { i32 value; }
+        impl Drop for Owner { void drop(&mut self) {} }
+
+        f64 sum(Point p) { return p.x + p.y + p.z; }
+        u32 flags(Flags f) { return f.a ^ f.b ^ f.c ^ f.d; }
+        f64 result(Result<f64, i32> r) { return match (r) { Ok(x) => x, Err(_) => 0.0 }; }
+        f64 optional(Option<f64> r) { return match (r) { Some(x) => x, .None => 0.0 }; }
+        usize text(Option<&str> v) { return match (v) { Some(s) => std::str::len(s), .None => 0 }; }
+        usize bytes(Option<&[u8]> v) { return match (v) { Some(s) => slice::len(s), .None => 0 }; }
+        u32 packed(Packed p) { return p.value; }
+        i32 owned(Owner o) { return o.value; }
+
+        i32 main() {
+            u8[1] data = [1];
+            f64 n = optional(Some(result(Ok(sum(Point { x: 1.0, y: 2.0, z: 3.0 })))));
+            u32 bits = flags(Flags { a: 1, b: 2, c: 4, d: 8 });
+            usize count = text(Some("cavo")) + bytes(Some(&data));
+            return if (n == 6.0 && bits == 15 && count == 5) {
+                packed(Packed { tag: 0, value: 40 }) as i32 + owned(Owner { value: 2 })
+            } else { 0 };
+        }
+        "#,
+    );
+    let ir = codegen::emit(&mut program, &compilation.symbols, "arm64-apple-darwin")
+        .unwrap()
+        .llvm_ir;
+    let attributes = |name| {
+        let body = program
+            .mir
+            .functions
+            .iter()
+            .find(|body| {
+                compilation
+                    .symbols
+                    .get(program.hir.definitions[body.definition].name)
+                    == name
+            })
+            .expect("reachable test function");
+        let symbol = format!("@__cavo_f_{}(", body.definition.0);
+        ir.lines()
+            .find(|line| line.starts_with("define ") && line.contains(&symbol))
+            .expect("emitted test function")
+    };
+    for name in [
+        "sum", "flags", "result", "optional", "text", "bytes", "packed", "owned",
+    ] {
+        assert!(attributes(name).ends_with("#0 {"), "{name}");
+    }
 }

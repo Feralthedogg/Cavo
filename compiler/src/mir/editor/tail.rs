@@ -1,4 +1,4 @@
-use super::{Reuse, milliseconds};
+use super::{Reports, Reuse, milliseconds};
 use crate::{
     contracts,
     diagnostic::{self, Diagnostic},
@@ -20,9 +20,10 @@ pub(super) fn check(
     hir: &mut hir::Program,
     symbols: &Interner,
     sources: &SourceMap,
-    checks: &super::Checks,
+    checks: &Reports,
     previous: Option<(&Cache, &Reuse)>,
 ) -> Result<(Cache, Vec<Diagnostic>), super::AnalysisError> {
+    super::analysis::check_borrow_budget(&checks.borrows, hir, symbols)?;
     let start = Instant::now();
     let (modular, refinements) = crate::modular::analyze_editor(
         mir,
@@ -55,8 +56,13 @@ pub(super) fn check(
     let task_ms = milliseconds(start.elapsed());
     if std::env::var_os("CAVO_LSP_TRACE").is_some() {
         eprintln!(
-            "cavo-lsp mir-tail contract_checks={} task_checks={task_checks} modular_ms={modular_ms:.2} contract_ms={contract_ms:.2} task_ms={task_ms:.2}",
-            contracts.checked
+            "cavo-lsp mir-tail contract_checks={} task_checks={task_checks} layout_cache={} modular_ms={modular_ms:.2} contract_ms={contract_ms:.2} task_ms={task_ms:.2}",
+            contracts.checked,
+            if contracts.layout_reused {
+                "hit"
+            } else {
+                "miss"
+            }
         );
     }
     let mut output = modular.diagnostics;

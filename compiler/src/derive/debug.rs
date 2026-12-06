@@ -236,12 +236,13 @@ fn variant_arm(b: &mut Builder<'_>, name: Name, variant: Name, count: usize) -> 
         pattern: Pattern {
             kind: PatternKind::Path {
                 path: vec![name, variant],
-                fields,
+                fields: (count != 0).then_some(fields),
             },
             span: variant.span,
         },
         guard: None,
         value,
+        binding_span: b.origin,
     }
 }
 
@@ -273,6 +274,7 @@ fn named_variant_arm(
         pattern: Pattern {
             kind: PatternKind::Record {
                 path: vec![name, variant],
+                contextual: false,
                 fields: patterns,
                 rest: false,
             },
@@ -280,6 +282,7 @@ fn named_variant_arm(
         },
         guard: None,
         value,
+        binding_span: b.origin,
     }
 }
 

@@ -159,8 +159,26 @@ fn inside(inner: Span, outer: Span) -> bool {
     inner.file == outer.file && outer.start <= inner.start && inner.end <= outer.end
 }
 
+/// Named function bodies in source syntax have disjoint ranges.
+struct BodySpans(Vec<Span>);
+
+impl BodySpans {
+    fn new(mut spans: Vec<Span>) -> Self {
+        spans.sort_unstable();
+        Self(spans)
+    }
+
+    fn contains(&self, span: Span) -> bool {
+        let end = self
+            .0
+            .partition_point(|body| (body.file, body.start) <= (span.file, span.start));
+        end.checked_sub(1)
+            .is_some_and(|index| inside(span, self.0[index]))
+    }
+}
+
 fn dispatch_calls(ast: &Ast) -> BTreeSet<Symbol> {
-    let methods: Vec<_> = ast
+    let methods = ast
         .items
         .iter()
         .filter_map(|item| match &item.kind {
@@ -176,16 +194,17 @@ fn dispatch_calls(ast: &Ast) -> BTreeSet<Symbol> {
             ItemKind::Function(f) => f.body.as_ref().map(|b| b.span),
             _ => None,
         })
-        .collect();
+        .collect::<Vec<_>>();
     if methods.is_empty() {
         return BTreeSet::new();
     }
+    let methods = BodySpans::new(methods);
     let mut calls = BTreeSet::new();
     for expression in &ast.expressions {
         if let ExprKind::Call { callee, .. } = expression.kind
-            && methods.iter().any(|&s| inside(expression.span, s))
             && let ExprKind::Path(path) = &ast.ungrouped_expr(callee).kind
             && let [name] = path.as_slice()
+            && methods.contains(expression.span)
         {
             calls.insert(name.symbol);
         }
@@ -194,17 +213,17 @@ fn dispatch_calls(ast: &Ast) -> BTreeSet<Symbol> {
 }
 
 fn referenced_names(c: &Compilation, entries: &[Body]) -> BTreeSet<Symbol> {
+    let bodies = BodySpans::new(entries.iter().map(|entry| entry.body).collect());
     let mut needed = BTreeSet::new();
     for expr in &c.ast.expressions {
-        if !entries.iter().any(|e| inside(expr.span, e.body)) {
-            continue;
-        }
         let name = match &expr.kind {
             ExprKind::Field { name, .. } | ExprKind::TypeMember { name, .. } => Some(name),
             ExprKind::Path(path) => path.last(),
             _ => None,
         };
-        if let Some(name) = name {
+        if let Some(name) = name
+            && bodies.contains(expr.span)
+        {
             needed.insert(name.symbol);
         }
     }
@@ -362,4 +381,33 @@ fn constructs_vtable(ast: &Ast, body: Span) -> bool {
                 _ => false,
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::FileId;
+
+    #[test]
+    fn body_lookup_matches_a_linear_scan_across_files() {
+        let bodies = [
+            Span::new(FileId(1), 4, 11),
+            Span::new(FileId(0), 8, 12),
+            Span::new(FileId(0), 2, 8),
+            Span::new(FileId(1), 13, 16),
+        ];
+        let index = BodySpans::new(bodies.to_vec());
+        for file in 0..=2 {
+            for start in 0..=17 {
+                for end in start..=17 {
+                    let span = Span::new(FileId(file), start, end);
+                    assert_eq!(
+                        index.contains(span),
+                        bodies.iter().any(|&body| inside(span, body)),
+                        "{span:?}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -21,7 +21,7 @@ pub trait Reader<effect E> {
             auto result = self.read_chunk(&mut *buffer, offset, deadline);
             offset = transfer_progress(result, offset, length, UNEXPECTED_EOF)?;
         }
-        return Result::Ok(offset);
+        return Ok(offset);
     }
 }
 
@@ -35,12 +35,12 @@ pub trait Writer<effect E> {
         usize offset = 0;
         while (offset < length) {
             auto rest = match (slice::range(buffer, offset, length)) {
-                Option::Some(rest) => rest,
-                Option::None => { return Result::Err(Error { code: INVALID_TRANSFER, written: offset }); }
+                .Some(rest) => rest,
+                .None => { return Err(Error { code: INVALID_TRANSFER, written: offset }); }
             };
             offset = transfer_progress(self.write_chunk(rest, deadline), offset, length, WRITE_ZERO)?;
         }
-        return Result::Ok(offset);
+        return Ok(offset);
     }
 }
 
@@ -66,13 +66,13 @@ impl RegisteredBuffer {
 Result<usize, Error> transfer_progress(Result<usize, Error> result, usize offset, usize bound, i32 empty) {
     usize remaining = bound - offset;
     return match (result) {
-        Result::Ok(0) => Result::Err(Error { code: empty, written: offset }),
-        Result::Ok(count) => if (count <= remaining) {
-            Result::Ok(offset + count)
-        } else { Result::Err(Error { code: INVALID_TRANSFER, written: offset }) },
-        Result::Err(error) => if (error.written <= remaining) {
-            Result::Err(Error { code: error.code, written: offset + error.written })
-        } else { Result::Err(Error { code: INVALID_TRANSFER, written: offset }) },
+        .Ok(0) => Err(Error { code: empty, written: offset }),
+        .Ok(count) => if (count <= remaining) {
+            Ok(offset + count)
+        } else { Err(Error { code: INVALID_TRANSFER, written: offset }) },
+        .Err(error) => if (error.written <= remaining) {
+            Err(Error { code: error.code, written: offset + error.written })
+        } else { Err(Error { code: INVALID_TRANSFER, written: offset }) },
     };
 }
 
@@ -88,8 +88,8 @@ pub SliceWriter<'a> writer<'a>(&'a mut [u8] bytes) { return SliceWriter { bytes:
 @effects(ffi) @bounded
 bool deadline_expired(Option<std::time::Deadline> deadline) {
     return match (deadline) {
-        Option::None => false,
-        Option::Some(end) => std::time::Instant::now().as_nanos() >= end.as_nanos(),
+        .None => false,
+        .Some(end) => std::time::Instant::now().as_nanos() >= end.as_nanos(),
     };
 }
 
@@ -105,24 +105,24 @@ usize read_bytes(&mut [u8] output, usize start, &[u8] source, usize offset, usiz
 impl<'a> Reader<effect(MemoryStream)> for SliceReader<'a> {
     @effects(MemoryStream, writes(self.*.offset, buffer.*))
     Result<usize, Error> read_chunk(&mut self, &mut [u8] buffer, usize start, Option<std::time::Deadline> deadline) {
-        if (start > slice::len(&*buffer)) { return Result::Err(Error { code: INVALID_TRANSFER, written: 0 }); }
-        if (deadline_expired(deadline)) { return Result::Err(Error { code: DEADLINE_EXPIRED, written: 0 }); }
+        if (start > slice::len(&*buffer)) { return Err(Error { code: INVALID_TRANSFER, written: 0 }); }
+        if (deadline_expired(deadline)) { return Err(Error { code: DEADLINE_EXPIRED, written: 0 }); }
         usize count = read_bytes(buffer, start, self.bytes, self.offset, slice::len(self.bytes));
         self.offset += count;
-        return Result::Ok(count);
+        return Ok(count);
     }
 }
 
 impl<'a> Writer<effect(MemoryStream)> for SliceWriter<'a> {
     @effects(MemoryStream, writes(self.*.offset, self.*.bytes.*))
     Result<usize, Error> write_chunk(&mut self, &[u8] buffer, Option<std::time::Deadline> deadline) {
-        if (deadline_expired(deadline)) { return Result::Err(Error { code: DEADLINE_EXPIRED, written: 0 }); }
+        if (deadline_expired(deadline)) { return Err(Error { code: DEADLINE_EXPIRED, written: 0 }); }
         usize available = slice::len(&*self.bytes) - self.offset;
         usize length = slice::len(buffer);
         usize count = if (available < length) { available } else { length };
         for (usize index = 0; index < count; index += 1) { self.bytes[self.offset + index] = buffer[index]; }
         self.offset += count;
-        return Result::Ok(count);
+        return Ok(count);
     }
 }
 
@@ -139,20 +139,20 @@ pub BufferedReader<R, N, effect(E)> buffered<const usize N, effect E, R>(R sourc
 }
 
 impl<R, const usize N, effect E> Reader<effect(E, MemoryStream)> for BufferedReader<R, N, effect(E)>
-where R: Reader<effect(E)> {
+    where R: Reader<effect(E)> {
     @effects(E, MemoryStream)
     Result<usize, Error> read_chunk(&mut self, &mut [u8] output, usize start, Option<std::time::Deadline> deadline) {
         usize limit = slice::len(&*output);
-        if (start > limit) { return Result::Err(Error { code: INVALID_TRANSFER, written: 0 }); }
-        if (start == limit) { return Result::Ok(0); }
-        if (deadline_expired(deadline)) { return Result::Err(Error { code: DEADLINE_EXPIRED, written: 0 }); }
+        if (start > limit) { return Err(Error { code: INVALID_TRANSFER, written: 0 }); }
+        if (start == limit) { return Ok(0); }
+        if (deadline_expired(deadline)) { return Err(Error { code: DEADLINE_EXPIRED, written: 0 }); }
         if (N == 0) { return self.source.read_chunk(output, start, deadline); }
         if (self.offset == self.end) {
             self.refill(deadline)?;
         }
         usize count = read_bytes(output, start, &self.bytes, self.offset, self.end);
         self.offset += count;
-        return Result::Ok(count);
+        return Ok(count);
     }
 }
 
@@ -161,12 +161,12 @@ impl<R, const usize N, effect E> BufferedReader<R, N, effect(E)> where R: Reader
     @effects(E, MemoryStream)
     pub Result<&'a [u8], Error> fill_buf<'a>(&'a mut self, Option<std::time::Deadline> deadline) {
         if (deadline_expired(deadline)) {
-            return Result::Err(Error { code: DEADLINE_EXPIRED, written: 0 });
+            return Err(Error { code: DEADLINE_EXPIRED, written: 0 });
         }
         if (self.offset == self.end) { self.refill(deadline)?; }
         return match (slice::range::<u8>(&self.bytes, self.offset, self.end)) {
-            Option::Some(bytes) => Result::Ok(bytes),
-            Option::None => Result::Err(Error { code: INVALID_TRANSFER, written: 0 }),
+            .Some(bytes) => Ok(bytes),
+            .None => Err(Error { code: INVALID_TRANSFER, written: 0 }),
         };
     }
 
@@ -180,21 +180,21 @@ impl<R, const usize N, effect E> BufferedReader<R, N, effect(E)> where R: Reader
     @effects(E, MemoryStream)
     Result<void, Error> refill(&mut self, Option<std::time::Deadline> deadline) {
         match (self.source.read_chunk(&mut self.bytes, 0, deadline)) {
-            Result::Ok(count) => {
-                if (count > N) { return Result::Err(Error { code: INVALID_TRANSFER, written: 0 }); }
+            .Ok(count) => {
+                if (count > N) { return Err(Error { code: INVALID_TRANSFER, written: 0 }); }
                 self.offset = 0;
                 self.end = count;
-                return Result::Ok(());
+                return Ok(());
             },
-            Result::Err(error) => {
-                if (error.written > N) { return Result::Err(Error { code: INVALID_TRANSFER, written: 0 }); }
+            .Err(error) => {
+                if (error.written > N) { return Err(Error { code: INVALID_TRANSFER, written: 0 }); }
                 // Refill bytes are owned by this buffer until a later read
                 // delivers them. The caller has received no bytes on this edge.
                 self.offset = 0;
                 self.end = error.written;
-                return Result::Err(Error { code: error.code, written: 0 });
+                return Err(Error { code: error.code, written: 0 });
             },
-        };
+        }
     }
 }
 
@@ -230,8 +230,8 @@ i32 write_bytes(&[u8] bytes, usize length, i32 stream, bool newline, &mut usize 
 
 @effects() @bounded
 Result<usize, Error> finish(i32 code, usize written) {
-    if (code != 0) { return Result::Err(Error { code: code, written: written }); }
-    return Result::Ok(written);
+    if (code != 0) { return Err(Error { code: code, written: written }); }
+    return Ok(written);
 }
 
 @intrinsic(io_write_format) @effects(park, cancel, write_memory)

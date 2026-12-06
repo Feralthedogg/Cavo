@@ -25,6 +25,7 @@ impl Emitter<'_, '_> {
             SystemOp::NetEndpoint
             | SystemOp::NetControl
             | SystemOp::NetDisconnected
+            | SystemOp::NetTransientAccept
             | SystemOp::UnixBind => self.socket_leaf(operation, arguments, destination, &labels[0]),
             SystemOp::WallTime | SystemOp::SignalOpen => {
                 let name = if operation == SystemOp::WallTime {
@@ -94,9 +95,14 @@ impl Emitter<'_, '_> {
                     format!("i64 {fd}, i32 {action}, i32 {value}"),
                 )
             }
-            SystemOp::NetDisconnected => {
+            SystemOp::NetDisconnected | SystemOp::NetTransientAccept => {
                 let (_, error) = self.scalar(&arguments[0])?;
-                ("disconnected", "i32", format!("i32 {error}"))
+                let leaf = if operation == SystemOp::NetDisconnected {
+                    "disconnected"
+                } else {
+                    "transient_accept"
+                };
+                (leaf, "i32", format!("i32 {error}"))
             }
             SystemOp::UnixBind => {
                 let (path, length) = self.load_slice(&arguments[0])?;

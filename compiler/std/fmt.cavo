@@ -97,20 +97,20 @@ pub Buffer<N> buffer<const usize N>() {
 @effects() @bounded
 Result<usize, Error> finish(Result<usize, io::Error> result) {
     return match (move result) {
-        Result::Ok(written) => Result::Ok(written),
-        Result::Err(error) => Result::Err(Error::Io(error))
+        .Ok(written) => Ok(written),
+        .Err(error) => Err(Error::Io(error))
     };
 }
 
 impl<const usize N> Buffer<N> {
     @effects(alloc, write_memory, free_memory, poll, cancel)
     pub Result<String, std::string::FormatError> to_string(&self) {
-        match (self.error()) { Option::Some(error) => { return Result::Err(std::string::FormatError::Formatting(error)); }, Option::None => {} };
+        match (self.error()) { .Some(error) => { return Err(std::string::FormatError::Formatting(error)); }, .None => {} }
         Vec<u8> bytes = Vec::new();
         match (std::vec::extend_bytes(&mut bytes, &self.data, 0, self.used)) {
-            Result::Ok(_) => {},
-            Result::Err(error) => { return Result::Err(std::string::FormatError::Allocation(error)); }
-        };
+            .Ok(_) => {},
+            .Err(error) => { return Err(std::string::FormatError::Allocation(error)); }
+        }
         return owned_text(move bytes);
     }
 
@@ -120,7 +120,7 @@ impl<const usize N> Buffer<N> {
 
     @effects() @bounded
     Option<Error> error(&self) {
-        return match (self.failure) { Failure::None => none, Failure::Capacity => some(Error::Capacity), Failure::InvalidSpec => some(Error::InvalidSpec) };
+        return match (self.failure) { Failure::None => None, Failure::Capacity => Some(Error::Capacity), Failure::InvalidSpec => Some(Error::InvalidSpec) };
     }
 
     @effects(write_memory)
@@ -192,7 +192,7 @@ impl<const usize N> Buffer<N> {
         match (value) {
             Piece::Text(text) => { self.append_range(std::str::as_bytes(text), 0, plan.length); },
             _ => { self.append_scalar(&scratch, &plan); }
-        };
+        }
         self.append_repeat(&scratch, plan.fill_length, plan.after);
         return true;
     }
@@ -249,7 +249,7 @@ impl<const usize N> Buffer<N> {
         bool negative = value < 0;
         // Keep the quotient nonpositive so the minimum signed value is valid.
         if (value > 0) { value = -value; }
-        while (true) {
+        loop {
             digits[count] = match (-(value % 10)) {
                 0 => 48, 1 => 49, 2 => 50, 3 => 51, 4 => 52,
                 5 => 53, 6 => 54, 7 => 55, 8 => 56, _ => 57
@@ -267,7 +267,7 @@ impl<const usize N> Buffer<N> {
         usize count = 0;
         bool negative = value < 0;
         if (value > 0) { value = -value; }
-        while (true) {
+        loop {
             digits[count] = match (-(value % 10)) {
                 0 => 48, 1 => 49, 2 => 50, 3 => 51, 4 => 52,
                 5 => 53, 6 => 54, 7 => 55, 8 => 56, _ => 57
@@ -283,7 +283,7 @@ impl<const usize N> Buffer<N> {
     pub bool push_usize(&mut self, usize value) {
         u8[20] digits = [0; 20];
         usize count = 0;
-        while (true) {
+        loop {
             digits[count] = match (value % 10) {
                 0 => 48, 1 => 49, 2 => 50, 3 => 51, 4 => 52,
                 5 => 53, 6 => 54, 7 => 55, 8 => 56, _ => 57
@@ -297,22 +297,22 @@ impl<const usize N> Buffer<N> {
 
     @effects(park, cancel, write_memory, poll)
     pub Result<usize, Error> print(&self) {
-        match (self.error()) { Option::Some(error) => { return Result::Err(error); }, Option::None => {} };
+        match (self.error()) { .Some(error) => { return Err(error); }, .None => {} }
         return finish(io::print_bytes(&self.data, self.used));
     }
     @effects(park, cancel, write_memory, poll)
     pub Result<usize, Error> println(&self) {
-        match (self.error()) { Option::Some(error) => { return Result::Err(error); }, Option::None => {} };
+        match (self.error()) { .Some(error) => { return Err(error); }, .None => {} }
         return finish(io::println_bytes(&self.data, self.used));
     }
     @effects(park, cancel, write_memory, poll)
     pub Result<usize, Error> eprint(&self) {
-        match (self.error()) { Option::Some(error) => { return Result::Err(error); }, Option::None => {} };
+        match (self.error()) { .Some(error) => { return Err(error); }, .None => {} }
         return finish(io::eprint_bytes(&self.data, self.used));
     }
     @effects(park, cancel, write_memory, poll)
     pub Result<usize, Error> eprintln(&self) {
-        match (self.error()) { Option::Some(error) => { return Result::Err(error); }, Option::None => {} };
+        match (self.error()) { .Some(error) => { return Err(error); }, .None => {} }
         return finish(io::eprintln_bytes(&self.data, self.used));
     }
 }
@@ -331,16 +331,16 @@ pub Result<String, std::string::FormatError> format<'a, const usize N>(Arguments
 @effects(write_memory, free_memory, poll, cancel)
 Result<String, std::string::FormatError> owned_text(Vec<u8> bytes) {
     return match (String::from_utf8(move bytes)) {
-        Result::Ok(text) => Result::Ok(move text),
-        Result::Err(failure) => Result::Err(std::string::FormatError::InvalidUtf8(failure.error))
+        .Ok(text) => Ok(move text),
+        .Err(failure) => Err(std::string::FormatError::InvalidUtf8(failure.error))
     };
 }
 
 @effects(alloc, write_memory, free_memory, poll, cancel) @bounded
 Result<void, std::string::FormatError> owned_range(&mut Vec<u8> output, &[u8] bytes, usize start, usize length) {
     return match (std::vec::extend_bytes(output, bytes, start, length)) {
-        Result::Ok(_) => Result::Ok(()),
-        Result::Err(error) => Result::Err(std::string::FormatError::Allocation(error))
+        .Ok(_) => Ok(()),
+        .Err(error) => Err(std::string::FormatError::Allocation(error))
     };
 }
 
@@ -351,7 +351,7 @@ Result<void, std::string::FormatError> owned_repeat(&mut Vec<u8> output, &[u8] b
         owned_range(output, bytes, 0, chunk * unit)?;
         count -= chunk;
     }
-    return Result::Ok(());
+    return Ok(());
 }
 
 @effects(alloc, write_memory, free_memory, poll, cancel)
@@ -359,19 +359,19 @@ Result<void, std::string::FormatError> append_owned_piece<'a>(&mut Vec<u8> outpu
     u8[1536] scratch = [0; 1536];
     auto plan = prepared();
     if (prepare(&value, &style, &mut scratch, &mut plan) != 0) {
-        return Result::Err(std::string::FormatError::Formatting(Error::InvalidSpec));
+        return Err(std::string::FormatError::Formatting(Error::InvalidSpec));
     }
     match (output.reserve(plan.total)) {
-        Result::Ok(_) => {},
-        Result::Err(error) => { return Result::Err(std::string::FormatError::Allocation(error)); }
-    };
+        .Ok(_) => {},
+        .Err(error) => { return Err(std::string::FormatError::Allocation(error)); }
+    }
     owned_repeat(output, &scratch, plan.fill_length, plan.before)?;
     match (value) {
         Piece::Text(text) => { owned_range(output, std::str::as_bytes(text), 0, plan.length)?; },
         _ => { owned_scalar(output, &scratch, &plan)?; }
-    };
+    }
     owned_repeat(output, &scratch, plan.fill_length, plan.after)?;
-    return Result::Ok(());
+    return Ok(());
 }
 
 @effects(alloc, write_memory, free_memory, poll, cancel)

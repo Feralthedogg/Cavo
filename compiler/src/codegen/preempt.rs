@@ -49,10 +49,7 @@ impl Module<'_> {
         for name in ["llam_preempt_region_enter", "llam_preempt_region_leave"] {
             self.declare(name, format!("declare i32 @{name}()"))?;
         }
-        self.runtime_import(
-            "cavo_rt_abort",
-            "declare void @cavo_rt_abort() cold noreturn nounwind",
-        )?;
+        let abort = self.abort_sequence()?;
         let parameters = core
             .locals
             .iter()
@@ -83,9 +80,7 @@ run:
 return:
   ret i32 %status
 invalid:
-  call void @cavo_rt_abort()
-  unreachable
-}}
+{abort}}}
 "#
         );
         Ok(())

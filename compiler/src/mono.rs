@@ -170,6 +170,27 @@ pub(crate) fn instantiate_with_provider(
     linked: &BTreeSet<hir::DefId>,
     provider: Option<&InstanceProvider<'_>>,
 ) -> Result<Program, Error> {
+    prepare_concrete(source, roots, &context, options, linked, provider)?.into_program(context)
+}
+
+/// The concrete HIR, MIR, and layouts used by both source checks and emission.
+pub(crate) struct Concrete {
+    hir: hir::Program,
+    mir: mir::Program,
+    instances: Vec<Instance>,
+    roots: Vec<InstanceId>,
+    drop_instances: Vec<DropInstance>,
+    layouts: layout::Table,
+}
+
+pub(crate) fn prepare_concrete(
+    source: &hir::Program,
+    roots: &[InstanceKey],
+    context: &Context<'_>,
+    options: Options,
+    linked: &BTreeSet<hir::DefId>,
+    provider: Option<&InstanceProvider<'_>>,
+) -> Result<Concrete, Error> {
     let span = fallback(source);
     source
         .validate()
@@ -188,14 +209,14 @@ pub(crate) fn instantiate_with_provider(
         .map(|key| builder.enqueue(key))
         .collect::<Result<_, _>>()?;
     builder.expand()?;
-    finish(builder, roots, context)
+    lower_concrete(builder, roots, context)
 }
 
-fn finish(
+fn lower_concrete(
     builder: Builder<'_>,
     roots: Vec<InstanceId>,
-    context: Context<'_>,
-) -> Result<Program, Error> {
+    context: &Context<'_>,
+) -> Result<Concrete, Error> {
     let Builder {
         program: mut hir,
         instances,
@@ -215,7 +236,24 @@ fn finish(
             problem(span, "E-MONO-VERIFY", error.to_string())
         }
     })?;
-    let mut layout_roots = storage_types(&mir, &mut hir)?;
+    let layouts = concrete_layouts(&mir, &mut hir, options.target, context)?;
+    Ok(Concrete {
+        hir,
+        mir,
+        instances,
+        roots,
+        drop_instances,
+        layouts,
+    })
+}
+
+fn concrete_layouts(
+    mir: &mir::Program,
+    hir: &mut hir::Program,
+    target: layout::TargetLayout,
+    context: &Context<'_>,
+) -> Result<layout::Table, Error> {
+    let mut layout_roots = storage_types(mir, hir)?;
     for role in hir.contracts.intrinsics.values() {
         if let crate::contracts::Intrinsic::Scalar(crate::std_scalar::ScalarOp::LayoutType {
             ty,
@@ -225,22 +263,63 @@ fn finish(
             layout_roots.push(*ty);
         }
     }
-    let layouts = layout::compute(
-        &mut hir,
-        options.target,
-        context.symbols,
-        context.sources,
-        &layout_roots,
-    )
-    .map_err(|error| problem(error.span.unwrap_or(span), "E-LAYOUT", error.message))?;
-    let analysis = mir::analyze(
-        &mir,
-        &mut hir,
-        context.symbols,
-        context.external,
-        context.sources,
-    )
-    .map_err(|error| problem(error.span.unwrap_or(span), error.code, error.message))?;
+    layout::compute(hir, target, context.symbols, context.sources, &layout_roots).map_err(|error| {
+        problem(
+            error.span.unwrap_or_else(|| fallback(hir)),
+            "E-LAYOUT",
+            error.message,
+        )
+    })
+}
+
+impl Concrete {
+    fn into_program(mut self, context: Context<'_>) -> Result<Program, Error> {
+        let span = fallback(&self.hir);
+        let analysis = mir::analyze(
+            &self.mir,
+            &mut self.hir,
+            context.symbols,
+            context.external,
+            context.sources,
+        )
+        .map_err(|error| analysis_error(span, error))?;
+        require_concrete_analysis(&analysis, span)?;
+        Ok(Program {
+            external: context.external.to_vec(),
+            call_sites: call_sites(&self.mir, context.sources),
+            hir: self.hir,
+            mir: self.mir,
+            instances: self.instances,
+            roots: self.roots,
+            drop_instances: self.drop_instances,
+            layouts: self.layouts,
+            analysis,
+        })
+    }
+
+    pub(crate) fn check_frames(
+        &mut self,
+        context: &Context<'_>,
+    ) -> Result<mir::BoundAnalysis<'_>, Error> {
+        let span = fallback(&self.hir);
+        let analysis = mir::analyze_for_frames(
+            &self.mir,
+            &mut self.hir,
+            context.symbols,
+            context.external,
+            context.sources,
+        )
+        .map_err(|error| analysis_error(span, error))?;
+        require_concrete_analysis(analysis.analysis(), span)?;
+        Ok(analysis)
+    }
+}
+
+fn analysis_error(span: Span, error: mir::AnalysisError) -> Error {
+    problem(error.span.unwrap_or(span), error.code, error.message)
+}
+
+fn require_concrete_analysis(analysis: &mir::Analysis, span: Span) -> Result<(), Error> {
     let mut diagnostics = Vec::new();
     analysis.diagnostics(&mut diagnostics);
     if let Some(error) = diagnostics.into_iter().next() {
@@ -249,19 +328,7 @@ fn finish(
     analysis
         .drops
         .require_concrete()
-        .map_err(|error| problem(span, "E-MONO-DROP", error.to_string()))?;
-    let call_sites = call_sites(&mir, context.sources);
-    Ok(Program {
-        external: context.external.to_vec(),
-        call_sites,
-        hir,
-        mir,
-        instances,
-        roots,
-        drop_instances,
-        layouts,
-        analysis,
-    })
+        .map_err(|error| problem(span, "E-MONO-DROP", error.to_string()))
 }
 
 fn call_sites(
@@ -287,7 +354,7 @@ fn call_sites(
 
 fn storage_types(program: &mir::Program, hir: &mut hir::Program) -> Result<Vec<TyId>, Error> {
     use crate::types::Ty;
-    let properties = crate::local::properties::Structural::compute(hir);
+    let properties = crate::hir::properties::Structural::compute(hir);
     let mut seen = HashSet::new();
     let mut roots = Vec::new();
     let mut pending = storage_seeds(program);

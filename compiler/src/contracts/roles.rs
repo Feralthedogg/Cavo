@@ -92,6 +92,7 @@ pub(crate) fn intrinsic_shape(types: &TypeContext, ty: TyId, role: Intrinsic) ->
         | Intrinsic::VectorCapacity
         | Intrinsic::VectorExtendBytes
         | Intrinsic::VectorReserve
+        | Intrinsic::VectorReserveExactBytes
         | Intrinsic::VectorPush
         | Intrinsic::VectorPop
         | Intrinsic::VectorIterNext
@@ -166,6 +167,7 @@ pub(crate) fn intrinsic_shape(types: &TypeContext, ty: TyId, role: Intrinsic) ->
         | Intrinsic::EnvVarCopy
         | Intrinsic::SysRead
         | Intrinsic::SysWrite
+        | Intrinsic::SysNetWrite
         | Intrinsic::SysClose
         | Intrinsic::SysFsOpen
         | Intrinsic::SysFsStat

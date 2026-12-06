@@ -9,11 +9,14 @@ use crate::{
 };
 
 type Parsed<V> = Result<V, ()>;
+mod arguments;
+pub(crate) use arguments::{ArgumentList, ArgumentLists};
 mod callable_bounds;
 mod closures;
 mod defer;
 mod effects;
 mod format;
+mod items;
 mod let_patterns;
 mod modules;
 mod parameters;
@@ -23,6 +26,7 @@ mod pipeline;
 mod types;
 mod values;
 mod where_clause;
+use let_patterns::ConditionalBlock;
 use parameters::ParameterScope;
 use parentheses::ParenthesisSite;
 
@@ -33,40 +37,62 @@ pub fn parse(
     ast: &mut Ast,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    symbols.intern("main");
-    let self_type = symbols.intern("Self");
-    Parser {
-        file,
-        tokens,
-        symbols,
-        position: 0,
-        pending: None,
-        previous: tokens[0].span,
-        ast,
-        diagnostics,
-        depth: 0,
-        self_type,
-        parameter_scope: ParameterScope::Function,
-    }
-    .module();
+    Parser::new(file, tokens, symbols, ast, diagnostics).module();
+}
+
+pub(crate) fn parse_for_editor(
+    file: FileId,
+    tokens: &[Token],
+    symbols: &mut Interner,
+    ast: &mut Ast,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> ArgumentLists {
+    let mut parser = Parser::new(file, tokens, symbols, ast, diagnostics);
+    parser.argument_lists = Some(ArgumentLists::default());
+    parser.module();
+    parser.argument_lists.expect("editor argument recorder")
+}
+
+pub(crate) fn module_root(
+    file: FileId,
+    tokens: &[Token],
+    symbols: &mut Interner,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<Symbol> {
+    let mut ast = Ast::default();
+    Parser::new(file, tokens, symbols, &mut ast, diagnostics)
+        .module_name()
+        .ok()?
+        .first()
+        .map(|name| name.symbol)
 }
 
 #[derive(Clone, Copy)]
 struct Mode {
     record: bool,
     stop_try: bool,
+    block_statement: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum IfPosition {
-    Value,
-    Statement,
-}
 impl Mode {
     const NORMAL: Self = Self {
         record: true,
         stop_try: false,
+        block_statement: false,
     };
+    const BEFORE_BLOCK: Self = Self {
+        record: false,
+        ..Self::NORMAL
+    };
+    const BLOCK_STATEMENT: Self = Self {
+        block_statement: true,
+        ..Self::NORMAL
+    };
+}
+
+enum BlockEntry {
+    Statement(StmtId),
+    Tail(ExprId),
 }
 
 struct Parser<'a> {
@@ -81,9 +107,37 @@ struct Parser<'a> {
     depth: usize,
     self_type: Symbol,
     parameter_scope: ParameterScope,
+    argument_lists: Option<ArgumentLists>,
+    active_arguments: Option<usize>,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    fn new(
+        file: FileId,
+        tokens: &'a [Token],
+        symbols: &'a mut Interner,
+        ast: &'a mut Ast,
+        diagnostics: &'a mut Vec<Diagnostic>,
+    ) -> Self {
+        symbols.intern("main");
+        let self_type = symbols.intern("Self");
+        Self {
+            file,
+            tokens,
+            symbols,
+            position: 0,
+            pending: None,
+            previous: tokens[0].span,
+            ast,
+            diagnostics,
+            depth: 0,
+            self_type,
+            parameter_scope: ParameterScope::Function,
+            argument_lists: None,
+            active_arguments: None,
+        }
+    }
+
     fn current(&self) -> Token {
         self.pending.unwrap_or(self.tokens[self.position])
     }
@@ -444,56 +498,9 @@ impl Parser<'_> {
             let items = self.item_block(ParameterScope::Function)?;
             (None, ItemKind::Extern { abi, items })
         } else {
-            let constant = self.eat_kw(K::Const);
-            let result = self.ty()?;
-            let name = if self.parameter_scope == ParameterScope::Method {
-                self.method_name()?
-            } else {
-                self.name()?
-            };
-            let generics = self.generics()?;
-            if self.at(T::LeftParen) {
-                let (parameters, variadic) = self.parameters(self.parameter_scope)?;
-                where_clause = self.where_clause()?;
-                let clauses = self.clauses()?;
-                let body = if self.eat(T::Semicolon) {
-                    None
-                } else {
-                    Some(self.block()?)
-                };
-                (
-                    Some(name),
-                    ItemKind::Function(Function {
-                        constant,
-                        generics,
-                        parameters,
-                        result,
-                        clauses,
-                        body,
-                        variadic,
-                    }),
-                )
-            } else {
-                if !generics.is_empty() {
-                    self.error("E-PARSE-001", "global bindings cannot be generic");
-                    return Err(());
-                }
-                let initializer = if self.eat(T::Equal) {
-                    Some(self.expression()?)
-                } else {
-                    None
-                };
-                self.expect(T::Semicolon)?;
-                (
-                    Some(name),
-                    ItemKind::Global(Variable {
-                        constant,
-                        name,
-                        ty: result,
-                        initializer,
-                    }),
-                )
-            }
+            let (name, kind, predicates) = self.named_item()?;
+            where_clause = predicates;
+            (Some(name), kind)
         };
         Ok(self.ast.add_item(Item {
             name,
@@ -753,18 +760,35 @@ impl Parser<'_> {
     }
 
     fn block(&mut self) -> Parsed<Block> {
+        self.block_parts(|parser| parser.statement().map(BlockEntry::Statement))
+            .map(|(body, _)| body)
+    }
+
+    fn block_parts(
+        &mut self,
+        entry: impl Fn(&mut Self) -> Parsed<BlockEntry>,
+    ) -> Parsed<(Block, Option<ExprId>)> {
         self.enter()?;
-        let result = self.block_inner();
+        let result = self.block_inner(entry);
         self.depth -= 1;
         result
     }
-    fn block_inner(&mut self) -> Parsed<Block> {
+
+    fn block_inner(
+        &mut self,
+        entry: impl Fn(&mut Self) -> Parsed<BlockEntry>,
+    ) -> Parsed<(Block, Option<ExprId>)> {
         let start = self.expect(T::LeftBrace)?.span;
         let mut statements = Vec::new();
+        let mut tail = None;
         while !self.at(T::RightBrace) && !self.at(T::Eof) {
             let position = (self.position, self.pending);
-            match self.statement() {
-                Ok(statement) => statements.push(statement),
+            match entry(self) {
+                Ok(BlockEntry::Statement(statement)) => statements.push(statement),
+                Ok(BlockEntry::Tail(value)) => {
+                    tail = Some(value);
+                    break;
+                }
                 Err(()) => self.recover(true),
             }
             if position == (self.position, self.pending) && !self.at(T::RightBrace) {
@@ -772,10 +796,11 @@ impl Parser<'_> {
             }
         }
         self.expect(T::RightBrace)?;
-        Ok(Block {
+        let body = Block {
             statements,
             span: self.span_from(start),
-        })
+        };
+        Ok((body, tail))
     }
 
     fn statement(&mut self) -> Parsed<StmtId> {
@@ -798,8 +823,17 @@ impl Parser<'_> {
             };
             self.expect(T::Semicolon)?;
             StmtKind::Return(value)
-        } else if self.eat_kw(K::If) {
-            return self.if_chain(start);
+        } else if self.kw(K::If) {
+            let chain = self.conditional_chain(ConditionalBlock::Statement)?;
+            return Ok(self.conditional_statement(chain));
+        } else if self.starts_loop() {
+            self.bump();
+            StmtKind::For {
+                initialize: None,
+                condition: None,
+                update: None,
+                body: self.block()?,
+            }
         } else if self.eat_kw(K::While) {
             if self.kw(K::Let) {
                 return self.while_let(start);
@@ -847,8 +881,8 @@ impl Parser<'_> {
             self.statement_end()?;
             StmtKind::Variable(variable)
         } else {
-            let kind = self.expression_statement()?;
-            self.statement_end()?;
+            let kind = self.expression_statement(Mode::BLOCK_STATEMENT)?;
+            self.expression_statement_end(&kind)?;
             kind
         };
         Ok(self.ast.add_stmt(kind, self.span_from(start)))
@@ -866,6 +900,10 @@ impl Parser<'_> {
         self.expect(T::RightParen)?;
         Ok(condition)
     }
+    fn starts_loop(&self) -> bool {
+        self.peek(1) == T::LeftBrace
+            && matches!(self.current().kind, T::Ident(name) if self.symbols.get(name) == "loop")
+    }
     fn variable(&mut self) -> Parsed<Variable> {
         let constant = self.eat_kw(K::Const);
         let ty = self.ty()?;
@@ -882,9 +920,32 @@ impl Parser<'_> {
             initializer,
         })
     }
-    fn expression_statement(&mut self) -> Parsed<StmtKind> {
-        let target = self.expression()?;
+    fn expression_statement(&mut self, mode: Mode) -> Parsed<StmtKind> {
+        if self.eat(T::Underscore) {
+            self.expect(T::Equal)?;
+            return Ok(StmtKind::Discard(self.expression_mode(mode)?));
+        }
+        let target = self.expression_mode(mode)?;
         self.assignment_statement(target)
+    }
+    // A braced expression can stand on its own. A call, assignment or binary
+    // expression still ends with a semicolon, even when it contains a block.
+    fn expression_statement_end(&mut self, statement: &StmtKind) -> Parsed<()> {
+        if matches!(statement, StmtKind::Expression(value) if self.braced_expression(*value)) {
+            self.eat(T::Semicolon);
+            return Ok(());
+        }
+        self.statement_end()
+    }
+
+    fn braced_expression(&self, value: ExprId) -> bool {
+        matches!(
+            self.ast.expr(value).kind,
+            ExprKind::If { .. }
+                | ExprKind::Block { .. }
+                | ExprKind::Match { .. }
+                | ExprKind::TryBlock(_)
+        )
     }
     fn assignment_statement(&mut self, target: ExprId) -> Parsed<StmtKind> {
         let operation = match self.current().kind {
@@ -931,7 +992,7 @@ impl Parser<'_> {
                 }
                 StmtKind::Variable(variable)
             } else {
-                self.expression_statement()?
+                self.expression_statement(Mode::NORMAL)?
             };
             self.expect(T::Semicolon)?;
             Some(self.ast.add_stmt(kind, self.span_from(start)))
@@ -947,7 +1008,7 @@ impl Parser<'_> {
             None
         } else {
             let start = self.current().span;
-            let kind = self.expression_statement()?;
+            let kind = self.expression_statement(Mode::NORMAL)?;
             Some(self.ast.add_stmt(kind, self.span_from(start)))
         };
         self.expect(T::RightParen)?;
@@ -968,46 +1029,14 @@ impl Parser<'_> {
         };
         matches!(self.peek(index), T::Ident(_))
     }
-    fn if_chain(&mut self, mut start: Span) -> Parsed<StmtId> {
-        let mut arms = Vec::new();
-        let mut otherwise = loop {
-            if self.kw(K::Let) {
-                break Some(self.if_let(start)?);
-            }
-            let condition = self.condition()?;
-            let then_block = self.block()?;
-            arms.push((start, condition, then_block));
-            if !self.eat_kw(K::Else) {
-                break None;
-            }
-            if self.kw(K::If) {
-                start = self.bump().span;
-                continue;
-            }
-            if !self.at(T::LeftBrace) {
-                self.error("E-PARSE-001", "else requires a block or if");
-                return Err(());
-            }
-            break Some(self.statement()?);
-        };
-        let end = self.previous;
-        for (start, condition, then_block) in arms.into_iter().rev() {
-            otherwise = Some(self.ast.add_stmt(
-                StmtKind::If {
-                    condition,
-                    then_block,
-                    otherwise,
-                },
-                start.join(end),
-            ));
-        }
-        let Some(statement) = otherwise else {
-            self.error("E-PARSE-001", "incomplete if chain");
-            return Err(());
-        };
-        Ok(statement)
-    }
 
+    fn declaration_after_braced_expression(&self) -> bool {
+        // These can continue an expression or start a type-first declaration.
+        matches!(
+            self.current().kind,
+            T::LeftParen | T::LeftBracket | T::Amp | T::AmpAmp
+        ) && self.looks_like_variable()
+    }
     fn expression(&mut self) -> Parsed<ExprId> {
         self.expression_mode(Mode::NORMAL)
     }
@@ -1033,6 +1062,13 @@ impl Parser<'_> {
     }
     fn expression_suffix(&mut self, mut left: ExprId, minimum: u8, mode: Mode) -> Parsed<ExprId> {
         loop {
+            if mode.block_statement
+                && minimum == 0
+                && self.braced_expression(left)
+                && self.declaration_after_braced_expression()
+            {
+                break;
+            }
             let start = self.ast.expr(left).span;
             if minimum <= 23 {
                 if mode.record
@@ -1047,7 +1083,7 @@ impl Parser<'_> {
                     continue;
                 }
                 if self.at(T::LeftParen) {
-                    let arguments = self.arguments()?;
+                    let arguments = self.arguments(left, start, false)?;
                     left = self.ast.add_expr(
                         ExprKind::Call {
                             callee: left,
@@ -1080,7 +1116,7 @@ impl Parser<'_> {
                         );
                         continue;
                     }
-                    let arguments = self.arguments()?;
+                    let arguments = self.arguments(left, start, false)?;
                     left = self.ast.add_expr(
                         ExprKind::Call {
                             callee: left,
@@ -1172,54 +1208,41 @@ impl Parser<'_> {
     }
 
     fn value_block_parts(&mut self) -> Parsed<(Block, Option<ExprId>)> {
-        self.enter()?;
-        let result = self.value_block_inner();
-        self.depth -= 1;
-        result
+        self.block_parts(Self::value_block_entry)
     }
 
-    fn value_block_inner(&mut self) -> Parsed<(Block, Option<ExprId>)> {
-        let start = self.expect(T::LeftBrace)?.span;
-        let mut statements = Vec::new();
-        let mut tail = None;
-        while !self.at(T::RightBrace) && !self.at(T::Eof) {
-            if self.value_statement_start() {
-                statements.push(self.statement()?);
-                continue;
-            }
-            let value = if self.kw(K::If) {
-                let value = self.if_expression(IfPosition::Statement)?;
-                self.remaining_expression(value, 0, Mode::NORMAL)?
-            } else {
-                self.expression()?
-            };
-            let kind = &self.ast.expr(value).kind;
-            let missing_else = matches!(kind, ExprKind::If { no: None, .. });
-            let structured = matches!(kind, ExprKind::If { .. } | ExprKind::Block { .. });
-            if self.at(T::RightBrace) && !missing_else {
-                tail = Some(value);
-                break;
-            }
-            let statement = self.assignment_statement(value)?;
-            if !structured || !matches!(statement, StmtKind::Expression(_)) {
-                self.expect(T::Semicolon)?;
-            } else {
-                self.eat(T::Semicolon);
-            }
-            let span = self.ast.expr(value).span.join(self.previous);
-            statements.push(self.ast.add_stmt(statement, span));
+    fn value_block_entry(&mut self) -> Parsed<BlockEntry> {
+        if self.value_statement_start() {
+            return self.statement().map(BlockEntry::Statement);
         }
-        self.expect(T::RightBrace)?;
-        let span = self.span_from(start);
-        let body = Block { statements, span };
-        Ok((body, tail))
+        let value = if self.kw(K::If) {
+            let chain = self.conditional_chain(ConditionalBlock::Value)?;
+            if !chain.has_else() || !self.keeps_conditional_value() {
+                let statement = self.conditional_statement(chain);
+                self.eat(T::Semicolon);
+                return Ok(BlockEntry::Statement(statement));
+            }
+            let value = self.conditional_value(chain);
+            self.remaining_expression(value, 0, Mode::BLOCK_STATEMENT)?
+        } else {
+            self.expression_mode(Mode::BLOCK_STATEMENT)?
+        };
+        if self.at(T::RightBrace) {
+            return Ok(BlockEntry::Tail(value));
+        }
+        let statement = self.assignment_statement(value)?;
+        self.expression_statement_end(&statement)?;
+        let span = self.ast.expr(value).span.join(self.previous);
+        Ok(BlockEntry::Statement(self.ast.add_stmt(statement, span)))
     }
 
     fn value_statement_start(&self) -> bool {
         self.looks_like_variable()
+            || self.starts_loop()
             || matches!(
                 self.current().kind,
                 T::Semicolon
+                    | T::Underscore
                     | T::Keyword(
                         K::Return
                             | K::While
@@ -1235,76 +1258,6 @@ impl Parser<'_> {
             )
     }
 
-    fn if_expression(&mut self, position: IfPosition) -> Parsed<ExprId> {
-        let mut arms = Vec::new();
-        let mut no = loop {
-            let start = self.expect(T::Keyword(K::If))?.span;
-            if self.kw(K::Let) {
-                break Some(self.if_let_value(start, position)?);
-            }
-            let condition = self.condition()?;
-            let yes = self.value_block()?;
-            arms.push((start, condition, yes));
-            if !self.eat_kw(K::Else) {
-                if position == IfPosition::Value {
-                    self.error(
-                        "E-IF-ELSE",
-                        "a value-producing if expression requires an else branch",
-                    );
-                    return Err(());
-                }
-                break None;
-            }
-            if self.kw(K::If) {
-                continue;
-            }
-            break Some(self.value_block()?);
-        };
-        let end = self.previous;
-        for (start, condition, yes) in arms.into_iter().rev() {
-            no = Some(
-                self.ast
-                    .add_expr(ExprKind::If { condition, yes, no }, start.join(end)),
-            );
-        }
-        let Some(expr) = no else {
-            self.error("E-PARSE-001", "incomplete if expression");
-            return Err(());
-        };
-        Ok(expr)
-    }
-
-    fn type_member(
-        &mut self,
-        owner: ExprId,
-        arguments: Vec<GenericArg>,
-        start: Span,
-    ) -> Parsed<ExprId> {
-        let owner = self.instantiated_owner(owner, arguments, start)?;
-        let name = self.name()?;
-        Ok(self
-            .ast
-            .add_expr(ExprKind::TypeMember { owner, name }, self.span_from(start)))
-    }
-
-    fn instantiated_owner(
-        &mut self,
-        owner: ExprId,
-        arguments: Vec<GenericArg>,
-        start: Span,
-    ) -> Parsed<TypeId> {
-        let ExprKind::Path(path) = &self.ast.expr(owner).kind else {
-            self.error(
-                "E-PARSE-TYPE-PATH",
-                "generic owner arguments require a nominal type path",
-            );
-            return Err(());
-        };
-        let path = path.clone();
-        Ok(self
-            .ast
-            .add_type(TypeKind::Path { path, arguments }, self.span_from(start)))
-    }
     fn reject_spawn_operand(&mut self, spawn: Span, operand: ExprId) {
         let original = self.ast.expr(operand).span;
         let operand = self.ast.ungrouped_expr(operand);
@@ -1346,6 +1299,8 @@ impl Parser<'_> {
             T::Float => Some(LiteralKind::Float),
             T::String => Some(LiteralKind::String),
             T::Char => Some(LiteralKind::Char),
+            T::Byte(value) => Some(LiteralKind::Byte(value)),
+            T::ByteString => Some(LiteralKind::ByteString),
             T::Keyword(K::True) => Some(LiteralKind::Bool(true)),
             T::Keyword(K::False) => Some(LiteralKind::Bool(false)),
             T::Keyword(K::Null) => Some(LiteralKind::Null),
@@ -1366,42 +1321,11 @@ impl Parser<'_> {
             T::Keyword(K::Spawn) => Some(UnaryOp::Spawn),
             _ => None,
         };
-        if let Some(mut op) = unary {
-            if op == UnaryOp::Borrow {
-                self.eat_reference();
-            } else {
-                self.bump();
-            }
-            if op == UnaryOp::Borrow && self.eat_kw(K::Mut) {
-                op = UnaryOp::BorrowMut;
-            }
-            let operand = self.expression_bp(
-                21,
-                Mode {
-                    stop_try: op == UnaryOp::Spawn || mode.stop_try,
-                    ..mode
-                },
-            )?;
-            if op == UnaryOp::Spawn && !matches!(self.ast.expr(operand).kind, ExprKind::Call { .. })
-            {
-                self.reject_spawn_operand(token.span, operand);
-                return Err(());
-            }
-            return Ok(self
-                .ast
-                .add_expr(ExprKind::Unary { op, operand }, self.span_from(token.span)));
+        if let Some(op) = unary {
+            return self.unary_expression(op, token.span, mode);
         }
         match token.kind {
-            T::Ident(_) => {
-                let path = self.path()?;
-                if mode.record && self.at(T::LeftBrace) {
-                    self.record_initializer(RecordTarget::Path(path), token.span, mode)
-                } else {
-                    Ok(self
-                        .ast
-                        .add_expr(ExprKind::Path(path), self.span_from(token.span)))
-                }
-            }
+            T::Ident(_) => self.path_expression(token.span, mode),
             T::LeftParen => self.group_or_unit(),
             T::FormatStart => self.format_expression(mode),
             T::LeftBrace => self.value_block(),
@@ -1412,7 +1336,7 @@ impl Parser<'_> {
                     .ast
                     .add_expr(ExprKind::TryBlock(body), self.span_from(start)))
             }
-            T::Keyword(K::If) => self.if_expression(IfPosition::Value),
+            T::Keyword(K::If) => self.if_expression(),
             T::LeftBracket => self.array_or_closure(mode),
             T::Keyword(K::Match) => self.match_expression(mode),
             _ => {
@@ -1421,24 +1345,30 @@ impl Parser<'_> {
             }
         }
     }
-    fn arguments(&mut self) -> Parsed<Vec<ExprId>> {
-        self.expect(T::LeftParen)?;
-        let mut arguments = Vec::new();
-        while !matches!(
-            self.current().kind,
-            T::RightParen | T::Semicolon | T::RightBrace | T::Eof
-        ) {
-            arguments.push(self.expression()?);
-            if !self.eat(T::Comma) {
-                break;
-            }
+
+    fn unary_expression(&mut self, mut op: UnaryOp, start: Span, mode: Mode) -> Parsed<ExprId> {
+        if op == UnaryOp::Borrow {
+            self.eat_reference();
+        } else {
+            self.bump();
         }
-        if self.expect(T::RightParen).is_err()
-            && !matches!(self.current().kind, T::Semicolon | T::RightBrace | T::Eof)
-        {
+        if op == UnaryOp::Borrow && self.eat_kw(K::Mut) {
+            op = UnaryOp::BorrowMut;
+        }
+        let operand = self.expression_bp(
+            21,
+            Mode {
+                stop_try: op == UnaryOp::Spawn || mode.stop_try,
+                ..mode
+            },
+        )?;
+        if op == UnaryOp::Spawn && !matches!(self.ast.expr(operand).kind, ExprKind::Call { .. }) {
+            self.reject_spawn_operand(start, operand);
             return Err(());
         }
-        Ok(arguments)
+        Ok(self
+            .ast
+            .add_expr(ExprKind::Unary { op, operand }, self.span_from(start)))
     }
     fn array_or_closure(&mut self, mode: Mode) -> Parsed<ExprId> {
         let start = self.current().span;
@@ -1484,12 +1414,17 @@ impl Parser<'_> {
             } else {
                 None
             };
-            self.expect(T::FatArrow)?;
-            let value = self.expression_mode(mode)?;
+            let value = self.match_arm_value(mode)?;
+            let binding_span = Span::new(
+                pattern.span.file,
+                pattern.span.end,
+                self.ast.expr(value).span.end,
+            );
             arms.push(MatchArm {
                 pattern,
                 guard,
                 value,
+                binding_span,
             });
             if !self.eat(T::Comma) {
                 break;
@@ -1500,6 +1435,23 @@ impl Parser<'_> {
             .ast
             .add_expr(ExprKind::Match { value, arms }, self.span_from(start)))
     }
+
+    fn match_arm_value(&mut self, mode: Mode) -> Parsed<ExprId> {
+        let arrow = self.expect(T::FatArrow);
+        if self.argument_lists.is_some() && matches!(self.current().kind, T::Comma | T::RightBrace)
+        {
+            // Keep the typed pattern while the editor is waiting for its arm.
+            if arrow.is_ok() {
+                self.error("E-PARSE-001", "expected a match arm value");
+            }
+            let span = self.current().span;
+            let empty = Span::new(span.file, span.start, span.start);
+            return Ok(self.ast.add_expr(ExprKind::Error, empty));
+        }
+        arrow?;
+        self.expression_mode(mode)
+    }
+
     fn pattern(&mut self) -> Parsed<Pattern> {
         self.enter()?;
         let result = self.pattern_inner();
@@ -1508,6 +1460,9 @@ impl Parser<'_> {
     }
     fn pattern_inner(&mut self) -> Parsed<Pattern> {
         let first = self.range_pattern()?;
+        self.pattern_alternatives(first)
+    }
+    fn pattern_alternatives(&mut self, first: Pattern) -> Parsed<Pattern> {
         if !self.eat(T::Pipe) {
             return Ok(first);
         }
@@ -1526,6 +1481,11 @@ impl Parser<'_> {
     }
     fn atomic_pattern(&mut self) -> Parsed<Pattern> {
         let start = self.current().span;
+        if self.eat(T::LeftParen) {
+            let pattern = self.pattern()?;
+            self.expect(T::RightParen)?;
+            return Ok(pattern);
+        }
         let kind = if self.eat_kw(K::Ref) {
             let mutable = self.eat_kw(K::Mut);
             PatternKind::Ref {
@@ -1536,26 +1496,13 @@ impl Parser<'_> {
             PatternKind::Negative(self.expect(T::Integer)?.span)
         } else if self.eat(T::Underscore) {
             PatternKind::Wildcard
-        } else if matches!(self.current().kind, T::Ident(_)) {
-            let path = self.path()?;
-            if self.at(T::LeftBrace) {
-                return self.named_pattern(path, start);
-            }
-            let mut fields = Vec::new();
-            if self.eat(T::LeftParen) {
-                while !self.at(T::RightParen) && !self.at(T::Eof) {
-                    fields.push(self.pattern()?);
-                    if !self.eat(T::Comma) {
-                        break;
-                    }
-                }
-                self.expect(T::RightParen)?;
-            }
-            PatternKind::Path { path, fields }
+        } else if matches!(self.current().kind, T::Ident(_) | T::Dot) {
+            return self.path_pattern(start);
         } else {
             let kind = match self.current().kind {
                 T::Integer => LiteralKind::Integer,
                 T::Char => LiteralKind::Char,
+                T::Byte(value) => LiteralKind::Byte(value),
                 T::Keyword(K::True) => LiteralKind::Bool(true),
                 T::Keyword(K::False) => LiteralKind::Bool(false),
                 _ => {

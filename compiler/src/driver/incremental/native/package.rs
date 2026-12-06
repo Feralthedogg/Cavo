@@ -2,7 +2,7 @@
 mod compile;
 
 use super::{
-    Build,
+    Build, BuildError, BuildResult,
     bundled::Bundled,
     cache::{PackageCache, PackageUnit},
     entry, root, schedule, stdlib, trace_package,
@@ -42,6 +42,17 @@ impl<'a> PackageInput<'a> {
     }
 }
 
+fn requested_standard<'a>(
+    demand: &[bool],
+    package: usize,
+    load: impl FnOnce() -> BuildResult<Option<&'a stdlib::Unit>>,
+) -> BuildResult<Option<&'a Interface>> {
+    if demand.get(package).copied().unwrap_or(false) {
+        return Ok(load()?.map(|unit| &unit.interface));
+    }
+    Ok(None)
+}
+
 impl Build<'_> {
     pub(super) fn packages(
         &self,
@@ -50,12 +61,22 @@ impl Build<'_> {
         plan: Option<&root::Plan>,
         demand: &stdlib::Demand,
         core: Option<&stdlib::Unit>,
-    ) -> Result<(Vec<PackageUnit>, StandardUnits), String> {
+    ) -> BuildResult<(Vec<PackageUnit>, StandardUnits)> {
         let core = core.map(|unit| &unit.interface);
         let db = std::sync::OnceLock::new();
         let app = std::sync::OnceLock::new();
-        let load_db = || db.get_or_init(|| self.standard(session, Library::Database, core));
-        let load_app = || app.get_or_init(|| self.standard(session, Library::App, core));
+        let load_db = || {
+            db.get_or_init(|| self.standard(session, Library::Database, core))
+                .as_ref()
+                .map(Option::as_ref)
+                .map_err(Clone::clone)
+        };
+        let load_app = || {
+            app.get_or_init(|| self.standard(session, Library::App, core))
+                .as_ref()
+                .map(Option::as_ref)
+                .map_err(Clone::clone)
+        };
         let edges: Vec<Vec<_>> = self
             .graph
             .packages
@@ -69,40 +90,30 @@ impl Build<'_> {
             if demand.app.contains(&true) {
                 scope.spawn(load_app);
             }
-            schedule::run(&edges, workers(edges.len()), |package, ready| {
-                let input = PackageInput {
-                    support: true,
-                    shared_reclaim: false,
-                    entry_callees: None,
-                    plan: plan.filter(|_| package == self.graph.root),
-                    core,
-                    database: demand
-                        .database
-                        .get(package)
-                        .copied()
-                        .unwrap_or(false)
-                        .then(load_db)
-                        .and_then(|unit| unit.as_ref())
-                        .map(|unit| &unit.interface),
-                    app: demand
-                        .app
-                        .get(package)
-                        .copied()
-                        .unwrap_or(false)
-                        .then(load_app)
-                        .and_then(|unit| unit.as_ref())
-                        .map(|unit| &unit.interface),
-                };
-                self.package(package, ready, session, bundled, input)
-            })
-        })?;
-        Ok((
-            units,
-            StandardUnits {
-                database: db.into_inner().flatten(),
-                app: app.into_inner().flatten(),
-            },
-        ))
+            schedule::run_prioritized(
+                &edges,
+                workers(edges.len()),
+                |package, ready| {
+                    let input = PackageInput {
+                        support: true,
+                        plan: plan.filter(|_| package == self.graph.root),
+                        core,
+                        database: requested_standard(&demand.database, package, load_db)?,
+                        app: requested_standard(&demand.app, package, load_app)?,
+                        ..PackageInput::default()
+                    };
+                    self.package(package, ready, session, bundled, input)
+                },
+                BuildError::is_terminal,
+            )
+        });
+        // A background standard unit can fail while a source plan is being
+        // rejected. Inspect those failures before accepting a wider retry.
+        let standard = StandardUnits {
+            database: db.into_inner().transpose()?.flatten(),
+            app: app.into_inner().transpose()?.flatten(),
+        };
+        Ok((units?, standard))
     }
 
     pub(super) fn standard(
@@ -110,13 +121,14 @@ impl Build<'_> {
         session: &PackageSession<'_>,
         library: Library,
         core: Option<&Interface>,
-    ) -> Option<stdlib::Unit> {
+    ) -> BuildResult<Option<stdlib::Unit>> {
         match stdlib::load(self, session, library, core) {
-            Ok(unit) => Some(unit),
-            Err(problem) => {
+            Ok(unit) => Ok(Some(unit)),
+            Err(BuildError::Retry(problem)) => {
                 trace_package(library.name(), &format!("unavailable ({problem})"));
-                None
+                Ok(None)
             }
+            Err(error) => Err(error),
         }
     }
 
@@ -127,7 +139,7 @@ impl Build<'_> {
         session: &PackageSession<'_>,
         bundled: &Bundled<'_>,
         root: PackageInput<'_>,
-    ) -> Result<PackageUnit, String> {
+    ) -> BuildResult<PackageUnit> {
         let package = &self.graph.packages[index];
         let dependencies: Vec<_> = dependencies(self.graph, package)
             .into_iter()
@@ -250,7 +262,7 @@ impl Build<'_> {
         let sources = self.graph.package_sources(index)?;
         let mut own = Vec::with_capacity(sources.len());
         for source in sources {
-            let id = compilation.sources.add(source.name, source.text)?;
+            let id = source.add_to(&mut compilation.sources)?;
             compilation.parse(id);
             own.push(id);
         }

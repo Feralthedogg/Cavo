@@ -342,21 +342,17 @@ fn disconnected_put_rolls_back(port: u16, directory: &Path, original: &[u8]) {
     assert_eq!(fs::metadata(log).unwrap().len(), before);
 }
 
-fn check_reassembly_refusals(port: u16, value_len: usize) {
-    // Each declaration fits an empty budget, and the test sends no chunks.
-    // Closing sooner than the request deadline proves the worker did not wait.
-    let len = u32::try_from(value_len).unwrap().to_le_bytes();
-    let put = put_lengths(DURABLE_KEY.len(), value_len);
-    for (tag, descriptor) in [
-        (PUT_STREAM, &put[..]),
-        (GET_STREAM, &len[..]),
-        (DELETE_STREAM, &len[..]),
-        (SCAN_STREAM, &len[..]),
-    ] {
-        let mut peer = Peer::connect(port);
-        peer.send(tag, descriptor);
-        peer.expect_closed_within(PEER_PROGRESS_TIMEOUT);
+fn check_reassembly_refusal(port: u16, chunk: &[u8]) {
+    let mut peer = Peer::connect(port);
+    peer.send(GET_STREAM, &(3 * MAX_FRAME).to_le_bytes());
+    for _ in 0..2 {
+        peer.send(CHUNK, chunk);
     }
+    // The existing stalled PUT has admitted one chunk and its key. The
+    // third chunk cannot be charged once payload starts to arrive.
+    peer.0.write_all(&header(CHUNK, MAX_FRAME)).unwrap();
+    peer.0.write_all(&[0]).unwrap();
+    peer.expect_closed_within(PEER_PROGRESS_TIMEOUT);
 }
 
 fn put_during_stalled_request(port: u16, original: &[u8], concurrent_value: &[u8]) {
@@ -383,8 +379,21 @@ fn timeout_fragmented_put(port: u16, log: &Path, original: &[u8], concurrent_val
     slow.0.write_all(&chunk[..65536]).unwrap();
     // Let the first worker read the descriptor and park in the value body.
     thread::sleep(Duration::from_millis(40));
-    check_reassembly_refusals(port, 2 * chunk.len());
+    check_reassembly_refusal(port, &chunk);
+    let mut declared = Peer::connect(port);
+    declared.send(GET_STREAM, &(REASSEMBLY_BYTES as u32).to_le_bytes());
+    declared.0.write_all(&header(CHUNK, MAX_FRAME)).unwrap();
+    declared
+        .0
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let error = declared.0.read(&mut [0]).unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    ));
     put_during_stalled_request(port, original, concurrent_value);
+    drop(declared);
     assert!(
         started.elapsed() < REQUEST_TIMEOUT,
         "another peer waited for the stalled PUT"
@@ -412,7 +421,8 @@ fn recover_after_tcp_timeout(binary: &Path, directory: &Path) {
     assert_eq!(writer.put(DURABLE_KEY, original), stamp(1));
     drop(writer);
 
-    // The normalized bodies of the two overlapping PUTs exactly fill the cap.
+    // The writer progresses while one request is partially charged and another
+    // has declared the full budget without sending payload.
     let stalled_charge = 4 + DURABLE_KEY.len() + 2 * MAX_FRAME as usize;
     let mut concurrent = vec![128; REASSEMBLY_BYTES - stalled_charge - 4 - CONCURRENT_KEY.len()];
     concurrent[13] = 0;

@@ -59,7 +59,7 @@ pub enum StealResult {
     sync::Arc<Core> shared = sync::Arc::new(move core)?;
     Worker worker = Worker { shared: shared.clone() };
     Stealer stealer = Stealer { shared: move shared };
-    return Result::Ok(DequePair { worker: move worker, stealer: move stealer });
+    return Ok(DequePair { worker: move worker, stealer: move stealer });
 }
 
 @effects(*) pub Stealer clone_stealer(&Stealer source) {
@@ -96,7 +96,7 @@ pub Option<u64> pop_bottom(&mut Worker worker) {
     usize previous = core.bottom.load(atomic::Ordering::SeqCst);
     // Avoid unsigned underflow on the very first empty pop.
     if (previous == 0) {
-        return Option::None;
+        return None;
     }
 
     usize b = previous - 1;
@@ -107,7 +107,7 @@ pub Option<u64> pop_bottom(&mut Worker worker) {
     if (t > b) {
         // Empty, or a thief already took the last item.
         core.bottom.store(b + 1, atomic::Ordering::SeqCst);
-        return Option::None;
+        return None;
     }
 
     u64 task_id = core.slots[b % CAP].load(atomic::Ordering::SeqCst);
@@ -117,12 +117,12 @@ pub Option<u64> pop_bottom(&mut Worker worker) {
             t, t + 1, atomic::Ordering::SeqCst, atomic::Ordering::SeqCst);
         core.bottom.store(b + 1, atomic::Ordering::SeqCst);
         return match (move cas) {
-            Result::Ok(_) => Option::Some(task_id),
-            Result::Err(_) => Option::None
+            .Ok(_) => Some(task_id),
+            .Err(_) => None
         };
     }
 
-    return Option::Some(task_id);
+    return Some(task_id);
 }
 
 // Can be called concurrently by any number of Stealer handles.
@@ -141,36 +141,36 @@ pub StealResult steal_top(&Stealer thief) {
         t, t + 1, atomic::Ordering::SeqCst, atomic::Ordering::SeqCst);
 
     return match (move cas) {
-        Result::Ok(_) => StealResult::Stolen(task_id),
-        Result::Err(_) => StealResult::Retry
+        .Ok(_) => StealResult::Stolen(task_id),
+        .Err(_) => StealResult::Retry
     };
 }
 
 // ------------------------------------------ runnable demonstration
 
 bool demo_order() {
-    auto pair = match (new_deque()) { Result::Ok(value) => move value, Result::Err(_) => { return false; } };
-    match (pop_bottom(&mut pair.worker)) { Option::None => {}, _ => { return false; } };
+    auto pair = match (new_deque()) { .Ok(value) => move value, .Err(_) => { return false; } };
+    match (pop_bottom(&mut pair.worker)) { .None => {}, _ => { return false; } }
     for (u64 id = 1; id <= 8; id += 1) {
         if (!push_bottom(&mut pair.worker, id)) { return false; }
     }
     if (push_bottom(&mut pair.worker, 9)) { return false; }
-    match (steal_top(&pair.stealer)) { StealResult::Stolen(1) => {}, _ => { return false; } };
-    match (steal_top(&pair.stealer)) { StealResult::Stolen(2) => {}, _ => { return false; } };
-    match (pop_bottom(&mut pair.worker)) { Option::Some(8) => {}, _ => { return false; } };
-    match (pop_bottom(&mut pair.worker)) { Option::Some(7) => {}, _ => { return false; } };
+    match (steal_top(&pair.stealer)) { StealResult::Stolen(1) => {}, _ => { return false; } }
+    match (steal_top(&pair.stealer)) { StealResult::Stolen(2) => {}, _ => { return false; } }
+    match (pop_bottom(&mut pair.worker)) { .Some(8) => {}, _ => { return false; } }
+    match (pop_bottom(&mut pair.worker)) { .Some(7) => {}, _ => { return false; } }
     for (u64 expected = 3; expected <= 6; expected += 1) {
         match (steal_top(&pair.stealer)) {
             StealResult::Stolen(id) => { if (id != expected) { return false; } },
             _ => { return false; }
-        };
+        }
     }
-    match (pop_bottom(&mut pair.worker)) { Option::None => {}, _ => { return false; } };
+    match (pop_bottom(&mut pair.worker)) { .None => {}, _ => { return false; } }
     return match (steal_top(&pair.stealer)) { StealResult::Empty => true, _ => false };
 }
 
 bool demo_reuse() {
-    auto pair = match (new_deque()) { Result::Ok(value) => move value, Result::Err(_) => { return false; } };
+    auto pair = match (new_deque()) { .Ok(value) => move value, .Err(_) => { return false; } };
     for (u64 round = 0; round < 64; round += 1) {
         for (u64 slot = 0; slot < 8; slot += 1) {
             if (!push_bottom(&mut pair.worker, round * 8 + slot)) { return false; }
@@ -179,37 +179,37 @@ bool demo_reuse() {
             match (steal_top(&pair.stealer)) {
                 StealResult::Stolen(id) => { if (id != round * 8 + slot) { return false; } },
                 _ => { return false; }
-            };
+            }
         }
     }
-    return match (pop_bottom(&mut pair.worker)) { Option::None => true, _ => false };
+    return match (pop_bottom(&mut pair.worker)) { .None => true, _ => false };
 }
 
 StealResult demo_thief(Stealer thief) { return steal_top(&thief); }
 
 bool demo_last_item(u64 expected) {
-    auto pair = match (new_deque()) { Result::Ok(value) => move value, Result::Err(_) => { return false; } };
+    auto pair = match (new_deque()) { .Ok(value) => move value, .Err(_) => { return false; } };
     if (!push_bottom(&mut pair.worker, expected)) { return false; }
     u32 winners = 0;
     u64 found = 0;
     scope {
         auto first = match (spawn demo_thief(clone_stealer(&pair.stealer))) {
-            Result::Ok(value) => move value, Result::Err(_) => { return false; }
+            .Ok(value) => move value, .Err(_) => { return false; }
         };
         auto second = match (spawn demo_thief(clone_stealer(&pair.stealer))) {
-            Result::Ok(value) => move value, Result::Err(_) => { return false; }
+            .Ok(value) => move value, .Err(_) => { return false; }
         };
         match (pop_bottom(&mut pair.worker)) {
-            Option::Some(id) => { winners += 1; found = id; }, Option::None => {}
-        };
+            .Some(id) => { winners += 1; found = id; }, .None => {}
+        }
         match (first.join()) {
-            Result::Ok(StealResult::Stolen(id)) => { winners += 1; found = id; },
-            Result::Ok(_) => {}, Result::Err(_) => { return false; }
-        };
+            .Ok(StealResult::Stolen(id)) => { winners += 1; found = id; },
+            .Ok(_) => {}, .Err(_) => { return false; }
+        }
         match (second.join()) {
-            Result::Ok(StealResult::Stolen(id)) => { winners += 1; found = id; },
-            Result::Ok(_) => {}, Result::Err(_) => { return false; }
-        };
+            .Ok(StealResult::Stolen(id)) => { winners += 1; found = id; },
+            .Ok(_) => {}, .Err(_) => { return false; }
+        }
     }
     bool empty = match (steal_top(&pair.stealer)) { StealResult::Empty => true, _ => false };
     return winners == 1 && found == expected && empty;

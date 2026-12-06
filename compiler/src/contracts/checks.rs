@@ -243,7 +243,7 @@ fn dependencies(block: BlockId, locals: &BTreeSet<LocalId>) -> BTreeMap<Dependen
 fn incoming(body: &mir::Body) -> Result<Vec<BTreeSet<BlockId>>, String> {
     let mut incoming = vec![BTreeSet::new(); body.blocks.len()];
     for (index, block) in body.blocks.iter().enumerate() {
-        for target in mir::borrow::successors(&block.terminator) {
+        for target in block.terminator.successors() {
             incoming
                 .get_mut(target.0 as usize)
                 .ok_or("guard CFG target is invalid")?

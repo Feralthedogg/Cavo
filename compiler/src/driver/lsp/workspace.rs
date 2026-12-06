@@ -1,16 +1,25 @@
-use super::{BTreeMap, Document, FileId, SourceFile, Span, incremental::Reuse, range};
+use super::{
+    BTreeMap, Document, FileId, SourceFile, Span, incremental::Reuse, range,
+    workspace_symbols::SymbolIndex,
+};
 use crate::{
-    Compilation, hir,
+    Compilation,
+    compilation::Cancelled,
+    hir::{self, DefId},
     mir::editor::Cache,
-    packages::{Offsets, resolve},
+    packages::Offsets,
     source::SourceMap,
-    symbol::Interner,
+    syntax::parser::{ArgumentList, ArgumentLists},
+    types::TyId,
 };
 use std::{
+    cell::{OnceCell, RefCell},
+    collections::{HashMap, HashSet},
     fmt::Write as _,
     fs,
-    io::Read as _,
-    path::{Path, PathBuf},
+    io::{ErrorKind, Read as _},
+    path::{Component, Path, PathBuf},
+    sync::atomic::AtomicBool,
 };
 
 pub(super) struct Workspace {
@@ -20,6 +29,11 @@ pub(super) struct Workspace {
     pub(super) full_analysis: bool,
     pub(super) reused: Option<Reuse>,
     pub anchor: String,
+    pub(super) package_key: Option<PackageKey>,
+    pub(super) signature_items: RefCell<HashMap<DefId, Option<usize>>>,
+    pub(super) member_bounds: RefCell<HashMap<(DefId, TyId), bool>>,
+    pub(super) member_labels: RefCell<HashMap<(TyId, DefId, DefId), String>>,
+    pub(super) workspace_symbols: OnceCell<SymbolIndex>,
     originals: SourceMap,
     origins: BTreeMap<FileId, Origin>,
 }
@@ -28,7 +42,12 @@ struct Origin {
     uri: String,
     file: FileId,
     offsets: Offsets,
+    arguments: ArgumentLists,
 }
+
+mod snapshot;
+use snapshot::buffer;
+pub(super) use snapshot::{PackageKey, SourceSnapshot};
 
 impl Workspace {
     pub fn load(uri: &str, documents: &BTreeMap<String, Document>) -> Option<Box<Self>> {
@@ -41,20 +60,20 @@ impl Workspace {
         uri: &str,
         documents: &BTreeMap<String, Document>,
     ) -> Option<Box<Self>> {
-        let mut workspace = Self::inputs(uri, documents)?;
-        workspace.check(None, false);
-        Some(workspace)
+        SourceSnapshot::read(uri, documents).check(documents)
     }
 
     pub(super) fn inputs(uri: &str, documents: &BTreeMap<String, Document>) -> Option<Box<Self>> {
-        Self::with_symbols(uri, documents, None)
+        SourceSnapshot::read(uri, documents).inputs(documents)
     }
 
     pub(super) fn load_background(
         uri: &str,
         documents: &BTreeMap<String, Document>,
         cache: &mut Option<Box<Cache>>,
-    ) -> Option<Box<Self>> {
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<Box<Self>>, Cancelled> {
+        Cancelled::checkpoint(cancel)?;
         // Seeding the parser preserves symbol IDs, including removed names.
         // Reset the cache when those strings grow beyond the editor's input budget.
         if cache.as_ref().is_some_and(|old| {
@@ -66,50 +85,39 @@ impl Workspace {
         }) {
             *cache = None;
         }
-        let mut workspace =
-            Self::with_symbols(uri, documents, cache.as_deref().map(Cache::symbols))?;
-        workspace.check_with_cache(None, true, Some(cache));
-        Some(workspace)
+        let Some(mut workspace) = SourceSnapshot::read(uri, documents)
+            .workspace(buffer(documents, uri), cache.as_deref().map(Cache::symbols))
+        else {
+            return Ok(None);
+        };
+        workspace.check_with_cache(None, true, Some(cache), cancel)?;
+        Ok(Some(workspace))
     }
 
-    fn with_symbols(
-        uri: &str,
-        documents: &BTreeMap<String, Document>,
-        symbols: Option<&Interner>,
-    ) -> Option<Box<Self>> {
-        let (mut compilation, originals, origins) =
-            package(uri, documents, symbols).or_else(|| standalone(uri, documents, symbols))?;
-        compilation.navigation = Some(Default::default());
-        Some(Box::new(Self {
-            compilation,
-            program: None,
-            checked: false,
-            full_analysis: false,
-            reused: None,
-            anchor: uri.into(),
-            originals,
-            origins,
-        }))
-    }
-
-    pub(super) fn check(&mut self, edited: Option<Span>, complete: bool) {
-        self.check_with_cache(edited, complete, None);
+    pub(super) fn check(&mut self, edited: Option<&HashSet<Span>>, complete: bool) {
+        self.check_with_cache(edited, complete, None, None)
+            .expect("synchronous editor checking has no cancellation signal");
     }
 
     fn check_with_cache(
         &mut self,
-        edited: Option<Span>,
+        edited: Option<&HashSet<Span>>,
         complete: bool,
         cache: Option<&mut Option<Box<Cache>>>,
-    ) {
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), Cancelled> {
+        Cancelled::checkpoint(cancel)?;
         let start = std::time::Instant::now();
+        self.signature_items.get_mut().clear();
+        self.member_bounds.get_mut().clear();
+        self.member_labels.get_mut().clear();
+        self.workspace_symbols.take();
         self.compilation.load_imported_std();
         // Small workspaces get complete diagnostics immediately. Large ones
         // publish typed navigation first while the full check runs on idle.
-        let small = self.compilation.sources.files().len() <= 32
-            && self.compilation.ast.items.len() <= 2_000;
-        let full = edited.is_none() && (complete || small);
-        let (program, checked) = self.compilation.check_editor(edited, full, cache);
+        let full = edited.is_none() && (complete || self.checks_small_workspace());
+        let (program, checked, body_count) =
+            self.compilation.check_editor(edited, full, cache, cancel)?;
         self.checked = checked;
         self.full_analysis = full;
         if std::env::var_os("CAVO_LSP_TRACE").is_some() {
@@ -128,31 +136,97 @@ impl Workspace {
                     "types"
                 },
                 self.compilation.sources.files().len(),
-                program.functions.len(),
+                body_count,
                 user_functions,
                 checked,
                 start.elapsed().as_secs_f64() * 1_000.0,
             );
         }
         self.program = Some(program);
+        Ok(())
+    }
+
+    fn checks_small_workspace(&self) -> bool {
+        self.compilation.sources.files().len() <= 32 && self.compilation.ast.items.len() <= 2_000
+    }
+
+    pub(super) fn needs_idle_check(&self) -> bool {
+        !self.full_analysis && self.compilation.diagnostics.is_empty()
     }
 
     pub fn source(&self, id: FileId) -> Option<&SourceFile> {
         Some(self.originals.file(self.origins.get(&id)?.file))
     }
 
+    pub(super) fn diagnostic_uris(&self) -> impl Iterator<Item = &str> {
+        self.compilation
+            .diagnostics
+            .iter()
+            .chain(&self.compilation.warnings)
+            .filter_map(|diagnostic| self.uri(diagnostic.primary.file))
+    }
+
+    pub(super) fn source_matches_disk(&self, uri: &str, path: Option<&Path>) -> bool {
+        self.file(uri)
+            .and_then(|file| self.source(file))
+            .is_some_and(|source| path == Some(source.path.as_path()) && disk_matches(source))
+    }
+
+    pub(super) fn watches_disk_path(&self, path: &Path, discover: bool) -> bool {
+        let manifest_directory = path
+            .parent()
+            .filter(|_| path.file_name().is_some_and(|name| name == "Cavo.toml"));
+        if let Some(key) = &self.package_key {
+            return key.watches_disk_path(path, discover)
+                || manifest_directory.is_some_and(|directory| {
+                    directory.starts_with(key.root_directory())
+                        && self
+                            .file(&self.anchor)
+                            .and_then(|file| self.source(file))
+                            .is_some_and(|anchor| anchor.path.starts_with(directory))
+                });
+        }
+        let Some(anchor) = path_from_uri(&self.anchor) else {
+            return false;
+        };
+        // A package that failed to resolve can be repaired by a dependency change.
+        anchor.starts_with(path)
+            || manifest_directory.is_some_and(|directory| anchor.starts_with(directory))
+            || snapshot::nearest_manifest(&anchor).is_some()
+    }
+
+    pub(super) fn accepts_new_source(&self, path: &Path) -> bool {
+        self.package_key.as_ref().map_or_else(
+            || {
+                // Resolution may have failed on an explicitly listed missing
+                // source, including one in a path dependency.
+                path_from_uri(&self.anchor)
+                    .as_deref()
+                    .and_then(snapshot::nearest_manifest)
+                    .is_some()
+            },
+            |key| key.watches_source(path),
+        )
+    }
+
+    pub(super) fn covers_folder(&self, folder: &Path) -> bool {
+        self.package_key
+            .as_ref()
+            .is_some_and(|key| key.covers_folder(folder))
+    }
+
+    pub(super) fn argument_list(&self, cursor: Span) -> Option<&ArgumentList> {
+        self.origins.get(&cursor.file)?.arguments.at(cursor.start)
+    }
+
     pub(super) fn uri(&self, id: FileId) -> Option<&str> {
         Some(&self.origins.get(&id)?.uri)
     }
 
-    pub(super) fn unchanged_inputs(&self, old: &Self, edited: &str) -> bool {
-        self.origins.len() == old.origins.len()
-            && self.origins.iter().all(|(&id, origin)| {
-                origin.uri == edited
-                    || old
-                        .file(&origin.uri)
-                        .is_some_and(|file| self.same_source(id, old, file))
-            })
+    pub(super) fn source_files(&self) -> impl ExactSizeIterator<Item = (FileId, &str)> {
+        self.origins
+            .iter()
+            .map(|(&id, origin)| (id, origin.uri.as_str()))
     }
 
     pub(super) fn same_source(&self, file: FileId, old: &Self, old_file: FileId) -> bool {
@@ -247,118 +321,25 @@ pub(super) fn disk_matches(source: &SourceFile) -> bool {
         && bytes == expected
 }
 
-type Inputs = (Compilation, SourceMap, BTreeMap<FileId, Origin>);
-
-fn package(
-    uri: &str,
-    documents: &BTreeMap<String, Document>,
-    symbols: Option<&Interner>,
-) -> Option<Inputs> {
-    let path = path_from_uri(uri)?;
-    let manifest = path
-        .ancestors()
-        .skip(1)
-        .map(|parent| parent.join("Cavo.toml"))
-        .find(|candidate| candidate.is_file())?;
-    let mut graph = resolve(&manifest, false, true).ok()?;
-    let overlays: BTreeMap<_, _> = documents
-        .iter()
-        .filter_map(|(uri, doc)| Some((path_from_uri(uri)?, (uri.as_str(), doc.source.as_str()))))
-        .collect();
-    let mut sources = overlay(&mut graph, &overlays)?;
-    if !sources.contains_key(&path) {
-        return None;
-    }
-    let mut compilation = std_compilation(symbols);
-    let mut originals = SourceMap::default();
-    let mut origins = BTreeMap::new();
-    for mapped in graph.editor_sources().ok()? {
-        let (original_uri, text) = sources.remove(&mapped.path)?;
-        let file = originals.add(&mapped.path, text).ok()?;
-        let id = compilation
-            .sources
-            .add(mapped.source.name, mapped.source.text)
-            .ok()?;
-        origins.insert(
-            id,
-            Origin {
-                uri: original_uri,
-                file,
-                offsets: mapped.offsets,
-            },
-        );
-        compilation.parse(id);
-    }
-    Some((compilation, originals, origins))
-}
-
-fn overlay(
-    graph: &mut crate::packages::Graph,
-    documents: &BTreeMap<PathBuf, (&str, &str)>,
-) -> Option<BTreeMap<PathBuf, (String, String)>> {
-    let mut sources = BTreeMap::new();
-    let mut bytes = 0usize;
-    for package in &mut graph.packages {
-        for source in &mut package.sources {
-            let path = package.directory.join(&source.name);
-            let uri = match documents.get(&path) {
-                Some(&(uri, text)) => {
-                    source.text = text.to_owned();
-                    uri.to_owned()
-                }
-                None => uri_from_path(&path)?,
-            };
-            bytes += source.text.len();
-            if bytes > 16 * 1024 * 1024 {
-                return None;
-            }
-            sources.insert(path, (uri, source.text.clone()));
-        }
-    }
-    Some(sources)
-}
-
-fn standalone(
-    uri: &str,
-    documents: &BTreeMap<String, Document>,
-    symbols: Option<&Interner>,
-) -> Option<Inputs> {
-    let mut compilation = std_compilation(symbols);
-    let mut originals = SourceMap::default();
-    let source = documents.get(uri)?.source.clone();
-    let id = compilation.sources.add(uri, source.clone()).ok()?;
-    let file = originals.add(uri, source).ok()?;
-    compilation.parse(id);
-    Some((
-        compilation,
-        originals,
-        BTreeMap::from([(
-            id,
-            Origin {
-                uri: uri.into(),
-                file,
-                offsets: Offsets::default(),
-            },
-        )]),
-    ))
-}
-
-fn std_compilation(symbols: Option<&Interner>) -> Compilation {
-    let mut compilation = Compilation {
-        symbols: symbols.cloned().unwrap_or_default(),
-        ..Compilation::default()
-    };
-    compilation.load_std();
-    compilation
-}
-pub(super) fn project_anchor(folder: &str) -> Option<String> {
-    let manifest = path_from_uri(folder)?.join("Cavo.toml");
-    let graph = resolve(&manifest, false, true).ok()?;
-    let package = graph.packages.get(graph.root)?;
-    uri_from_path(&package.directory.join(&package.sources.first()?.name))
-}
-
 pub(super) fn path_from_uri(uri: &str) -> Option<PathBuf> {
+    canonical_file_path(&decode_file_uri(uri)?)
+}
+
+pub(super) fn watched_path_from_uri(uri: &str) -> Option<PathBuf> {
+    let requested = decode_file_uri(uri)?;
+    let path = canonical_file_path(&requested)?;
+    let comparable = path.as_path();
+    #[cfg(windows)]
+    let comparable = path
+        .to_str()
+        .and_then(|path| path.strip_prefix(r"\\?\"))
+        .map_or(comparable, Path::new);
+    // A replaced source or directory could resolve through a new symlink.
+    // In that case the watcher can no longer rule out any affected package.
+    (comparable == requested.as_path()).then_some(path)
+}
+
+fn decode_file_uri(uri: &str) -> Option<PathBuf> {
     let address = uri.strip_prefix("file://")?;
     let path = address.strip_prefix("localhost").unwrap_or(address);
     if !path.starts_with('/') || path.contains(['?', '#', '\\']) {
@@ -385,10 +366,25 @@ pub(super) fn path_from_uri(uri: &str) -> Option<PathBuf> {
     } else {
         &path
     };
-    let path = Path::new(&path);
-    path.canonicalize()
-        .ok()
-        .or_else(|| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?)))
+    Some(PathBuf::from(path))
+}
+
+fn canonical_file_path(path: &Path) -> Option<PathBuf> {
+    for ancestor in path.ancestors() {
+        match ancestor.canonicalize() {
+            Ok(canonical) if ancestor == path => return Some(canonical),
+            Ok(canonical) => {
+                let suffix = path.strip_prefix(ancestor).ok()?;
+                return suffix
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+                    .then(|| canonical.join(suffix));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 fn uri_from_path(path: &Path) -> Option<String> {

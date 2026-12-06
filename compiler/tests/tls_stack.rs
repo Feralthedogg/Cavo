@@ -390,8 +390,23 @@ fn serve(binary: &Path, cert: &Certificate) -> Process {
     )
 }
 
+fn check_fatal_handshake_alert(port: u16) {
+    use std::io::Read;
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    // A handshake record whose first message cannot start a TLS session.
+    stream.write_all(&[22, 3, 3, 0, 4, 255, 0, 0, 0]).unwrap();
+    let mut alert = [0; 7];
+    stream.read_exact(&mut alert).unwrap();
+    assert_eq!(alert[0], 21, "{alert:?}");
+    assert_eq!(&alert[3..6], &[0, 2, 2], "{alert:?}");
+}
+
 fn check_unix_paths(binary: &Path, cert: &Certificate, port: u16, server: &Process) {
     let https = format!("https://localhost:{port}");
+    check_fatal_handshake_alert(port);
     check_oversize_close_alert(port, &cert.chain);
     check_default_trust(binary, &format!("{https}/payload"), &cert.chain);
     assert_client(

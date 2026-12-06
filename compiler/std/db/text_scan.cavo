@@ -5,7 +5,7 @@ module std::db;
 @effects(ReadCore)
 void sift(&mut [Row] rows, usize root, usize end) {
     usize parent = root;
-    while (true) {
+    loop {
         usize child = 2 * parent + 1;
         if (child >= end) { return; }
         if (child + 1 < end && order(rows[child].key.as_bytes(), rows[child + 1].key.as_bytes()) < 0) {
@@ -73,13 +73,13 @@ impl<'a> Filter for OverlayFilter<'a> {
 // Moves every row of `rows` into `merged`.
 @effects(StoreAlloc)
 Result<void, DbError> append_rows(&mut Vec<Row> merged, Vec<Row> rows) {
-    while (true) {
+    loop {
         match (rows.pop()) {
-            Option::Some(row) => { merged.push(move row)?; },
-            Option::None => { return Result::Ok(()); }
-        };
+            .Some(row) => { merged.push(move row)?; },
+            .None => { return Ok(()); }
+        }
     }
-    return Result::Ok(());
+    return Ok(());
 }
 
 // Selects over the inboxes that are still open until every shard has
@@ -97,32 +97,32 @@ Result<void, DbError> gather(&Vec<channel::Receiver<Result<Vec<Row>, DbError>>> 
         selector.clear();
         slots.clear();
         for (usize i = 0; i < inboxes.len(); i += 1) {
-            bool done = match (settled.get(i)) { Option::Some(flag) => *flag, Option::None => true };
+            bool done = match (settled.get(i)) { .Some(flag) => *flag, .None => true };
             if (done) { continue; }
             match (inboxes.get(i)) {
-                Option::Some(inbox) => { selector.recv(inbox)?; slots.push(i)?; },
-                Option::None => {}
-            };
+                .Some(inbox) => { selector.recv(inbox)?; slots.push(i)?; },
+                .None => {}
+            }
         }
         usize shard = match (selector.wait_until(deadline)) {
-            Result::Ok(channel::Selection::Received(index, batch)) => {
-                usize found = match (slots.get(index)) { Option::Some(found) => *found, Option::None => { return Result::Err(DbError::Failed); } };
+            .Ok(channel::Selection::Received(index, batch)) => {
+                usize found = match (slots.get(index)) { .Some(found) => *found, .None => { return Err(DbError::Failed); } };
                 append_rows(merged, (move batch)?)?;
-                match (delivered.get_mut(found)) { Option::Some(flag) => { *flag = true; }, Option::None => {} };
+                match (delivered.get_mut(found)) { .Some(flag) => { *flag = true; }, .None => {} }
                 found
             },
-            Result::Ok(channel::Selection::Closed(index)) => match (slots.get(index)) {
-                Option::Some(found) => *found,
-                Option::None => { return Result::Err(DbError::Failed); }
+            .Ok(channel::Selection::Closed(index)) => match (slots.get(index)) {
+                .Some(found) => *found,
+                .None => { return Err(DbError::Failed); }
             },
-            Result::Ok(channel::Selection::TimedOut) => { return Result::Err(DbError::Timeout); },
-            Result::Err(channel::SelectError::Allocation) => { return Result::Err(DbError::Capacity); },
-            _ => { return Result::Err(DbError::Failed); }
+            .Ok(channel::Selection::TimedOut) => { return Err(DbError::Timeout); },
+            .Err(channel::SelectError::Allocation) => { return Err(DbError::Capacity); },
+            _ => { return Err(DbError::Failed); }
         };
-        match (settled.get_mut(shard)) { Option::Some(flag) => { *flag = true; }, Option::None => {} };
+        match (settled.get_mut(shard)) { .Some(flag) => { *flag = true; }, .None => {} }
         pending -= 1;
     }
-    return Result::Ok(());
+    return Ok(());
 }
 
 struct ScanPosition {
@@ -138,51 +138,51 @@ impl ScanPosition {
     @effects(StoreAlloc)
     Result<Option<Row>, DbError> next_staged(&mut self, &StagedWrites writes, &[u8] prefix) {
         usize cursor = self.staged;
-        while (true) {
+        loop {
             auto entry = writes.next_entry(&mut cursor);
             self.staged = cursor;
             auto write = match (move entry) {
-                Option::Some(entry) => move entry,
-                Option::None => { return Result::Ok(Option::None); }
+                .Some(entry) => move entry,
+                .None => { return Ok(None); }
             };
             if (!has_prefix(write.key.as_slice(), prefix)) { continue; }
             match (*write.value) {
-                Option::Some(ref value) => {
+                .Some(ref value) => {
                     auto row = text_row(copy_byte_row(write.key.as_slice(), value.as_slice(), 0)?);
-                    if (row.is_some()) { return Result::Ok(move row); }
+                    if (row.is_some()) { return Ok(move row); }
                 },
-                Option::None => {}
-            };
+                .None => {}
+            }
         }
-        return Result::Ok(Option::None);
+        return Ok(None);
     }
 
     @effects(StoreIo)
     Result<Option<Row>, DbError> next_stored(&mut self, &Transaction tx, &[u8] prefix) {
         auto engine = tx.engine.get();
-        ScanQuery query = ScanQuery { bounds: ScanBounds::Prefix(prefix), after: Option::None };
-        ScanView view = ScanView { snapshot: tx.view, deadline: Option::None };
-        while (true) {
+        ScanQuery query = ScanQuery { bounds: ScanBounds::Prefix(prefix), after: None };
+        ScanView view = ScanView { snapshot: tx.view, deadline: None };
+        loop {
             match (self.batch.pop()) {
-                Option::Some(row) => {
-                    if (!overridden(Option::Some(&tx.writes), row.key.as_slice())) {
+                .Some(row) => {
+                    if (!overridden(Some(&tx.writes), row.key.as_slice())) {
                         auto text = text_row(move row);
-                        if (text.is_some()) { return Result::Ok(move text); }
+                        if (text.is_some()) { return Ok(move text); }
                     }
                     continue;
                 },
-                Option::None => {}
-            };
+                .None => {}
+            }
             auto shard = match (engine.shards.get(self.shard)) {
-                Option::Some(shard) => shard,
-                Option::None => { return Result::Ok(Option::None); }
+                .Some(shard) => shard,
+                .None => { return Ok(None); }
             };
             auto batch = collect_index(shard, query, &self.resume, view, INDEX_BATCH)?;
             if (batch.next.is_none()) { self.shard += 1; }
             auto old = mem::replace(&mut self.resume, move batch.next);
             auto consumed = mem::replace(&mut self.batch, move batch.rows);
         }
-        return Result::Ok(Option::None);
+        return Ok(None);
     }
 
     // The step owns the batch while it reads the pinned transaction.
@@ -190,16 +190,16 @@ impl ScanPosition {
     pub ScanStep advance(move self, &Transaction tx, &[u8] prefix) {
         Result<Option<Row>, DbError> item = try {
             match (self.next_staged(&tx.writes, prefix)?) {
-                Option::Some(row) => Option::Some(move row),
-                Option::None => self.next_stored(tx, prefix)?
+                .Some(row) => Some(move row),
+                .None => self.next_stored(tx, prefix)?
             }
         };
         return match (move item) {
-            Result::Ok(Option::Some(row)) => ScanStep {
-                position: Option::Some(move self), item: Option::Some(Result::Ok(move row))
+            .Ok(.Some(row)) => ScanStep {
+                position: Some(move self), item: Some(Ok(move row))
             },
-            Result::Ok(Option::None) => ScanStep { position: Option::None, item: Option::None },
-            Result::Err(error) => ScanStep { position: Option::None, item: Option::Some(Result::Err(error)) }
+            .Ok(.None) => ScanStep { position: None, item: None },
+            .Err(error) => ScanStep { position: None, item: Some(Err(error)) }
         };
     }
 }
@@ -209,9 +209,9 @@ impl<'a> iter::Iterator for ScanIter<'a> {
 
     @effects(StoreIo, writes(self.*.position))
     Option<Self::Item> next(&mut self) {
-        auto position = match (mem::replace(&mut self.position, Option::None)) {
-            Option::Some(active) => move active,
-            Option::None => { return Option::None; }
+        auto position = match (mem::replace(&mut self.position, None)) {
+            .Some(active) => move active,
+            .None => { return None; }
         };
         auto step = position.advance(self.tx, self.prefix);
         auto empty = mem::replace(&mut self.position, move step.position);

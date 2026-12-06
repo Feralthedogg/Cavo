@@ -3,10 +3,10 @@ module std::http;
 @effects() @bounded
 bool tchar(u8 value) {
     u8 lower = ascii_lower(value);
-    return (lower >= 97 && lower <= 122) || (value >= 48 && value <= 57)
-        || value == 33 || value == 35 || value == 36 || value == 37 || value == 38
-        || value == 39 || value == 42 || value == 43 || value == 45 || value == 46
-        || value == 94 || value == 95 || value == 96 || value == 124 || value == 126;
+    return (lower >= b'a' && lower <= b'z') || (value >= b'0' && value <= b'9')
+        || value == b'!' || value == b'#' || value == b'$' || value == b'%' || value == b'&'
+        || value == b'\'' || value == b'*' || value == b'+' || value == b'-' || value == b'.'
+        || value == b'^' || value == b'_' || value == b'`' || value == b'|' || value == b'~';
 }
 
 @effects(write_memory, poll, cancel)
@@ -22,7 +22,7 @@ bool token(&[u8] input) {
 bool field_value(&[u8] input) {
     for (usize at = 0; at < slice::len(input); at += 1) {
         u8 value = input[at];
-        if ((value < 32 && value != 9) || value == 127) { return false; }
+        if ((value < b' ' && value != b'\t') || value == b'\x7f') { return false; }
     }
     return true;
 }
@@ -38,22 +38,22 @@ usize find_byte(&[u8] input, usize at, u8 delimiter) {
 &'a [u8] trim_field<'a>(&'a [u8] input) {
     usize start = 0;
     usize end = slice::len(input);
-    while (start < end && (input[start] == 32 || input[start] == 9)) { start += 1; }
-    while (end > start && (input[end - 1] == 32 || input[end - 1] == 9)) { end -= 1; }
+    while (start < end && (input[start] == b' ' || input[start] == b'\t')) { start += 1; }
+    while (end > start && (input[end - 1] == b' ' || input[end - 1] == b'\t')) { end -= 1; }
     return bytes_part(input, start, end);
 }
 
 @effects(write_memory, poll, cancel)
 Result<usize, Error> decimal(&[u8] input) {
-    if (slice::len(input) == 0) { return Result::Err(Error::InvalidMessage); }
+    if (slice::len(input) == 0) { return Err(Error::InvalidMessage); }
     usize value = 0;
     for (usize at = 0; at < slice::len(input); at += 1) {
-        if (input[at] < 48 || input[at] > 57) { return Result::Err(Error::InvalidMessage); }
-        usize digit = (input[at] - 48) as usize;
-        if (value > (usize::MAX - digit) / 10) { return Result::Err(Error::InvalidMessage); }
+        if (input[at] < b'0' || input[at] > b'9') { return Err(Error::InvalidMessage); }
+        usize digit = (input[at] - b'0') as usize;
+        if (value > (usize::MAX - digit) / 10) { return Err(Error::InvalidMessage); }
         value = value * 10 + digit;
     }
-    return Result::Ok(value);
+    return Ok(value);
 }
 
 @effects(*)
@@ -61,34 +61,34 @@ Result<Vec<u8>, Error> read_line<S, effect R>(
     &mut io::BufferedReader<S, 4096, effect(R)> input, &mut usize budget, time::Deadline deadline
 ) where S: io::Reader<effect(R)> {
     auto line = Vec::<u8>::new();
-    while (true) {
+    loop {
         usize consumed = 0;
         bool newline = false;
         {
-            auto bytes = input.fill_buf(some(deadline))?;
+            auto bytes = input.fill_buf(Some(deadline))?;
             usize available = slice::len(bytes);
             if (available == 0) {
-                return if (line.is_empty()) { Result::Err(Error::EndOfStream) } else { Result::Err(Error::Truncated) };
+                return if (line.is_empty()) { Err(Error::EndOfStream) } else { Err(Error::Truncated) };
             }
-            usize end = find_byte(bytes, 0, 10);
+            usize end = find_byte(bytes, 0, b'\n');
             newline = end < available;
             consumed = end + (if (newline) { 1 } else { 0 });
-            if (consumed > *budget) { return Result::Err(Error::HeaderLimit); }
+            if (consumed > *budget) { return Err(Error::HeaderLimit); }
             std::vec::extend_bytes(&mut line, bytes, 0, consumed)?;
         }
-        if (!input.consume(consumed)) { return Result::Err(Error::InvalidState); }
+        if (!input.consume(consumed)) { return Err(Error::InvalidState); }
         *budget -= consumed;
         if (newline) { return finish_line(move line); }
     }
-    return Result::Err(Error::InvalidState);
+    return Err(Error::InvalidState);
 }
 
 @effects(write_memory, free_memory, poll, cancel)
 Result<Vec<u8>, Error> finish_line(Vec<u8> line) {
     usize length = line.len();
-    if (length < 2 || line.as_slice()[length - 2] != 13) { return Result::Err(Error::InvalidMessage); }
+    if (length < 2 || line.as_slice()[length - 2] != b'\r') { return Err(Error::InvalidMessage); }
     line.truncate(length - 2);
-    return Result::Ok(move line);
+    return Ok(move line);
 }
 
 struct Field { usize colon; usize start; usize end; }
@@ -97,17 +97,17 @@ impl Copy for Field {}
 @effects(write_memory, poll, cancel)
 Result<Field, Error> parse_field(&[u8] bytes) {
     usize length = slice::len(bytes);
-    usize colon = find_byte(bytes, 0, 58);
-    if (colon == length) { return Result::Err(Error::InvalidMessage); }
+    usize colon = find_byte(bytes, 0, b':');
+    if (colon == length) { return Err(Error::InvalidMessage); }
     auto name = bytes_part(bytes, 0, colon);
     usize start = colon + 1;
     usize end = length;
-    while (start < end && (bytes[start] == 32 || bytes[start] == 9)) { start += 1; }
-    while (end > start && (bytes[end - 1] == 32 || bytes[end - 1] == 9)) { end -= 1; }
+    while (start < end && (bytes[start] == b' ' || bytes[start] == b'\t')) { start += 1; }
+    while (end > start && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t')) { end -= 1; }
     if (!token(name) || !field_value(bytes_part(bytes, start, end))) {
-        return Result::Err(Error::InvalidMessage);
+        return Err(Error::InvalidMessage);
     }
-    return Result::Ok(Field { colon, start, end });
+    return Ok(Field { colon, start, end });
 }
 
 @effects(write_memory, poll, cancel)
@@ -115,7 +115,7 @@ bool contains_word(&[u8] value, &str word) {
     usize at = 0;
     usize end = slice::len(value);
     while (at < end) {
-        usize stop = find_byte(value, at, 44);
+        usize stop = find_byte(value, at, b',');
         if (equals_name(trim_field(bytes_part(value, at, stop)), word)) { return true; }
         if (stop == end) { break; }
         at = stop + 1;
@@ -134,41 +134,41 @@ impl Copy for Framing {}
 
 @effects(alloc, write_memory, free_memory, poll, cancel)
 bool valid_host(&[u8] value) {
-    auto text = match (text_of(value)) { Result::Ok(text) => text, _ => { return false; } };
+    auto text = match (text_of(value)) { .Ok(text) => text, _ => { return false; } };
     auto authority = match (String::from_str("//")) {
-        Result::Ok(text) => move text, _ => { return false; },
+        .Ok(text) => move text, _ => { return false; },
     };
     if (authority.push_str(text).is_err()) { return false; }
     auto parsed = match (url::parse(authority.as_str())) {
-        Result::Ok(parsed) => parsed, _ => { return false; },
+        .Ok(parsed) => parsed, _ => { return false; },
     };
     if (!std::str::is_empty(parsed.path()) || parsed.fragment().is_some() || parsed.query().is_some()) {
         return false;
     }
     return match (parsed.authority()) {
-        Option::Some(host) => !std::str::is_empty(host.host()) && host.userinfo().is_none(), _ => false,
+        .Some(host) => !std::str::is_empty(host.host()) && host.userinfo().is_none(), _ => false,
     };
 }
 
 @effects(*)
 Result<void, Error> inspect_field(&mut Framing framing, &[u8] name, &[u8] value, bool request) {
     if (equals_name(name, "content-length")) {
-        if (framing.length.is_some() || framing.chunked) { return Result::Err(Error::InvalidMessage); }
-        framing.length = some(decimal(value)?);
+        if (framing.length.is_some() || framing.chunked) { return Err(Error::InvalidMessage); }
+        framing.length = Some(decimal(value)?);
     } else if (equals_name(name, "transfer-encoding")) {
-        if (framing.chunked || framing.length.is_some()) { return Result::Err(Error::InvalidMessage); }
-        if (!equals_name(value, "chunked")) { return Result::Err(Error::Unsupported); }
+        if (framing.chunked || framing.length.is_some()) { return Err(Error::InvalidMessage); }
+        if (!equals_name(value, "chunked")) { return Err(Error::Unsupported); }
         framing.chunked = true;
     } else if (equals_name(name, "connection")) {
         framing.close = framing.close || contains_word(value, "close");
     } else if (request && equals_name(name, "host")) {
-        if (framing.host || !valid_host(value)) { return Result::Err(Error::InvalidMessage); }
+        if (framing.host || !valid_host(value)) { return Err(Error::InvalidMessage); }
         framing.host = true;
     } else if (request && equals_name(name, "expect")) {
-        if (!equals_name(value, "100-continue")) { return Result::Err(Error::Unsupported); }
+        if (!equals_name(value, "100-continue")) { return Err(Error::Unsupported); }
         framing.expect = true;
     }
-    return Result::Ok(());
+    return Ok(());
 }
 
 struct HeaderBlock { Headers headers; Framing framing; }
@@ -178,17 +178,17 @@ Result<HeaderBlock, Error> read_headers<S, effect R>(
     &mut io::BufferedReader<S, 4096, effect(R)> input, &mut usize budget,
     usize max_fields, bool request, time::Deadline deadline
 ) where S: io::Reader<effect(R)> {
-    auto framing = Framing { length: none, chunked: false, close: false, host: false, expect: false };
+    auto framing = Framing { length: None, chunked: false, close: false, host: false, expect: false };
     auto headers = Headers::new();
     usize count = 0;
-    while (true) {
+    loop {
         auto line = match (read_line(input, budget, deadline)) {
-            Result::Ok(line) => move line,
-            Result::Err(Error::EndOfStream) => { return Result::Err(Error::Truncated); },
-            Result::Err(error) => { return Result::Err(move error); },
+            .Ok(line) => move line,
+            .Err(Error::EndOfStream) => { return Err(Error::Truncated); },
+            .Err(error) => { return Err(move error); },
         };
         if (line.is_empty()) { break; }
-        if (count == max_fields) { return Result::Err(Error::HeaderLimit); }
+        if (count == max_fields) { return Err(Error::HeaderLimit); }
         auto field = parse_field(line.as_slice())?;
         auto name = bytes_part(line.as_slice(), 0, field.colon);
         auto value = bytes_part(line.as_slice(), field.start, field.end);
@@ -196,8 +196,8 @@ Result<HeaderBlock, Error> read_headers<S, effect R>(
         headers.append(text_of(name)?, value)?;
         count += 1;
     }
-    if (request && !framing.host) { return Result::Err(Error::InvalidMessage); }
-    return Result::Ok(HeaderBlock { headers: move headers, framing });
+    if (request && !framing.host) { return Err(Error::InvalidMessage); }
+    return Ok(HeaderBlock { headers: move headers, framing });
 }
 
 struct RequestLine { String method; String target; }
@@ -208,15 +208,15 @@ bool valid_target(&str method, &str target) {
     if (same_text(method, "CONNECT")) { return false; }
     if (std::str::starts_with(target, "//")) {
         auto absolute = match (String::from_str("http://origin")) {
-            Result::Ok(text) => move text, _ => { return false; },
+            .Ok(text) => move text, _ => { return false; },
         };
         if (absolute.push_str(target).is_err()) { return false; }
         return match (url::parse(absolute.as_str())) {
-            Result::Ok(value) => value.fragment().is_none(), _ => false,
+            .Ok(value) => value.fragment().is_none(), _ => false,
         };
     }
     auto parsed = match (url::parse(target)) {
-        Result::Ok(value) => value, _ => { return false; },
+        .Ok(value) => value, _ => { return false; },
     };
     if (parsed.fragment().is_some()) { return false; }
     return std::str::starts_with(target, "/") ||
@@ -226,42 +226,42 @@ bool valid_target(&str method, &str target) {
 @effects(*)
 Result<RequestLine, Error> request_line(&[u8] line) {
     usize length = slice::len(line);
-    usize first = find_byte(line, 0, 32);
-    if (first == length) { return Result::Err(Error::InvalidMessage); }
-    usize second = find_byte(line, first + 1, 32);
+    usize first = find_byte(line, 0, b' ');
+    if (first == length) { return Err(Error::InvalidMessage); }
+    usize second = find_byte(line, first + 1, b' ');
     auto method = bytes_part(line, 0, first);
     if (second == length || !token(method) ||
-        !slice::eq_bytes(bytes_part(line, second + 1, length), std::str::as_bytes("HTTP/1.1"))) {
-        return Result::Err(Error::InvalidMessage);
+        !slice::eq_bytes(bytes_part(line, second + 1, length), b"HTTP/1.1")) {
+        return Err(Error::InvalidMessage);
     }
     auto method_text = text_of(method)?;
     auto target = text_of(bytes_part(line, first + 1, second))?;
-    if (!valid_target(method_text, target)) { return Result::Err(Error::InvalidMessage); }
-    return Result::Ok(RequestLine { method: String::from_str(method_text)?, target: String::from_str(target)? });
+    if (!valid_target(method_text, target)) { return Err(Error::InvalidMessage); }
+    return Ok(RequestLine { method: String::from_str(method_text)?, target: String::from_str(target)? });
 }
 
 @effects(*)
 Result<u16, Error> status_line(&[u8] line) {
     usize length = slice::len(line);
-    if (length < 12 || !slice::eq_bytes(bytes_part(line, 0, 9), std::str::as_bytes("HTTP/1.1 "))) {
-        return Result::Err(Error::InvalidMessage);
+    if (length < 12 || !slice::eq_bytes(bytes_part(line, 0, 9), b"HTTP/1.1 ")) {
+        return Err(Error::InvalidMessage);
     }
-    if (length > 12 && (line[12] != 32 || !field_value(bytes_part(line, 13, length)))) {
-        return Result::Err(Error::InvalidMessage);
+    if (length > 12 && (line[12] != b' ' || !field_value(bytes_part(line, 13, length)))) {
+        return Err(Error::InvalidMessage);
     }
     usize status = decimal(bytes_part(line, 9, 12))?;
-    if (status < 100 || status > 599) { return Result::Err(Error::InvalidMessage); }
-    return Result::Ok(status as u16);
+    if (status < 100 || status > 599) { return Err(Error::InvalidMessage); }
+    return Ok(status as u16);
 }
 
 impl<S, effect R> Connection<S, effect(R)> where S: io::Reader<effect(R)> {
     @effects(*)
     pub Result<Request, Error> read_request(&mut self, Limits limits, time::Deadline deadline) {
-        if (!self.can_reuse()) { return Result::Err(Error::InvalidState); }
+        if (!self.can_reuse()) { return Err(Error::InvalidState); }
         match (self.read_request_head(limits, deadline)) {
-            Result::Ok(request) => { return Result::Ok(move request); },
-            Result::Err(error) => { self.fail(); return Result::Err(move error); },
-        };
+            .Ok(request) => { return Ok(move request); },
+            .Err(error) => { self.fail(); return Err(move error); },
+        }
     }
 
     @effects(*)
@@ -272,17 +272,17 @@ impl<S, effect R> Connection<S, effect(R)> where S: io::Reader<effect(R)> {
         auto block = read_headers(&mut self.input, &mut budget, limits.header_fields, true, deadline)?;
         self.body = message_body(block.framing, limits, false)?;
         self.reusable = !block.framing.close;
-        return Result::Ok(Request { method: move start.method, target: move start.target,
+        return Ok(Request { method: move start.method, target: move start.target,
             headers: move block.headers, expect_continue: block.framing.expect });
     }
 
     @effects(*)
     pub Result<Response, Error> read_response(&mut self, &str method, Limits limits, time::Deadline deadline) {
-        if (!self.ready_for_head()) { return Result::Err(Error::InvalidState); }
+        if (!self.ready_for_head()) { return Err(Error::InvalidState); }
         match (self.read_response_head(method, limits, deadline)) {
-            Result::Ok(response) => { return Result::Ok(move response); },
-            Result::Err(error) => { self.fail(); return Result::Err(move error); },
-        };
+            .Ok(response) => { return Ok(move response); },
+            .Err(error) => { self.fail(); return Err(move error); },
+        }
     }
 
     @effects(*)
@@ -293,17 +293,17 @@ impl<S, effect R> Connection<S, effect(R)> where S: io::Reader<effect(R)> {
             u16 status = status_line(line.as_slice())?;
             auto block = read_headers(&mut self.input, &mut budget, limits.header_fields, false, deadline)?;
             if (status == 101 || (same_text(method, "CONNECT") && status >= 200 && status < 300)) {
-                return Result::Err(Error::Unsupported);
+                return Err(Error::Unsupported);
             }
             if (status < 200 || status == 204) {
-                if (block.framing.length.is_some() || block.framing.chunked) { return Result::Err(Error::InvalidMessage); }
+                if (block.framing.length.is_some() || block.framing.chunked) { return Err(Error::InvalidMessage); }
                 if (status < 200) { continue; }
             }
             self.body = if (status == 204 || status == 304 || same_text(method, "HEAD")) { empty_body() }
                         else { message_body(block.framing, limits, true)? };
             self.reusable = !self.request_close && !block.framing.close && self.body.mode != MODE_EOF;
-            return Result::Ok(Response { status, headers: move block.headers });
+            return Ok(Response { status, headers: move block.headers });
         }
-        return Result::Err(Error::HeaderLimit);
+        return Err(Error::HeaderLimit);
     }
 }

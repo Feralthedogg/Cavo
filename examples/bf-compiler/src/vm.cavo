@@ -12,16 +12,16 @@ struct Machine {
 @effects(PureCompute)
 Result<Vec<u8>, VmError> new_tape() {
     return match (std::vec::zeroed_bytes(TAPE_SIZE)) {
-        Result::Ok(bytes) => Result::Ok(move bytes),
-        Result::Err(_) => Result::Err(VmError::Allocation),
+        .Ok(bytes) => Ok(move bytes),
+        .Err(_) => Err(VmError::Allocation),
     };
 }
 
 @effects(write_memory) @bounded
 Result<void, VmError> spend(&mut u64 remaining, u64 count) {
-    if (count > *remaining) { return Result::Err(VmError::StepLimit); }
+    if (count > *remaining) { return Err(VmError::StepLimit); }
     *remaining -= count;
-    return Result::Ok(());
+    return Ok(());
 }
 
 @effects(write_memory) @bounded
@@ -29,10 +29,10 @@ Result<void, VmError> spend_iterations(&mut u64 remaining, usize body_steps, u64
     // Each iteration includes its closing bracket. Widen before adding it.
     u128 steps = ((body_steps as u128) + 1) * (iterations as u128);
     if (steps > (*remaining as u128)) {
-        return Result::Err(VmError::StepLimit);
+        return Err(VmError::StepLimit);
     }
     *remaining -= steps as u64;
-    return Result::Ok(());
+    return Ok(());
 }
 
 @effects() @bounded
@@ -42,9 +42,9 @@ bool path_in_bounds(usize dp, PointerPath path) {
 
 @effects() @bounded
 Result<usize, VmError> checked_shift(usize dp, i64 delta) {
-    if (delta < -(dp as i64)) { return Result::Err(VmError::PointerUnderflow); }
-    if (delta >= ((TAPE_SIZE - dp) as i64)) { return Result::Err(VmError::PointerOverflow); }
-    return Result::Ok(((dp as i64) + delta) as usize);
+    if (delta < -(dp as i64)) { return Err(VmError::PointerUnderflow); }
+    if (delta >= ((TAPE_SIZE - dp) as i64)) { return Err(VmError::PointerOverflow); }
+    return Ok(((dp as i64) + delta) as usize);
 }
 
 // Invoked when an envelope crosses an edge. Replaying its first source pass
@@ -57,9 +57,9 @@ Result<void, VmError> replay_bad_path(usize dp, CommandSpan span, &[u8] commands
             62 => { dp = checked_shift(dp, 1)?; },
             60 => { dp = checked_shift(dp, -1)?; },
             _ => {},
-        };
+        }
     }
-    return Result::Err(VmError::InvalidProgram);
+    return Err(VmError::InvalidProgram);
 }
 
 @effects(write_memory, panic, poll, cancel)
@@ -71,20 +71,20 @@ Result<void, VmError> advance(&mut Machine machine, PointerPath path, &[u8] comm
     usize high = ((machine.dp as i64) + path.high) as usize;
     if (high > machine.max_cell) { machine.max_cell = high; }
     machine.dp = ((machine.dp as i64) + path.net) as usize;
-    return Result::Ok(());
+    return Ok(());
 }
 
 @effects(write_memory, panic, poll, cancel)
 Result<void, VmError> guard_multiply(&mut Machine machine, PointerPath path, &[u8] commands, u8 base) {
     spend(&mut machine.remaining, 1)?;
-    if (base == 0) { return Result::Ok(()); }
+    if (base == 0) { return Ok(()); }
     if (!path_in_bounds(machine.dp, path)) {
         return replay_bad_path(machine.dp, path.commands, commands, &mut machine.remaining);
     }
     spend_iterations(&mut machine.remaining, command_count(path.commands), base as u64)?;
     usize high = ((machine.dp as i64) + path.high) as usize;
     if (high > machine.max_cell) { machine.max_cell = high; }
-    return Result::Ok(());
+    return Ok(());
 }
 
 @effects(write_memory, panic, poll, cancel)
@@ -94,13 +94,13 @@ Result<void, VmError> scan(&mut Machine machine, PointerPath path, &[u8] command
         advance(machine, path, commands)?;
         spend(&mut machine.remaining, 1)?;
     }
-    return Result::Ok(());
+    return Ok(());
 }
 
 @effects(write_memory, poll, cancel) @bounded
 Result<void, VmError> charge_clear(&mut u64 remaining, u8 cell, u8 delta, usize body_steps) {
     spend(remaining, 1)?;
-    if (cell == 0) { return Result::Ok(()); }
+    if (cell == 0) { return Ok(()); }
     u64 iterations = if (delta == 1) { 256u64 - (cell as u64) } else { cell as u64 };
     return spend_iterations(remaining, body_steps, iterations);
 }
@@ -130,7 +130,7 @@ Result<void, VmError> execute_op(&mut Machine machine, &mut [u8] tape, &[u8] com
         Op::Scan(path) => { scan(machine, path, commands, &*tape)?; },
         Op::Out => {
             spend(&mut machine.remaining, 1)?;
-            if (machine.output.push(tape[dp]).is_err()) { return Result::Err(VmError::Allocation); }
+            if (machine.output.push(tape[dp]).is_err()) { return Err(VmError::Allocation); }
         },
         Op::In => {
             spend(&mut machine.remaining, 1)?;
@@ -148,8 +148,8 @@ Result<void, VmError> execute_op(&mut Machine machine, &mut [u8] tape, &[u8] com
             spend(&mut machine.remaining, 1)?;
             if (tape[dp] != 0) { machine.pc = target; }
         },
-    };
-    return Result::Ok(());
+    }
+    return Ok(());
 }
 
 @effects(PureCompute)
@@ -163,7 +163,7 @@ pub Result<RunResult, VmError> run_vm(&CompiledProgram program, &[u8] input, u64
         Op op = ops[machine.pc];
         execute_op(&mut machine, &mut *tape, commands, input, op)?;
     }
-    return Result::Ok(RunResult {
+    return Ok(RunResult {
         output: move machine.output,
         ops_executed: step_limit - machine.remaining,
         max_cell: machine.max_cell,

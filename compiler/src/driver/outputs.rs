@@ -197,13 +197,22 @@ impl Store {
     }
 
     fn record_path(&self, path: &Path) -> Result<PathBuf, String> {
+        let key = self.record_key(path)?;
+        Ok(self.root.join(".ownership").join(format!("{key}.json")))
+    }
+
+    pub(super) fn warning_receipt(&self, path: &Path) -> Result<PathBuf, String> {
+        let key = self.record_key(path)?;
+        let directory = self.cache_directory("incremental")?;
+        Ok(directory.join(format!("native-warnings-{key}.check")))
+    }
+
+    fn record_key(&self, path: &Path) -> Result<String, String> {
         let relative = self.relative(path)?;
-        Ok(self.root.join(".ownership").join(format!(
-            "{}.json",
-            sha256(relative.as_bytes())
-                .to_string()
-                .trim_start_matches("sha256:")
-        )))
+        Ok(sha256(relative.as_bytes())
+            .to_string()
+            .trim_start_matches("sha256:")
+            .to_owned())
     }
 
     pub fn clean(&self) -> Result<Clean, String> {

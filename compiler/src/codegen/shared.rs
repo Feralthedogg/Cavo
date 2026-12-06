@@ -142,12 +142,7 @@ impl Emitter<'_, '_> {
             self.vector_tag(target, none)?;
             self.ir.line(format!("br label %{done}"));
         } else {
-            self.module.runtime_import(
-                "cavo_rt_abort",
-                "declare void @cavo_rt_abort() cold noreturn nounwind",
-            )?;
-            self.ir.line("call void @cavo_rt_abort()".into());
-            self.ir.line("unreachable".into());
+            self.abort()?;
         }
         Ok(())
     }

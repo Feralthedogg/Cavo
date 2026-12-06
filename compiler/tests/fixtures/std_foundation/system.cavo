@@ -6,15 +6,15 @@ import std::fs;
 
 i32 sampling() {
     auto rng = match (rand::Rng::from_seed([1u64, 2, 3, 4])) {
-        Option::Some(rng) => move rng, _ => { return 10; },
+        .Some(rng) => move rng, _ => { return 10; },
     };
     if (rng.next_u64() != 41943041 || rng.range(5, 5).is_some()) { return 11; }
     for (usize i = 0; i < 300; i += 1) {
-        if (!match (rng.range(10, 20)) { Option::Some(value) => value >= 10 && value < 20, _ => false }) { return 12; }
+        if (!match (rng.range(10, 20)) { .Some(value) => value >= 10 && value < 20, _ => false }) { return 12; }
     }
     if (rand::Rng::from_os().is_err()) { return 13; }
     if (!match (time::SystemTime::now()) {
-        Result::Ok(now) => now.unix_seconds() > 0 && now.subsec_nanos() < 1000000000,
+        .Ok(now) => now.unix_seconds() > 0 && now.subsec_nanos() < 1000000000,
         _ => false,
     }) { return 14; }
     return 0;
@@ -22,20 +22,20 @@ i32 sampling() {
 
 i32 command() {
     auto child = match (process::Command::new("/bin/sh")) {
-        Result::Ok(child) => move child, _ => { return 20; },
+        .Ok(child) => move child, _ => { return 20; },
     };
     if (child.cwd("work").is_err() || child.stdin("input.txt").is_err()) { return 21; }
     if (child.arg("-c").is_err() || child.arg("printf '%s:' \"$CAVO_STD_TEST\"; /bin/cat").is_err()) { return 22; }
     if (child.env("CAVO_STD_TEST", "old").is_err() || child.env("CAVO_STD_TEST", "new").is_err()) { return 23; }
     auto output = match (child.output_with_limit(128)) {
-        Result::Ok(value) => move value, _ => { return 24; },
+        .Ok(value) => move value, _ => { return 24; },
     };
-    return if (slice::eq_bytes(output.stdout.as_slice(), std::str::as_bytes("new:hello"))) { 0 } else { 25 };
+    return if (slice::eq_bytes(output.stdout.as_slice(), b"new:hello")) { 0 } else { 25 };
 }
 
 i32 command_pipe() {
     auto child = match (process::Command::new("/bin/sh")) {
-        Result::Ok(child) => move child, _ => { return 40; },
+        .Ok(child) => move child, _ => { return 40; },
     };
     if (child.env_remove("CAVO_STD_GONE").is_err() || child.env("CAVO_STD_GONE", "temporary").is_err() ||
         child.env_remove("CAVO_STD_GONE").is_err() || child.env_remove("CAVO_STD_REPLACED").is_err() ||
@@ -45,47 +45,47 @@ i32 command_pipe() {
         "[ -z \"${CAVO_STD_GONE+x}\" ] && [ \"$CAVO_STD_GONE_EXTRA\" = kept ] && [ \"$CAVO_STD_REPLACED\" = set ] || exit 9; /bin/dd if=/dev/zero bs=65536 count=3 >&2 2>/dev/null; /bin/cat"
     ).is_err()) { return 43; }
     auto bytes = match (std::vec::zeroed_bytes(262144)) {
-        Result::Ok(bytes) => move bytes, _ => { return 44; },
+        .Ok(bytes) => move bytes, _ => { return 44; },
     };
     bytes.as_mut_slice()[0] = 255;
     bytes.as_mut_slice()[1] = 128;
     bytes.as_mut_slice()[262143] = 10;
     if (child.stdin("missing-file").is_err() || child.stdin_bytes(bytes.as_slice()).is_err()) { return 45; }
     auto output = match (child.output_with_limit(262144)) {
-        Result::Ok(value) => move value, _ => { return 46; },
+        .Ok(value) => move value, _ => { return 46; },
     };
     if (!match (output.status) { process::ExitStatus::Exited(0) => true, _ => false }) { return 47; }
     if (output.stderr.len() != 196608 || !slice::eq_bytes(output.stdout.as_slice(), bytes.as_slice())) { return 48; }
-    if (!match (child.output_with_limit(1024)) { Result::Err(process::Error::OutputLimit) => true, _ => false }) { return 49; }
+    if (!match (child.output_with_limit(1024)) { .Err(process::Error::OutputLimit) => true, _ => false }) { return 49; }
     return 0;
 }
 
 i32 command_pipe_status() {
     auto child = match (process::Command::new("/bin/sh")) {
-        Result::Ok(child) => move child, _ => { return 50; },
+        .Ok(child) => move child, _ => { return 50; },
     };
     if (child.arg("-c").is_err() || child.arg("[ \"$(/usr/bin/wc -c)\" -eq 4 ]").is_err() ||
         child.stdin_bytes(&[0u8, 255, 128, 0]).is_err()) { return 51; }
-    if (!match (child.status()) { Result::Ok(process::ExitStatus::Exited(0)) => true, _ => false }) { return 52; }
+    if (!match (child.status()) { .Ok(process::ExitStatus::Exited(0)) => true, _ => false }) { return 52; }
 
     auto closes_input = match (process::Command::new("/bin/sh")) {
-        Result::Ok(child) => move child, _ => { return 53; },
+        .Ok(child) => move child, _ => { return 53; },
     };
     auto bytes = match (std::vec::zeroed_bytes(262144)) {
-        Result::Ok(bytes) => move bytes, _ => { return 54; },
+        .Ok(bytes) => move bytes, _ => { return 54; },
     };
     if (closes_input.arg("-c").is_err() || closes_input.arg("exec 0<&-; exit 6").is_err() ||
         closes_input.stdin_bytes(bytes.as_slice()).is_err()) { return 55; }
-    if (!match (closes_input.status()) { Result::Ok(process::ExitStatus::Exited(6)) => true, _ => false }) { return 56; }
+    if (!match (closes_input.status()) { .Ok(process::ExitStatus::Exited(6)) => true, _ => false }) { return 56; }
 
     auto reads = match (process::Command::new("/bin/cat")) {
-        Result::Ok(child) => move child, _ => { return 57; },
+        .Ok(child) => move child, _ => { return 57; },
     };
-    if (reads.stdin("missing-file").is_err() || reads.stdin_bytes(std::str::as_bytes("")).is_err()) { return 58; }
-    if (!match (reads.output_with_limit(0)) { Result::Ok(_) => true, _ => false }) { return 59; }
+    if (reads.stdin("missing-file").is_err() || reads.stdin_bytes(b"").is_err()) { return 58; }
+    if (!match (reads.output_with_limit(0)) { .Ok(_) => true, _ => false }) { return 59; }
     if (reads.stdin("work/input.txt").is_err()) { return 60; }
     return if (match (reads.output_with_limit(5)) {
-        Result::Ok(output) => slice::eq_bytes(output.stdout.as_slice(), std::str::as_bytes("hello")),
+        .Ok(output) => slice::eq_bytes(output.stdout.as_slice(), b"hello"),
         _ => false,
     }) { 0 } else { 61 };
 }
@@ -101,15 +101,15 @@ i32 main() {
     if (status != 0) { return status; }
     if (process::pid() == 0) { return 30; }
     auto signals = match (signal::SignalSet::subscribe()) {
-        Result::Ok(set) => move set, _ => { return 31; },
+        .Ok(set) => move set, _ => { return 31; },
     };
     if (signal::SignalSet::subscribe().is_ok()) { return 32; }
-    if (fs::write_bytes("signal-ready", std::str::as_bytes("")).is_err()) { return 33; }
+    if (fs::write_bytes("signal-ready", b"").is_err()) { return 33; }
     auto interval = match (time::Duration::from_secs(10)) {
-        Option::Some(value) => value, _ => { return 34; },
+        .Some(value) => value, _ => { return 34; },
     };
     auto deadline = time::Deadline::after(interval);
-    if (!match (signals.wait(deadline)) { Result::Ok(signal::Signal::Terminate) => true, _ => false }) { return 35; }
+    if (!match (signals.wait(deadline)) { .Ok(signal::Signal::Terminate) => true, _ => false }) { return 35; }
     mem::drop(move signals);
     process::exit(0);
     return 36;

@@ -1,4 +1,4 @@
-use crate::source::{FileId, SourceFile, SourceMap, Span};
+use crate::source::{FileId, SourceMap, SourceView, Span};
 use std::{collections::BTreeMap, fmt::Write};
 
 pub(crate) fn report(diagnostics: &mut Vec<Diagnostic>, diagnostic: Diagnostic) {
@@ -55,9 +55,10 @@ pub struct Suggestion {
 
 impl Suggestion {
     pub fn replacement(&self, sources: &SourceMap) -> String {
-        let original = self
-            .copied
-            .map_or("", |span| sources.file(span.file).slice(span));
+        let original = self.copied.map_or("", |span| {
+            let view = sources.diagnostic_source(span.file);
+            view.file.slice(view.span(span))
+        });
         format!("{}{original}{}", self.prefix, self.suffix)
     }
 }
@@ -177,12 +178,17 @@ impl Diagnostic {
             .expect("primary source group");
         let width = render_source(
             &mut output,
-            sources.file(self.primary.file),
+            sources.diagnostic_source(self.primary.file),
             &primary,
             "-->",
         );
         for (file, annotations) in files {
-            render_source(&mut output, sources.file(file), &annotations, ":::");
+            render_source(
+                &mut output,
+                sources.diagnostic_source(file),
+                &annotations,
+                ":::",
+            );
         }
         let indent = " ".repeat(width + 1);
         if !self.notes.is_empty() || !self.helps.is_empty() || !self.suggestions.is_empty() {
@@ -222,12 +228,13 @@ struct Marker<'a> {
 }
 
 fn source_lines<'a>(
-    source: &SourceFile,
+    view: SourceView<'_>,
     annotations: &[Annotation<'a>],
 ) -> BTreeMap<usize, Vec<Marker<'a>>> {
     let mut lines: BTreeMap<usize, Vec<Marker<'_>>> = BTreeMap::new();
     for annotation in annotations {
-        let span = annotation.span;
+        let source = view.file;
+        let span = view.span(annotation.span);
         let (first, start) = source.location(span.start);
         let (after, end) = source.location(span.end.max(span.start));
         let last_offset = if span.end > span.start {
@@ -256,18 +263,19 @@ fn source_lines<'a>(
 
 fn render_source(
     output: &mut String,
-    source: &SourceFile,
+    view: SourceView<'_>,
     annotations: &[Annotation<'_>],
     arrow: &str,
 ) -> usize {
-    let lines = source_lines(source, annotations);
+    let source = view.file;
+    let lines = source_lines(view, annotations);
     let width = lines
         .last_key_value()
         .expect("annotated source line")
         .0
         .to_string()
         .len();
-    let (line, column) = source.location(annotations[0].span.start);
+    let (line, column) = source.location(view.span(annotations[0].span).start);
     let _ = writeln!(
         output,
         "{:width$}{arrow} {}:{line}:{column}",

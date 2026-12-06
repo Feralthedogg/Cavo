@@ -1,16 +1,17 @@
 use super::*;
-use std::{
-    collections::{BTreeMap, VecDeque},
-    ops::{Index, IndexMut},
-};
+use std::collections::VecDeque;
 
 mod obligations;
 mod paths;
 mod sites;
+mod slots;
 mod transfer;
 pub(super) use obligations::check_generic_drops;
 use paths::Paths;
 use sites::{Site, Sites};
+use slots::Slots;
+
+const CAPTURE_DEPTH_LIMIT: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Init {
@@ -28,53 +29,11 @@ struct State {
     moves: Slots<Option<MoveCause>>,
     captures: Slots<Option<usize>>,
     predicates: Slots<Option<usize>>,
+    // Exposure is a may fact and survives both joins and storage reuse.
+    exposed_tags: Slots<bool>,
     scopes: Vec<ScopeId>,
     bounds: HashSet<(Place, LocalId)>,
     variants: HashSet<usize>,
-}
-
-/// Absent slots have the column's semantic default, not an unknown fact. Writes
-/// may temporarily store that default; inputs are canonicalized before equality
-/// or retention accounting so dead temporaries cannot accumulate across blocks.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Slots<T> {
-    values: BTreeMap<usize, T>,
-    default: T,
-}
-impl<T: Copy + Eq> Slots<T> {
-    fn new(default: T) -> Self {
-        Self {
-            values: BTreeMap::new(),
-            default,
-        }
-    }
-    fn canonicalize(&mut self) {
-        self.values.retain(|_, value| *value != self.default);
-    }
-    fn merge(&mut self, other: Self, join: impl Fn(T, T) -> T) -> bool {
-        for &index in other.values.keys() {
-            self.values.entry(index).or_insert(self.default);
-        }
-        let mut changed = false;
-        self.values.retain(|index, old| {
-            let merged = join(*old, other[*index]);
-            changed |= *old != merged;
-            *old = merged;
-            merged != self.default
-        });
-        changed
-    }
-}
-impl<T> Index<usize> for Slots<T> {
-    type Output = T;
-    fn index(&self, index: usize) -> &T {
-        self.values.get(&index).unwrap_or(&self.default)
-    }
-}
-impl<T: Copy> IndexMut<usize> for Slots<T> {
-    fn index_mut(&mut self, index: usize) -> &mut T {
-        self.values.entry(index).or_insert(self.default)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,6 +96,7 @@ impl State {
             moves: Slots::new(None),
             captures: Slots::new(None),
             predicates: Slots::new(None),
+            exposed_tags: Slots::new(false),
             scopes: Vec::new(),
             bounds: HashSet::new(),
             variants: HashSet::new(),
@@ -170,6 +130,7 @@ impl State {
         changed |= self
             .predicates
             .merge(other.predicates, |a, b| if a == b { a } else { None });
+        changed |= self.exposed_tags.merge(other.exposed_tags, |a, b| a || b);
         let before = self.bounds.len() + self.variants.len();
         self.bounds.retain(|fact| other.bounds.contains(fact));
         self.variants.retain(|fact| other.variants.contains(fact));
@@ -178,7 +139,17 @@ impl State {
     fn forget_guards(&mut self) {
         self.bounds.clear();
         self.variants.clear();
-        self.predicates.values.clear();
+        self.predicates.clear();
+    }
+    fn forget_captures(&mut self, invalid: impl Fn(usize, &Self) -> bool) {
+        let revoked: Vec<_> = self
+            .captures
+            .iter()
+            .filter_map(|(&local, &capture)| invalid(capture?, self).then_some(local))
+            .collect();
+        for local in revoked {
+            self.captures.set(local, None);
+        }
     }
     fn canonicalize(&mut self) {
         self.registries.canonicalize();
@@ -188,17 +159,19 @@ impl State {
         self.moves.canonicalize();
         self.captures.canonicalize();
         self.predicates.canonicalize();
+        self.exposed_tags.canonicalize();
     }
     fn units(&self) -> usize {
         1 + self.scopes.len()
-            + self.live.values.len()
-            + self.obligation_live.values.len()
+            + self.live.len()
+            + self.obligation_live.len()
+            + self.exposed_tags.len()
             + self.variants.len()
-            + 2 * (self.registries.values.len()
-                + self.init.values.len()
-                + self.moves.values.len()
-                + self.captures.values.len()
-                + self.predicates.values.len()
+            + 2 * (self.registries.len()
+                + self.init.len()
+                + self.moves.len()
+                + self.captures.len()
+                + self.predicates.len()
                 + self.bounds.len())
     }
 }
@@ -213,6 +186,7 @@ struct Access {
     indexed: bool,
     borrowed: bool,
     protected: bool,
+    depends_on_variant: bool,
     tags: Vec<usize>,
 }
 impl Access {
@@ -222,6 +196,7 @@ impl Access {
             indexed: false,
             borrowed: false,
             protected: false,
+            depends_on_variant: false,
             tags: Vec::new(),
         }
     }
@@ -319,7 +294,7 @@ fn join_points(body: &Body) -> Vec<bool> {
     let mut predecessors = vec![0u8; body.blocks.len()];
     predecessors[body.entry.0 as usize] = 1;
     for block in &body.blocks {
-        for target in crate::mir::borrow::successors(&block.terminator) {
+        for target in block.terminator.successors() {
             let count = &mut predecessors[target.0 as usize];
             *count = count.saturating_add(1);
         }
@@ -368,7 +343,7 @@ impl Flow<'_, '_> {
         let mut rejected = None;
         while let Some(id) = work.queue.pop_front() {
             let block = body.block(id);
-            let mut state = work.input(id)?;
+            let state = work.input(id)?;
             let cost = state
                 .units()
                 .saturating_add(path_cost)
@@ -376,7 +351,7 @@ impl Flow<'_, '_> {
                 .saturating_mul(projection_cost)
                 .saturating_add(1);
             work.charge(cost)?;
-            let edges = match self.transfer(id, block, &mut state) {
+            let edges = match self.transfer(id, block, state) {
                 Ok(edges) => edges,
                 Err(error) if error.user_code().is_some() => {
                     // Rejection is sticky and an invalid operation contributes
@@ -436,7 +411,10 @@ impl Flow<'_, '_> {
     }
 
     fn access(&self, place: &Place, state: &State, depth: usize) -> Result<Access, InvariantError> {
-        require(depth < 64, "place capture cycle or depth limit exceeded")?;
+        require(
+            depth < CAPTURE_DEPTH_LIMIT,
+            "place capture cycle or depth limit exceeded",
+        )?;
         if depth == 0 {
             self.guards(place, state)?;
         }
@@ -496,6 +474,7 @@ impl Flow<'_, '_> {
                 }
             }
             Projection::Downcast(variant) => {
+                access.depends_on_variant = true;
                 if let Some(node) = access.node {
                     require(
                         !access.indexed,
@@ -601,18 +580,14 @@ impl Flow<'_, '_> {
                 self.consume(left, state)?;
                 self.consume(right, state)?;
             }
-            Rvalue::Borrow {
-                place,
-                mutable: true,
-            } => {
-                self.read(place, state)?;
-                self.restore_obligation_live(place.local, state);
+            Rvalue::Borrow { place, mutable } => {
+                let access = self.read(place, state)?;
+                self.paths.expose_tags(&access, state);
+                if *mutable {
+                    self.restore_obligation_live(place.local, state);
+                }
             }
-            Rvalue::Borrow {
-                place,
-                mutable: false,
-            }
-            | Rvalue::Length(place) => {
+            Rvalue::Length(place) => {
                 self.read(place, state)?;
             }
             Rvalue::AddressOf(place) => {
@@ -653,27 +628,39 @@ impl Flow<'_, '_> {
     }
 
     fn invalidate_captures(&self, written: &Access, state: &mut State) {
-        let invalid: Vec<_> = state
-            .captures
-            .values
-            .iter()
-            .filter_map(|(&local, capture)| {
-                let capture = capture.as_ref()?;
-                let access = self.access(self.sites.captures[*capture], state, 1).ok()?;
-                let affected = if let Some(written) = written.node.filter(|_| !written.indexed) {
-                    access
-                        .tags
-                        .iter()
-                        .any(|&tag| self.paths.contains_tag(written, tag))
-                } else {
-                    !access.tags.is_empty() || guarded(self.sites.captures[*capture])
-                };
-                affected.then_some(local)
-            })
-            .collect();
-        for local in invalid {
-            state.captures[local] = None;
+        state.forget_captures(|capture, state| {
+            let Ok(access) = self.access(self.sites.captures[capture], state, 1) else {
+                return false;
+            };
+            if let Some(node) = written.node.filter(|_| !written.indexed) {
+                access
+                    .tags
+                    .iter()
+                    .any(|&tag| self.paths.contains_tag(node, tag))
+            } else {
+                access.depends_on_variant
+            }
+        });
+    }
+
+    fn forget_address_dependents(&self, address: LocalId, state: &mut State) {
+        // A derived pointer retains the old address value. Its proof cannot
+        // follow a replacement of an internal handle in its capture chain.
+        state.forget_captures(|capture, state| self.capture_uses_address(capture, address, state));
+    }
+
+    fn capture_uses_address(&self, mut capture: usize, address: LocalId, state: &State) -> bool {
+        for _ in 0..CAPTURE_DEPTH_LIMIT {
+            let root = self.sites.captures[capture].local;
+            if root == address {
+                return true;
+            }
+            let Some(parent) = state.captures[root.0 as usize] else {
+                return false;
+            };
+            capture = parent;
         }
+        true
     }
 
     fn invalidate_write(&self, destination: &Place, fresh: bool, state: &mut State) {
@@ -689,19 +676,10 @@ impl Flow<'_, '_> {
                 && (fresh || !place.projection.contains(&Projection::Deref))
         };
         state.variants.retain(keep);
-        for predicate in state.predicates.values.values_mut() {
-            if predicate.is_some_and(|id| !keep(&id)) {
-                *predicate = None;
-            }
-        }
+        state
+            .predicates
+            .clear_where(|predicate| predicate.is_some_and(|id| !keep(&id)));
     }
-}
-
-fn guarded(place: &Place) -> bool {
-    place
-        .projection
-        .iter()
-        .any(|projection| matches!(projection, Projection::Downcast(_)))
 }
 
 #[cfg(test)]
@@ -712,7 +690,7 @@ mod tests {
     fn absent_initialization_is_no_and_does_not_erase_a_missing_path() {
         let mut left = Slots::new(Init::No);
         let mut right = Slots::new(Init::No);
-        right[7] = Init::Yes;
+        right.set(7, Init::Yes);
         assert!(left.merge(right, |a, b| if a == b { a } else { Init::Maybe }));
         assert_eq!(left[7], Init::Maybe);
         assert_eq!(left[8], Init::No);
@@ -721,9 +699,9 @@ mod tests {
         } else {
             Init::Maybe
         }));
-        left[7] = Init::No;
+        left.set(7, Init::No);
         left.canonicalize();
-        assert!(left.values.is_empty());
+        assert_eq!(left.len(), 0);
     }
 
     #[test]
@@ -734,7 +712,7 @@ mod tests {
             certainty: MoveCertainty::Definite,
         };
         let mut state = State::new();
-        state.moves[2] = Some(moved);
+        state.moves.set(2, Some(moved));
         let same = state.clone();
         assert!(!state.merge(same).unwrap());
         assert_eq!(state.moves[2].unwrap().certainty, MoveCertainty::Definite);

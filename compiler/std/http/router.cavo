@@ -10,9 +10,9 @@ impl<T> RouteMatch<T> {
     pub Option<&'a [u8]> param<'a>(&'a self, &str name) {
         auto params = self.params.as_slice();
         for (usize i = 0; i < slice::len(params); i += 1) {
-            if (same_text(params[i].name.as_str(), name)) { return some(params[i].value.as_slice()); }
+            if (same_text(params[i].name.as_str(), name)) { return Some(params[i].value.as_slice()); }
         }
-        return none;
+        return None;
     }
 }
 
@@ -22,10 +22,10 @@ Result<&'a str, Error> request_path<'a>(&'a str target) {
         usize pos = find_byte(std::str::as_bytes(target), 0, 63);
         return text_of(bytes_part(std::str::as_bytes(target), 0, pos));
     }
-    if (same_text(target, "*")) { return Result::Ok(target); }
+    if (same_text(target, "*")) { return Ok(target); }
     auto parsed = url::parse(target)?;
     auto path = parsed.path();
-    return Result::Ok(if (std::str::is_empty(path)) { "/" } else { path });
+    return Ok(if (std::str::is_empty(path)) { "/" } else { path });
 }
 
 @effects() @bounded
@@ -37,7 +37,7 @@ Result<usize, Error> count_literals(&str pattern) {
     usize end = slice::len(bytes);
     if (end == 0 || (bytes[0] != 47 && !same_text(pattern, "*")) ||
         std::str::contains(pattern, "?") || std::str::contains(pattern, "#")) {
-        return Result::Err(Error::InvalidMessage);
+        return Err(Error::InvalidMessage);
     }
     usize literals = 0;
     usize at = 0;
@@ -45,21 +45,21 @@ Result<usize, Error> count_literals(&str pattern) {
         usize stop = find_byte(bytes, at, 47);
         auto segment = bytes_part(bytes, at, stop);
         if (parameter_segment(segment)) {
-            if (!token(bytes_part(segment, 1, slice::len(segment)))) { return Result::Err(Error::InvalidMessage); }
+            if (!token(bytes_part(segment, 1, slice::len(segment)))) { return Err(Error::InvalidMessage); }
         } else {
             literals += 1;
         }
         if (stop == end) { break; }
         at = stop + 1;
     }
-    return Result::Ok(literals);
+    return Ok(literals);
 }
 
 @effects(*)
 bool route_matches(&[u8] pattern, &[u8] path) {
     usize left = 0;
     usize right = 0;
-    while (true) {
+    loop {
         usize a = find_byte(pattern, left, 47);
         usize b = find_byte(path, right, 47);
         auto segment = bytes_part(pattern, left, a);
@@ -82,7 +82,7 @@ Result<Vec<RouteParam>, Error> collect_parameters(&[u8] pattern, &[u8] path) {
     auto params = Vec::<RouteParam>::new();
     usize left = 0;
     usize right = 0;
-    while (true) {
+    loop {
         usize a = find_byte(pattern, left, 47);
         usize b = find_byte(path, right, 47);
         auto segment = bytes_part(pattern, left, a);
@@ -90,14 +90,14 @@ Result<Vec<RouteParam>, Error> collect_parameters(&[u8] pattern, &[u8] path) {
             auto name = own_text(bytes_part(segment, 1, slice::len(segment)))?;
             auto value = url::decode(text_of(bytes_part(path, right, b))?)?;
             if (params.push(RouteParam { name: move name, value: move value }).is_err()) {
-                return Result::Err(Error::Allocation);
+                return Err(Error::Allocation);
             }
         }
-        if (a == slice::len(pattern)) { return Result::Ok(move params); }
+        if (a == slice::len(pattern)) { return Ok(move params); }
         left = a + 1;
         right = b + 1;
     }
-    return Result::Ok(move params);
+    return Ok(move params);
 }
 
 impl<T: Copy> Router<T> {
@@ -106,13 +106,13 @@ impl<T: Copy> Router<T> {
 
     @effects(*)
     pub Result<void, Error> add(&mut self, &str method, &str pattern, T id) {
-        if (!token(std::str::as_bytes(method))) { return Result::Err(Error::InvalidMessage); }
+        if (!token(std::str::as_bytes(method))) { return Err(Error::InvalidMessage); }
         auto item = Route {
             method: String::from_str(method)?, pattern: String::from_str(pattern)?,
             id, literals: count_literals(pattern)?,
         };
-        if (self.routes.push(move item).is_err()) { return Result::Err(Error::Allocation); }
-        return Result::Ok(());
+        if (self.routes.push(move item).is_err()) { return Err(Error::Allocation); }
+        return Ok(());
     }
 
     @effects(*)
@@ -130,9 +130,9 @@ impl<T: Copy> Router<T> {
                 specificity = candidate.literals;
             }
         }
-        if (best == slice::len(routes)) { return Result::Ok(none); }
+        if (best == slice::len(routes)) { return Ok(None); }
         auto chosen = &routes[best];
         auto params = collect_parameters(std::str::as_bytes(chosen.pattern.as_str()), path)?;
-        return Result::Ok(some(RouteMatch { id: chosen.id, params: move params }));
+        return Ok(Some(RouteMatch { id: chosen.id, params: move params }));
     }
 }

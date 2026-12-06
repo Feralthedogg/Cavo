@@ -218,7 +218,10 @@ impl Parser<'_> {
                 let end = self.skip_type(at + 1, depth + 1)?;
                 (self.peek(end) == T::RightParen).then_some(end + 1)
             }
-            T::LeftBracket => self.skip_delimited(at, T::LeftBracket, T::RightBracket),
+            T::LeftBracket => {
+                let end = self.skip_type(at + 1, depth + 1)?;
+                (self.peek(end) == T::RightBracket).then_some(end + 1)
+            }
             T::Ident(_) => self.skip_path_type(at),
             _ => None,
         }

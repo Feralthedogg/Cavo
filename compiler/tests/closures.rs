@@ -57,17 +57,19 @@ fn mutable_captures_are_callable_repeatedly_and_release_after_last_use() {
 }
 
 #[test]
-fn owned_non_copy_capture_requires_an_explicit_consuming_call() {
-    let (_, hir) = checked(
-        "T f<T>(T value) { auto take = [move value]() -> T { return move value; }; return (move take)(); }",
+fn fn_once_calls_consume_owned_environments_and_reject_borrowed_ones() {
+    for call in ["(move take)()", "take()"] {
+        let (_, hir) = checked(&format!(
+            "T f<T>(T value) {{ auto take = [move value]() -> T {{ return move value; }}; return {call}; }}"
+        ));
+        assert_eq!(hir.closures[0].kind, hir::ClosureKind::FnOnce);
+    }
+    let mut borrowed = parse(
+        "T f<T>(T value) { auto take = [move value]() -> T { return move value; }; auto view = &take; return view(); }",
     );
-    assert_eq!(hir.closures[0].kind, hir::ClosureKind::FnOnce);
-    let mut implicit = parse(
-        "T f<T>(T value) { auto take = [move value]() -> T { return move value; }; return take(); }",
-    );
-    assert!(implicit.check_mir().is_none());
+    assert!(borrowed.check_mir().is_none());
     assert!(
-        implicit
+        borrowed
             .diagnostics
             .iter()
             .any(|error| error.code == "E-CLOSURE-MOVE")
@@ -78,6 +80,7 @@ fn owned_non_copy_capture_requires_an_explicit_consuming_call() {
 fn consuming_a_closure_twice_and_using_a_moved_capture_are_rejected() {
     for source in [
         "void f<T>(T value) { auto take = [move value]() -> T { return move value; }; T one = (move take)(); T two = (move take)(); }",
+        "void f<T>(T value) { auto take = [move value]() -> T { return move value; }; T one = take(); T two = take(); }",
         "T f<T>(T value) { auto take = [move value]() -> T { return move value; }; return move value; }",
     ] {
         let mut compilation = parse(source);

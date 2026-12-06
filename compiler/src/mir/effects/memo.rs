@@ -1,5 +1,11 @@
-use super::{Boundedness, FunctionEffects};
-use crate::mir::{drop, editor::Reuse};
+use super::{Boundedness, FunctionEffects, effect_graph};
+use crate::{
+    mir::{
+        drop::editor::{EffectInputs, GlueMatch},
+        editor::Reuse,
+    },
+    types::TyId,
+};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Direct {
@@ -11,19 +17,20 @@ pub(super) struct Direct {
 #[derive(Default)]
 pub(in crate::mir) struct Cache {
     direct: Vec<Direct>,
+    value_reads: Vec<Box<[TyId]>>,
     bounded: Vec<Boundedness>,
     propagated: Vec<FunctionEffects>,
 }
 
 pub(in crate::mir) struct Memo<'a> {
-    previous: Option<(&'a Cache, &'a Reuse, &'a drop::Program)>,
+    previous: Option<(&'a Cache, &'a Reuse, &'a EffectInputs)>,
     pub next: Cache,
     pub scanned: usize,
     pub propagated: usize,
 }
 
 impl<'a> Memo<'a> {
-    pub fn new(previous: Option<(&'a Cache, &'a Reuse, &'a drop::Program)>) -> Self {
+    pub fn new(previous: Option<(&'a Cache, &'a Reuse, &'a EffectInputs)>) -> Self {
         Self {
             previous,
             next: Cache::default(),
@@ -32,41 +39,61 @@ impl<'a> Memo<'a> {
         }
     }
 
-    pub(super) fn matching_drops(&mut self, current: &drop::Program) {
-        self.previous = self.previous.filter(|(_, _, old)| old.same_glue(current));
+    pub(super) fn matching_drops<'b>(&self, current: &'b EffectInputs) -> Option<GlueMatch<'b>>
+    where
+        'a: 'b,
+    {
+        let (_, _, previous) = self.previous?;
+        GlueMatch::new(previous, current)
     }
 
-    pub(super) fn direct(&self, index: usize, drops: &drop::Program) -> Option<Direct> {
-        let (old, reuse, old_drops) = self.previous?;
-        (reuse.same[index] && old_drops.functions[index] == drops.functions[index])
-            .then(|| old.direct[index].clone())
+    pub(super) fn direct(&mut self, index: usize, drops: &GlueMatch<'_>) -> Option<Direct> {
+        let (old, reuse, _) = self.previous?;
+        let reads = &old.value_reads[index];
+        if !reuse.same[index] || !drops.function(index, reads) {
+            return None;
+        }
+        self.next.value_reads.push(reads.clone());
+        Some(old.direct[index].clone())
+    }
+
+    pub(super) fn record_scan(&mut self, mut reads: Vec<TyId>) {
+        reads.sort_unstable();
+        reads.dedup();
+        self.next.value_reads.push(reads.into_boxed_slice());
+        self.scanned += 1;
     }
 
     pub(super) fn finish(
         &mut self,
         direct: Vec<Direct>,
-        calls: &[Vec<usize>],
-        summaries: &mut [FunctionEffects],
-    ) -> Result<(), super::InvariantError> {
-        let bounded: Vec<_> = summaries.iter().map(|fx| fx.bounded).collect();
+    ) -> Result<Vec<FunctionEffects>, super::InvariantError> {
+        self.next.direct = direct;
+        // Only changes to direct effects influence propagation. A rescan may
+        // discover different cleanup reads while leaving the summary intact.
+        if let Some((previous, _, _)) = self.previous
+            && previous.direct == self.next.direct
+        {
+            self.next.bounded = previous.bounded.clone();
+            self.next.propagated = previous.propagated.clone();
+            return Ok(previous.propagated.clone());
+        }
+        let (calls, mut summaries) = effect_graph(&self.next.direct);
+        self.next.bounded = summaries.iter().map(|fx| fx.bounded).collect();
         let reusable = self.previous.map(|(previous, _, _)| {
-            let affected = affected(previous, &direct, &bounded);
+            let affected = affected(previous, &self.next.direct, &self.next.bounded);
             (&previous.propagated[..], affected)
         });
         self.propagated = reusable.as_ref().map_or(summaries.len(), |(_, affected)| {
             affected.iter().filter(|&&dirty| dirty).count()
         });
         super::propagate_cached(
-            calls,
-            summaries,
+            &calls,
+            &mut summaries,
             reusable.as_ref().map(|(old, dirty)| (*old, &dirty[..])),
         )?;
-        self.next = Cache {
-            direct,
-            bounded,
-            propagated: summaries.to_vec(),
-        };
-        Ok(())
+        self.next.propagated = summaries.to_vec();
+        Ok(summaries)
     }
 }
 

@@ -104,6 +104,12 @@ const DRIVER: &str = r#"
             Result::Err(db::DbError::Io { .. }) => {},
             _ => { return Result::Ok(75); }
         };
+        if (!match (store.get("same")) { Result::Err(db::DbError::Io { .. }) => true, _ => false }) {
+            return Result::Ok(77);
+        }
+        if (!match (store.scan("", 10)) { Result::Err(db::DbError::Io { .. }) => true, _ => false }) {
+            return Result::Ok(78);
+        }
         return match (store.close()) {
             Result::Err(db::DbError::Io { .. }) => Result::Ok(0),
             _ => Result::Ok(76)
@@ -389,6 +395,15 @@ fn verify_failures(binary: &Path, directory: &Path) {
     fs::write(&log, &damaged).unwrap();
     run(binary, directory, "corrupt");
     assert_eq!(fs::read(&log).unwrap(), damaged);
+    fs::write(&log, &old_log).unwrap();
+
+    // A complete zero-filled sector is not evidence of a short write.
+    append_fragment(&log, &[0; 4096]);
+    run(binary, directory, "corrupt");
+    assert_eq!(
+        fs::metadata(&log).unwrap().len(),
+        old_log.len() as u64 + 4096
+    );
     fs::write(log, old_log).unwrap();
 
     let checkpoint = directory.join("cavodb.checkpoint");

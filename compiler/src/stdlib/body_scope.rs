@@ -46,7 +46,7 @@ pub(crate) fn candidate(compilation: &Compilation) -> bool {
             .filter(|expr| project(expr.span.file))
             .all(|expr| match &expr.kind {
                 ast::ExprKind::Path(path) => !is_std(path),
-                ast::ExprKind::Literal(ast::LiteralKind::String)
+                ast::ExprKind::Literal(ast::LiteralKind::String | ast::LiteralKind::ByteString)
                 | ast::ExprKind::Field { .. }
                 | ast::ExprKind::Format(_)
                 | ast::ExprKind::Record { .. }
@@ -87,6 +87,7 @@ impl Scope<'_> {
                     StmtKind::Declare { .. }
                         | StmtKind::Assign { .. }
                         | StmtKind::Expression(_)
+                        | StmtKind::Discard(_)
                         | StmtKind::Return(_)
                         | StmtKind::If { .. }
                         | StmtKind::While { .. }

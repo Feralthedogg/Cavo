@@ -107,6 +107,8 @@ pub struct FunctionSummary {
     pub assumptions: BTreeSet<AssumptionId>,
     pub complete: bool,
     pub limited: bool,
+    // Capturing an exit can fail without exhausting an analysis budget.
+    unrepresentable: bool,
 }
 impl FunctionSummary {
     fn bottom(definition: hir::DefId) -> Self {
@@ -119,6 +121,17 @@ impl FunctionSummary {
             assumptions: BTreeSet::new(),
             complete: true,
             limited: false,
+            unrepresentable: false,
+        }
+    }
+
+    pub(super) fn coverage_gap(&self) -> Option<GapKind> {
+        if self.limited {
+            Some(GapKind::ResourceLimit)
+        } else if self.unrepresentable {
+            Some(GapKind::UnrepresentableSummary)
+        } else {
+            None
         }
     }
 }
@@ -160,12 +173,18 @@ impl Summaries {
                 .collect()
         })
     }
+
+    pub(super) fn clear_reads(&self) {
+        if let Some(reads) = &self.reads {
+            reads.borrow_mut().clear();
+        }
+    }
 }
 
 pub(super) fn infer(
     mir: &Program,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
     external: &[SummaryReport],
     mut memo: Option<&mut super::memo::Memo<'_>>,
 ) -> Summaries {
@@ -183,14 +202,15 @@ pub(super) fn infer(
     for component in crate::graph::components(&calls) {
         let recursive = component.len() > 1 || calls[component[0]].contains(&component[0]);
         if let Some(memo) = memo.as_deref_mut() {
-            let members = component
-                .iter()
-                .map(|&i| mir.functions[i].definition)
-                .collect::<Vec<_>>();
-            if !memo.reuse_component(&component, &members, &mut summaries) {
-                infer_component(mir, hir, properties, &mut summaries, &component, recursive);
-                memo.save_component(members, &summaries);
-            }
+            infer_memoized_component(
+                mir,
+                hir,
+                properties,
+                &mut summaries,
+                &component,
+                recursive,
+                memo,
+            );
         } else {
             infer_component(mir, hir, properties, &mut summaries, &component, recursive);
         }
@@ -198,10 +218,47 @@ pub(super) fn infer(
     summaries
 }
 
+fn infer_memoized_component(
+    mir: &Program,
+    hir: &hir::Program,
+    properties: &Structural,
+    summaries: &mut Summaries,
+    component: &[usize],
+    recursive: bool,
+    memo: &mut super::memo::Memo<'_>,
+) {
+    let members = memo.next.as_ref().map_or_else(Vec::new, |_| {
+        component
+            .iter()
+            .map(|&i| mir.functions[i].definition)
+            .collect()
+    });
+    if memo.reuse_component(component, &members, summaries) {
+        return;
+    }
+    let (reads, report) = if recursive {
+        infer_component(mir, hir, properties, summaries, component, true);
+        if memo.next.is_none() {
+            summaries.clear_reads();
+            return;
+        }
+        (summaries.take_reads(), None)
+    } else {
+        let body = &mir.functions[component[0]];
+        let (summary, report) = infer_body(body, hir, properties, summaries, true);
+        // Capture the summaries actually read before replacing this body's
+        // bottom value. Indirect calls may read outside the static call graph.
+        let reads = summaries.take_reads();
+        summaries.functions[body.definition.0 as usize] = Some(Arc::new(summary));
+        (reads, report)
+    };
+    memo.save_component(members, summaries, reads, report);
+}
+
 fn initial(
     mir: &Program,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
     external: &[SummaryReport],
     record_reads: bool,
 ) -> Summaries {
@@ -296,10 +353,7 @@ fn has_static_origin(summary: &FunctionSummary) -> bool {
 fn static_operand(operand: &Operand) -> bool {
     matches!(
         operand,
-        Operand::Constant {
-            value: hir::Constant::String(_) | hir::Constant::LinkedText(_),
-            ..
-        }
+        Operand::Constant { value, .. } if value.has_static_origin()
     )
 }
 fn static_value(value: &Rvalue) -> bool {
@@ -334,6 +388,9 @@ pub(crate) fn body_targets(body: &Body, hir: &hir::Program) -> BTreeSet<hir::Def
         match &block.terminator {
             Terminator::Call {
                 callee, arguments, ..
+            }
+            | Terminator::Spawn {
+                callee, arguments, ..
             } => {
                 operand_target(callee, &mut targets);
                 for argument in arguments {
@@ -362,6 +419,46 @@ pub(crate) fn body_targets(body: &Body, hir: &hir::Program) -> BTreeSet<hir::Def
         }
     }
     targets
+}
+
+pub(super) fn indirect_targets(
+    body: &Body,
+    hir: &hir::Program,
+    summaries: &Summaries,
+) -> Option<BTreeSet<hir::DefId>> {
+    let mut targets = body_targets(body, hir);
+    if targets.len() > ORIGIN_LIMIT {
+        return None;
+    }
+    // A returned factory or a callable stored through a reference can itself
+    // introduce more call targets. Visit each reachable summary once.
+    let mut pending: Vec<_> = targets.iter().copied().collect();
+    while let Some(definition) = pending.pop() {
+        let Some(summary) = summaries.inferred(definition) else {
+            continue;
+        };
+        for target in outcome_functions(summary) {
+            if !targets.insert(target) {
+                continue;
+            }
+            if targets.len() > ORIGIN_LIMIT {
+                return None;
+            }
+            pending.push(target);
+        }
+    }
+    Some(targets)
+}
+
+fn outcome_functions(summary: &FunctionSummary) -> impl Iterator<Item = hir::DefId> + '_ {
+    [&summary.normal, &summary.panic, &summary.cancel]
+        .into_iter()
+        .flatten()
+        .flat_map(|outcome| {
+            std::iter::once(&outcome.returned)
+                .chain(outcome.writes.iter().map(|write| &write.value))
+                .flat_map(|value| value.functions.iter().copied())
+        })
 }
 
 fn operand_target(operand: &Operand, targets: &mut BTreeSet<hir::DefId>) {
@@ -400,14 +497,15 @@ fn value_targets(value: &Rvalue, targets: &mut BTreeSet<hir::DefId>) {
 fn dependencies(
     mir: &Program,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
     indices: &BTreeMap<hir::DefId, usize>,
 ) -> Vec<Vec<usize>> {
+    let mut drops = drops::Dependencies::new(hir, properties);
     mir.functions
         .iter()
         .map(|body| {
             let mut targets = body_targets(body, hir);
-            targets.extend(drops::dependencies(body, hir, properties));
+            targets.extend(drops.for_body(body));
             targets
                 .into_iter()
                 .filter_map(|target| indices.get(&target).copied())
@@ -419,7 +517,7 @@ fn dependencies(
 fn infer_component(
     mir: &Program,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
     summaries: &mut Summaries,
     component: &[usize],
     recursive: bool,
@@ -441,7 +539,7 @@ fn infer_component(
             }
             remaining -= 1;
             let body = &mir.functions[index];
-            let next = infer_body(body, hir, properties, summaries);
+            let (next, _) = infer_body(body, hir, properties, summaries, false);
             let slot = &mut summaries.functions[body.definition.0 as usize];
             changed |= slot.as_deref() != Some(&next);
             *slot = Some(Arc::new(next));
@@ -455,9 +553,10 @@ fn infer_component(
 fn infer_body(
     body: &Body,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
     summaries: &Summaries,
-) -> FunctionSummary {
+    diagnose: bool,
+) -> (FunctionSummary, Option<FunctionReport>) {
     let mut loans = Vec::new();
     let sites = Sites::build(body, hir, properties, summaries, &mut loans);
     let context = Context {
@@ -469,21 +568,83 @@ fn infer_body(
         loans: &loans,
     };
     let mut collector = Collector::new(body.definition);
-    if !context.sites.complete {
+    let analysis = context
+        .sites
+        .complete
+        .then(|| live::Liveness::compute(body, properties))
+        .flatten()
+        .and_then(|live| solve(&context, &live).map(|inputs| (live, inputs)));
+    let Some((live, inputs)) = analysis else {
         collector.summary.complete = false;
         collector.summary.limited = true;
-        return collector.summary;
+        return (collector.summary, None);
+    };
+    if !diagnose {
+        replay(&context, &live, inputs, &mut collector);
+        return (collector.summary, None);
     }
-    match live::Liveness::compute(body, properties)
-        .and_then(|live| solve(&context, &live).map(|inputs| (live, inputs)))
-    {
-        Some((live, inputs)) => replay(&context, &live, &inputs, &mut collector),
-        None => {
-            collector.summary.complete = false;
-            collector.summary.limited = true;
-        }
+    let mut combined = Combined {
+        collector,
+        recorder: Recorder::default(),
+    };
+    replay(&context, &live, inputs, &mut combined);
+    let summary = combined.collector.summary;
+    if summary.coverage_gap().is_some() {
+        return (summary, None);
     }
-    collector.summary
+    combined.recorder.attach_witnesses(&context);
+    (
+        summary,
+        Some(combined.recorder.into_report(body.definition, loans)),
+    )
+}
+
+struct Combined {
+    collector: Collector,
+    recorder: Recorder,
+}
+
+impl Reporter for Combined {
+    fn finding(&mut self, point: Point, kind: FindingKind, loan: Option<LoanId>) {
+        self.collector.finding(point, kind, loan);
+        self.recorder.finding(point, kind, loan);
+    }
+
+    fn gap(&mut self, point: Point, kind: GapKind) {
+        self.collector.gap(point, kind);
+        self.recorder.gap(point, kind);
+    }
+
+    fn local_escape(&mut self, point: Point, loan: LoanId, owner: LocalId) {
+        self.collector.local_escape(point, loan, owner);
+        self.recorder.local_escape(point, loan, owner);
+    }
+
+    fn storage_expired(&mut self, point: Point, loan: Option<LoanId>, owner: LocalId) {
+        self.collector.storage_expired(point, loan, owner);
+        self.recorder.storage_expired(point, loan, owner);
+    }
+
+    fn assumption(&mut self, assumption: AssumptionId) {
+        self.collector.assumption(assumption);
+        self.recorder.assumption(assumption);
+    }
+
+    fn access(&mut self, access: Access) {
+        self.collector.access(access);
+    }
+
+    fn used(&mut self, point: Point, loans: impl Iterator<Item = LoanId>) {
+        self.recorder.used(point, loans);
+    }
+
+    fn dropped(&mut self, point: Point, kind: DropKind, loans: impl Iterator<Item = LoanId>) {
+        self.recorder.dropped(point, kind, loans);
+    }
+
+    fn exit(&mut self, reason: ExitKind, context: &Context<'_>, state: flow::State) {
+        self.collector.exit(reason, context, state);
+    }
 }
 
 struct Collector {
@@ -516,7 +677,7 @@ impl Reporter for Collector {
             self.summary.accesses.insert(access);
         }
     }
-    fn exit(&mut self, reason: ExitKind, context: &Context<'_>, state: &flow::State) {
+    fn exit(&mut self, reason: ExitKind, context: &Context<'_>, state: flow::State) {
         let index = match reason {
             ExitKind::Normal => 0,
             ExitKind::Panic => 1,
@@ -524,20 +685,23 @@ impl Reporter for Collector {
         };
         match &mut self.exits[index] {
             Some(previous) => {
-                previous.merge(state.clone());
+                previous.merge(state);
             }
-            slot => *slot = Some(state.clone()),
+            slot => *slot = Some(state),
         }
         let captured = self.exits[index].as_ref().unwrap().capture(context);
         match captured {
-            Some(value) => match reason {
+            Ok(value) => match reason {
                 ExitKind::Normal => self.summary.normal = Some(value),
                 ExitKind::Panic => self.summary.panic = Some(value),
                 ExitKind::Cancel => self.summary.cancel = Some(value),
             },
-            None => {
+            Err(error) => {
                 self.summary.complete = false;
-                self.summary.limited = true;
+                match error {
+                    flow::CaptureError::ResourceLimit => self.summary.limited = true,
+                    flow::CaptureError::Unrepresentable => self.summary.unrepresentable = true,
+                }
             }
         }
     }

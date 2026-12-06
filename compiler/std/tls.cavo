@@ -52,15 +52,15 @@ io::Error transport_error(Error error) {
 @effects(ffi) @bounded
 Result<void, Error> check_time(Option<time::Deadline> deadline) {
     return match (deadline) {
-        Option::Some(end) => if (end.elapsed()) { Result::Err(Error::Deadline) } else { Result::Ok(()) },
-        _ => Result::Ok(()),
+        .Some(end) => if (end.elapsed()) { Err(Error::Deadline) } else { Ok(()) },
+        _ => Ok(()),
     };
 }
 
 @effects() @bounded
 Result<&'a [u8], Error> prefix<'a>(&'a [u8] data, usize count) {
     return match (slice::range(data, 0, count)) {
-        Option::Some(bytes) => Result::Ok(bytes), _ => Result::Err(Error::Protocol),
+        .Some(bytes) => Ok(bytes), _ => Err(Error::Protocol),
     };
 }
 
@@ -76,20 +76,20 @@ pub struct ServerConfig { tls_backend::ServerContext context; }
 impl ClientConfig {
     @effects(Record)
     pub Result<Self, Error> system() {
-        return Result::Ok(Self { context: tls_backend::ClientContext::open("")? });
+        return Ok(Self { context: tls_backend::ClientContext::open("")? });
     }
 
     @effects(Record)
     pub Result<Self, Error> with_ca_file(&str pem) {
-        if (std::str::is_empty(pem)) { return Result::Err(Error::Configuration); }
-        return Result::Ok(Self { context: tls_backend::ClientContext::open(pem)? });
+        if (std::str::is_empty(pem)) { return Err(Error::Configuration); }
+        return Ok(Self { context: tls_backend::ClientContext::open(pem)? });
     }
 }
 
 impl ServerConfig {
     @effects(Record)
     pub Result<Self, Error> from_pem(&str chain, &str private_key, Alpn mode) {
-        return Result::Ok(Self {
+        return Ok(Self {
             context: tls_backend::ServerContext::open(chain, private_key, negotiate_http11(mode))?,
         });
     }

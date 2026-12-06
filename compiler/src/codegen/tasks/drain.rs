@@ -15,8 +15,13 @@ impl Emitter<'_, '_> {
         let head_slot = self.ir.offset(&slot, 8);
         let head = self.ir.temp(format!("load ptr, ptr {head_slot}, align 8"));
         if exit.requests_cancellation() {
+            // LINK_CANCEL wakes children through the group token. Publish
+            // every Cavo flag before a child can resume an interrupted wait.
+            self.for_records(&head, |emitter, record| {
+                emitter.mark_cancelled(record);
+                Ok(())
+            })?;
             self.checked_llam("llam_task_group_cancel", &group)?;
-            self.for_records(&head, Self::cancel_record)?;
         }
         let drained = self
             .ir
@@ -49,7 +54,6 @@ impl Emitter<'_, '_> {
             "llam_task_group_destroy",
             "llam_channel_destroy",
             "llam_cancel_token_destroy",
-            "llam_cancel_token_cancel",
         ] {
             self.llam(name, &format!("declare i32 @{name}(ptr)"))?;
         }

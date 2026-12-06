@@ -1,7 +1,7 @@
 use super::{
     frontend::dependencies,
     identity,
-    native::{Build, bundled::Bundled},
+    native::{Build, BuildResult, bundled::Bundled},
     receipt::Action,
     timing, trace,
 };
@@ -80,7 +80,7 @@ pub(super) fn build(
     ready: &[NativeView],
     requests: &BTreeSet<Request>,
     root: Option<&NativeView>,
-) -> Result<Vec<PackageObject>, String> {
+) -> BuildResult<Vec<PackageObject>> {
     let mut objects = Vec::with_capacity(requests.len());
     let mut prepared = None;
     for request in requests {
@@ -104,9 +104,7 @@ pub(super) fn build(
         }
         let program = prepared.as_mut().expect("prepared template");
         let artifact = program.specialize(build, request)?;
-        let object = session
-            .compile(&name, &artifact)
-            .map_err(|error| error.to_string())?;
+        let object = session.compile(&name, &artifact)?;
         Action {
             object: object.key(),
             data: Vec::new(),
@@ -236,7 +234,7 @@ impl<'a> Provider<'a> {
             },
             |compilation, _| {
                 let checked = if self.view.is_root() {
-                    compilation.check_cached_interface().map(|(hir, _)| hir)
+                    compilation.check_package_templates()
                 } else {
                     compilation.check_types()
                 };

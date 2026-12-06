@@ -31,22 +31,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Read the compiler's LLAM revision
-        if: runner.os == 'macOS'
-        id: sdk-pin
-        shell: bash
-        run: |
-          revision=$(sed -n 's/^pub const LLAM_REVISION: &str = "\([0-9a-f]\{40\}\)";$/\1/p' compiler/src/native/sdk.rs)
-          [[ $revision =~ ^[0-9a-f]{40}$ ]]
-          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
-      - name: Checkout pinned LLAM
-        if: runner.os == 'macOS'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: Feralthedogg/LLAM
-          ref: ${{ steps.sdk-pin.outputs.revision }}
-          path: target/cavo-ci/llam
-          persist-credentials: false
       - name: Install Linux native dependencies
         if: runner.os == 'Linux'
         run: |

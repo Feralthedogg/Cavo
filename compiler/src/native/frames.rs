@@ -8,7 +8,7 @@ const CODE: &str = "E-NATIVE-STACK-FRAME";
 
 /// One frame may use half of the default task stack. The other half holds its
 /// callers, its callees and the LLAM runtime calls made on the same stack.
-const FRAME_LIMIT: u64 = sdk::LLAM_DEFAULT_STACK_BYTES / 2;
+pub(super) const FRAME_LIMIT: u64 = sdk::LLAM_DEFAULT_STACK_BYTES / 2;
 
 /// Machine facts for the largest oversized frame. The pipeline knows only
 /// symbols; [`attribute`] maps them back to Cavo source afterwards.
@@ -20,10 +20,8 @@ pub(crate) struct Frame {
     object: Option<(String, u64)>,
 }
 
-pub(super) fn check(machine: &Path) -> Result<(), Error> {
-    let text = std::fs::read_to_string(machine)
-        .map_err(|error| failure("E-LLVM-MACHINE", error.to_string()))?;
-    match oversized(&text, FRAME_LIMIT) {
+pub(super) fn check(text: &str) -> Result<(), Error> {
+    match oversized(text, FRAME_LIMIT) {
         Some(frame) => Err(overflow(frame)),
         None => Ok(()),
     }

@@ -13,12 +13,28 @@ enum TcpConnectionStep { Begin(Isolation), Reply(TcpReply) }
 enum TcpSessionEnd { Commit, Rollback }
 
 impl TcpStore {
+    @effects(write_memory) @bounded
+    Result<void, DbError> check_health(&self) {
+        return match (*self) {
+            TcpStore::Memory(_) => Ok(()),
+            TcpStore::Durable(ref store) => store.check_health(),
+        };
+    }
+
     @effects() @bounded
     &'a Database scan_database<'a>(&'a self) {
         return match (*self) {
             TcpStore::Memory(ref store) => store,
             TcpStore::Durable(ref store) => &store.memory,
         };
+    }
+
+    @effects(StoreIo)
+    Result<Vec<ByteRow>, DbError> scan_page(&self, TcpScanRequest scan) {
+        self.check_health()?;
+        auto page = self.scan_database().pin_bytes(scan.query, scan.fetch_count())?;
+        self.check_health()?;
+        return Ok(move page);
     }
 
     @effects(StoreMut)
@@ -36,32 +52,32 @@ impl TcpStore {
 @effects(StoreAlloc)
 TcpReply tcp_value(Result<Option<Vec<u8>>, DbError> value) {
     return match (move value) {
-        Result::Ok(Option::Some(bytes)) => if (bytes.len() <= TCP_MAX_POINT_BYTES) {
+        .Ok(.Some(bytes)) => if (bytes.len() <= TCP_MAX_POINT_BYTES) {
             TcpReply::Value(move bytes)
         } else { TcpReply::Rejected(TcpError::FrameTooLarge) },
-        Result::Ok(Option::None) => TcpReply::Missing,
-        Result::Err(error) => TcpReply::Rejected(TcpError::Database(error)),
+        .Ok(.None) => TcpReply::Missing,
+        .Err(error) => TcpReply::Rejected(TcpError::Database(error)),
     };
 }
 
 @effects(StoreAlloc)
 TcpReply tcp_stamp(Result<u64, DbError> result) {
     return match (result) {
-        Result::Ok(stamp) => TcpReply::Stamp(stamp),
-        Result::Err(error) => TcpReply::Rejected(TcpError::Database(error)),
+        .Ok(stamp) => TcpReply::Stamp(stamp),
+        .Err(error) => TcpReply::Rejected(TcpError::Database(error)),
     };
 }
 
 @effects(StoreMut)
 TcpReply tcp_scan_reply(Result<Vec<ByteRow>, DbError> result, usize limit) {
     return match (move result) {
-        Result::Ok(found) => {
+        .Ok(found) => {
             auto rows = move found;
             bool more = rows.len() > limit;
             rows.truncate(limit);
             TcpReply::Page(TcpScanPage { rows: move rows, more })
         },
-        Result::Err(error) => TcpReply::Rejected(TcpError::Database(error)),
+        .Err(error) => TcpReply::Rejected(TcpError::Database(error)),
     };
 }
 
@@ -80,23 +96,26 @@ TcpReply respond_tcp_autocommit(&TcpStore store, TcpRequest request) {
             TcpStore::Memory(ref db) => tcp_stamp(db.delete_bytes(key)),
             TcpStore::Durable(ref db) => tcp_stamp(db.delete_bytes(key)),
         },
-        TcpRequest::Scan(scan) => tcp_scan_reply(store.scan_database().pin_bytes(scan.query, scan.fetch_count()), scan.limit),
+        TcpRequest::Scan(scan) => {
+            usize limit = scan.limit;
+            tcp_scan_reply(store.scan_page(move scan), limit)
+        },
         _ => TcpReply::Rejected(TcpError::NoSession),
     };
 }
 
 @effects(StoreAlloc)
 TcpReply stage_tcp_write(&mut Transaction tx, &[u8] key, Option<&[u8]> value, &mut usize remaining) {
-    usize value_len = match (value) { Option::Some(bytes) => slice::len(bytes), Option::None => 0 };
+    usize value_len = match (value) { .Some(bytes) => slice::len(bytes), .None => 0 };
     usize charge = WAL_ENTRY_PREFIX_BYTES + slice::len(key) + value_len;
     if (charge > *remaining) { return TcpReply::Rejected(TcpError::TransactionTooLarge); }
     auto staged = match (value) {
-        Option::Some(bytes) => tx.put_bytes(key, bytes),
-        Option::None => tx.delete_bytes(key),
+        .Some(bytes) => tx.put_bytes(key, bytes),
+        .None => tx.delete_bytes(key),
     };
     return match (staged) {
-        Result::Ok(_) => { *remaining -= charge; TcpReply::Unit },
-        Result::Err(error) => TcpReply::Rejected(TcpError::Database(error)),
+        .Ok(_) => { *remaining -= charge; TcpReply::Unit },
+        .Err(error) => TcpReply::Rejected(TcpError::Database(error)),
     };
 }
 
@@ -104,8 +123,8 @@ TcpReply stage_tcp_write(&mut Transaction tx, &[u8] key, Option<&[u8]> value, &m
 TcpReply respond_tcp_transaction(&mut Transaction tx, TcpRequest request, &mut usize remaining) {
     return match (move request) {
         TcpRequest::Get(key) => tcp_value(tx.get_bytes(key)),
-        TcpRequest::Put(key, value) => stage_tcp_write(tx, key, Option::Some(value), remaining),
-        TcpRequest::Delete(key) => stage_tcp_write(tx, key, Option::None, remaining),
+        TcpRequest::Put(key, value) => stage_tcp_write(tx, key, Some(value), remaining),
+        TcpRequest::Delete(key) => stage_tcp_write(tx, key, None, remaining),
         TcpRequest::Scan(scan) => tcp_scan_reply(tx.query_bytes(scan.query, scan.fetch_count()), scan.limit),
         _ => TcpReply::Rejected(TcpError::SessionActive),
     };
@@ -116,19 +135,21 @@ Result<TcpSessionEnd, TcpError> drive_tcp_transaction(&mut net::TcpStream stream
                                                       &TcpServerState server) {
     send_tcp_reply(stream, TcpReply::Stamp(tx.snapshot()), server.timeout)?;
     usize remaining = TCP_SESSION_BYTES;
-    while (true) {
+    loop {
         auto reply = {
             auto reassembly = TcpReassembly { budget: &server.budget, reserved: 0 };
             auto frame = read_tcp_request_frame(stream, &mut reassembly, tcp_deadline(server.timeout)?)?;
+            server.store.check_health()?;
             match (decode_tcp_request(&frame)?) {
-                TcpRequest::Commit => { return Result::Ok(TcpSessionEnd::Commit); },
-                TcpRequest::Rollback => { return Result::Ok(TcpSessionEnd::Rollback); },
+                TcpRequest::Commit => { return Ok(TcpSessionEnd::Commit); },
+                TcpRequest::Rollback => { return Ok(TcpSessionEnd::Rollback); },
                 request => respond_tcp_transaction(tx, move request, &mut remaining),
             }
         };
+        server.store.check_health()?;
         send_tcp_reply(stream, move reply, server.timeout)?;
     }
-    return Result::Err(TcpError::Closed);
+    return Err(TcpError::Closed);
 }
 
 // The connection task owns the transaction. Even a failed BEGIN reply or a
@@ -137,19 +158,19 @@ Result<TcpSessionEnd, TcpError> drive_tcp_transaction(&mut net::TcpStream stream
 @effects(StoreIo)
 Result<void, TcpError> run_tcp_transaction(&mut net::TcpStream stream, &TcpServerState server, Isolation isolation) {
     auto tx = match (server.store.begin(isolation)) {
-        Result::Ok(opened) => move opened,
-        Result::Err(error) => { return send_tcp_reply(stream, TcpReply::Rejected(TcpError::Database(error)), server.timeout); },
+        .Ok(opened) => move opened,
+        .Err(error) => { return send_tcp_reply(stream, TcpReply::Rejected(TcpError::Database(error)), server.timeout); },
     };
     match (drive_tcp_transaction(stream, &mut tx, server)) {
-        Result::Err(error) => { tx.abort(); return Result::Err(move error); },
-        Result::Ok(TcpSessionEnd::Rollback) => { tx.abort(); return send_tcp_reply(stream, TcpReply::Unit, server.timeout); },
-        Result::Ok(TcpSessionEnd::Commit) => {},
-    };
+        .Err(error) => { tx.abort(); return Err(move error); },
+        .Ok(TcpSessionEnd::Rollback) => { tx.abort(); return send_tcp_reply(stream, TcpReply::Unit, server.timeout); },
+        .Ok(TcpSessionEnd::Commit) => {},
+    }
     auto committed = match (server.store) {
         TcpStore::Memory(_) => tx.commit(),
         TcpStore::Durable(ref db) => match (tx.prepare_wal()) {
-            Result::Ok(plan) => db.submit_plan(move plan),
-            Result::Err(error) => Result::Err(error),
+            .Ok(plan) => db.submit_plan(move plan),
+            .Err(error) => Err(error),
         },
     };
     return send_tcp_reply(stream, tcp_stamp(committed), server.timeout);
@@ -157,7 +178,7 @@ Result<void, TcpError> run_tcp_transaction(&mut net::TcpStream stream, &TcpServe
 
 @effects(StoreIo)
 Result<void, TcpError> run_tcp_connection(net::TcpStream stream, &TcpServerState server) {
-    while (true) {
+    loop {
         auto step = {
             auto reassembly = TcpReassembly { budget: &server.budget, reserved: 0 };
             auto frame = read_tcp_request_frame(&mut stream, &mut reassembly, tcp_deadline(server.timeout)?)?;
@@ -169,19 +190,19 @@ Result<void, TcpError> run_tcp_connection(net::TcpStream stream, &TcpServerState
         match (move step) {
             TcpConnectionStep::Begin(isolation) => { run_tcp_transaction(&mut stream, server, isolation)?; },
             TcpConnectionStep::Reply(reply) => { send_tcp_reply(&mut stream, move reply, server.timeout)?; },
-        };
+        }
     }
-    return Result::Ok(());
+    return Ok(());
 }
 
 struct TcpWorker { sync::Arc<TcpServerState> server; channel::Receiver<net::TcpStream> connections; }
 
 @effects(StoreIo)
 void tcp_worker(TcpWorker worker) {
-    while (true) {
+    loop {
         auto stream = match (worker.connections.recv()) {
-            Option::Some(next) => move next,
-            Option::None => { return; },
+            .Some(next) => move next,
+            .None => { return; },
         };
         // A peer's I/O or protocol failure ends only that connection.
         auto finished = run_tcp_connection(move stream, worker.server.get());
@@ -193,19 +214,25 @@ struct TcpAcceptor { net::TcpListener listener; channel::Sender<net::TcpStream> 
 @effects(StoreIo)
 Result<void, TcpError> tcp_accept(TcpAcceptor acceptor) {
     defer { acceptor.connections.close(); }
-    while (true) {
-        auto stream = acceptor.listener.accept()?;
-        match (acceptor.connections.send(move stream)) {
-            Result::Ok(_) => {},
-            Result::Err(failed) => {
-                return match (failed.kind) {
-                    channel::SendErrorKind::Closed => Result::Err(TcpError::Closed),
-                    channel::SendErrorKind::Allocation => Result::Err(TcpError::Database(DbError::Capacity)),
-                };
+    loop {
+        auto stream = match (acceptor.listener.accept()) {
+            .Ok(stream) => move stream,
+            .Err(error) => {
+                if (net::retry_accept(error)) { continue; }
+                return Err(TcpError::Io(error));
             },
         };
+        match (acceptor.connections.send(move stream)) {
+            .Ok(_) => {},
+            .Err(failed) => {
+                return match (failed.kind) {
+                    channel::SendErrorKind::Closed => Err(TcpError::Closed),
+                    channel::SendErrorKind::Allocation => Err(TcpError::Database(DbError::Capacity)),
+                };
+            },
+        }
     }
-    return Result::Ok(());
+    return Ok(());
 }
 
 struct TcpServerTasks { task::Supervisor supervisor; }
@@ -220,7 +247,7 @@ impl Drop for TcpServerTasks {
 Result<TcpServer, TcpError> start_tcp_server(TcpStore store, net::SocketAddr address, usize workers,
                                             TcpServerOptions options) {
     if (workers == 0 || workers > TCP_MAX_WORKERS || options.request_timeout.as_nanos() == 0) {
-        return Result::Err(TcpError::Database(DbError::Invalid));
+        return Err(TcpError::Database(DbError::Invalid));
     }
     tcp_deadline(options.request_timeout)?;
     auto listener = net::TcpListener::bind(address)?;
@@ -231,22 +258,22 @@ Result<TcpServer, TcpError> start_tcp_server(TcpStore store, net::SocketAddr add
         budget: TcpReassemblyBudget { capacity: options.max_reassembly_bytes, used: atomic::Atomic::new(0usize) },
     };
     auto shared = match (sync::Arc::new(move state)) {
-        Result::Ok(handle) => move handle,
-        Result::Err(_) => { return Result::Err(TcpError::Database(DbError::Capacity)); },
+        .Ok(handle) => move handle,
+        .Err(_) => { return Err(TcpError::Database(DbError::Capacity)); },
     };
     auto pipe = channel::bounded::<net::TcpStream>(workers)?;
     auto tasks = TcpServerTasks { supervisor: task::Supervisor::new()? };
     for (usize i = 0; i < workers; i += 1) {
         auto worker = TcpWorker { server: shared.clone(), connections: pipe.receiver.clone() };
         match (tasks.supervisor.spawn_fn(tcp_worker, move worker, NO_DEADLINE)) {
-            Result::Ok(started) => {},
-            Result::Err(_) => { return Result::Err(TcpError::Database(DbError::Exhausted)); },
-        };
+            .Ok(started) => {},
+            .Err(_) => { return Err(TcpError::Database(DbError::Exhausted)); },
+        }
     }
     auto acceptor = TcpAcceptor { listener: move listener, connections: move pipe.sender };
     return match (tasks.supervisor.spawn_fn(tcp_accept, move acceptor, NO_DEADLINE)) {
-        Result::Ok(started) => Result::Ok(TcpServer { tasks: move tasks, acceptor: move started, port }),
-        Result::Err(_) => Result::Err(TcpError::Database(DbError::Exhausted)),
+        .Ok(started) => Ok(TcpServer { tasks: move tasks, acceptor: move started, port }),
+        .Err(_) => Err(TcpError::Database(DbError::Exhausted)),
     };
 }
 
@@ -280,9 +307,9 @@ impl TcpServer {
     @effects(StoreIo)
     pub Result<void, TcpError> shutdown(&self) {
         if (self.tasks.supervisor.shutdown().is_err()) {
-            return Result::Err(TcpError::Database(DbError::Failed));
+            return Err(TcpError::Database(DbError::Failed));
         }
-        return Result::Ok(());
+        return Ok(());
     }
 
     // Keep the service running until accept stops or the caller is cancelled.
@@ -290,12 +317,12 @@ impl TcpServer {
     pub Result<void, TcpError> wait(move self) {
         auto outcome = self.acceptor.join();
         if (self.tasks.supervisor.shutdown().is_err()) {
-            return Result::Err(TcpError::Database(DbError::Failed));
+            return Err(TcpError::Database(DbError::Failed));
         }
         return match (move outcome) {
-            Result::Ok(result) => move result,
-            Result::Err(task::TaskError::Cancelled) => Result::Ok(()),
-            Result::Err(task::TaskError::Panicked) => Result::Err(TcpError::Database(DbError::Failed)),
+            .Ok(result) => move result,
+            .Err(task::TaskError::Cancelled) => Ok(()),
+            .Err(task::TaskError::Panicked) => Err(TcpError::Database(DbError::Failed)),
         };
     }
 }

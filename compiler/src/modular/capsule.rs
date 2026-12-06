@@ -5,7 +5,7 @@ mod native;
 mod package;
 pub(crate) use effects::EffectEdits;
 pub(crate) use native::NativeView;
-pub(crate) use package::{CheckedInterface, PackageProof};
+pub(crate) use package::{CheckedInterface, InterfaceCheck, PackageProof};
 
 use crate::contracts::Trust;
 use crate::{
@@ -614,52 +614,17 @@ pub(crate) fn drop_impl_methods(hir: &hir::Program) -> BTreeSet<hir::DefId> {
         .collect()
 }
 
-pub(crate) fn checked_frames(
-    compilation: &Compilation,
-    hir: &mut hir::Program,
-    mir: &crate::mir::Program,
-) -> Result<BTreeSet<hir::DefId>, String> {
-    let analysis = compilation.mir_analysis.as_ref().expect("checked MIR");
-    if hir.tasks.scopes.is_empty() {
-        let frames = crate::tasks::independent_frames(
-            mir,
-            hir,
-            &compilation.symbols,
-            &analysis.effects.functions,
-            &analysis.contracts,
-        )?;
-        if !frames.assumptions.is_empty() {
-            return Err("package has trusted task frames".into());
-        }
-        return Ok(frames.established);
-    }
-
-    // With scoped tasks, MIR analysis already checked every function's frame.
-    // The caller has rejected diagnostics and must keep deferred bodies visible.
-    if !analysis.tasks.assumptions.is_empty() {
-        return Err("package has trusted task frames".into());
-    }
-    let deferred: BTreeSet<_> = analysis.tasks.deferred.iter().map(|&(id, _)| id).collect();
-    Ok(mir
-        .functions
-        .iter()
-        .map(|body| body.definition)
-        .filter(|definition| !deferred.contains(definition))
-        .collect())
-}
-
 pub(crate) fn bundled_exports(
     compilation: &Compilation,
-    hir: &mut hir::Program,
-    mir: &crate::mir::Program,
+    hir: &hir::Program,
+    frames: &BTreeSet<hir::DefId>,
     files: &BTreeSet<FileId>,
     concrete: Option<&BTreeSet<hir::DefId>>,
 ) -> Result<BTreeSet<hir::DefId>, String> {
-    let frames = checked_frames(compilation, hir, mir)?;
     let removable = if let Some(concrete) = concrete {
-        certified_removals(compilation, hir, &frames, false, files, concrete)?
+        certified_removals(compilation, hir, frames, false, files, concrete)?
     } else {
-        header_removals(compilation, hir, &frames, false)?
+        header_removals(compilation, hir, frames, false)?
     };
     // A consumer may need a concrete local body for a vtable slot.
     let trait_methods: BTreeSet<_> = hir

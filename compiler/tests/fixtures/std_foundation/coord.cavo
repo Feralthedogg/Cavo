@@ -27,18 +27,18 @@ i32 coordination() {
     auto once = sync::Once::new();
     scope {
         auto worker = match (spawn initialize(&once)) {
-            Result::Ok(handle) => move handle, _ => { return 10; },
+            .Ok(handle) => move handle, _ => { return 10; },
         };
         if (worker.join().is_ok()) { return 11; }
     }
     if (once.is_completed() || !once.call_once(noop) || once.call_once(noop)) { return 12; }
 
     auto barrier = match (sync::Barrier::new(2)) {
-        Option::Some(barrier) => move barrier, _ => { return 13; },
+        .Some(barrier) => move barrier, _ => { return 13; },
     };
     scope {
         auto worker = match (spawn barrier_worker(&barrier)) {
-            Result::Ok(handle) => move handle, _ => { return 14; },
+            .Ok(handle) => move handle, _ => { return 14; },
         };
         barrier.wait();
         barrier.wait();
@@ -59,12 +59,12 @@ i32 coordination() {
 
 void briefly_yield() {
     auto delay = match (time::Duration::from_millis(3)) {
-        Option::Some(delay) => delay, _ => { return; },
+        .Some(delay) => delay, _ => { return; },
     };
     match (time::Deadline::after(delay)) {
-        Option::Some(deadline) => { time::sleep_until(deadline); },
-        Option::None => {},
-    };
+        .Some(deadline) => { time::sleep_until(deadline); },
+        .None => {},
+    }
 }
 
 i32 compete_for_once(&sync::Once once, &sync::Latch ready) {
@@ -78,11 +78,11 @@ i32 concurrent_once() {
     auto ready = sync::Latch::new(2);
     scope {
         auto worker = match (spawn compete_for_once(&once, &ready)) {
-            Result::Ok(task) => move task, _ => { return 62; },
+            .Ok(task) => move task, _ => { return 62; },
         };
         i32 local = compete_for_once(&once, &ready);
         i32 remote = match (worker.join()) {
-            Result::Ok(value) => value, _ => { return 63; },
+            .Ok(value) => value, _ => { return 63; },
         };
         if (local + remote != 1) { return 64; }
     }
@@ -101,17 +101,17 @@ i32 cancelled_waiter() {
     auto held = gate.acquire(1);
     scope {
         auto leaving = match (spawn wait_for_permit(&gate, &started)) {
-            Result::Ok(task) => move task, _ => { return 50; },
+            .Ok(task) => move task, _ => { return 50; },
         };
         auto staying = match (spawn wait_for_permit(&gate, &started)) {
-            Result::Ok(task) => move task, _ => { return 51; },
+            .Ok(task) => move task, _ => { return 51; },
         };
         started.wait();
         briefly_yield();
         leaving.cancel();
-        if (!match (leaving.join()) { Result::Err(task::TaskError::Cancelled) => true, _ => false }) { return 52; }
+        if (!match (leaving.join()) { .Err(task::TaskError::Cancelled) => true, _ => false }) { return 52; }
         mem::drop(move held);
-        if (!match (staying.join()) { Result::Ok(0) => true, _ => false }) { return 53; }
+        if (!match (staying.join()) { .Ok(0) => true, _ => false }) { return 53; }
     }
     return if (gate.available() == 1) { 0 } else { 54 };
 }
@@ -130,65 +130,65 @@ i32 try_in_parallel(&sync::Semaphore gate, &sync::Barrier start) {
 i32 semaphore_contention() {
     auto gate = sync::Semaphore::new(3);
     auto start = match (sync::Barrier::new(3)) {
-        Option::Some(start) => move start, _ => { return 55; },
+        .Some(start) => move start, _ => { return 55; },
     };
     scope {
         auto first = match (spawn try_in_parallel(&gate, &start)) {
-            Result::Ok(task) => move task, _ => { return 56; },
+            .Ok(task) => move task, _ => { return 56; },
         };
         auto second = match (spawn try_in_parallel(&gate, &start)) {
-            Result::Ok(task) => move task, _ => { return 57; },
+            .Ok(task) => move task, _ => { return 57; },
         };
         if (try_in_parallel(&gate, &start) != 0) { return 58; }
-        if (!match (first.join()) { Result::Ok(0) => true, _ => false }) { return 59; }
-        if (!match (second.join()) { Result::Ok(0) => true, _ => false }) { return 60; }
+        if (!match (first.join()) { .Ok(0) => true, _ => false }) { return 59; }
+        if (!match (second.join()) { .Ok(0) => true, _ => false }) { return 60; }
     }
     return if (gate.available() == 3) { 0 } else { 61 };
 }
 
 i32 once_storage() {
     auto cell = match (sync::OnceLock::<i32>::new()) {
-        Result::Ok(value) => move value, _ => { return 20; },
+        .Ok(value) => move value, _ => { return 20; },
     };
     if (cell.get().is_some()) { return 21; }
     {
         auto value = cell.get_or_init(forty_two);
-        if (!match (value.get()) { Option::Some(number) => *number == 42, _ => false }) { return 22; }
+        if (!match (value.get()) { .Some(number) => *number == 42, _ => false }) { return 22; }
     }
-    if (!match (cell.set(11)) { Result::Err(11) => true, _ => false }) { return 23; }
+    if (!match (cell.set(11)) { .Err(11) => true, _ => false }) { return 23; }
     return 0;
 }
 
 i32 inline_storage() {
     auto inline = alloc::ArrayVec::<Box<i32>, 1>::new();
-    auto value = match (Box::new(19)) { Result::Ok(data) => move data, _ => { return 31; } };
+    auto value = match (Box::new(19)) { .Ok(data) => move data, _ => { return 31; } };
     if (inline.push(move value).is_err()) { return 32; }
-    auto extra = match (Box::new(31)) { Result::Ok(data) => move data, _ => { return 33; } };
+    auto extra = match (Box::new(31)) { .Ok(data) => move data, _ => { return 33; } };
     if (inline.push(move extra).is_ok() || inline.len() != 1) { return 34; }
-    if (!match (inline.pop()) { Option::Some(value) => *value.get() == 19, _ => false }) { return 35; }
+    if (!match (inline.pop()) { .Some(value) => *value.get() == 19, _ => false }) { return 35; }
     auto small = alloc::SmallVec::<i32, 2>::new();
     if (small.push(1).is_err() || small.push(2).is_err() || small.spilled()) { return 36; }
     if (small.push(3).is_err() || !small.spilled() || small.len() != 3) { return 37; }
-    if (!match (small.pop()) { Option::Some(3) => true, _ => false }) { return 38; }
+    if (!match (small.pop()) { .Some(3) => true, _ => false }) { return 38; }
     return 0;
 }
 
 i32 pool_storage() {
     auto bump = match (alloc::BumpAllocator::with_capacity(48)) {
-        Result::Ok(value) => move value, _ => { return 40; },
+        .Ok(value) => move value, _ => { return 40; },
     };
     auto first = bump.allocate(7, 1);
     auto second = match (bump.allocate(9, 16)) {
-        Option::Some(block) => move block, _ => { return 41; },
+        .Some(block) => move block, _ => { return 41; },
     };
     if (first.is_none() || second.offset() != 16 || bump.used() != 25) { return 42; }
     if (bump.allocate(100, 8).is_some() || bump.allocate(1, 3).is_some()) { return 43; }
     if (!bump.reset() || bump.get(&second).is_some()) { return 44; }
 
     auto pool = match (alloc::FixedPool::<i32>::new(1)) {
-        Result::Ok(value) => move value, _ => { return 45; },
+        .Ok(value) => move value, _ => { return 45; },
     };
-    auto handle = match (pool.insert(32)) { Result::Ok(handle) => move handle, _ => { return 46; } };
+    auto handle = match (pool.insert(32)) { .Ok(handle) => move handle, _ => { return 46; } };
     if (pool.insert(1).is_ok() || pool.remove(&handle).is_none() || pool.get(&handle).is_some()) { return 47; }
     if (pool.insert(14).is_err() || pool.len() != 1) { return 48; }
     return 0;

@@ -41,7 +41,7 @@ impl Hasher for DefaultHasher {
 impl<T: Copy> Copy for Option<T> {}
 impl<T> Option<T> {
     @effects() @bounded
-    pub bool is_some(&self) { return match (*self) { Option::Some(_) => true, Option::None => false }; }
+    pub bool is_some(&self) { return match (*self) { .Some(_) => true, .None => false }; }
 
     @effects() @bounded
     pub bool is_none(&self) { return !self.is_some(); }
@@ -50,7 +50,7 @@ impl<T> Option<T> {
 impl<T: Copy, E: Copy> Copy for Result<T, E> {}
 impl<T, E> Result<T, E> {
     @effects() @bounded
-    pub bool is_ok(&self) { return match (*self) { Result::Ok(_) => true, Result::Err(_) => false }; }
+    pub bool is_ok(&self) { return match (*self) { .Ok(_) => true, .Err(_) => false }; }
 
     @effects() @bounded
     pub bool is_err(&self) { return !self.is_ok(); }
@@ -166,59 +166,59 @@ impl Eq for str {}
 
 // Primitive clones preserve value semantics without allocation.
 impl Clone for i8 { @effects() @bounded Self clone(&self) { return *self; } }
-impl TryClone for i8 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl TryClone for i8 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Ok(*self); } }
 impl Clone for i16 { @effects() @bounded Self clone(&self) { return *self; } }
-impl TryClone for i16 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl TryClone for i16 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Ok(*self); } }
 impl Clone for i32 { @effects() @bounded Self clone(&self) { return *self; } }
-impl TryClone for i32 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl TryClone for i32 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Ok(*self); } }
 impl Clone for i64 { @effects() @bounded Self clone(&self) { return *self; } }
-impl TryClone for i64 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl TryClone for i64 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Ok(*self); } }
 impl Clone for i128 { @effects() @bounded Self clone(&self) { return *self; } }
-impl TryClone for i128 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl TryClone for i128 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Ok(*self); } }
 impl Clone for isize { @effects() @bounded Self clone(&self) { return *self; } }
-impl TryClone for isize { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl TryClone for isize { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Ok(*self); } }
 impl Clone for u8 { @effects() @bounded Self clone(&self) { return *self; } }
-impl TryClone for u8 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl TryClone for u8 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Ok(*self); } }
 impl Clone for u16 { @effects() @bounded Self clone(&self) { return *self; } }
-impl TryClone for u16 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl TryClone for u16 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Ok(*self); } }
 impl Clone for u32 { @effects() @bounded Self clone(&self) { return *self; } }
-impl TryClone for u32 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl TryClone for u32 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Ok(*self); } }
 impl Clone for u64 { @effects() @bounded Self clone(&self) { return *self; } }
-impl TryClone for u64 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl TryClone for u64 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Ok(*self); } }
 impl Clone for u128 { @effects() @bounded Self clone(&self) { return *self; } }
-impl TryClone for u128 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl TryClone for u128 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Ok(*self); } }
 impl Clone for usize { @effects() @bounded Self clone(&self) { return *self; } }
-impl TryClone for usize { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl TryClone for usize { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Ok(*self); } }
 impl Clone for bool { @effects() @bounded Self clone(&self) { return *self; } }
-impl TryClone for bool { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl TryClone for bool { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Ok(*self); } }
 impl Clone for char { @effects() @bounded Self clone(&self) { return *self; } }
-impl TryClone for char { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
-impl Clone for void { @effects() @bounded Self clone(&self) { return (); } }
-impl TryClone for void { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(()); } }
+impl TryClone for char { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Ok(*self); } }
+impl Clone for void { @effects() @bounded Self clone(&self) { return; } }
+impl TryClone for void { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Ok(()); } }
 impl Clone for f32 { @effects() @bounded Self clone(&self) { return *self; } }
-impl TryClone for f32 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl TryClone for f32 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Ok(*self); } }
 impl Clone for f64 { @effects() @bounded Self clone(&self) { return *self; } }
-impl TryClone for f64 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl TryClone for f64 { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Ok(*self); } }
 
 impl<'a, T> Clone for &'a T { @effects() @bounded Self clone(&self) { return *self; } }
 impl Clone for AllocError { @effects() @bounded Self clone(&self) { return *self; } }
-impl TryClone for AllocError { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl TryClone for AllocError { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Ok(*self); } }
 impl Clone for IoError { @effects() @bounded Self clone(&self) { return *self; } }
-impl TryClone for IoError { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
-impl<'a, T> TryClone for &'a T { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl TryClone for IoError { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Ok(*self); } }
+impl<'a, T> TryClone for &'a T { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Ok(*self); } }
 impl<T: Copy, const usize N> Clone for T[N] { @effects() @bounded Self clone(&self) { return *self; } }
-impl<T: Copy, const usize N> TryClone for T[N] { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Result::Ok(*self); } }
+impl<T: Copy, const usize N> TryClone for T[N] { @effects() @bounded Result<Self, AllocError> try_clone(&self) { return Ok(*self); } }
 impl<T: Clone> Clone for Option<T> {
-    Self clone(&self) { return match (*self) { Option::Some(ref value) => Option::Some(std::prelude::Clone::clone(value)), Option::None => Option::None }; }
+    Self clone(&self) { return match (*self) { .Some(ref value) => Some(std::prelude::Clone::clone(value)), .None => None }; }
 }
 impl<T: TryClone> TryClone for Option<T> {
-    Result<Self, AllocError> try_clone(&self) { return Result::Ok(match (*self) { Option::Some(ref value) => Option::Some(std::prelude::TryClone::try_clone(value)?), Option::None => Option::None }); }
+    Result<Self, AllocError> try_clone(&self) { return Ok(match (*self) { .Some(ref value) => Some(std::prelude::TryClone::try_clone(value)?), .None => None }); }
 }
 impl<T: Clone, E: Clone> Clone for Result<T, E> {
-    Self clone(&self) { return match (*self) { Result::Ok(ref value) => Result::Ok(std::prelude::Clone::clone(value)), Result::Err(ref error) => Result::Err(std::prelude::Clone::clone(error)) }; }
+    Self clone(&self) { return match (*self) { .Ok(ref value) => Ok(std::prelude::Clone::clone(value)), .Err(ref error) => Err(std::prelude::Clone::clone(error)) }; }
 }
 impl<T: TryClone, E: TryClone> TryClone for Result<T, E> {
-    Result<Self, AllocError> try_clone(&self) { return Result::Ok(match (*self) { Result::Ok(ref value) => Result::Ok(std::prelude::TryClone::try_clone(value)?), Result::Err(ref error) => Result::Err(std::prelude::TryClone::try_clone(error)?) }); }
+    Result<Self, AllocError> try_clone(&self) { return Ok(match (*self) { .Ok(ref value) => Ok(std::prelude::TryClone::try_clone(value)?), .Err(ref error) => Err(std::prelude::TryClone::try_clone(error)?) }); }
 }
 
 // Signed magnitude is formed in the negative domain, including i128::MIN.

@@ -25,8 +25,8 @@ static void finalize_io(void)
 
 #if defined(CAVO_WITH_LLAM)
 #include <llam/managed.h>
-#if LLAM_VERSION_MAJOR != 3 || LLAM_VERSION_MINOR != 0 || LLAM_VERSION_PATCH != 1
-#error Cavo requires the pinned LLAM 3.0.1 runtime SDK
+#if LLAM_VERSION_MAJOR != 3 || LLAM_VERSION_MINOR != 1 || LLAM_VERSION_PATCH != 0
+#error Cavo requires the pinned LLAM 3.1.0 runtime SDK
 #endif
 #if LLAM_ABI_VERSION_MAJOR != 2 || LLAM_ABI_VERSION_MINOR != 7
 #error Cavo requires LLAM public ABI 2.7

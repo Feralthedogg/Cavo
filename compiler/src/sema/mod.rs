@@ -13,7 +13,7 @@ mod names;
 mod visibility;
 mod where_clause;
 pub(crate) use moves::suggest_copy;
-pub(crate) use moves::{requires_execution_mir, validate as validate_moves};
+pub(crate) use moves::validate as validate_moves;
 mod atomic;
 mod attributes;
 mod cell;
@@ -35,14 +35,33 @@ pub(crate) use discriminants::enum_discriminants;
 pub(crate) use traits::validate_destructors;
 
 use crate::{
+    compilation::Cancelled,
     diagnostic::{Diagnostic, report},
-    hir::{self, DefId, DefinitionKind as D, ModuleId},
+    hir::{self, DefId, DefinitionKind as D, ModuleId, properties::Structural},
     source::{SourceMap, Span},
     symbol::{Interner, Symbol},
     syntax::ast::{self, Ast, GenericParam, ItemKind, Name, TypeKind, Visibility},
     types::{Region, Ty, TyId, TypeContext},
 };
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    rc::Rc,
+    sync::atomic::AtomicBool,
+};
+
+struct LoopState {
+    first_local: usize,
+    has_break: bool,
+}
+
+impl LoopState {
+    fn new(first_local: usize) -> Self {
+        Self {
+            first_local,
+            has_break: false,
+        }
+    }
+}
 
 fn package_identity(
     program: &hir::Program,
@@ -72,12 +91,16 @@ pub fn check(
             bundled: &Default::default(),
             omit_bundled_bodies: false,
             native_function_roots: None,
-            editor_body: None,
+            editor_bodies: None,
+            editor_types: None,
+            cancel: None,
             navigation: None,
+            warnings: None,
         },
         &Default::default(),
         false,
     )
+    .expect("ordinary semantic checking has no cancellation signal")
 }
 
 pub(crate) struct ModuleProviders<'a> {
@@ -88,22 +111,17 @@ pub(crate) struct ModuleProviders<'a> {
     pub bundled: &'a std::collections::BTreeSet<crate::source::FileId>,
     pub omit_bundled_bodies: bool,
     pub native_function_roots: Option<&'a std::collections::HashSet<Span>>,
-    pub editor_body: Option<Span>,
+    pub editor_bodies: Option<&'a HashSet<Span>>,
+    pub editor_types: Option<TypeContext>,
+    pub cancel: Option<&'a AtomicBool>,
     pub navigation: Option<&'a mut Navigation>,
+    pub warnings: Option<&'a mut Vec<Diagnostic>>,
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct Navigation {
-    pub definitions: HashMap<Span, DefId>,
-    pub fields: HashMap<Span, FieldReference>,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct FieldReference {
-    pub definition: Span,
-    pub ty: TyId,
-    pub shorthand: bool,
-}
+mod module_lookup;
+mod navigation;
+pub(crate) use module_lookup::{ModuleLookup, path_member_owner, visible_from};
+pub(crate) use navigation::{FieldReference, LocalReference, Navigation};
 
 pub(crate) fn check_with_modules(
     ast: &Ast,
@@ -113,80 +131,42 @@ pub(crate) fn check_with_modules(
     providers: ModuleProviders<'_>,
     derives: &crate::derive::Expansion,
     capture_interface_effects: bool,
-) -> hir::Program {
+) -> Result<hir::Program, Cancelled> {
+    Cancelled::checkpoint(providers.cancel)?;
     let mut context = Context::new(ast, sources, symbols, diagnostics, providers.verified);
+    if let Some(types) = providers.editor_types {
+        context.program.types = types;
+    }
     context.navigation = providers.navigation;
+    context.warnings = providers.warnings;
     if let Some(navigation) = &mut context.navigation {
-        **navigation = Navigation::default();
+        navigation.clear_resolution();
     }
     if capture_interface_effects {
         context.program.modular.interface_effects = Some(Default::default());
     }
-    context.check_source_names();
-    if !context.diagnostics.is_empty() {
-        return context.program;
+    if !context.resolve_declarations(providers.bundled, derives) {
+        return Ok(context.finish());
     }
-    context.collect();
-    if !context.resolve_effect_aliases() {
-        return context.program;
-    }
-    context.collect_trait_members();
-    context
-        .record_indices
-        .resize(context.program.definitions.len(), None);
-    context.prepare_implementations();
-    context.prepare_associated_types();
-    context.signatures();
-    context.register_task_roles();
-    context.register_owned_role();
-    context.register_vector_role();
-    context.register_owned_string_role();
-    context.register_atomic_roles();
-    context.register_cell_role();
-    context.register_shared_roles();
-    context.register_lock_roles();
-    context.register_channel_roles();
-    context.register_local_key();
-    context.register_supervised();
-    context.result_item = body::result_item(&mut context);
-    context.option_item = body::option_item(&mut context);
-    context.program.tasks.result = context.result_item;
-    context.program.option = context.option_item;
-    context.register_select_roles();
-    context.register_contract_roles(providers.bundled);
-    context.validate_task_intrinsics();
-    context.validate_owned_intrinsics();
-    context.validate_vector_intrinsics();
-    context.check_constant_declarations();
-    context.check_attribute_constants();
-    context.check_enum_discriminants();
-    context.check_assert_declarations();
-    context.validate_implementations();
-    context.validate_local_snapshots();
-    context.validate_cell_cleanup();
-    context.validate_shared_cleanup();
-    context.validate_lock_cleanup();
-    context.validate_channel_cleanup();
-    context.check_api_visibility();
-    context.validate_debug_implementations(derives);
-    context.bind_core_derives(derives);
-    context.register_modular_contracts();
-    context.bind_callable_contracts();
-    context.bind_verified_modules();
-    context.record_cycles();
-    if let Some(body) = providers.editor_body {
-        context.check_editor_bodies(body);
-        return context.program;
+    Cancelled::checkpoint(providers.cancel)?;
+    context.index_method_receivers();
+    if let Some(bodies) = providers.editor_bodies {
+        context.check_editor_bodies(bodies);
+        return Ok(context.finish());
     } else if let Some(roots) = providers.native_function_roots {
         context.check_native_bodies(roots);
     } else {
-        context.check_bodies(providers.omit_bundled_bodies.then_some(providers.bundled));
+        context.check_bodies(
+            providers.omit_bundled_bodies.then_some(providers.bundled),
+            providers.cancel,
+        )?;
     }
+    Cancelled::checkpoint(providers.cancel)?;
     context.validate_trait_contracts();
     tasks::validate_callable_identities(&mut context);
     tasks::validate_escapes(&mut context);
     context.check_instantiated_assertions();
-    context.program
+    Ok(context.finish())
 }
 
 struct Context<'a> {
@@ -199,11 +179,10 @@ struct Context<'a> {
     sources: &'a SourceMap,
     symbols: &'a Interner,
     diagnostics: &'a mut Vec<Diagnostic>,
+    warnings: Option<&'a mut Vec<Diagnostic>>,
     unresolved_names: HashMap<(ModuleId, Vec<Symbol>), UnknownName>,
     program: hir::Program,
-    module_paths: HashMap<Vec<Symbol>, ModuleId>,
-    names: Vec<HashMap<Symbol, DefId>>,
-    imports: Vec<HashMap<Symbol, ModuleId>>,
+    module_lookup: ModuleLookup,
     item_definitions: Vec<Option<DefId>>,
     item_modules: Vec<Option<ModuleId>>,
     generics: HashMap<DefId, Vec<Symbol>>,
@@ -221,7 +200,7 @@ struct Context<'a> {
     trait_state: traits::State,
     debug_plan: Option<DefId>,
     partial_eq: Option<DefId>,
-    properties_cache: Option<std::rc::Rc<crate::local::properties::Properties>>,
+    structural_cache: Option<Rc<Structural>>,
     copy_cache: HashMap<TyId, bool>,
 }
 
@@ -249,6 +228,7 @@ impl<'a> Context<'a> {
             sources,
             symbols,
             diagnostics,
+            warnings: None,
             unresolved_names: HashMap::new(),
             program: hir::Program {
                 cell: None,
@@ -291,9 +271,7 @@ impl<'a> Context<'a> {
                 implementations: Default::default(),
                 vtables: Vec::new(),
             },
-            module_paths: HashMap::new(),
-            names: Vec::new(),
-            imports: Vec::new(),
+            module_lookup: ModuleLookup::default(),
             item_definitions: vec![None; ast.items.len()],
             item_modules: vec![None; ast.items.len()],
             generics: HashMap::new(),
@@ -311,27 +289,25 @@ impl<'a> Context<'a> {
             trait_state: traits::State::default(),
             debug_plan: None,
             partial_eq: None,
-            properties_cache: None,
+            structural_cache: None,
             copy_cache: HashMap::new(),
         }
     }
 
-    fn properties(&mut self) -> std::rc::Rc<crate::local::properties::Properties> {
-        if let Some(cached) = &self.properties_cache
+    fn structural(&mut self) -> Rc<Structural> {
+        if let Some(cached) = &self.structural_cache
             && cached.covers(&self.program)
         {
-            return std::rc::Rc::clone(cached);
+            return Rc::clone(cached);
         }
-        let updated = match self.properties_cache.take().map(std::rc::Rc::try_unwrap) {
+        let updated = match self.structural_cache.take().map(Rc::try_unwrap) {
             Some(Ok(mut properties)) => {
                 properties.sync(&mut self.program);
-                std::rc::Rc::new(properties)
+                Rc::new(properties)
             }
-            _ => std::rc::Rc::new(crate::local::properties::Properties::compute(
-                &mut self.program,
-            )),
+            _ => Rc::new(Structural::compute(&mut self.program)),
         };
-        self.properties_cache = Some(std::rc::Rc::clone(&updated));
+        self.structural_cache = Some(Rc::clone(&updated));
         updated
     }
 
@@ -354,24 +330,86 @@ enum AliasState {
 }
 
 impl Context<'_> {
+    fn resolve_declarations(
+        &mut self,
+        bundled: &BTreeSet<crate::source::FileId>,
+        derives: &crate::derive::Expansion,
+    ) -> bool {
+        self.check_source_names();
+        if !self.diagnostics.is_empty() {
+            return false;
+        }
+        self.collect();
+        if !self.resolve_effect_aliases() {
+            return false;
+        }
+        self.collect_trait_members();
+        self.record_indices
+            .resize(self.program.definitions.len(), None);
+        self.prepare_implementations();
+        self.prepare_associated_types();
+        self.signatures();
+        self.register_task_roles();
+        self.register_owned_role();
+        self.register_vector_role();
+        self.register_owned_string_role();
+        self.register_atomic_roles();
+        self.register_cell_role();
+        self.register_shared_roles();
+        self.register_lock_roles();
+        self.register_channel_roles();
+        self.register_local_key();
+        self.register_supervised();
+        self.result_item = body::result_item(self);
+        self.option_item = body::option_item(self);
+        self.program.tasks.result = self.result_item;
+        self.program.option = self.option_item;
+        self.register_select_roles();
+        self.register_contract_roles(bundled);
+        self.validate_task_intrinsics();
+        self.validate_owned_intrinsics();
+        self.validate_vector_intrinsics();
+        self.check_constant_declarations();
+        self.check_attribute_constants();
+        self.check_enum_discriminants();
+        self.check_assert_declarations();
+        self.validate_implementations();
+        self.validate_local_snapshots();
+        self.validate_cell_cleanup();
+        self.validate_shared_cleanup();
+        self.validate_lock_cleanup();
+        self.validate_channel_cleanup();
+        self.check_api_visibility();
+        self.validate_debug_implementations(derives);
+        self.bind_core_derives(derives);
+        self.register_modular_contracts();
+        self.bind_callable_contracts();
+        self.bind_verified_modules();
+        self.record_cycles();
+        true
+    }
+
     fn check_bodies(
         &mut self,
-        omitted: Option<&std::collections::BTreeSet<crate::source::FileId>>,
-    ) {
+        omitted: Option<&BTreeSet<crate::source::FileId>>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), Cancelled> {
         let ast = self.ast;
         for (index, item) in ast.items.iter().enumerate() {
             if omitted.is_some_and(|files| files.contains(&item.span.file)) {
                 continue;
             }
+            Cancelled::checkpoint(cancel)?;
             self.check_item_body(index);
         }
+        Ok(())
     }
 
-    fn check_editor_bodies(&mut self, edited: Span) {
+    fn check_editor_bodies(&mut self, edited: &HashSet<Span>) {
         for (index, item) in self.ast.items.iter().enumerate() {
             // Const evaluation and contract lookup may need these bodies even
-            // when only one ordinary function is being edited.
-            if item.name.is_some_and(|name| name.span == edited)
+            // when checking a subset of ordinary functions.
+            if item.name.is_some_and(|name| edited.contains(&name.span))
                 || matches!(&item.kind, ItemKind::Function(f) if f.constant)
                 || matches!(item.kind, ItemKind::Contract { .. })
             {
@@ -435,6 +473,13 @@ impl Context<'_> {
     fn definition(&self, id: DefId) -> &hir::Definition {
         &self.program.definitions[id]
     }
+    fn finish(self) -> hir::Program {
+        if let Some(navigation) = self.navigation {
+            navigation.module_lookup = self.module_lookup;
+        }
+        self.program
+    }
+
     fn collect(&mut self) {
         let ast = self.ast;
         let mut module_ids = Vec::new();
@@ -448,7 +493,7 @@ impl Context<'_> {
             } else {
                 module.name.iter().map(|name| name.symbol).collect()
             };
-            let id = if let Some(&id) = self.module_paths.get(&path) {
+            let id = if let Some(&id) = self.module_lookup.paths.get(&path) {
                 id
             } else {
                 let id = ModuleId(self.program.modules.len() as u32);
@@ -456,11 +501,14 @@ impl Context<'_> {
                     path: path.clone(),
                     definitions: Vec::new(),
                 });
-                self.names.push(HashMap::new());
-                self.imports.push(HashMap::new());
-                self.module_paths.insert(path, id);
+                self.module_lookup.names.push(HashMap::new());
+                self.module_lookup.imports.push(HashMap::new());
+                self.module_lookup.paths.insert(path, id);
                 id
             };
+            if let Some(navigation) = &mut self.navigation {
+                navigation.record_module(module.file, id);
+            }
             module_ids.push(id);
             for &item in &module.items {
                 self.collect_item(item, id, None);
@@ -469,9 +517,11 @@ impl Context<'_> {
         for (module, &id) in ast.modules.iter().zip(&module_ids) {
             for import in &module.imports {
                 let path: Vec<_> = import.path.iter().map(|name| name.symbol).collect();
-                if let Some(&target) = self.module_paths.get(&path) {
+                if let Some(&target) = self.module_lookup.paths.get(&path) {
                     if let Some(last) = path.last()
-                        && self.imports[id.0 as usize].insert(*last, target).is_some()
+                        && self.module_lookup.imports[id.0 as usize]
+                            .insert(*last, target)
+                            .is_some()
                     {
                         self.error("E-NAME-DUPLICATE", "duplicate import alias", import.span);
                     }
@@ -506,7 +556,7 @@ impl Context<'_> {
                 _ => None,
             })
             .collect();
-        for imports in &mut self.imports {
+        for imports in &mut self.module_lookup.imports {
             for &(name, module) in &aliases {
                 imports.entry(name).or_insert(module);
             }
@@ -534,7 +584,7 @@ impl Context<'_> {
         let Some(name) = item.name else {
             return;
         };
-        if let Some(&previous) = self.names[module.0 as usize].get(&name.symbol) {
+        if let Some(previous) = self.module_lookup.definition(module, name.symbol) {
             report(
                 self.diagnostics,
                 Diagnostic::error(
@@ -596,7 +646,7 @@ impl Context<'_> {
                 span: attribute.span,
             })
             .collect();
-        self.names[module.0 as usize].insert(name.symbol, definition);
+        self.module_lookup.names[module.0 as usize].insert(name.symbol, definition);
         self.program.modules[module].definitions.push(definition);
         self.item_definitions[item_id.0 as usize] = Some(definition);
         if let ItemKind::TypeAlias { target, .. } = item.kind {
@@ -1147,6 +1197,16 @@ impl Context<'_> {
             self.unknown_name(module, path, span);
             return None;
         };
+        self.use_definition(module, path, definition)
+    }
+
+    fn use_definition(
+        &mut self,
+        module: ModuleId,
+        path: &[Name],
+        definition: DefId,
+    ) -> Option<DefId> {
+        let span = path.first()?.span.join(path.last()?.span);
         let found = self.definition(definition);
         if !self.visible(found.visibility, found.module, module) {
             report(
@@ -1230,13 +1290,7 @@ impl Context<'_> {
     }
 
     fn visible(&self, visibility: Visibility, owner: ModuleId, requester: ModuleId) -> bool {
-        if visibility == Visibility::Private {
-            return owner == requester;
-        }
-        if visibility == Visibility::Public {
-            return true;
-        }
-        self.package(owner) == self.package(requester)
+        visible_from(&self.program, self.symbols, visibility, owner, requester)
     }
     fn field_visible(
         &self,
@@ -1248,16 +1302,19 @@ impl Context<'_> {
             && self.visible(visibility, self.definition(definition).module, requester)
     }
 
-    fn field_reference(&mut self, span: Span, definition: Span, ty: TyId, shorthand: bool) {
+    fn field_reference(&mut self, span: Span, definition: Span, ty: TyId) {
         if let Some(navigation) = &mut self.navigation {
-            navigation.fields.insert(
-                span,
-                FieldReference {
-                    definition,
-                    ty,
-                    shorthand,
-                },
-            );
+            navigation
+                .fields
+                .insert(span, FieldReference { definition, ty });
+        }
+    }
+
+    fn field_shorthand(&mut self, label: Span, value: Span) {
+        if label == value
+            && let Some(navigation) = &mut self.navigation
+        {
+            navigation.shorthands.insert(label);
         }
     }
 
@@ -1266,27 +1323,16 @@ impl Context<'_> {
     }
     fn lookup(&self, module: ModuleId, path: &[Name]) -> Option<DefId> {
         if path.len() == 1 {
-            return self.names[module.0 as usize]
-                .get(&path[0].symbol)
-                .copied()
+            return self
+                .module_lookup
+                .definition(module, path[0].symbol)
                 .or_else(|| self.prelude_name(path[0].symbol));
         }
         if let Some(target) = self.qualified_module(module, &path[..path.len() - 1]) {
-            return self.names[target.0 as usize]
-                .get(&path.last()?.symbol)
-                .copied();
+            return self.module_lookup.definition(target, path.last()?.symbol);
         }
-        let mut parent = self.lookup(module, &path[..path.len() - 1])?;
-        if self.definition(parent).kind == D::TypeAlias
-            && self.generics.get(&parent).is_none_or(Vec::is_empty)
-            && let Ty::Named {
-                definition,
-                arguments,
-            } = self.program.types.get(self.definition(parent).ty)
-            && arguments.is_empty()
-        {
-            parent = *definition;
-        }
+        let parent = self.lookup(module, &path[..path.len() - 1])?;
+        let parent = path_member_owner(&self.program, parent);
         self.variants
             .get(&(parent, path.last()?.symbol))
             .copied()
@@ -1294,25 +1340,27 @@ impl Context<'_> {
     }
     fn qualified_module(&self, module: ModuleId, path: &[Name]) -> Option<ModuleId> {
         let keys: Vec<_> = path.iter().map(|name| name.symbol).collect();
-        if let Some(&target) = self.module_paths.get(&keys) {
-            return Some(target);
-        }
-        let alias = self.imports[module.0 as usize].get(keys.first()?)?;
-        let mut imported = self.program.modules[*alias].path.clone();
-        imported.extend_from_slice(&keys[1..]);
-        self.module_paths.get(&imported).copied()
+        self.module_lookup.qualified(&self.program, module, &keys)
     }
     fn prelude_name(&self, name: Symbol) -> Option<DefId> {
-        let path = [self.symbols.lookup("std")?, self.symbols.lookup("prelude")?];
-        let module = self.module_paths.get(path.as_slice())?;
-        let definition = self.names[module.0 as usize].get(&name).copied()?;
+        let module = self.module_lookup.prelude(self.symbols)?;
+        let definition = self.module_lookup.definition(module, name).or_else(|| {
+            [self.program.option, self.program.tasks.result]
+                .into_iter()
+                .flatten()
+                .filter(|&owner| self.definition(owner).module == module)
+                .find_map(|owner| self.variants.get(&(owner, name)).copied())
+        })?;
         (self.definition(definition).visibility == Visibility::Public).then_some(definition)
     }
     fn is_namespace(&mut self, module: ModuleId, path: &[Name]) -> bool {
         let symbols: Vec<_> = path.iter().map(|name| name.symbol).collect();
-        self.module_paths.contains_key(&symbols)
+        self.module_lookup.paths.contains_key(&symbols)
             || (path.len() == 1
-                && (self.imports[module.0 as usize].contains_key(&path[0].symbol)
+                && (self
+                    .module_lookup
+                    .aliases(module)
+                    .contains_key(&path[0].symbol)
                     || self.symbols.get(path[0].symbol) == "ptr"
                     || self
                         .program

@@ -213,13 +213,14 @@ fn compiler_intrinsic_permissions_cannot_be_erased_into_plain_callbacks() {
 #[test]
 fn audit_keys_and_retained_guard_certificates_are_deterministic_and_snapshot_bound() {
     let mut compilation = parsed("i32 f(i32 x) requires (x > 0) { return x + 1; }");
-    let (mut hir, mut program) = compilation.check_mir().unwrap();
+    let (mut hir, program) = compilation.check_mir().unwrap();
     let report = &compilation.mir_analysis.as_ref().unwrap().contracts;
     let json = report.json(&compilation.sources);
     assert_eq!(json, report.json(&compilation.sources));
     assert!(json.contains("runtime_checks_retained"));
     report.validate_for(&program, &hir).unwrap();
-    let block = program
+    let mut stale_mir = program.clone();
+    let block = stale_mir
         .functions
         .iter_mut()
         .flat_map(|f| &mut f.blocks)
@@ -228,7 +229,7 @@ fn audit_keys_and_retained_guard_certificates_are_deterministic_and_snapshot_bou
     if let mir::Terminator::Checked { normal, .. } = block.terminator {
         block.terminator = mir::Terminator::Goto(normal);
     }
-    assert!(report.validate_for(&program, &hir).is_err());
+    assert!(report.validate_for(&stale_mir, &hir).is_err());
     hir.functions.clear();
     assert!(report.validate_for(&program, &hir).is_err());
 }

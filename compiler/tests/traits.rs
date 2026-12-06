@@ -52,6 +52,21 @@ fn inherent_and_trait_methods_resolve_to_real_function_bodies() {
 }
 
 #[test]
+fn method_lookup_keeps_blanket_witnesses_for_nominal_and_scalar_receivers() {
+    let mut compilation = parse(
+        "trait Tagged { i32 tag(&self) { return 1; } }
+         impl<T> Tagged for T {}
+         struct Entry {} struct Other {}
+         impl Entry { i32 key(&self) { return 2; } }
+         impl Other { i32 key(&self) { return 3; } }
+         i32 f() { Entry entry = Entry {}; i32 value = 0;
+                   return entry.key() + entry.tag() + value.tag(); }",
+    );
+    let program = compilation.check_monomorphized();
+    assert!(program.is_some(), "{:#?}", compilation.diagnostics);
+}
+
+#[test]
 fn trait_index_tracks_mutable_impl_headers_without_affecting_debug_identity() {
     use hir::traits::{TraitRef, select_trait};
 

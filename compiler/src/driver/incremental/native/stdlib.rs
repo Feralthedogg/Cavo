@@ -1,6 +1,6 @@
 //! The base library and the database have separate source proofs and native
 //! actions. The database object can call the same base symbols as its clients.
-use super::{Build, PackageSession, bindings, identity, read, timing, write_owned};
+use super::{Build, BuildResult, PackageSession, bindings, identity, read, timing, write_owned};
 use crate::{
     Compilation,
     driver::incremental::receipt::Action,
@@ -20,6 +20,7 @@ use std::{
 
 mod install;
 pub(in crate::driver) use install::prebuild;
+pub(in crate::driver::incremental) use install::source_interfaces;
 
 #[derive(Clone, Copy)]
 struct Store<'a> {
@@ -114,7 +115,7 @@ pub(super) fn load(
     session: &PackageSession<'_>,
     library: Library,
     core: Option<&Interface>,
-) -> Result<Unit, String> {
+) -> BuildResult<Unit> {
     let started = Instant::now();
     let store = Store {
         compiler: build.compiler,
@@ -195,14 +196,12 @@ fn build_unit(
     session: &PackageSession<'_>,
     library: Library,
     core: Option<&Interface>,
-) -> Result<Unit, String> {
+) -> BuildResult<Unit> {
     let action = session.action_path(library.name());
     let (bytes, artifact) = compile(store, library, core)?;
     let interface = Interface::decode(&bytes, interface_key(library), library)
         .ok_or("invalid generated standard interface")?;
-    let object = session
-        .compile(library.name(), &artifact)
-        .map_err(|error| error.to_string())?;
+    let object = session.compile(library.name(), &artifact)?;
     write_owned(
         &store.interfaces.join(library.file()),
         &bytes,

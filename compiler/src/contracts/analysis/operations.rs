@@ -72,7 +72,7 @@ impl Engine<'_> {
                 }
                 vec![(*next, state.clone()), (*unwind, state)]
             }
-            _ => fan_out(crate::mir::borrow::successors(exit), state),
+            _ => fan_out(exit, state),
         }
     }
 
@@ -398,6 +398,7 @@ impl Engine<'_> {
             | Intrinsic::VectorCapacity
             | Intrinsic::VectorExtendBytes
             | Intrinsic::VectorReserve
+            | Intrinsic::VectorReserveExactBytes
             | Intrinsic::VectorPush
             | Intrinsic::VectorPop
             | Intrinsic::VectorIterNext
@@ -415,6 +416,7 @@ impl Engine<'_> {
                         | Intrinsic::VectorTruncate
                         | Intrinsic::VectorExtendBytes
                         | Intrinsic::VectorReserve
+                        | Intrinsic::VectorReserveExactBytes
                         | Intrinsic::VectorPush
                         | Intrinsic::VectorPop
                         | Intrinsic::VectorIterNext
@@ -483,6 +485,7 @@ impl Engine<'_> {
             | Intrinsic::EnvVarCopy
             | Intrinsic::SysRead
             | Intrinsic::SysWrite
+            | Intrinsic::SysNetWrite
             | Intrinsic::SysClose
             | Intrinsic::SysFsOpen
             | Intrinsic::SysFsStat
@@ -959,12 +962,12 @@ fn read_pointer(pointer: &Pointer, state: &State) -> Value {
     }
 }
 
-fn fan_out(targets: Vec<BlockId>, state: State) -> Vec<(BlockId, State)> {
-    let mut iter = targets.into_iter();
-    let Some(last) = iter.next_back() else {
+fn fan_out(exit: &Terminator, state: State) -> Vec<(BlockId, State)> {
+    let mut targets = exit.successors();
+    let Some(last) = targets.next_back() else {
         return Vec::new();
     };
-    let mut edges: Vec<_> = iter.map(|next| (next, state.clone())).collect();
+    let mut edges: Vec<_> = targets.map(|next| (next, state.clone())).collect();
     edges.push((last, state));
     edges
 }

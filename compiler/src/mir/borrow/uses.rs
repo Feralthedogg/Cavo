@@ -199,7 +199,7 @@ fn enqueue_after(body: &Body, point: Point, queue: &mut VecDeque<Point>) {
             },
         });
     } else {
-        for successor in successors(&block.terminator) {
+        for successor in block.terminator.successors() {
             let block = body.block(successor);
             queue.push_back(match block.statements.first() {
                 Some(statement) => Point::statement(successor, 0, statement),

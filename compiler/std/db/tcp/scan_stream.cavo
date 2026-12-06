@@ -15,10 +15,10 @@ Result<void, TcpError> send_tcp_scan_request(&mut net::TcpStream stream, &[u8] b
     if (len <= TCP_MAX_FRAME_BYTES) {
         auto frame = encode_tcp_frame(TCP_SCAN, body)?;
         stream.write_all(frame.as_slice())?;
-        return Result::Ok(());
+        return Ok(());
     }
-    if (len > TCP_MAX_SCAN_REQUEST_BYTES) { return Result::Err(TcpError::FrameTooLarge); }
-    return send_tcp_sized_stream(stream, TCP_SCAN_STREAM, body, Option::None);
+    if (len > TCP_MAX_SCAN_REQUEST_BYTES) { return Err(TcpError::FrameTooLarge); }
+    return send_tcp_sized_stream(stream, TCP_SCAN_STREAM, body, None);
 }
 
 @effects() @bounded
@@ -45,18 +45,18 @@ Result<void, TcpError> send_tcp_large_page(&mut net::TcpStream stream, &ByteRow 
 
 @effects(StoreIo)
 Result<TcpScanPage, TcpError> read_tcp_large_page(&mut net::TcpStream stream, &[u8] body) {
-    if (slice::len(body) != TCP_LARGE_PAGE_HEADER) { return Result::Err(TcpError::Protocol); }
+    if (slice::len(body) != TCP_LARGE_PAGE_HEADER) { return Err(TcpError::Protocol); }
     usize used = 0;
     u64 more = take_tcp_word(body, &mut used, 1)?;
     u64 version = take_tcp_word(body, &mut used, 8)?;
     usize key_len = take_tcp_word(body, &mut used, 4)? as usize;
     usize value_len = take_tcp_word(body, &mut used, 4)? as usize;
-    if (more > 1 || !tcp_scan_row_fits(key_len, value_len)) { return Result::Err(TcpError::Protocol); }
+    if (more > 1 || !tcp_scan_row_fits(key_len, value_len)) { return Err(TcpError::Protocol); }
     auto key = read_tcp_chunks(stream, key_len)?;
     auto value = read_tcp_chunks(stream, value_len)?;
     auto rows = Vec::<ByteRow>::new();
     if (rows.push(ByteRow { key: move key, value: move value, version }).is_err()) {
-        return Result::Err(TcpError::Database(DbError::Capacity));
+        return Err(TcpError::Database(DbError::Capacity));
     }
-    return Result::Ok(TcpScanPage { rows: move rows, more: more == 1 });
+    return Ok(TcpScanPage { rows: move rows, more: more == 1 });
 }

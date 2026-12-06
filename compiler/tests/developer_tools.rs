@@ -69,9 +69,14 @@ fn fixture_uri(path: &Path) -> String {
 fn formatter_is_idempotent_and_preserves_non_indentation_bytes() {
     let fixture = Fixture::new();
     let path = fixture.0.join("sample.cavo");
-    let original = "\ti32 main() {\r\n\t/* {\r\n comment } */\r\n  io::println(f\"{{ {5} }}\");\r\nreturn 0;\r\n  }\r\n";
-    let expected = "i32 main() {\r\n\t/* {\r\n comment } */\r\n    io::println(f\"{{ {5} }}\");\r\n    return 0;\r\n}\r\n";
-    fs::write(&path, original).unwrap();
+    let interpolation = "io::println(f\"{{ {pair(\r\n\t12,\r\n   30\r\n)} }}\");\r\n";
+    let original = format!(
+        "\ti32 main() {{\r\n\t/* {{\r\n comment }} */\r\n  {interpolation}return 0;\r\n  }}\r\n"
+    );
+    let expected = format!(
+        "i32 main() {{\r\n\t/* {{\r\n comment }} */\r\n    {interpolation}    return 0;\r\n}}\r\n"
+    );
+    fs::write(&path, &original).unwrap();
     let invoke = |args: &[&str]| {
         fixture
             .command()
@@ -95,6 +100,57 @@ fn formatter_is_idempotent_and_preserves_non_indentation_bytes() {
     fs::write(&path, "i32 main( {").unwrap();
     assert_eq!(invoke(&["fmt", "--write"]).status.code(), Some(1));
     assert_eq!(fs::read_to_string(path).unwrap(), "i32 main( {");
+}
+
+#[test]
+fn formatter_preserves_hanging_alignment_and_indents_continuations() {
+    let fixture = Fixture::new();
+    let source = concat!(
+        "i32 add(i32 first,\n",
+        "        i32 second)\n",
+        "    requires (first >= 0)\n",
+        "{\n",
+        "    return first +\n",
+        "        second;\n",
+        "}\n",
+        "i32 main() {\n",
+        "    i32[2] values = [\n",
+        "        20,\n",
+        "        22,\n",
+        "    ];\n",
+        "    if (add(\n",
+        "        values[0],\n",
+        "        values[1]\n",
+        "    ) == 42 &&\n",
+        "        true) {\n",
+        "        return 0;\n",
+        "    }\n",
+        "    return 1;\n",
+        "}\n",
+    );
+    let path = fixture.0.join("continuation.cavo");
+    let unindented = source
+        .replace("        second;", "second;")
+        .replace("        20,", "20,")
+        .replace("        values[1]", "values[1]")
+        .replace("        true)", "true)")
+        .replace("        return 0;", "return 0;");
+    fs::write(&path, unindented).unwrap();
+    let formatted = fixture
+        .command()
+        .args(["fmt", "--write"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(formatted.status.success(), "{formatted:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    let checked = fixture
+        .command()
+        .args(["fmt", "--check"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(checked.status.success(), "{checked:?}");
 }
 
 #[test]
@@ -232,6 +288,88 @@ fn lsp_publishes_utf16_diagnostics_for_the_latest_document_revision() {
 }
 
 #[test]
+fn lsp_applies_ranges_in_order_and_rejects_an_invalid_batch() {
+    let replies = request_lsp(&[
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+        r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:batch.cavo","version":1,"text":"i32 main() {\r\n  /* 🦊 */\r\n  return 1;\r\n}\r\n"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:batch.cavo","version":2},"contentChanges":[
+            {"range":{"start":{"line":1,"character":10},"end":{"line":1,"character":10}},"text":"\r\n  i32 count = 2;"},
+            {"range":{"start":{"line":3,"character":9},"end":{"line":3,"character":10}},"text":"count"},
+            {"range":{"start":{"line":3,"character":14},"end":{"line":3,"character":14}},"text":" + 1"}
+        ]}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/definition","params":{"textDocument":{"uri":"untitled:batch.cavo"},"position":{"line":3,"character":10}}}"#,
+        r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:batch.cavo","version":3},"contentChanges":[
+            {"range":{"start":{"line":2,"character":6},"end":{"line":2,"character":11}},"text":"bad"},
+            {"range":{"start":{"line":1,"character":6},"end":{"line":1,"character":7}},"text":""}
+        ]}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":"untitled:batch.cavo"},"position":{"line":3,"character":10}}}"#,
+        r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:batch.cavo","version":3},"contentChanges":[
+            {"range":{"start":{"line":1,"character":5},"end":{"line":1,"character":7}},"text":"🐈"},
+            {"text":"i32 main() {\n  i32 result = 1;\n  return 0;\n}\n"},
+            {"range":{"start":{"line":2,"character":9},"end":{"line":2,"character":10}},"text":"result"}
+        ]}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/definition","params":{"textDocument":{"uri":"untitled:batch.cavo"},"position":{"line":2,"character":10}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"shutdown"}"#,
+        r#"{"jsonrpc":"2.0","method":"exit"}"#,
+    ]);
+    for (id, line) in [(2, 2), (3, 2), (4, 1)] {
+        let reply = replies
+            .iter()
+            .find(|reply| reply.contains(&format!(r#""id":{id},"result""#)))
+            .unwrap();
+        assert!(
+            reply.contains(&format!(r#""start":{{"line":{line},"character":6}}"#)),
+            "{reply}"
+        );
+    }
+    assert!(
+        replies
+            .iter()
+            .any(|r| r.contains(r#""version":3,"diagnostics":[]"#))
+    );
+}
+
+#[test]
+fn lsp_keeps_ranges_and_formatting_aligned_across_mixed_line_endings() {
+    let replies = request_lsp(&[
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+        r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:lines.cavo","version":1,"text":"// 한글 🦊\ri32 main() {\r/* 🐈 */ $\rreturn 0;\r}\r"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:lines.cavo","version":2},"contentChanges":[
+            {"range":{"start":{"line":2,"character":9},"end":{"line":2,"character":100}},"text":""},
+            {"range":{"start":{"line":3,"character":0},"end":{"line":3,"character":0}},"text":"\n"},
+            {"range":{"start":{"line":3,"character":100},"end":{"line":3,"character":100}},"text":"$"}
+        ]}}"#,
+        r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:lines.cavo","version":3},"contentChanges":[
+            {"range":{"start":{"line":3,"character":100},"end":{"line":3,"character":99}},"text":"$"}
+        ]}}"#,
+        r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:lines.cavo","version":3},"contentChanges":[
+            {"range":{"start":{"line":3,"character":9},"end":{"line":3,"character":10}},"text":""}
+        ]}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/formatting","params":{"textDocument":{"uri":"untitled:lines.cavo"},"options":{"tabSize":4,"insertSpaces":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"shutdown"}"#,
+        r#"{"jsonrpc":"2.0","method":"exit"}"#,
+    ]);
+    assert_eq!(replies.len(), 6, "{replies:#?}");
+    for (version, line) in [(1, 2), (2, 3)] {
+        let diagnostic = &replies[version];
+        assert!(diagnostic.contains(&format!(r#""version":{version}"#)));
+        assert!(diagnostic.contains("E-LEX-001"), "{diagnostic}");
+        assert!(
+            diagnostic.contains(&format!(
+                r#""start":{{"line":{line},"character":9}},"end":{{"line":{line},"character":10}}"#
+            )),
+            "{diagnostic}"
+        );
+    }
+    assert!(replies[3].contains(r#""version":3,"diagnostics":[]"#));
+    let formatted = response(&replies, 2);
+    assert!(
+        formatted.contains(r#""result":[{"range":{"start":{"line":3,"character":0},"end":{"line":3,"character":0}},"newText":"    "}]"#),
+        "{formatted}"
+    );
+}
+
+#[test]
 fn lsp_navigates_package_aliases_and_unsaved_dependencies() {
     let fixture = Fixture::new();
     let root = "workspace with space";
@@ -282,6 +420,9 @@ fn lsp_navigates_package_aliases_and_unsaved_dependencies() {
         ),
         unsaved,
         query(4, "definition"),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":9,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{app_uri}"}},"position":{{"line":1,"character":{character}}},"newName":"read_value"}}}}"#
+        ),
         r#"{"jsonrpc":"2.0","id":5,"method":"shutdown"}"#.into(),
         r#"{"jsonrpc":"2.0","method":"exit"}"#.into(),
     ];
@@ -311,6 +452,16 @@ fn lsp_navigates_package_aliases_and_unsaved_dependencies() {
         answer(4).contains(&dep_uri) && answer(4).contains(r#""line":3,"character":32"#),
         "{answers:#?}"
     );
+    let renamed = answer(9);
+    assert_eq!(
+        renamed.matches(r#""newText":"read_value""#).count(),
+        2,
+        "{renamed}"
+    );
+    assert!(
+        renamed.contains(&app_uri) && renamed.contains(&dep_uri),
+        "{renamed}"
+    );
 }
 
 #[test]
@@ -335,6 +486,523 @@ fn lsp_completion_and_references_respect_lexical_scope() {
     );
     assert!(!replies[3].contains(r#""line":2"#), "{replies:#?}");
     assert!(replies[5].contains(r#""label":"count""#), "{replies:#?}");
+}
+
+const MODULE_COMPLETION_CHECKS: [(&str, &str, &str, u8); 10] = [
+    ("sibling_step()", "sibling_", "sibling_step", 3),
+    ("app::sibling_step()", "app::sibling_", "sibling_step", 3),
+    ("support::package_fn()", "support", "support", 9),
+    ("support::package_fn()", "support::pack", "package_fn", 3),
+    ("support::package_fn()", "support::", "published", 3),
+    ("remote::public_count()", "remote::", "public_count", 3),
+    (
+        "dep::remote::public_count()",
+        "dep::remote::",
+        "public_count",
+        3,
+    ),
+    (
+        "remote::extra::public_leaf()",
+        "remote::extra::",
+        "public_leaf",
+        3,
+    ),
+    (
+        "support::Widget::build_here()",
+        "support::Widget::",
+        "build_here",
+        2,
+    ),
+    (
+        "dep::remote::Widget::build_public()",
+        "dep::remote::Widget::",
+        "build_public",
+        2,
+    ),
+];
+
+#[test]
+fn lsp_completion_uses_shared_module_names_and_imports() {
+    let source = concat!(
+        "module app;\n",
+        "i32 inspect(i32 sibling_step) { return sibling_step; }\n",
+        "i32 main() { return sibling_step() + app::sibling_step() + support::package_fn()\n",
+        "    + remote::public_count() + dep::remote::public_count() + remote::extra::public_leaf()\n",
+        "    + support::Widget::build_here() + dep::remote::Widget::build_public(); }\n",
+    );
+    let fixture = Fixture::new();
+    let uri = module_completion_fixture(&fixture, source);
+    let mut session = LspFixture::with_uri(&uri, source);
+    let ids = MODULE_COMPLETION_CHECKS
+        .map(|(token, prefix, ..)| session.point("completion", source, token, prefix.len(), ""));
+    let shadow = session.point("completion", source, "sibling_step;", "sibling_".len(), "");
+    let broken = source.replace("return sibling_step()", "return sibling_()");
+    session.change(&broken);
+    let edited = session.point("completion", &broken, "sibling_()", "sibling_".len(), "");
+    let replies = session.run();
+
+    assert!(
+        replies
+            .iter()
+            .any(|reply| reply.contains(r#""version":1,"diagnostics":[]"#)),
+        "{replies:#?}"
+    );
+    assert!(
+        replies.iter().any(|reply| reply.contains("E-NAME-UNKNOWN")),
+        "{replies:#?}"
+    );
+    for (id, (_, _, name, kind)) in ids.into_iter().zip(MODULE_COMPLETION_CHECKS) {
+        assert_module_completion(response(&replies, id), name, kind);
+    }
+    assert!(
+        response(&replies, shadow).contains(r#""label":"sibling_step","kind":6,"detail":"i32""#)
+    );
+    assert!(response(&replies, edited).contains(r#""label":"sibling_step","kind":3"#));
+}
+
+fn assert_module_completion(reply: &str, name: &str, kind: u8) {
+    assert!(
+        reply.contains(&format!(r#""label":"{name}","kind":{kind}"#)),
+        "{reply}"
+    );
+    for hidden in [
+        "hidden_local",
+        "package_remote",
+        "private_remote",
+        "private_leaf",
+        "build_hidden",
+        "build_internal",
+        "additionalTextEdits",
+    ] {
+        assert!(!reply.contains(hidden), "{reply}");
+    }
+}
+
+fn module_completion_fixture(fixture: &Fixture, source: &str) -> String {
+    for (path, text) in [
+        (
+            "app/Cavo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndep = { path = \"../lib\" }\n",
+        ),
+        ("app/src/main.cavo", source),
+        (
+            "app/src/helpers.cavo",
+            "module app; import support; import dep::remote; i32 sibling_step() { return 2; }",
+        ),
+        (
+            "app/src/support.cavo",
+            concat!(
+                "module support; @effects(pure, bounded) pub(package) i32 package_fn() { return 3; } ",
+                "@effects(pure, bounded) pub i32 published() { return 4; } i32 hidden_local() { return 5; } ",
+                "pub struct Widget {} impl Widget { ",
+                "@effects(pure, bounded) pub(package) i32 build_here() { return 12; } ",
+                "i32 build_hidden() { return 13; } }",
+            ),
+        ),
+        (
+            "lib/Cavo.toml",
+            "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "lib/src/remote.cavo",
+            concat!(
+                "module remote; @effects(pure, bounded) pub i32 public_count() { return 6; } ",
+                "@effects(pure, bounded) pub(package) i32 package_remote() { return 7; } i32 private_remote() { return 8; } ",
+                "pub struct Widget {} impl Widget { ",
+                "@effects(pure, bounded) pub i32 build_public() { return 14; } ",
+                "@effects(pure, bounded) pub(package) i32 build_internal() { return 15; } ",
+                "i32 build_hidden() { return 16; } }",
+            ),
+        ),
+        (
+            "lib/src/leaf.cavo",
+            "module remote::extra; @effects(pure, bounded) pub i32 public_leaf() { return 9; } i32 private_leaf() { return 10; }",
+        ),
+    ] {
+        let path = fixture.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    fixture_uri(&fixture.0.join("app/src/main.cavo"))
+}
+
+const TYPE_COMPLETION_SOURCE: &str = r#"
+    enum Event { Idle, Tick(i32), Point { i32 x; } }
+    type Notice = Event;
+    struct Counter<T> { T value; }
+    impl<T> Counter<T> {
+        Counter<T> make(T value) { return Counter::<T> { value: move value }; }
+        T read(move self) { return move self.value; }
+    }
+    impl<T: Copy> Counter<T> { T with_copy(T value) { return value; } }
+    impl Counter<i32> { i32 int_only() { return 7; } }
+    impl Counter<u8> { u8 byte_only() { return 8; } }
+    type IntCounter = Counter<i32>;
+    struct Owned {}
+    impl Drop for Owned { void drop(&mut self) {} }
+    impl Owned { Owned create() { return Owned {}; } }
+    type OwnedCounter = Counter<Owned>;
+    i32 shadow(i32 Event) { return Event; }
+    i32 main() {
+        _ = OwnedCounter::make(Owned::create());
+        _ = Option::Some(Counter::with_copy(7));
+        _ = Notice::Tick(4);
+        _ = Event::Point { x: 8 };
+        auto counter = IntCounter::make(5);
+        return IntCounter::read(move counter);
+    }
+"#;
+
+#[test]
+fn lsp_completion_resolves_type_members_and_aliases() {
+    let source = TYPE_COMPLETION_SOURCE;
+    let mut session = LspFixture::new(source);
+    let queries = [
+        (
+            "Event::Point",
+            "Event::",
+            &["Idle", "Tick", "Point"][..],
+            20,
+        ),
+        ("Notice::Tick", "Notice::Ti", &["Tick"][..], 20),
+        ("Option::Some", "Option::S", &["Some"][..], 20),
+        (
+            "Counter::with_copy",
+            "Counter::with_",
+            &["with_copy"][..],
+            2,
+        ),
+        (
+            "IntCounter::make",
+            "IntCounter::",
+            &["make", "read", "int_only", "with_copy"][..],
+            2,
+        ),
+        (
+            "OwnedCounter::make",
+            "OwnedCounter::",
+            &["make", "read"][..],
+            2,
+        ),
+        ("Owned::create", "Owned::", &["create"][..], 2),
+    ];
+    let ids = queries
+        .map(|(needle, prefix, ..)| session.point("completion", source, needle, prefix.len(), ""));
+    let replies = session.run();
+    assert!(replies[1].contains(r#""diagnostics":[]"#), "{replies:#?}");
+    for (id, (_, _, names, kind)) in ids.into_iter().zip(queries) {
+        let reply = response(&replies, id);
+        assert_eq!(reply.matches(r#""label":"#).count(), names.len(), "{reply}");
+        for name in names {
+            assert!(
+                reply.contains(&format!(r#""label":"{name}","kind":{kind}"#)),
+                "{reply}"
+            );
+        }
+    }
+    assert!(response(&replies, ids[4]).contains("Counter<i32>"));
+}
+
+#[test]
+fn lsp_completion_keeps_type_paths_during_edits_and_respects_local_shadowing() {
+    let source = TYPE_COMPLETION_SOURCE;
+    let broken = format!(
+        "{}\nvoid unfinished() {{ _ = IntCounter::; }}",
+        source
+            .replace("IntCounter::make(5)", "IntCounter::mak(5)")
+            .replace("{ return Event; }", "{ return Event::Id; }")
+    );
+    let mut session = LspFixture::new(source);
+    session.change(&broken);
+    let incomplete = session.point(
+        "completion",
+        &broken,
+        "IntCounter::mak",
+        "IntCounter::mak".len(),
+        "",
+    );
+    let empty = session.point(
+        "completion",
+        &broken,
+        "IntCounter::;",
+        "IntCounter::".len(),
+        "",
+    );
+    let shadowed = session.point("completion", &broken, "Event::Id", "Event::Id".len(), "");
+    let replies = session.run();
+    assert!(
+        replies
+            .iter()
+            .any(|reply| reply.contains("E-METHOD-SELECTION")),
+        "{replies:#?}"
+    );
+    assert!(
+        replies.iter().any(|reply| reply.contains("E-PARSE-001")),
+        "{replies:#?}"
+    );
+    assert!(response(&replies, incomplete).contains(r#""label":"make","kind":2"#));
+    assert!(response(&replies, empty).contains(r#""label":"int_only","kind":2"#));
+    assert!(response(&replies, shadowed).contains(r#""items":[]"#));
+}
+
+#[test]
+fn lsp_completion_follows_pattern_and_loop_scopes() {
+    let source = r#"
+        enum Entry { Left(i32), Right(i32), Empty }
+        i32 run(Option<i32> input, Entry entry) {
+            i32 total = 0;
+            if let Some(payload) = input {
+                total += payload;
+            } else {
+                total += 1;
+            }
+            while let Some(loop_value) = input {
+                total += loop_value;
+                break;
+            }
+            i32[2] values = [2, 3];
+            for (auto element in values) { total += element; }
+            for (i32 index = 0; index < 1; index += 1) { total += index; }
+            return match (entry) {
+                .Left(arm_value) | .Right(arm_value) if (arm_value > 0) => total + arm_value,
+                _ => total
+            };
+        }
+    "#;
+    let mut session = LspFixture::new(source);
+    let cases = [
+        ("input {", "", "input", "Option<i32>", "payload"),
+        ("total += payload", "", "payload", "i32", "loop_value"),
+        ("total += 1", "", "total", "i32", "payload"),
+        ("total += loop_value", "", "loop_value", "i32", "payload"),
+        ("values) {", "", "values", "i32[2]", "element"),
+        ("total += element", "", "element", "i32", "loop_value"),
+        ("index < 1", "index", "index", "i32", "element"),
+        ("arm_value > 0", "arm_value", "arm_value", "i32", "index"),
+        ("arm_value,", "arm_value", "arm_value", "i32", "payload"),
+        ("_ => total", "_ => ", "total", "i32", "arm_value"),
+    ];
+    let ids = cases
+        .map(|(needle, before, ..)| session.point("completion", source, needle, before.len(), ""));
+    let replies = session.run();
+    assert!(replies[1].contains(r#""diagnostics":[]"#), "{replies:#?}");
+    for (id, (needle, _, name, ty, hidden)) in ids.into_iter().zip(cases) {
+        let actual = response(&replies, id);
+        assert!(actual.contains(&local_item(name, ty)), "{needle}: {actual}");
+        assert!(
+            !actual.contains(&format!(r#""label":"{hidden}""#)),
+            "{needle}: {actual}"
+        );
+    }
+}
+
+#[test]
+fn lsp_completion_uses_method_and_closure_bindings_after_an_edit() {
+    let source = r#"
+        struct Holder { i32 base; }
+        impl Holder {
+            i32 score(&self, i32 external) {
+                i32 anchor = self.base;
+                auto lifted = [move anchor](i32 step) -> i32 {
+                    auto nested = [move step](i32 bump) -> i32 { bump + step };
+                    auto subtotal = nested(step);
+                    { bool subtotal = subtotal > 0; _ = subtotal; }
+                    subtotal + anchor
+                };
+                return lifted(external);
+            }
+        }
+    "#;
+    let broken = source.replace("subtotal + anchor", "subt + anchor");
+    let mut session = LspFixture::new(source);
+    let method = session.point(
+        "completion",
+        source,
+        "lifted(external)",
+        "lifted(ext".len(),
+        "",
+    );
+    let capture = session.point("completion", source, "auto nested", 0, "");
+    let nested = session.point("completion", source, "bump + step", 0, "");
+    let initializer = session.point("completion", source, "subtotal > 0", "subtotal".len(), "");
+    let shadow = session.point(
+        "completion",
+        source,
+        "_ = subtotal",
+        "_ = subtotal".len(),
+        "",
+    );
+    session.change(&broken);
+    let unfinished = session.point("completion", &broken, "subt + anchor", "subt".len(), "");
+    let replies = session.run();
+    assert!(replies[1].contains(r#""diagnostics":[]"#), "{replies:#?}");
+    assert!(
+        replies.iter().any(|reply| reply.contains("E-NAME-UNKNOWN")),
+        "{replies:#?}"
+    );
+    for (id, name, ty) in [
+        (method, "external", "i32"),
+        (capture, "anchor", "i32"),
+        (capture, "step", "i32"),
+        (nested, "bump", "i32"),
+        (nested, "step", "i32"),
+        (initializer, "subtotal", "i32"),
+        (shadow, "subtotal", "bool"),
+        (unfinished, "subtotal", "i32"),
+    ] {
+        let actual = response(&replies, id);
+        assert!(actual.contains(&local_item(name, ty)), "{actual}");
+    }
+    for (id, hidden) in [
+        (capture, "external"),
+        (nested, "anchor"),
+        (nested, "external"),
+    ] {
+        let actual = response(&replies, id);
+        assert!(
+            !actual.contains(&format!(r#""label":"{hidden}""#)),
+            "{actual}"
+        );
+    }
+}
+
+fn local_item(name: &str, ty: &str) -> String {
+    format!(r#""label":"{name}","kind":6,"detail":"{ty}""#)
+}
+
+#[test]
+fn lsp_completes_contextual_variants_from_the_matched_type() {
+    let source = r#"
+        enum Reply { Data { Option<i32> value; }, Done }
+        i32 unwrap(Result<Option<i32>, i32> value) {
+            return match (value) { .Ok(.So) => 1, _ => 0 };
+        }
+        i32 read(Reply value) {
+            return match (value) { .Data { value: .So } => 1, _ => 0 };
+        }
+        i32 control(Option<i32> first, Option<i32> second) {
+            if let .No = first { return 1; }
+            while let . = second { break; }
+            return 0;
+        }
+    "#;
+    let mut session = LspFixture::new(source);
+    let nested = session.point("completion", source, ".Ok(.So", ".Ok(.So".len(), "");
+    let record = session.point("completion", source, ".Data", ".Da".len(), "");
+    let field = session.point("completion", source, "value: .So", "value: .So".len(), "");
+    let present = session.point("completion", source, "let .No", "let .No".len(), "");
+    let absent = session.point("completion", source, "while let .", "while let .".len(), "");
+    let replies = session.run();
+    for (id, variant, owner) in [
+        (nested, "Some", "Option"),
+        (field, "Some", "Option"),
+        (record, "Data", "Reply"),
+        (present, "None", "Option"),
+    ] {
+        let items = response(&replies, id);
+        assert!(
+            items.contains(&format!(
+                r#""items":[{{"label":"{variant}","kind":20,"detail":"{owner}"}}]"#
+            )),
+            "{items}"
+        );
+    }
+    let items = response(&replies, absent);
+    assert!(items.contains(r#""label":"Some","kind":20"#), "{items}");
+    assert!(items.contains(r#""label":"None","kind":20"#), "{items}");
+}
+
+#[test]
+fn lsp_completes_an_unfinished_match_arm_after_an_unsaved_edit() {
+    let source = concat!(
+        "enum State { Entry(i32), End }\n",
+        "i32 read(State state) { return match (state) { .Entry(value) => value, .End => 0 }; }\n",
+    );
+    let edited = source.replace(".Entry(value) => value, .End => 0", "/* 🐈 */ .");
+    let mark = "/* 🐈 */ .";
+    let mut session = LspFixture::new(source);
+    session.change(&edited);
+    let completion = session.point("completion", &edited, mark, mark.len(), "");
+    let replies = session.run();
+    assert!(replies.iter().any(|reply| reply.contains("E-PARSE-001")));
+    let items = response(&replies, completion);
+    assert!(items.contains(r#""label":"Entry","kind":20"#), "{items}");
+    assert!(items.contains(r#""label":"End","kind":20"#), "{items}");
+}
+
+#[test]
+fn lsp_signature_help_follows_expression_calls() {
+    let source = r#"
+        i32 add(i32 lhs, i32 rhs) { return lhs + rhs; }
+        i32 by_callback(fn(i32, i32) -> i32 callback) { return (callback)(12, 30); }
+        void array(&i32[2] data, usize index) { _ = data[index]; }
+        i32 choose(Option<i32> item) {
+            return match (item) { .Some(value) => value, .None => 0 };
+        }
+        i32 main() {
+            array(&[3, 4], 0);
+            return 12 |> add(add(19, 11));
+        }
+    "#;
+    let mut session = LspFixture::new(source);
+    let declaration = session.point("signatureHelp", source, "i32 add(i32 lhs, ", 17, "");
+    let pattern = session.point("signatureHelp", source, ".Some(", 6, "");
+    let callback = session.point("signatureHelp", source, "(callback)(12, ", 15, "");
+    let array = session.point("signatureHelp", source, "array(&[3, 4]", 11, "");
+    let inner = session.point("signatureHelp", source, "add(19, 11)", 8, "");
+    let pipe = session.point("signatureHelp", source, "add(add(19, 11))", 15, "");
+    let replies = session.run();
+    for id in [declaration, pattern] {
+        assert!(
+            response(&replies, id).contains(r#""result":null"#),
+            "{replies:#?}"
+        );
+    }
+    assert!(response(&replies, callback).contains("i32 callback(i32, i32)"));
+    assert!(response(&replies, callback).contains(r#""activeParameter":1"#));
+    let array = response(&replies, array);
+    assert!(
+        array.contains(r#""label":"void array(&i32[2] data, usize index)""#),
+        "{array}"
+    );
+    assert!(array.contains(r#""activeParameter":0"#), "{array}");
+    for id in [inner, pipe] {
+        let actual = response(&replies, id);
+        assert!(actual.contains("i32 add(i32 lhs, i32 rhs)"), "{actual}");
+        assert!(actual.contains(r#""activeParameter":1"#), "{actual}");
+    }
+}
+
+#[test]
+fn lsp_signature_help_uses_instantiated_types_and_recovers_missing_arguments() {
+    let source = r#"
+        T select<T: Copy>(T value, usize tag) { return value; }
+        i32 main() {
+            _ = select(7u8, 9);
+            return 0;
+        }
+    "#;
+    let mut session = LspFixture::new(source);
+    let inferred = session.point("signatureHelp", source, "select(7u8,", 11, "");
+    let broken = source.replace("select(7u8, 9)", "select(7u8, ");
+    session.change(&broken);
+    let incomplete = session.point("signatureHelp", &broken, "select(7u8,", 11, "");
+    let replies = session.run();
+    let concrete = response(&replies, inferred);
+    assert!(
+        concrete.contains("u8 select(u8 value, usize tag)"),
+        "{concrete}"
+    );
+    assert!(
+        replies.iter().any(|reply| reply.contains("E-PARSE-001")),
+        "{replies:#?}"
+    );
+    let fallback = response(&replies, incomplete);
+    assert!(
+        fallback.contains("u8 select(u8 value, usize tag)")
+            && fallback.contains(r#""activeParameter":1"#),
+        "{fallback}"
+    );
 }
 
 #[test]
@@ -362,6 +1030,55 @@ fn lsp_hints_and_quick_fixes_use_the_current_snapshot() {
     assert!(replies[4].contains(r#""version":2"#), "{replies:#?}");
     assert!(replies[5].contains("E-MOVE-EXPLICIT"), "{replies:#?}");
     assert!(replies[6].contains(r#""result":[]"#), "{replies:#?}");
+}
+
+#[test]
+fn lsp_inlays_combine_current_and_unchanged_bodies() {
+    let source = concat!(
+        "i32 before(i32 value) { auto left = &value; return *left; }\n",
+        "i32 edited(i32 value) { auto old = &value; return *old; }\n",
+        "i32 after(i32 value) { auto unique = &mut value; *unique += 1; return *unique; }\n",
+    );
+    let edited = source.replace(
+        "auto old = &value; return *old;",
+        "/* 🐈 */\n    auto current = &mut value;\n    return missing + *current;\n",
+    );
+    let mut reused = LspFixture::new(source);
+    let initial = reused.inlays(0, 3);
+    reused.change(&edited);
+    let whole = reused.inlays(0, 6);
+    let viewport = reused.inlays(5, 6);
+    let replies = reused.run();
+    let mut fresh = LspFixture::new(&edited);
+    let cold = fresh.inlays(0, 6);
+    let checked = fresh.run();
+
+    assert!(response(&replies, initial).contains(r#""label":"effect()""#));
+    assert!(replies.iter().any(|reply| reply.contains("E-NAME-UNKNOWN")));
+    let merged = response(&replies, whole)
+        .split_once(r#""result":"#)
+        .unwrap()
+        .1;
+    let expected = response(&checked, cold)
+        .split_once(r#""result":"#)
+        .unwrap()
+        .1;
+    assert_eq!(merged, expected);
+    assert_eq!(
+        merged.matches(r#""label":"shared borrow""#).count(),
+        1,
+        "{merged}"
+    );
+    assert_eq!(
+        merged.matches(r#""label":"mutable borrow""#).count(),
+        2,
+        "{merged}"
+    );
+    assert!(!merged.contains("effect("), "{merged}");
+    assert!(response(&replies, viewport).ends_with(concat!(
+        r#""result":[{"position":{"line":5,"character":47},"#,
+        r#""label":"mutable borrow","paddingLeft":true}]}"#,
+    )));
 }
 
 const EDITOR_SOURCE: &str = concat!(
@@ -424,6 +1141,76 @@ fn lsp_resolves_members_signatures_and_navigation_through_a_body_error() {
 }
 
 #[test]
+fn lsp_keeps_later_locals_and_arguments_after_incomplete_paths() {
+    let source = concat!(
+        "i32 pick(i32 left, i32 right) { return left + right; }\n",
+        "i32 inspect(i32 prepared) {\n",
+        "    _ = pick(7, prepared);\n",
+        "    i32 kept = pick(prepared, 2);\n",
+        "    return kept;\n",
+        "}\n",
+    );
+    for path in ["Option::", "Option::<i32>::"] {
+        let broken = source.replace("pick(7, prepared)", &format!("pick({path}, prepared)"));
+        let mut session = LspFixture::new(source);
+        session.change(&broken);
+        let argument = session.point("definition", &broken, ", prepared);", 4, "");
+        let signature = session.point("signatureHelp", &broken, ", prepared);", 5, "");
+        let call = session.point("definition", &broken, "pick(prepared, 2)", 2, "");
+        let tail = session.point("completion", &broken, "return kept;", "return ke".len(), "");
+        let replies = session.run();
+        let diagnostics = replies
+            .iter()
+            .find(|reply| reply.contains(r#""version":2,"diagnostics""#))
+            .unwrap();
+        assert!(
+            diagnostics.contains("expected an identifier after `::`"),
+            "{diagnostics}"
+        );
+        assert_eq!(
+            diagnostics.matches(r#""code":"#).count(),
+            1,
+            "{diagnostics}"
+        );
+        assert!(response(&replies, argument).contains(r#""line":1,"character":16"#));
+        assert!(response(&replies, signature).contains(r#""activeParameter":1"#));
+        assert!(response(&replies, call).contains(r#""line":0,"character":4"#));
+        assert!(response(&replies, tail).contains(&local_item("kept", "i32")));
+    }
+}
+
+#[test]
+fn lsp_preserves_dot_completion_after_a_statement_error() {
+    let source = concat!(
+        "struct Store { i32 count; }\n",
+        "i32 inspect(&Store store) {\n",
+        "    i32 temporary = 3;\n",
+        "    i32 retained = 5;\n",
+        "    return store.count + retained;\n",
+        "}\n",
+    );
+    let broken = source
+        .replace("i32 temporary = 3;", "i32 temporary = ;")
+        .replace(
+            "return store.count + retained;",
+            "_ = store.;\n    return retained;",
+        );
+    let mut session = LspFixture::new(source);
+    session.change(&broken);
+    let members = session.point("completion", &broken, "store.", "store.".len(), "");
+    let local = session.point(
+        "definition",
+        &broken,
+        "return retained;",
+        "return re".len(),
+        "",
+    );
+    let replies = session.run();
+    assert!(response(&replies, members).contains(r#""label":"count","kind":5"#));
+    assert!(response(&replies, local).contains(r#""line":3,"character":8"#));
+}
+
+#[test]
 fn lsp_rename_uses_resolved_bindings_and_rejects_capture() {
     let source = "i32 helper(i32 value) {\n    i32 guard = value;\n    { i32 value = 9; guard += value; }\n    return guard + value;\n}\ni32 main() { return helper(3); }\n";
     let mut session = LspFixture::new(source);
@@ -464,6 +1251,106 @@ fn lsp_rename_uses_resolved_bindings_and_rejects_capture() {
 }
 
 #[test]
+fn lsp_completion_checks_impl_bounds_and_instance_receivers() {
+    let source = r#"
+        trait Permit {}
+        struct Granted { i32 id; }
+        struct Denied { i32 id; }
+        impl Permit for Granted {}
+        struct Wrapper<T> { T value; i32 shared; }
+        impl<T: Permit> Wrapper<T> { i32 allowed(&self) { return self.shared; } }
+        i32 disabled(&Wrapper<Denied> slot) { return slot.shared; }
+        i32 enabled(&Wrapper<Granted> usable) { return usable.allowed(); }
+        trait Metric { i32 threshold(i32 input); i32 measure(&self); }
+        i32 take<T: Metric>(&T meter) { return meter.measure(); }
+    "#;
+    let mut session = LspFixture::new(source);
+    let denied = session.point("completion", source, "slot.shared", "slot.".len(), "");
+    let granted = session.point(
+        "completion",
+        source,
+        "usable.allowed()",
+        "usable.".len(),
+        "",
+    );
+    let bound = session.point("completion", source, "meter.measure()", "meter.".len(), "");
+    let updated = format!("{source}\nimpl Permit for Denied {{}}\n");
+    session.change(&updated);
+    let newly_granted = session.point("completion", &updated, "slot.shared", "slot.".len(), "");
+    let replies = session.run();
+    let denied = response(&replies, denied);
+    assert!(
+        denied.contains(r#""label":"value","kind":5,"detail":"Denied""#),
+        "{denied}"
+    );
+    assert!(!denied.contains(r#""label":"allowed""#), "{denied}");
+    for id in [granted, newly_granted] {
+        let available = response(&replies, id);
+        assert!(
+            available.contains(r#""label":"allowed","kind":2"#),
+            "{available}"
+        );
+    }
+    let bound = response(&replies, bound);
+    assert!(bound.contains(r#""label":"measure","kind":2"#), "{bound}");
+    assert!(!bound.contains(r#""label":"threshold""#), "{bound}");
+}
+
+#[test]
+fn lsp_completion_displays_receiver_specializations() {
+    let source = r#"
+        struct Granted { i32 id; }
+        struct Wrapper<T> { T value; }
+        impl<T> Wrapper<T> {
+            T accept<U>(&self, T value, U extra) { return move value; }
+        }
+        trait Read<T> { T select(&self, T fallback) { return move fallback; } }
+        trait OptionalRead<T>: Read<Option<T>> {}
+        impl Read<Granted> for Granted {}
+        Granted direct(&Wrapper<Granted> usable, Granted value) {
+            return usable.accept(move value, 3);
+        }
+        Granted with_default(&Granted entry, Granted value) { return entry.select(move value); }
+        Option<Granted> with_bound<R: OptionalRead<Granted>>(&R optional) {
+            return optional.select(None);
+        }
+        Granted with_dyn(&dyn Read<Granted> object) {
+            return object.select(Granted { id: 1 });
+        }
+    "#;
+    let mut session = LspFixture::new(source);
+    let direct = session.point("completion", source, "usable.accept", "usable.".len(), "");
+    let default = session.point("completion", source, "entry.select", "entry.".len(), "");
+    let bound = session.point(
+        "completion",
+        source,
+        "optional.select",
+        "optional.".len(),
+        "",
+    );
+    let dynamic = session.point("completion", source, "object.select", "object.".len(), "");
+    let unfinished = source.replace("usable.accept(move value, 3)", "usable.");
+    session.change(&unfinished);
+    let partial = session.point("completion", &unfinished, "usable.", "usable.".len(), "");
+    let replies = session.run();
+    assert!(replies[1].contains(r#""diagnostics":[]"#), "{replies:#?}");
+    for (id, expected) in [
+        (direct, "fn(&Wrapper<Granted>, Granted, T1) -> Granted"),
+        (default, "fn(&Granted, Granted) -> Granted"),
+        (bound, "fn(&T0, Option<Granted>) -> Option<Granted>"),
+        (dynamic, "fn(&dyn Read<Granted>, Granted) -> Granted"),
+        (partial, "fn(&Wrapper<Granted>, Granted, T1) -> Granted"),
+    ] {
+        let reply = response(&replies, id);
+        assert!(reply.contains(expected), "{reply}");
+    }
+    assert!(
+        replies.iter().any(|r| r.contains("E-PARSE-001")),
+        "{replies:#?}"
+    );
+}
+
+#[test]
 fn lsp_renames_a_field_and_keeps_shorthand_bindings_intact() {
     let source = concat!(
         "struct Store { i32 size; }\n",
@@ -487,6 +1374,166 @@ fn lsp_renames_a_field_and_keeps_shorthand_bindings_intact() {
     assert_eq!(edits.matches(r#""newText":"count""#).count(), 2, "{edits}");
     assert!(edits.contains(r#""newText":"count: size""#), "{edits}");
     assert!(!edits.contains(r#""line":4"#), "{edits}");
+}
+
+#[test]
+fn lsp_renames_bindings_in_record_and_variant_shorthands() {
+    let source = concat!(
+        "struct Store { i32 size; }\n",
+        "enum Event { Item { i32 size; }, Done }\n",
+        "i32 build(i32 size) {\n",
+        "    Store store = Store { size };\n",
+        "    Event event = Event::Item { size };\n",
+        "    return store.size + match (event) { .Item { size } => size, .Done => 0 } + size;\n",
+        "}\n",
+    );
+    let mut session = LspFixture::new(source);
+    let initializer = session.point("rename", source, "+ size;\n", 2, r#","newName":"amount""#);
+    let pattern = session.point("rename", source, "=> size", 3, r#","newName":"item_size""#);
+    let replies = session.run();
+    let initializer = response(&replies, initializer);
+    assert_eq!(
+        initializer.matches(r#""newText":"amount""#).count(),
+        2,
+        "{initializer}"
+    );
+    assert_eq!(
+        initializer.matches(r#""newText":"size: amount""#).count(),
+        2,
+        "{initializer}"
+    );
+    let pattern = response(&replies, pattern);
+    assert_eq!(
+        pattern.matches(r#""newText":"item_size""#).count(),
+        1,
+        "{pattern}"
+    );
+    assert!(
+        pattern.contains(r#""newText":"size: item_size""#),
+        "{pattern}"
+    );
+}
+
+#[test]
+fn lsp_warns_about_variant_like_bindings_and_allows_rename() {
+    let source = concat!(
+        "Option<i32> read(Result<Option<i32>, i32> input) {\n",
+        "    return match (input) { Ok(None) => None, Err(_) => Option::None };\n",
+        "}\n",
+    );
+    let mut session = LspFixture::new(source);
+    let rename = session.point("rename", source, "=> None", 3, r#","newName":"value""#);
+    session.change(&source.replace("Ok(None) => None,", "Ok(value) => value,"));
+    let replies = session.run();
+    assert!(
+        replies
+            .iter()
+            .any(|reply| reply.contains(r#""severity":2,"code":"W-MATCH-VARIANT-BINDING""#)),
+        "{replies:#?}"
+    );
+    let edits = response(&replies, rename);
+    assert_eq!(edits.matches(r#""newText":"value""#).count(), 2, "{edits}");
+    assert!(
+        replies
+            .iter()
+            .any(|reply| reply.contains(r#""version":2,"diagnostics":[]"#)),
+        "{replies:#?}"
+    );
+}
+
+#[test]
+fn lsp_renames_contextual_variants_after_a_semicolon_free_match() {
+    let source = concat!(
+        "enum Event { Item(i32), Done }\n",
+        "i32 main() {\n",
+        "    Event event = Event::Item(2);\n",
+        "    i32 total = 0;\n",
+        "    match (event) { .Item(n) => { total = n; }, .Done => {} }\n",
+        "    i32[1] values = [total];\n",
+        "    return values[0];\n",
+        "}\n",
+    );
+    let mut session = LspFixture::new(source);
+    let edited = source.replace("Item(2)", "Item(25)");
+    session.change(&edited);
+    let definition = session.point("definition", &edited, ".Item(n)", 1, "");
+    let rename = session.point("rename", &edited, ".Item(n)", 2, r#","newName":"Value""#);
+    let replies = session.run();
+    assert!(
+        response(&replies, definition).contains(r#""start":{"line":0,"character":13}"#),
+        "{replies:#?}"
+    );
+    let edits = response(&replies, rename);
+    assert_eq!(edits.matches(r#""newText":"Value""#).count(), 3, "{edits}");
+}
+
+#[test]
+fn lsp_renames_every_pattern_alternative_as_one_binding() {
+    let source = concat!(
+        "struct Pair { i32 value; i32 flag; }\n",
+        "i32 earlier() { return 1; }\n",
+        "i32 read(Pair pair) {\n",
+        "    return match (move pair) {\n",
+        "        Pair { value, flag: 1 } | (Pair { value, flag: 2 } | Pair { value, .. }) => value,\n",
+        "    };\n",
+        "}\n",
+    );
+    let mut session = LspFixture::new(source);
+    let source = &source.replace("return 1;", "return 100;");
+    session.change(source);
+    let references = session.point(
+        "references",
+        source,
+        "=> value",
+        3,
+        r#","context":{"includeDeclaration":true}"#,
+    );
+    let rename = session.point("rename", source, "=> value", 3, r#","newName":"amount""#);
+    let replies = session.run();
+    assert_eq!(
+        response(&replies, references)
+            .matches(LspFixture::URI)
+            .count(),
+        4,
+        "{replies:#?}"
+    );
+    let edits = response(&replies, rename);
+    assert_eq!(
+        edits.matches(r#""newText":"value: amount""#).count(),
+        3,
+        "{edits}"
+    );
+    assert_eq!(edits.matches(r#""newText":"amount""#).count(), 1, "{edits}");
+}
+
+#[test]
+fn lsp_rename_follows_nested_closure_captures_and_rejects_collisions() {
+    let source = concat!(
+        "i32 run(i32 value) {\n",
+        "    auto outer = [move value](i32 extra) -> i32 {\n",
+        "        auto inner = [&value]() -> i32 { value };\n",
+        "        inner() + extra\n",
+        "    };\n",
+        "    { i32 value = 9; }\n",
+        "    return outer(1);\n",
+        "}\n",
+    );
+    let mut session = LspFixture::new(source);
+    let go = session.point("definition", source, "{ value };", 2, "");
+    let rename = session.point("rename", source, "{ value };", 2, r#","newName":"amount""#);
+    let conflict = session.point("rename", source, "{ value };", 2, r#","newName":"extra""#);
+    let replies = session.run();
+    assert!(
+        response(&replies, go).contains(r#""start":{"line":0,"character":12}"#),
+        "{replies:#?}"
+    );
+    let edits = response(&replies, rename);
+    assert_eq!(edits.matches(r#""newText":"amount""#).count(), 4, "{edits}");
+    assert!(!edits.contains(r#""line":5"#), "{edits}");
+    assert!(
+        response(&replies, conflict).contains(r#""code":-32602"#),
+        "{replies:#?}"
+    );
 }
 
 #[test]
@@ -529,31 +1576,62 @@ fn lsp_provides_import_edits_symbols_semantic_tokens_and_formatting() {
     // The return line's first semantic token follows an astral character.
     assert!(tokens.contains("1,16,5,8,0,0,6,4,7,0"), "{tokens}");
     assert!(
-        response(&replies, format).contains(r#"\n    i32 local = 0;"#),
+        response(&replies, format).contains(r#""newText":"    ""#),
         "{replies:#?}"
     );
 }
 
-struct LspFixture(Vec<String>);
+#[test]
+fn lsp_encodes_utf16_semantic_tokens_after_a_body_edit() {
+    let source = "i32 sum(i32 value) {\r\n  /* 한🦊 */ return value;\r\n}\r\ni32 other(i32 item) { /* 🐈 */ return sum(item); }";
+    let mut session = LspFixture::new(source);
+    let before = session.document("semanticTokens/full");
+    session.change(&source.replace("/* 한🦊 */ return", "/* 한🦊 */\r\n    return"));
+    let after = session.document("semanticTokens/full");
+    let replies = session.run();
+    assert!(
+        response(&replies, before).contains(
+            r#""data":[0,4,3,5,1,0,8,5,8,1,1,19,5,8,0,2,4,5,5,1,0,10,4,8,1,0,24,3,5,0,0,4,4,8,0]"#,
+        ),
+        "{replies:#?}"
+    );
+    assert!(
+        response(&replies, after).contains(
+            r#""data":[0,4,3,5,1,0,8,5,8,1,2,11,5,8,0,2,4,5,5,1,0,10,4,8,1,0,24,3,5,0,0,4,4,8,0]"#,
+        ),
+        "{replies:#?}"
+    );
+}
+
+struct LspFixture {
+    uri: String,
+    messages: Vec<String>,
+}
 
 impl LspFixture {
     const URI: &str = "untitled:semantic.cavo";
 
     fn new(source: &str) -> Self {
-        Self(vec![
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#.into(),
-            format!(
-                r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","version":1,"text":{}}}}}}}"#,
-                Self::URI,
-                Self::source(source),
-            ),
-        ])
+        Self::with_uri(Self::URI, source)
+    }
+
+    fn with_uri(uri: &str, source: &str) -> Self {
+        Self {
+            uri: uri.into(),
+            messages: vec![
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#.into(),
+                format!(
+                    r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","version":1,"text":{}}}}}}}"#,
+                    Self::source(source),
+                ),
+            ],
+        }
     }
 
     fn change(&mut self, source: &str) {
-        self.0.push(format!(
+        self.messages.push(format!(
             r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{}","version":2}},"contentChanges":[{{"text":{}}}]}}}}"#,
-            Self::URI, Self::source(source),
+            self.uri, Self::source(source),
         ));
     }
 
@@ -563,6 +1641,7 @@ impl LspFixture {
             source
                 .replace('\\', "\\\\")
                 .replace('"', "\\\"")
+                .replace('\r', "\\r")
                 .replace('\n', "\\n")
         )
     }
@@ -580,27 +1659,34 @@ impl LspFixture {
         let character = before.rsplit('\n').next().unwrap().encode_utf16().count();
         self.request(&format!("textDocument/{method}"), &format!(
             r#"{{"textDocument":{{"uri":"{}"}},"position":{{"line":{line},"character":{character}}}{extra}}}"#,
-            Self::URI,
+            self.uri,
         ))
     }
 
     fn document(&mut self, method: &str) -> usize {
         self.request(
             &format!("textDocument/{method}"),
-            &format!(r#"{{"textDocument":{{"uri":"{}"}}}}"#, Self::URI,),
+            &format!(r#"{{"textDocument":{{"uri":"{}"}}}}"#, self.uri,),
         )
     }
 
+    fn inlays(&mut self, first: usize, end: usize) -> usize {
+        self.request("textDocument/inlayHint", &format!(
+            r#"{{"textDocument":{{"uri":"{}"}},"range":{{"start":{{"line":{first},"character":0}},"end":{{"line":{end},"character":0}}}}}}"#,
+            self.uri,
+        ))
+    }
+
     fn request(&mut self, method: &str, params: &str) -> usize {
-        let id = self.0.len() + 1;
-        self.0.push(format!(
+        let id = self.messages.len() + 1;
+        self.messages.push(format!(
             r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{params}}}"#,
         ));
         id
     }
 
     fn run(&self) -> Vec<String> {
-        request_lsp(&self.0.iter().map(String::as_str).collect::<Vec<_>>())
+        request_lsp(&self.messages.iter().map(String::as_str).collect::<Vec<_>>())
     }
 }
 

@@ -28,18 +28,18 @@ pub struct CString { Vec<u8> terminated; }
 @effects(write_memory, poll, cancel)
 Result<void, CStringError> check_c_prefix(&[u8] bytes, usize length) {
     for (usize index = 0; index < length; index += 1) {
-        if (bytes[index] == 0) { return Result::Err(CStringError::InteriorNul(index)); }
+        if (bytes[index] == 0) { return Err(CStringError::InteriorNul(index)); }
     }
-    return Result::Ok(());
+    return Ok(());
 }
 
 impl<'a> CStr<'a> {
     @effects(write_memory, poll, cancel)
     pub Result<Self, CStringError> from_bytes_with_nul(&'a [u8] bytes) {
         usize length = slice::len(bytes);
-        if (length == 0 || bytes[length - 1] != 0) { return Result::Err(CStringError::MissingNul); }
+        if (length == 0 || bytes[length - 1] != 0) { return Err(CStringError::MissingNul); }
         check_c_prefix(bytes, length - 1)?;
-        return Result::Ok(Self { terminated: bytes });
+        return Ok(Self { terminated: bytes });
     }
 
     @effects() @bounded
@@ -53,12 +53,12 @@ impl CString {
     @effects(alloc, write_memory, free_memory, poll, cancel)
     pub Result<Self, CStringError> from_bytes(&[u8] bytes) {
         usize length = slice::len(bytes);
-        if (length == usize::MAX) { return Result::Err(CStringError::Allocation); }
+        if (length == usize::MAX) { return Err(CStringError::Allocation); }
         check_c_prefix(bytes, length)?;
         auto data = Vec::<u8>::with_capacity(length + 1)?;
         std::vec::extend_bytes(&mut data, bytes, 0, length)?;
         std::vec::extend_bytes(&mut data, &[0u8], 0, 1)?;
-        return Result::Ok(Self { terminated: move data });
+        return Ok(Self { terminated: move data });
     }
 
     @effects(alloc, write_memory, free_memory, poll, cancel)

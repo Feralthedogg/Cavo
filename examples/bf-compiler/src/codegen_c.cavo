@@ -5,15 +5,15 @@ const usize COMMAND_CHUNK = 128;
 @effects(PureCompute)
 Result<void, AllocError> append_fmt(&mut String out, Result<String, std::string::FormatError> formatted) {
     return match (move formatted) {
-        Result::Ok(text) => out.push_str(text.as_str()),
-        Result::Err(_) => Result::Err(AllocError {}),
+        .Ok(text) => out.push_str(text.as_str()),
+        .Err(_) => Err(AllocError {}),
     };
 }
 
 @effects(PureCompute)
 Result<void, AllocError> push_indent(&mut String out, usize depth) {
     for (usize i = 0; i < depth; i += 1) { out.push_str("    ")?; }
-    return Result::Ok(());
+    return Ok(());
 }
 
 @effects(PureCompute)
@@ -30,15 +30,15 @@ Result<void, AllocError> emit_header(&mut String out) {
     append_fmt(out, f"#define BF_INVALID \"{vm_error_message(VmError::InvalidProgram)}\"\n\n".to_string())?;
     out.push_str("struct machine {\n    uint8_t tape[BF_TAPE_SIZE];\n    size_t dp;\n    uint64_t remaining;\n    uint8_t *output;\n    size_t length, capacity;\n};\n")?;
     out.push_str("struct pointer_path { int64_t net, low, high; size_t start, end; };\n\n")?;
-    return Result::Ok(());
+    return Ok(());
 }
 
 // Each fragment is made of Brainfuck commands, so it needs no C escaping.
 @effects(PureCompute)
 Result<void, AllocError> emit_commands(&mut String out, &[u8] commands) {
     auto text = match (std::str::from_utf8(commands)) {
-        Result::Ok(valid) => valid,
-        Result::Err(_) => { return Result::Err(AllocError {}); },
+        .Ok(valid) => valid,
+        .Err(_) => { return Err(AllocError {}); },
     };
     out.push_str("static const char commands[][BF_COMMAND_CHUNK + 1] = {\n")?;
     if (slice::len(commands) == 0) { out.push_str("    \"\",\n")?; }
@@ -47,8 +47,8 @@ Result<void, AllocError> emit_commands(&mut String out, &[u8] commands) {
     while (start < length) {
         usize end = if (length - start > COMMAND_CHUNK) { start + COMMAND_CHUNK } else { length };
         auto line = match (std::str::range(text, start, end)) {
-            Option::Some(chunk) => chunk,
-            Option::None => { return Result::Err(AllocError {}); },
+            .Some(chunk) => chunk,
+            .None => { return Err(AllocError {}); },
         };
         out.push_str("    \"")?;
         out.push_str(line)?;
@@ -99,7 +99,7 @@ Result<void, AllocError> emit_motion(&mut String out) {
     out.push_str("    vm->tape[target] = (uint8_t)(vm->tape[target] + (uint32_t)base * factor);\n}\n\n")?;
     out.push_str("static void scan(struct machine *vm, struct pointer_path path) {\n")?;
     out.push_str("    spend(vm, 1);\n    while (vm->tape[vm->dp]) {\n        advance(vm, path);\n        spend(vm, 1);\n    }\n}\n\n")?;
-    return Result::Ok(());
+    return Ok(());
 }
 
 @effects(PureCompute)
@@ -156,7 +156,7 @@ Result<void, AllocError> emit_main(&mut String out, &[Op] ops) {
                 out.push_str("}\n")?;
             },
             _ => {},
-        };
+        }
     }
     return out.push_str("    if (vm.length) fwrite(vm.output, 1, vm.length, stdout);\n    free(vm.output);\n    return 0;\n}\n");
 }
@@ -170,7 +170,7 @@ pub Result<String, AllocError> emit_c(&CompiledProgram program) {
     emit_motion(&mut out)?;
     emit_byte_io(&mut out)?;
     emit_main(&mut out, program.ops.as_slice())?;
-    return Result::Ok(move out);
+    return Ok(move out);
 }
 
 @effects(PureCompute)
@@ -200,5 +200,5 @@ pub Result<String, AllocError> format_ir(&CompiledProgram program) {
         append_fmt(&mut out, f"{i:04}: ".to_string())?;
         format_op(&mut out, ops[i])?;
     }
-    return Result::Ok(move out);
+    return Ok(move out);
 }

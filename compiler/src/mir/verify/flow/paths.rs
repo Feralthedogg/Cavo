@@ -12,6 +12,7 @@ struct Node {
 pub(super) struct Paths {
     pub roots: Vec<usize>,
     nodes: Vec<Node>,
+    enum_tags: Vec<usize>,
     pub leaves: usize,
     track_obligations: bool,
 }
@@ -25,6 +26,7 @@ impl Paths {
         let mut paths = Self {
             roots: Vec::with_capacity(body.locals.len()),
             nodes: Vec::new(),
+            enum_tags: Vec::new(),
             leaves: 0,
             track_obligations,
         };
@@ -78,6 +80,7 @@ impl Paths {
         }
         if let Some(variants) = properties.enum_variants(ty) {
             self.nodes[id].tag = Some(self.leaves);
+            self.enum_tags.push(self.leaves);
             self.leaves += 1;
             for &variant in variants {
                 let fields = properties
@@ -140,6 +143,24 @@ impl Paths {
             .tag
             .is_some_and(|tag| self.nodes[node].leaves.contains(&tag))
     }
+    pub fn expose_tags(&self, access: &Access, state: &mut State) {
+        // A borrow can expose the tags within its referent. Borrowing a payload
+        // field does not expose the enclosing enum's discriminant.
+        let Some(node) = access.node else {
+            return;
+        };
+        let leaves = &self.nodes[node].leaves;
+        let start = self.enum_tags.partition_point(|&tag| tag < leaves.start);
+        let end = self.enum_tags.partition_point(|&tag| tag < leaves.end);
+        for &tag in &self.enum_tags[start..end] {
+            state.exposed_tags.set(tag, true);
+        }
+    }
+    pub fn tag_exposed(&self, node: usize, state: &State) -> bool {
+        self.nodes[node]
+            .tag
+            .is_none_or(|tag| state.exposed_tags[tag])
+    }
     pub fn max_root_width(&self) -> usize {
         self.roots
             .iter()
@@ -161,7 +182,6 @@ impl Paths {
     pub fn moved_at(&self, node: usize, state: &State) -> Option<MoveCause> {
         state
             .moves
-            .values
             .range(self.nodes[node].leaves.clone())
             .filter_map(|(_, cause)| cause.as_ref())
             .copied()
@@ -178,37 +198,37 @@ impl Paths {
         state.moves[self.nodes[node].tag?]
     }
     pub fn moved(&self, access: &Access, state: &mut State, span: Span) {
-        if let Some(node) = access.node {
-            for index in self.nodes[node].leaves.clone() {
-                state.moves[index] = Some(MoveCause {
-                    span,
-                    certainty: if access.indexed {
-                        MoveCertainty::Possible
-                    } else {
-                        MoveCertainty::Definite
-                    },
-                });
-            }
-        }
+        let Some(node) = access.node else {
+            return;
+        };
+        let cause = MoveCause {
+            span,
+            certainty: if access.indexed {
+                MoveCertainty::Possible
+            } else {
+                MoveCertainty::Definite
+            },
+        };
+        state
+            .moves
+            .set_range(self.nodes[node].leaves.clone(), Some(cause));
     }
     pub fn may_live(&self, node: usize, state: &State) -> bool {
         state
             .init
-            .values
             .range(self.nodes[node].leaves.clone())
             .any(|(_, init)| *init != Init::No)
     }
     pub fn may_hold_obligation(&self, node: usize, state: &State) -> bool {
         state
             .obligation_live
-            .values
             .range(self.nodes[node].leaves.clone())
             .any(|(_, &live)| live)
     }
     pub fn clear_obligation_node(&self, node: usize, state: &mut State) {
-        for index in self.nodes[node].leaves.clone() {
-            state.obligation_live[index] = false;
-        }
+        state
+            .obligation_live
+            .set_range(self.nodes[node].leaves.clone(), false);
     }
     pub fn keep_only_variant_obligation(&self, node: usize, active: hir::DefId, state: &mut State) {
         for (&variant, &variant_node) in &self.nodes[node].variants {
@@ -225,35 +245,39 @@ impl Paths {
     pub fn restore_obligation_from_init(&self, node: usize, state: &mut State) {
         for index in self.nodes[node].leaves.clone() {
             if state.init[index] != Init::No {
-                state.obligation_live[index] = true;
+                state.obligation_live.set(index, true);
             }
         }
     }
     pub fn set(&self, access: &Access, state: &mut State, init: Init) {
-        if let Some(node) = access.node {
-            for index in self.nodes[node].leaves.clone() {
-                let current = &mut state.init[index];
-                *current = if access.indexed {
-                    match (*current, init) {
-                        (Init::Yes, Init::Yes) => Init::Yes,
-                        (Init::No, Init::No) => Init::No,
-                        _ => Init::Maybe,
-                    }
-                } else {
-                    init
-                };
-                if self.track_obligations {
-                    state.obligation_live[index] = if access.indexed {
-                        *current != Init::No
-                    } else {
-                        init != Init::No
-                    };
-                }
-                // A weak indexed write cannot restore another element's value
-                // or erase its move witness. A strong initialization can.
-                if !access.indexed || *current == Init::Yes {
-                    state.moves[index] = None;
-                }
+        let Some(node) = access.node else {
+            return;
+        };
+        let leaves = self.nodes[node].leaves.clone();
+        if !access.indexed {
+            state.init.set_range(leaves.clone(), init);
+            if self.track_obligations {
+                state
+                    .obligation_live
+                    .set_range(leaves.clone(), init != Init::No);
+            }
+            state.moves.set_range(leaves, None);
+            return;
+        }
+        for index in leaves {
+            let current = match (state.init[index], init) {
+                (Init::Yes, Init::Yes) => Init::Yes,
+                (Init::No, Init::No) => Init::No,
+                _ => Init::Maybe,
+            };
+            state.init.set(index, current);
+            if self.track_obligations {
+                state.obligation_live.set(index, current != Init::No);
+            }
+            // A weak indexed write cannot restore another element's value
+            // or erase its move witness.
+            if current == Init::Yes {
+                state.moves.set(index, None);
             }
         }
     }

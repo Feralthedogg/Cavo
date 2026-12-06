@@ -5,7 +5,7 @@ import std::math;
 
 bool text_is(Option<&str> value, &str expected) {
     return match (value) {
-        Option::Some(value) => std::str::cmp(value, expected) == 0, _ => false,
+        .Some(value) => std::str::cmp(value, expected) == 0, _ => false,
     };
 }
 
@@ -14,38 +14,38 @@ Result<bool, json::Error> values() {
     auto document = json::parse(std::str::as_bytes(source))?;
     auto root = document.root();
     auto fields = root.children();
-    auto first = match (fields.next()) { Option::Some(child) => move child, _ => { return Result::Ok(false); } };
+    auto first = match (fields.next()) { .Some(child) => move child, _ => { return Ok(false); } };
     if (!text_is(first.key, "count") || !text_is(first.value.number(), "-123456789012345678901234567890.100e+99")) {
-        return Result::Ok(false);
+        return Ok(false);
     }
-    auto list = match (root.get("data")) { Option::Some(value) => move value, _ => { return Result::Ok(false); } };
-    auto message = match (list.at(2)) { Option::Some(value) => move value, _ => { return Result::Ok(false); } };
-    if (!text_is(message.as_str(), "😃\n") || list.at(5).is_some()) { return Result::Ok(false); }
+    auto list = match (root.get("data")) { .Some(value) => move value, _ => { return Ok(false); } };
+    auto message = match (list.at(2)) { .Some(value) => move value, _ => { return Ok(false); } };
+    if (!text_is(message.as_str(), "😃\n") || list.at(5).is_some()) { return Ok(false); }
     auto encoded = json::encode(&document)?;
     &str expected = "{\"count\":-123456789012345678901234567890.100e+99,\"data\":[true,null,\"😃\\n\",{},[]]}";
-    return Result::Ok(slice::eq_bytes(encoded.as_slice(), std::str::as_bytes(expected)));
+    return Ok(slice::eq_bytes(encoded.as_slice(), std::str::as_bytes(expected)));
 }
 
 bool invalid_text() {
     u8[3] invalid_utf8 = [34, 255, 34];
-    bool surrogate = match (json::parse(std::str::as_bytes("\"\\uD800\""))) {
-        Result::Err(json::Error::Escape(1)) => true, _ => false,
+    bool surrogate = match (json::parse(b"\"\\uD800\"")) {
+        .Err(json::Error::Escape(1)) => true, _ => false,
     };
-    bool duplicate = match (json::parse(std::str::as_bytes("{\"a\":0,\"\\u0061\":1}"))) {
-        Result::Err(json::Error::DuplicateKey(7)) => true, _ => false,
+    bool duplicate = match (json::parse(b"{\"a\":0,\"\\u0061\":1}")) {
+        .Err(json::Error::DuplicateKey(7)) => true, _ => false,
     };
     bool utf8 = match (json::parse(&invalid_utf8)) {
-        Result::Err(json::Error::Utf8(1)) => true, _ => false,
+        .Err(json::Error::Utf8(1)) => true, _ => false,
     };
-    return surrogate && duplicate && utf8 && json::parse(std::str::as_bytes("\"raw\nbreak\"")).is_err();
+    return surrogate && duplicate && utf8 && json::parse(b"\"raw\nbreak\"").is_err();
 }
 
 bool invalid_tokens() {
-    if (json::parse(std::str::as_bytes("[0,]")).is_ok()) { return false; }
-    if (json::parse(std::str::as_bytes("{\"a\":01}")).is_ok()) { return false; }
-    if (json::parse(std::str::as_bytes("1e+")).is_ok()) { return false; }
-    if (json::parse(std::str::as_bytes("1.")).is_ok()) { return false; }
-    return json::parse(std::str::as_bytes("true false")).is_err() && invalid_text();
+    if (json::parse(b"[0,]").is_ok()) { return false; }
+    if (json::parse(b"{\"a\":01}").is_ok()) { return false; }
+    if (json::parse(b"1e+").is_ok()) { return false; }
+    if (json::parse(b"1.").is_ok()) { return false; }
+    return json::parse(b"true false").is_err() && invalid_text();
 }
 
 bool limits() {
@@ -54,19 +54,19 @@ bool limits() {
     cap.values = 2;
     cap.items = 1;
     cap.text_bytes = 3;
-    bool depth = match (json::parse_with_limits(std::str::as_bytes("[[]]"), cap)) {
-        Result::Err(json::Error::Limit(json::Limit::Depth, 1)) => true, _ => false,
+    bool depth = match (json::parse_with_limits(b"[[]]", cap)) {
+        .Err(json::Error::Limit(json::Limit::Depth, 1)) => true, _ => false,
     };
-    bool items = match (json::parse_with_limits(std::str::as_bytes("[0,1]"), cap)) {
-        Result::Err(json::Error::Limit(json::Limit::Items, 3)) => true, _ => false,
+    bool items = match (json::parse_with_limits(b"[0,1]", cap)) {
+        .Err(json::Error::Limit(json::Limit::Items, 3)) => true, _ => false,
     };
-    bool text = match (json::parse_with_limits(std::str::as_bytes("\"abcd\""), cap)) {
-        Result::Err(json::Error::Limit(json::Limit::Text, 1)) => true, _ => false,
+    bool text = match (json::parse_with_limits(b"\"abcd\"", cap)) {
+        .Err(json::Error::Limit(json::Limit::Text, 1)) => true, _ => false,
     };
-    bool exact = json::parse_with_limits(std::str::as_bytes("[0]"), cap).is_ok();
+    bool exact = json::parse_with_limits(b"[0]", cap).is_ok();
     cap.values = 1;
-    bool values = match (json::parse_with_limits(std::str::as_bytes("[0]"), cap)) {
-        Result::Err(json::Error::Limit(json::Limit::Values, 1)) => true, _ => false,
+    bool values = match (json::parse_with_limits(b"[0]", cap)) {
+        .Err(json::Error::Limit(json::Limit::Values, 1)) => true, _ => false,
     };
     return depth && items && text && exact && values;
 }
@@ -74,98 +74,115 @@ bool limits() {
 Result<bool, json::Error> stream() {
     auto cap = json::Limits::defaults();
     cap.input_bytes = 5;
-    auto source = io::reader(std::str::as_bytes("false"));
-    auto document = json::read_from::<effect(io::MemoryStream)>(&mut source, cap, none)?;
+    auto source = io::reader(b"false");
+    auto document = json::read_from::<effect(io::MemoryStream)>(&mut source, cap, None)?;
     auto truncated = json::encode_with_limit(&document, 4);
-    if (!match (move truncated) { Result::Err(json::Error::Limit(json::Limit::Output, 4)) => true, _ => false }) {
-        return Result::Ok(false);
+    if (!match (move truncated) { .Err(json::Error::Limit(json::Limit::Output, 4)) => true, _ => false }) {
+        return Ok(false);
     }
     auto destination = io::Cursor::new(Vec::<u8>::new());
-    json::write_to::<effect(io::GrowingStream)>(&mut destination, &document, 5, none)?;
-    auto wire = (move destination).into_inner();
-    auto excess = io::reader(std::str::as_bytes("false "));
-    bool input_limited = match (json::read_from::<effect(io::MemoryStream)>(&mut excess, cap, none)) {
-        Result::Err(json::Error::Limit(json::Limit::Input, 5)) => true, _ => false,
+    json::write_to::<effect(io::GrowingStream)>(&mut destination, &document, 5, None)?;
+    auto wire = destination.into_inner();
+    auto excess = io::reader(b"false ");
+    bool input_limited = match (json::read_from::<effect(io::MemoryStream)>(&mut excess, cap, None)) {
+        .Err(json::Error::Limit(json::Limit::Input, 5)) => true, _ => false,
     };
-    return Result::Ok(input_limited && slice::eq_bytes(wire.as_slice(), std::str::as_bytes("false")));
+    return Ok(input_limited && slice::eq_bytes(wire.as_slice(), b"false"));
 }
 
 Result<json::Document, json::BuildError> build_scalars(&str text) {
     auto builder = json::Builder::new();
-    builder.begin_object(none)?;
-    builder.add(some("minimum"), json::Scalar::I64(i64::MIN))?;
-    builder.add(some("maximum"), json::Scalar::U64(u64::MAX))?;
-    builder.add(some("ratio"), json::Scalar::F64(1.25))?;
-    builder.add(some("exact"), json::Scalar::Number("1e+9999"))?;
-    builder.begin_array(some("items"))?;
-    builder.add(none, json::Scalar::Bool(true))?;
-    builder.add(none, json::Scalar::Null)?;
-    builder.add(none, json::Scalar::String(text))?;
+    builder.begin_object(None)?;
+    builder.add(Some("minimum"), json::Scalar::I64(i64::MIN))?;
+    builder.add(Some("maximum"), json::Scalar::U64(u64::MAX))?;
+    builder.add(Some("ratio"), json::Scalar::F64(1.25))?;
+    builder.add(Some("exact"), json::Scalar::Number("1e+9999"))?;
+    builder.begin_array(Some("items"))?;
+    builder.add(None, json::Scalar::Bool(true))?;
+    builder.add(None, json::Scalar::Null)?;
+    builder.add(None, json::Scalar::String(text))?;
     builder.end()?;
     builder.end()?;
-    return (move builder).finish();
+    return builder.finish();
 }
 
 Result<bool, json::Error> line_stream() {
     auto cap = json::Limits::defaults();
     cap.input_bytes = 5;
     auto bytes = Vec::<u8>::new();
-    auto text = std::str::as_bytes("true\r\n\nfalse\nnull");
+    auto text = b"true\r\n\nfalse\nnull";
     std::vec::extend_bytes(&mut bytes, text, 0, slice::len(text))?;
     auto input = io::Cursor::new(move bytes);
     auto records = json::Lines::new(cap);
-    bool first_ok = match (records.next::<effect(io::MemoryStream)>(&mut input, none)) {
-        Result::Ok(Option::Some(document)) => document.root().as_bool().is_some(), _ => false,
+    bool first_ok = match (records.next::<effect(io::MemoryStream)>(&mut input, None)) {
+        .Ok(.Some(document)) => document.root().as_bool().is_some(), _ => false,
     };
-    bool empty_line = match (records.next::<effect(io::MemoryStream)>(&mut input, none)) {
-        Result::Err(json::Error::Syntax(0)) => true, _ => false,
+    bool empty_line = match (records.next::<effect(io::MemoryStream)>(&mut input, None)) {
+        .Err(json::Error::Syntax(0)) => true, _ => false,
     };
-    bool third = match (records.next::<effect(io::MemoryStream)>(&mut input, none)) {
-        Result::Ok(Option::Some(document)) => document.root().as_bool().is_some(), _ => false,
+    bool third = match (records.next::<effect(io::MemoryStream)>(&mut input, None)) {
+        .Ok(.Some(document)) => document.root().as_bool().is_some(), _ => false,
     };
-    bool fourth = match (records.next::<effect(io::MemoryStream)>(&mut input, none)) {
-        Result::Ok(Option::Some(document)) => match (document.root().kind()) {
+    bool fourth = match (records.next::<effect(io::MemoryStream)>(&mut input, None)) {
+        .Ok(.Some(document)) => match (document.root().kind()) {
             json::Kind::Null => true, _ => false,
         }, _ => false,
     };
-    bool eof = match (records.next::<effect(io::MemoryStream)>(&mut input, none)) {
-        Result::Ok(Option::None) => true, _ => false,
+    bool eof = match (records.next::<effect(io::MemoryStream)>(&mut input, None)) {
+        .Ok(.None) => true, _ => false,
     };
-    return Result::Ok(first_ok && empty_line && third && fourth && eof);
+    return Ok(first_ok && empty_line && third && fourth && eof);
 }
 
 bool oversize_line() {
     auto cap = json::Limits::defaults();
     cap.input_bytes = 4;
-    auto input = io::reader(std::str::as_bytes("false\nnull\n"));
+    auto bytes = Vec::<u8>::new();
+    u8[4096] block = [32; 4096];
+    if (std::vec::extend_bytes(&mut bytes, &block, 0, 4096).is_err() ||
+        std::vec::extend_bytes(&mut bytes, &block, 0, 4096).is_err() ||
+        std::vec::extend_bytes(&mut bytes, b"x\nnull\nfalse", 0, 12).is_err()) { return false; }
+    auto input = io::Cursor::new(move bytes);
     auto records = json::Lines::new(cap);
-    return match (records.next::<effect(io::MemoryStream)>(&mut input, none)) {
-        Result::Err(json::Error::Limit(json::Limit::Input, 4)) => true, _ => false,
+    bool first = match (records.next(&mut input, None)) {
+        .Err(json::Error::Limit(json::Limit::Input, 4)) => true, _ => false,
     };
+    bool recovered = match (records.next(&mut input, None)) {
+        .Ok(.Some(document)) => match (document.root().kind()) {
+            json::Kind::Null => true, _ => false,
+        }, _ => false,
+    };
+    bool last = match (records.next(&mut input, None)) {
+        .Err(json::Error::Limit(json::Limit::Input, 4)) => true, _ => false,
+    };
+    bool eof = match (records.next(&mut input, None)) {
+        .Ok(.None) => true, _ => false,
+    };
+    return first && recovered && last && eof;
 }
 
 bool conversions(&json::Document document) {
     auto root = document.root();
-    auto minimum = match (root.get("minimum")) { Option::Some(v) => move v, _ => { return false; } };
-    auto maximum = match (root.get("maximum")) { Option::Some(v) => move v, _ => { return false; } };
-    auto ratio = match (root.get("ratio")) { Option::Some(v) => move v, _ => { return false; } };
-    auto exact = match (root.get("exact")) { Option::Some(v) => move v, _ => { return false; } };
-    bool signed = match (minimum.as_i64()) { Option::Some(v) => v == i64::MIN, _ => false };
-    bool unsigned = match (maximum.as_u64()) { Option::Some(v) => v == u64::MAX, _ => false };
-    bool float = match (ratio.as_f64()) { Option::Some(v) => v == 1.25, _ => false };
+    auto minimum = match (root.get("minimum")) { .Some(v) => move v, _ => { return false; } };
+    auto maximum = match (root.get("maximum")) { .Some(v) => move v, _ => { return false; } };
+    auto ratio = match (root.get("ratio")) { .Some(v) => move v, _ => { return false; } };
+    auto exact = match (root.get("exact")) { .Some(v) => move v, _ => { return false; } };
+    bool signed = match (minimum.as_i64()) { .Some(v) => v == i64::MIN, _ => false };
+    bool unsigned = match (maximum.as_u64()) { .Some(v) => v == u64::MAX, _ => false };
+    bool float = match (ratio.as_f64()) { .Some(v) => v == 1.25, _ => false };
     return signed && unsigned && float && maximum.as_i64().is_none() && ratio.as_i64().is_none() && exact.as_f64().is_none();
 }
 
 Result<bool, json::Error> generated() {
     &str controls = "\u{8}\t\n\u{c}\r\u{0}\"\\😃";
     auto document = match (build_scalars(controls)) {
-        Result::Ok(document) => move document, _ => { return Result::Ok(false); },
+        .Ok(document) => move document, _ => { return Ok(false); },
     };
     auto wire = json::encode(&document)?;
     &str expected = "{\"minimum\":-9223372036854775808,\"maximum\":18446744073709551615,\"ratio\":1.25,\"exact\":1e+9999,\"items\":[true,null,\"\\b\\t\\n\\f\\r\\u0000\\\"\\\\😃\"]}";
-    if (!slice::eq_bytes(wire.as_slice(), std::str::as_bytes(expected))) { return Result::Ok(false); }
+    if (!slice::eq_bytes(wire.as_slice(), std::str::as_bytes(expected))) { return Ok(false); }
     auto parsed = json::parse(wire.as_slice())?;
-    return Result::Ok(conversions(&document) && conversions(&parsed));
+    return Ok(conversions(&document) && conversions(&parsed));
 }
 
 Result<bool, json::BuildError> builder_recovery() {
@@ -175,98 +192,98 @@ Result<bool, json::BuildError> builder_recovery() {
     cap.input_bytes = 4;
     cap.text_bytes = 3;
     auto builder = json::Builder::with_limits(cap);
-    if (builder.end().is_ok()) { return Result::Ok(false); }
-    builder.begin_object(none)?;
-    if (builder.add(none, json::Scalar::Null).is_ok()) { return Result::Ok(false); }
-    if (builder.begin_array(some("k")).is_ok()) { return Result::Ok(false); }
-    if (builder.add(some("k"), json::Scalar::Number("1e+")).is_ok()) { return Result::Ok(false); }
-    if (builder.add(some("k"), json::Scalar::F64(math::sqrt(-1.0))).is_ok()) { return Result::Ok(false); }
-    if (builder.add(some("k"), json::Scalar::String("toolong")).is_ok()) { return Result::Ok(false); }
-    builder.add(some("k"), json::Scalar::String("hi"))?;
-    if (builder.add(some("k"), json::Scalar::Null).is_ok()) { return Result::Ok(false); }
-    if (builder.add(some("r"), json::Scalar::String("a")).is_ok()) { return Result::Ok(false); }
-    builder.add(some("r"), json::Scalar::Null)?;
-    if (builder.add(some(""), json::Scalar::Null).is_ok()) { return Result::Ok(false); }
+    if (builder.end().is_ok()) { return Ok(false); }
+    builder.begin_object(None)?;
+    if (builder.add(None, json::Scalar::Null).is_ok()) { return Ok(false); }
+    if (builder.begin_array(Some("k")).is_ok()) { return Ok(false); }
+    if (builder.add(Some("k"), json::Scalar::Number("1e+")).is_ok()) { return Ok(false); }
+    if (builder.add(Some("k"), json::Scalar::F64(math::sqrt(-1.0))).is_ok()) { return Ok(false); }
+    if (builder.add(Some("k"), json::Scalar::String("toolong")).is_ok()) { return Ok(false); }
+    builder.add(Some("k"), json::Scalar::String("hi"))?;
+    if (builder.add(Some("k"), json::Scalar::Null).is_ok()) { return Ok(false); }
+    if (builder.add(Some("r"), json::Scalar::String("a")).is_ok()) { return Ok(false); }
+    builder.add(Some("r"), json::Scalar::Null)?;
+    if (builder.add(Some(""), json::Scalar::Null).is_ok()) { return Ok(false); }
     builder.end()?;
-    if (builder.add(none, json::Scalar::Null).is_ok()) { return Result::Ok(false); }
-    auto document = (move builder).finish()?;
+    if (builder.add(None, json::Scalar::Null).is_ok()) { return Ok(false); }
+    auto document = builder.finish()?;
     auto root = document.root();
-    auto value = match (root.get("k")) { Option::Some(v) => move v, _ => { return Result::Ok(false); } };
-    return Result::Ok(text_is(value.as_str(), "hi") && root.get("r").is_some());
+    auto value = match (root.get("k")) { .Some(v) => move v, _ => { return Ok(false); } };
+    return Ok(text_is(value.as_str(), "hi") && root.get("r").is_some());
 }
 
 Result<bool, json::BuildError> incomplete_builder() {
     auto empty = json::Builder::new();
-    if ((move empty).finish().is_ok()) { return Result::Ok(false); }
+    if (empty.finish().is_ok()) { return Ok(false); }
     auto open = json::Builder::new();
-    open.begin_array(none)?;
-    return Result::Ok((move open).finish().is_err());
+    open.begin_array(None)?;
+    return Ok(open.finish().is_err());
 }
 
 Result<void, json::BuildError> insert_keys(&mut json::Builder builder, usize count) {
     for (usize i = 0; i < count; i += 1) {
         usize ordinal = (i * 157) % count;
         auto key = match (f"k{ordinal}".to_string()) {
-            Result::Ok(key) => move key, _ => { return Result::Err(json::BuildError::Allocation); },
+            .Ok(key) => move key, _ => { return Err(json::BuildError::Allocation); },
         };
-        builder.add(some(key.as_str()), json::Scalar::U64(ordinal as u64))?;
+        builder.add(Some(key.as_str()), json::Scalar::U64(ordinal as u64))?;
     }
-    return Result::Ok(());
+    return Ok(());
 }
 
 Result<json::Document, json::BuildError> build_wide() {
     auto builder = json::Builder::new();
-    builder.begin_object(none)?;
+    builder.begin_object(None)?;
     insert_keys(&mut builder, 257)?;
-    builder.begin_object(some("nested"))?;
+    builder.begin_object(Some("nested"))?;
     insert_keys(&mut builder, 13)?;
     builder.end()?;
-    if (builder.add(some("k0"), json::Scalar::Null).is_ok()) {
-        return Result::Err(json::BuildError::InvalidState);
+    if (builder.add(Some("k0"), json::Scalar::Null).is_ok()) {
+        return Err(json::BuildError::InvalidState);
     }
     builder.end()?;
-    return (move builder).finish();
+    return builder.finish();
 }
 
 bool all_keys(&json::Value object, usize count) {
     for (usize i = 0; i < count; i += 1) {
-        auto key = match (f"k{i}".to_string()) { Result::Ok(key) => move key, _ => { return false; } };
-        auto number = match (object.get(key.as_str())) { Option::Some(value) => move value, _ => { return false; } };
-        if (!match (number.as_u64()) { Option::Some(value) => value == (i as u64), _ => false }) { return false; }
+        auto key = match (f"k{i}".to_string()) { .Ok(key) => move key, _ => { return false; } };
+        auto number = match (object.get(key.as_str())) { .Some(value) => move value, _ => { return false; } };
+        if (!match (number.as_u64()) { .Some(value) => value == (i as u64), _ => false }) { return false; }
     }
     return object.get("absent").is_none();
 }
 
 Result<bool, json::Error> indexed_keys() {
-    auto document = match (build_wide()) { Result::Ok(v) => move v, _ => { return Result::Ok(false); } };
+    auto document = match (build_wide()) { .Ok(v) => move v, _ => { return Ok(false); } };
     auto wire = json::encode(&document)?;
     auto parsed = json::parse(wire.as_slice())?;
     auto root = parsed.root();
     auto fields = root.children();
-    auto first = match (fields.next()) { Option::Some(v) => move v, _ => { return Result::Ok(false); } };
-    if (!text_is(first.key, "k0")) { return Result::Ok(false); }
-    auto second = match (fields.next()) { Option::Some(v) => move v, _ => { return Result::Ok(false); } };
-    auto nested = match (root.get("nested")) { Option::Some(v) => move v, _ => { return Result::Ok(false); } };
-    return Result::Ok(text_is(second.key, "k157") && all_keys(&root, 257) && all_keys(&nested, 13));
+    auto first = match (fields.next()) { .Some(v) => move v, _ => { return Ok(false); } };
+    if (!text_is(first.key, "k0")) { return Ok(false); }
+    auto second = match (fields.next()) { .Some(v) => move v, _ => { return Ok(false); } };
+    auto nested = match (root.get("nested")) { .Some(v) => move v, _ => { return Ok(false); } };
+    return Ok(text_is(second.key, "k157") && all_keys(&root, 257) && all_keys(&nested, 13));
 }
 
 bool indexed_duplicate() {
     &str source = "{\"a\":0,\"b\":1,\"c\":2,\"d\":3,\"e\":4,\"f\":5,\"g\":6,\"h\":7,\"i\":8,\"\\u0061\":invalid}";
     return match (json::parse(std::str::as_bytes(source))) {
-        Result::Err(json::Error::DuplicateKey(55)) => true, _ => false,
+        .Err(json::Error::DuplicateKey(55)) => true, _ => false,
     };
 }
 
 i32 main() {
-    if (!match (values()) { Result::Ok(true) => true, _ => false }) { return 1; }
+    if (!match (values()) { .Ok(true) => true, _ => false }) { return 1; }
     if (!invalid_tokens()) { return 2; }
     if (!limits()) { return 3; }
-    if (!match (stream()) { Result::Ok(true) => true, _ => false }) { return 4; }
-    if (!match (generated()) { Result::Ok(true) => true, _ => false }) { return 5; }
-    if (!match (builder_recovery()) { Result::Ok(true) => true, _ => false }) { return 6; }
-    if (!match (indexed_keys()) { Result::Ok(true) => true, _ => false }) { return 7; }
+    if (!match (stream()) { .Ok(true) => true, _ => false }) { return 4; }
+    if (!match (generated()) { .Ok(true) => true, _ => false }) { return 5; }
+    if (!match (builder_recovery()) { .Ok(true) => true, _ => false }) { return 6; }
+    if (!match (indexed_keys()) { .Ok(true) => true, _ => false }) { return 7; }
     if (!indexed_duplicate()) { return 8; }
-    if (!match (line_stream()) { Result::Ok(true) => true, _ => false }) { return 10; }
+    if (!match (line_stream()) { .Ok(true) => true, _ => false }) { return 10; }
     if (!oversize_line()) { return 11; }
-    return if (match (incomplete_builder()) { Result::Ok(true) => true, _ => false }) { 0 } else { 9 };
+    return if (match (incomplete_builder()) { .Ok(true) => true, _ => false }) { 0 } else { 9 };
 }

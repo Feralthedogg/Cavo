@@ -211,13 +211,17 @@ fn nested_input_records_and_reference_stores_preserve_lifetimes() {
 #[test]
 fn bound_region_scope_is_checked_at_hir_boundaries() {
     use cavo_compiler::types::{Region, Ty};
-    let (_, mut p) = passes("void f(for<'a> fn(&'a i32) -> &'a i32 cb) {}");
+    let (_, mut p) = passes("void f(for<'a> fn(&'a i32) -> &'a i32 cb) { i32 local = 1; }");
+    p.validate().unwrap();
     let inner = p.types.builtin("i32").unwrap();
     let escaping = p.types.intern(Ty::Reference {
         region: Region::Bound { depth: 0, index: 0 },
         mutable: false,
         inner,
     });
-    p.functions[0].locals[0].ty = escaping;
-    assert!(p.validate().is_err());
+    p.functions[0].locals[1].ty = escaping;
+    assert_eq!(
+        p.validate().unwrap_err().to_string(),
+        "local has an escaping bound region"
+    );
 }

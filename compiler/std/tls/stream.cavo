@@ -9,165 +9,177 @@ pub struct TlsStream<S, effect R, effect W> {
 }
 
 impl<S, effect R, effect W> TlsStream<S, effect(R), effect(W)>
-where S: io::Reader<effect(R)> + io::Writer<effect(W)> {
+    where S: io::Reader<effect(R)> + io::Writer<effect(W)> {
     @effects(R, W, Record, drop(S))
     pub Result<Self, Error> connect(S transport, &ClientConfig config, &str host, Alpn mode, time::Deadline end) {
-        check_time(some(end))?;
+        check_time(Some(end))?;
         auto session = tls_backend::Session::client(&config.context, host, negotiate_http11(mode))?;
         auto stream = Self { transport: move transport, session: move session,
             broken: false, read_closed: false, write_closed: false };
         stream.control(false, end)?;
-        return Result::Ok(move stream);
+        return Ok(move stream);
     }
 
     @effects(R, W, Record, drop(S))
     pub Result<Self, Error> accept(S transport, &ServerConfig config, time::Deadline end) {
-        check_time(some(end))?;
+        check_time(Some(end))?;
         auto session = tls_backend::Session::server(&config.context)?;
         auto stream = Self { transport: move transport, session: move session,
             broken: false, read_closed: false, write_closed: false };
         stream.control(false, end)?;
-        return Result::Ok(move stream);
+        return Ok(move stream);
     }
 
     @effects(R, W, Record)
     Result<bool, Error> flush(&mut self, Option<time::Deadline> end) {
         u8[4096] ciphertext = [0; 4096];
         bool sent = false;
-        while (true) {
+        loop {
             usize count = self.session.drain(&mut ciphertext)?;
-            if (count == 0) { return Result::Ok(sent); }
+            if (count == 0) { return Ok(sent); }
             self.transport.write_fully(prefix(&ciphertext, count)?, end)?;
             sent = true;
         }
-        return Result::Err(Error::Protocol);
+        return Err(Error::Protocol);
     }
 
     @effects(R, W, Record)
     Result<void, Error> receive(&mut self, Option<time::Deadline> end) {
         u8[4096] ciphertext = [0; 4096];
         return match (self.transport.read_chunk(&mut ciphertext, 0, end)) {
-            Result::Ok(0) => Result::Err(Error::Truncated),
-            Result::Ok(count) => { self.session.feed(prefix(&ciphertext, count)?)?; Result::Ok(()) },
-            Result::Err(error) => {
+            .Ok(0) => Err(Error::Truncated),
+            .Ok(count) => { self.session.feed(prefix(&ciphertext, count)?)?; Ok(()) },
+            .Err(error) => {
                 if (error.written != 0) { self.session.feed(prefix(&ciphertext, error.written)?)?; }
-                Result::Err(network_failure(error))
+                Err(network_failure(error))
             },
         };
     }
 
+    // An OpenSSL failure can leave a fatal alert in the output BIO.
     @effects(R, W, Record)
-    Result<tls_backend::Step, Error> advance(&mut self, tls_backend::Step step, Option<time::Deadline> end, bool read) {
+    void flush_alert(&mut self, Option<time::Deadline> end) {
+        auto limit = if (end.is_some()) { end } else {
+            time::Deadline::after(time::Duration::from_nanos(100000000))
+        };
+        if (limit.is_some()) { _ = self.flush(limit); }
+    }
+
+    @effects(R, W, Record)
+    Result<tls_backend::Step, Error> advance(&mut self, Result<tls_backend::Step, tls_backend::Error> result,
+                                             Option<time::Deadline> end, bool read) {
+        if (result.is_err()) { self.flush_alert(end); }
+        auto step = (move result)?;
         bool flushed = self.flush(end)?;
         match (step) {
             tls_backend::Step::WantInput => {
                 match (self.receive(end)) {
-                    Result::Ok(_) => {},
-                    Result::Err(Error::Deadline) => {
+                    .Ok(_) => {},
+                    .Err(Error::Deadline) => {
                         // A pending SSL read has exposed no plaintext; it can resume.
                         if (read) { self.broken = false; }
-                        return Result::Err(Error::Deadline);
+                        return Err(Error::Deadline);
                     },
-                    Result::Err(error) => { return Result::Err(move error); },
+                    .Err(error) => { return Err(move error); },
                 };
             },
-            tls_backend::Step::WantOutput => { if (!flushed) { return Result::Err(Error::Protocol); } },
+            tls_backend::Step::WantOutput => { if (!flushed) { return Err(Error::Protocol); } },
             _ => {},
-        };
-        return Result::Ok(move step);
+        }
+        return Ok(move step);
     }
 
     @effects(R, W, Record)
     Result<void, Error> control(&mut self, bool close, time::Deadline end) {
         self.broken = true;
-        while (true) {
-            check_time(some(end))?;
-            auto step = if (close) { self.session.close_notify()? } else { self.session.handshake()? };
-            match (self.advance(move step, some(end), false)?) {
+        loop {
+            check_time(Some(end))?;
+            auto step = if (close) { self.session.close_notify() } else { self.session.handshake() };
+            match (self.advance(move step, Some(end), false)?) {
                 tls_backend::Step::Ready(_) => {
-                    check_time(some(end))?;
+                    check_time(Some(end))?;
                     self.broken = false;
                     self.write_closed = close;
-                    return Result::Ok(());
+                    return Ok(());
                 },
-                tls_backend::Step::Closed => { return Result::Err(Error::Closed); },
+                tls_backend::Step::Closed => { return Err(Error::Closed); },
                 _ => {},
-            };
+            }
         }
-        return Result::Err(Error::Protocol);
+        return Err(Error::Protocol);
     }
 
     @effects(R, W, Record)
     pub Result<void, Error> close_notify(&mut self, time::Deadline end) {
-        if (self.broken) { return Result::Err(Error::Protocol); }
-        if (self.write_closed) { return Result::Ok(()); }
+        if (self.broken) { return Err(Error::Protocol); }
+        if (self.write_closed) { return Ok(()); }
         return self.control(true, end);
     }
 
     @effects(R, W, Record)
     Result<usize, Error> read_plain(&mut self, &mut [u8] output, usize start, Option<time::Deadline> end) {
-        if (self.broken) { return Result::Err(Error::Protocol); }
-        if (self.read_closed) { return Result::Ok(0); }
+        if (self.broken) { return Err(Error::Protocol); }
+        if (self.read_closed) { return Ok(0); }
         check_time(end)?;
         self.broken = true;
-        while (true) {
-            auto step = self.session.read(&mut *output, start)?;
+        loop {
+            auto step = self.session.read(&mut *output, start);
             match (self.advance(move step, end, true)?) {
-                tls_backend::Step::Ready(count) => { self.broken = false; return Result::Ok(count); },
+                tls_backend::Step::Ready(count) => { self.broken = false; return Ok(count); },
                 tls_backend::Step::Closed => {
                     self.read_closed = true;
                     self.broken = false;
-                    return Result::Ok(0);
+                    return Ok(0);
                 },
                 _ => {
                     if (check_time(end).is_err()) {
                         self.broken = false;
-                        return Result::Err(Error::Deadline);
+                        return Err(Error::Deadline);
                     }
                 },
-            };
+            }
         }
-        return Result::Err(Error::Protocol);
+        return Err(Error::Protocol);
     }
 
     @effects(R, W, Record)
     Result<usize, Error> write_plain(&mut self, &[u8] input, Option<time::Deadline> end) {
-        if (self.broken) { return Result::Err(Error::Protocol); }
-        if (self.write_closed || self.read_closed) { return Result::Err(Error::Closed); }
+        if (self.broken) { return Err(Error::Protocol); }
+        if (self.write_closed || self.read_closed) { return Err(Error::Closed); }
         check_time(end)?;
         self.broken = true;
-        while (true) {
-            auto step = self.session.write(input)?;
+        loop {
+            auto step = self.session.write(input);
             match (self.advance(move step, end, false)?) {
-                tls_backend::Step::Ready(count) => { self.broken = false; return Result::Ok(count); },
-                tls_backend::Step::Closed => { return Result::Err(Error::Closed); },
+                tls_backend::Step::Ready(count) => { self.broken = false; return Ok(count); },
+                tls_backend::Step::Closed => { return Err(Error::Closed); },
                 _ => { check_time(end)?; },
-            };
+            }
         }
-        return Result::Err(Error::Protocol);
+        return Err(Error::Protocol);
     }
 }
 
 impl<S, effect R, effect W> io::Reader<effect(R, W, Record)> for TlsStream<S, effect(R), effect(W)>
-where S: io::Reader<effect(R)> + io::Writer<effect(W)> {
+    where S: io::Reader<effect(R)> + io::Writer<effect(W)> {
     @effects(R, W, Record)
     Result<usize, io::Error> read_chunk(&mut self, &mut [u8] output, usize start, Option<time::Deadline> end) {
         usize limit = slice::len(&*output);
-        if (start > limit) { return Result::Err(io::Error { code: io::INVALID_TRANSFER, written: 0 }); }
-        if (start == limit) { return Result::Ok(0); }
+        if (start > limit) { return Err(io::Error { code: io::INVALID_TRANSFER, written: 0 }); }
+        if (start == limit) { return Ok(0); }
         return match (self.read_plain(output, start, end)) {
-            Result::Ok(count) => Result::Ok(count), Result::Err(error) => Result::Err(transport_error(move error)),
+            .Ok(count) => Ok(count), .Err(error) => Err(transport_error(move error)),
         };
     }
 }
 
 impl<S, effect R, effect W> io::Writer<effect(R, W, Record)> for TlsStream<S, effect(R), effect(W)>
-where S: io::Reader<effect(R)> + io::Writer<effect(W)> {
+    where S: io::Reader<effect(R)> + io::Writer<effect(W)> {
     @effects(R, W, Record)
     Result<usize, io::Error> write_chunk(&mut self, &[u8] input, Option<time::Deadline> end) {
-        if (slice::len(input) == 0) { return Result::Ok(0); }
+        if (slice::len(input) == 0) { return Ok(0); }
         return match (self.write_plain(input, end)) {
-            Result::Ok(count) => Result::Ok(count), Result::Err(error) => Result::Err(transport_error(move error)),
+            .Ok(count) => Ok(count), .Err(error) => Err(transport_error(move error)),
         };
     }
 }

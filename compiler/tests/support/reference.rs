@@ -115,7 +115,7 @@ pub struct Machine<'a> {
     depth: usize,
     copies: Vec<bool>,
     tasks: Vec<Task>,
-    strings: HashMap<String, Pointer>,
+    strings: HashMap<Vec<u8>, Pointer>,
     unions: HashMap<(usize, u64, hir::DefId), u32>,
 }
 

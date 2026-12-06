@@ -114,6 +114,77 @@ fn native_simd_arithmetic_and_masked_memory() {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn automatic_neon_reduction_preserves_the_managed_result() {
+    let Some(image) = Image::new(Optimization::O2) else {
+        return;
+    };
+    let source = r#"
+        f64 reduce(u32 count) {
+            f64 sum = 0.0;
+            for (u32 i = 0; i < count; i += 1) {
+                f64 x = if ((i & 31) == 0) { 0.5 } else { 1.0 };
+                f64 n = x + (x + 0.25) - x * 0.5;
+                if ((i & 7) == 0) { n = 3.0; }
+                if ((i & 8) == 0) { n = 11.0; }
+                u32 offset = i ^ (i & 31) ^ (i >> 1) ^ 2;
+                f64 text = if ((i & 16) != 0) { 4.0 } else { 2.0 };
+                sum += n + (if ((offset & 63) != 0) { 10.0 } else { 0.0 }) + text;
+            }
+            return sum;
+        }
+        i32 main() { return if (reduce(8000003) == 154375069.0) { 42 } else { 1 }; }
+    "#;
+    let artifact = image.artifact(source);
+    let executable = image.qualify(&artifact, &fixture_host("", "", ""));
+    let result = image.run_qualified(&executable, &[]);
+    assert_eq!(result.status.code(), Some(42), "{result:?}");
+    let machine = std::fs::read_to_string(image.scratch.file("program.mir")).unwrap();
+    assert!(machine.contains("USHRv") && machine.contains("FADDv2f64"));
+}
+
+#[test]
+fn managed_byte_swap_and_volatile_pattern_execute() {
+    const PROBE: &str = r#"
+@pattern_seed = private global i32 305419896
+declare i32 @llvm.bswap.i32(i32)
+declare void @llvm.experimental.memset.pattern.p0.i32.i64(ptr, i32, i64, i1 immarg)
+
+define internal i32 @check_pattern() noinline #0 {
+entry:
+  %buffer = alloca [3 x i32], align 4
+  %value = load volatile i32, ptr @pattern_seed, align 4
+  %swapped = call i32 @llvm.bswap.i32(i32 %value)
+  call void @llvm.experimental.memset.pattern.p0.i32.i64(ptr %buffer, i32 %swapped, i64 3, i1 true)
+  call void @llvm.experimental.memset.pattern.p0.i32.i64(ptr null, i32 %swapped, i64 0, i1 true)
+  %last = getelementptr i32, ptr %buffer, i64 2
+  %written = load volatile i32, ptr %last, align 4
+  %valid = icmp eq i32 %written, 2018915346
+  %status = select i1 %valid, i32 42, i32 1
+  ret i32 %status
+}
+"#;
+    for optimization in [Optimization::O0, Optimization::O2] {
+        let Some(image) = Image::new(optimization) else {
+            return;
+        };
+        image.run(
+            "i32 main() { return 42; }",
+            |ir| {
+                let mut ir = replace_once(
+                    &ir,
+                    "  store i32 42, ptr",
+                    "  %pattern_status = call i32 @check_pattern()\n  store i32 %pattern_status, ptr",
+                );
+                ir.push_str(PROBE);
+                ir
+            },
+            42,
+        );
+    }
+}
+
 #[test]
 fn native_simd_checked_failures_match_scalar() {
     let cases = [

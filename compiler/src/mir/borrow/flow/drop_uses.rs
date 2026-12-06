@@ -1,15 +1,15 @@
 use super::*;
 
-pub(super) fn roots(value: &Value, ty: TyId, context: &Context<'_>) -> Loans {
-    if value.unknown || value.opaque {
-        return value.loans();
-    }
+pub(super) fn loan_ids<'a>(
+    value: &'a Value,
+    ty: TyId,
+    context: &'a Context<'_>,
+) -> impl Iterator<Item = LoanId> + 'a {
     value
         .fields
         .iter()
-        .filter(|(path, _)| observes(ty, path, context))
+        .filter(move |(path, _)| value.unknown || value.opaque || observes(ty, path, context))
         .flat_map(|(_, loans)| loans.iter().copied())
-        .collect()
 }
 
 fn observes(mut ty: TyId, mut path: &[Key], context: &Context<'_>) -> bool {

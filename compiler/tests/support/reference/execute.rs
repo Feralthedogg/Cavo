@@ -186,21 +186,24 @@ impl Machine<'_> {
                     metadata: None,
                 },
             }),
-            hir::Constant::String(value) => {
-                let data = if let Some(pointer) = self.strings.get(value) {
-                    pointer.clone()
-                } else {
-                    let pointer = self.memory.literal(value.as_bytes())?;
-                    self.strings.insert(value.clone(), pointer.clone());
-                    pointer
-                };
-                Ok(Value::pointer(
-                    ty,
-                    data,
-                    Some(Metadata::Length(value.len() as u64)),
-                ))
-            }
+            hir::Constant::String(value) => self.static_bytes(ty, value.as_bytes()),
+            hir::Constant::Bytes(value) => self.static_bytes(ty, value),
         }
+    }
+
+    fn static_bytes(&mut self, ty: TyId, bytes: &[u8]) -> Result<Value> {
+        let data = if let Some(pointer) = self.strings.get(bytes) {
+            pointer.clone()
+        } else {
+            let pointer = self.memory.literal(bytes)?;
+            self.strings.insert(bytes.to_vec(), pointer.clone());
+            pointer
+        };
+        Ok(Value::pointer(
+            ty,
+            data,
+            Some(Metadata::Length(bytes.len() as u64)),
+        ))
     }
 
     pub(super) fn place(&mut self, place: &mir::Place, frame: &mut Frame<'_>) -> Result<Address> {

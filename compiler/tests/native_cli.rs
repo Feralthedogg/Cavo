@@ -298,6 +298,59 @@ fn managed_frames_over_half_a_task_stack_name_the_local_to_move() {
 }
 
 #[test]
+fn incremental_managed_frame_errors_point_to_the_source_local() {
+    if llvm().is_none() || sdk().is_none() {
+        return;
+    }
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.0.join("Cavo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nsources = [\"app.cavo\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.0.join("app.cavo"),
+        r#"module app;
+u8 touch(usize index) {
+    u8[40000] big = [0; 40000];
+    big[index] = 7;
+    return big[index];
+}
+i32 main() { return touch(512) as i32; }
+"#,
+    )
+    .unwrap();
+    let result = fixture
+        .command()
+        .args([
+            "build",
+            "--no-std",
+            "--runtime=llam",
+            "--manifest-path",
+            "Cavo.toml",
+            "--offline",
+        ])
+        .env_remove("CAVO_NO_INCREMENTAL")
+        // Cargo's loader overrides would bypass the native cache path.
+        .env_remove("DYLD_FALLBACK_LIBRARY_PATH")
+        .env_remove("LD_LIBRARY_PATH")
+        .env("CAVO_CACHE_TRACE", "1")
+        .output()
+        .unwrap();
+    let error = String::from_utf8(result.stderr).unwrap();
+    assert_eq!(result.status.code(), Some(1), "{error}");
+    assert!(
+        error.contains("separate native fallback (E-NATIVE-STACK-FRAME:"),
+        "{error}"
+    );
+    assert!(
+        error.contains("error[E-NATIVE-STACK-FRAME]: `touch`"),
+        "{error}"
+    );
+    assert!(error.contains("`big` occupies 40000 bytes"), "{error}");
+}
+
+#[test]
 fn requested_ir_and_objects_are_the_only_retained_codegen_files() {
     if llvm().is_none() {
         return;

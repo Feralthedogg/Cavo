@@ -319,6 +319,29 @@ fn pattern_failures_preserve_ownership_and_read_only_guards() {
 }
 
 #[test]
+fn guard_moves_require_the_field_instances_copy_bounds() {
+    let source = r#"
+        struct Token { i32 value; }
+        struct Field<T> { T value; }
+        impl<T: Copy> Copy for Field<T> {}
+        struct Owner<T> { Field<T> item; }
+        enum Status<T> { Ready(Owner<T>), Empty }
+        bool inspect<T>(Field<T> item) { return true; }
+        bool ready(Status<i32> status) {
+            return match (move status) {
+                .Ready(owner) if (inspect(move owner.item)) => true,
+                _ => false,
+            };
+        }
+        "#;
+    accepted(source);
+    rejected(
+        &source.replace("Status<i32>", "Status<Token>"),
+        "E-MATCH-GUARD-MOVE",
+    );
+}
+
+#[test]
 fn guard_views_reject_activation_and_aliased_reference_escape() {
     rejected(
         "struct Token { i32 n; } enum E { A(Token), B } i32 consume(Token t) { return t.n; } i32 f(E e) { return match (move e) { E::A(x) if ({ scope { auto child = spawn consume(move x); } false }) => 1, _ => 0 }; }",

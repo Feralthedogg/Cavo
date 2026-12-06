@@ -184,10 +184,10 @@ impl Builder<'_> {
         let inherited = self
             .program
             .implementations
-            .iter()
-            .flat_map(|item| &item.methods)
-            .find(|method| method.implementation == definition)
-            .and_then(|method| method.declaration)
+            .method_declarations(definition)
+            .first()
+            .copied()
+            .flatten()
             .filter(|&declaration| declaration != definition)
             .and_then(|declaration| self.program.contracts.signatures.get(&declaration));
         if signature.clauses.is_empty() && inherited.is_none_or(|header| header.clauses.is_empty())

@@ -1,7 +1,7 @@
 //! A .cavi header uses the same certified import boundary as a checked capsule.
 //! Only the project-local compiler cache calls this interface without a witness.
 
-use super::{Header, RemovedBody, certified_removals, checked_frames, render_headers};
+use super::{Header, RemovedBody, certified_removals, render_headers};
 use crate::{
     Compilation,
     external::Digest,
@@ -19,6 +19,11 @@ pub(crate) struct CheckedInterface {
 pub(crate) struct PackageProof {
     pub image: BTreeSet<DefId>,
     frames: BTreeSet<DefId>,
+}
+
+pub(crate) enum InterfaceCheck {
+    Source,
+    Native { keep_image_bodies: bool },
 }
 
 impl PackageProof {
@@ -51,24 +56,29 @@ impl CheckedInterface {
     }
 
     pub fn check(compilation: &mut Compilation, own: &[FileId]) -> Result<Self, String> {
-        Self::check_program(compilation, own, false).map(|(interface, _, _)| interface)
+        Self::check_program(compilation, own, InterfaceCheck::Source)
+            .map(|(interface, _, _)| interface)
     }
 
     pub(crate) fn check_program(
         compilation: &mut Compilation,
         own: &[FileId],
-        keep_image_bodies: bool,
+        mode: InterfaceCheck,
     ) -> Result<(Self, Program, PackageProof), String> {
         if !Self::can_separate(compilation, own) {
             return Err("package needs whole-program checking".into());
         }
-        let (mut hir, mir) = compilation.check_cached_interface().ok_or_else(|| {
+        let checked = compilation.check_package_interface().ok_or_else(|| {
             compilation
                 .diagnostics
                 .first()
                 .map(|diag| format!("package check failed ({}: {})", diag.code, diag.message))
                 .unwrap_or_else(|| "package check failed".into())
         })?;
+        let hir = checked.hir;
+        if matches!(mode, InterfaceCheck::Source) {
+            compilation.report_mir_coverage(&checked.mir, &hir);
+        }
         let analysis = compilation
             .mir_analysis
             .as_ref()
@@ -82,9 +92,14 @@ impl CheckedInterface {
         {
             return Err("package has warnings or explicit trust dependencies".into());
         }
-        let frames = checked_frames(compilation, &mut hir, &mir)?;
-        let image = if keep_image_bodies {
-            crate::stdlib::exports::image_functions(&hir, &mir, &analysis.drops)
+        let frames = checked.frames?;
+        let image = if matches!(
+            mode,
+            InterfaceCheck::Native {
+                keep_image_bodies: true
+            }
+        ) {
+            crate::stdlib::exports::image_functions(&hir, &checked.mir, &analysis.drops)
         } else {
             BTreeSet::new()
         };

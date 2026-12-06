@@ -54,10 +54,10 @@ fn offending_call(
     summaries: &[FunctionEffects],
     contract: &Contract,
 ) -> Result<Option<(Span, Effects)>, InvariantError> {
-    let reachable = reachable_blocks(body.entry, &cfg_edges(body)?)?;
+    let (visits, _) = visit_cfg(body)?;
     let witnesses = dispatch::Witnesses::compute(body);
-    for (block, reachable) in body.blocks.iter().zip(reachable) {
-        if !reachable
+    for (block, visit) in body.blocks.iter().zip(visits) {
+        if visit == Visit::Unseen
             || !matches!(
                 block.terminator,
                 Terminator::Call { .. } | Terminator::DynCall { .. }

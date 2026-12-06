@@ -86,12 +86,7 @@ impl Module<'_> {
         ir.start(&abort);
         // T's fixed Drop envelope is nopanic/nocancel. Refuse to free memory
         // after an unexpected failure instead of continuing with live access.
-        self.runtime_import(
-            "cavo_rt_abort",
-            "declare void @cavo_rt_abort() cold noreturn nounwind",
-        )?;
-        ir.line("call void @cavo_rt_abort()".into());
-        ir.line("unreachable".into());
+        self.abort(ir)?;
         ir.start(&latch);
         if matches!(direction, Direction::Forward) {
             ir.line(format!("%{next} = add i64 %{index}, 1"));

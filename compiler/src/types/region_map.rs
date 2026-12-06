@@ -151,7 +151,7 @@ impl<'a, F: FnMut(Region, u16) -> Region> Mapper<'a, F> {
         if depth > 128 {
             return None;
         }
-        let term = self.types.constant_terms().get(id.0 as usize)?.clone();
+        let term = self.types.active_const_term(id)?.clone();
         let kind = match term.kind {
             ConstKind::Unary { op, operand } => ConstKind::Unary {
                 op,

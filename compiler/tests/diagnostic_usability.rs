@@ -137,7 +137,8 @@ fn missing_parentheses_keep_two_guard_errors_and_an_independent_error() {
 }
 
 fn contract_limit_source() -> String {
-    const REFERENCES: usize = 320;
+    // Cross the contract state-slot limit within the borrow analysis budget.
+    const REFERENCES: usize = 280;
     let mut source = String::from(
         "i32 main() {\n    return analysis_heavy();\n}\n\ni32 analysis_heavy() {\n    i32 value = 1;\n    i32 total = 0;\n",
     );

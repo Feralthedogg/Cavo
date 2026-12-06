@@ -41,12 +41,12 @@ impl<'a> Drop for Loan<'a> {
     auto local = Local { data: cell::Cell::new(0) };
     auto check = Counter { drops: 0 };
     auto pair = match (channel::bounded::<i32>(1)) {
-        Result::Ok(value) => move value, _ => { panic("local queue"); return; }
+        .Ok(value) => move value, _ => { panic("local queue"); return; }
     };
     scope {
         match (spawn local_recv(&mut local, &pair.receiver, Loan { drops: &mut check.drops })) {
-            Result::Ok(_) => {}, _ => { panic("local receive admission"); }
-        };
+            .Ok(_) => {}, _ => { panic("local receive admission"); }
+        }
         mark(LOCAL_DRAIN);
     }
     assert(local.data.get() == 42, "local storage changed after receive");
@@ -54,11 +54,11 @@ impl<'a> Drop for Loan<'a> {
 
 i32 main() {
     auto executor = match (task::ThreadExecutor::new()) {
-        Result::Ok(value) => move value, _ => { return 90; }
+        .Ok(value) => move value, _ => { return 90; }
     };
     match (executor.spawn_fn(local_job, 0, u64::MAX)) {
-        Result::Ok(_) => {}, _ => { return 91; }
-    };
+        .Ok(_) => {}, _ => { return 91; }
+    }
     mark(EXECUTOR_WAIT);
     executor.wait();
     mark(UNEXPECTED_RETURN);

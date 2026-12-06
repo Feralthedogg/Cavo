@@ -14,21 +14,21 @@ impl UnixListener {
     pub Result<Self, io::Error> bind(&str path) {
         i64 handle = -1;
         finish_unit(unix_bind_raw(path, &mut handle))?;
-        return Result::Ok(Self { listener: TcpListener { handle } });
+        return Ok(Self { listener: TcpListener { handle } });
     }
 
     @effects(io::OsStream)
     pub Result<UnixStream, io::Error> accept(&self) {
-        return Result::Ok(UnixStream { stream: self.listener.accept()? });
+        return Ok(UnixStream { stream: self.listener.accept()? });
     }
 
     @effects(io::OsStream)
     pub Result<UnixStream, io::Error> accept_until(&self, time::Deadline deadline) {
-        return Result::Ok(UnixStream { stream: self.listener.accept_until(deadline)? });
+        return Ok(UnixStream { stream: self.listener.accept_until(deadline)? });
     }
 
     @effects(write_memory, ffi, free_memory, poll, cancel)
-    pub Result<void, io::Error> close(move self) { return (move self.listener).close(); }
+    pub Result<void, io::Error> close(move self) { return self.listener.close(); }
 }
 
 impl UnixStream {
@@ -37,7 +37,7 @@ impl UnixStream {
 
     @effects(io::OsStream)
     pub Result<Self, io::Error> connect_until(&str path, time::Deadline deadline) {
-        if (deadline.elapsed()) { return Result::Err(expired_connection()); }
+        if (deadline.elapsed()) { return Err(expired_connection()); }
         return Self::open(path, deadline.as_nanos());
     }
 
@@ -45,7 +45,7 @@ impl UnixStream {
     Result<Self, io::Error> open(&str path, u64 deadline) {
         i64 handle = -1;
         finish_unit(unix_connect_raw(path, deadline, &mut handle))?;
-        return Result::Ok(Self { stream: TcpStream { handle } });
+        return Ok(Self { stream: TcpStream { handle } });
     }
 
     @effects(write_memory, ffi) @bounded
@@ -54,7 +54,7 @@ impl UnixStream {
     }
 
     @effects(write_memory, ffi, free_memory, poll, cancel)
-    pub Result<void, io::Error> close(move self) { return (move self.stream).close(); }
+    pub Result<void, io::Error> close(move self) { return self.stream.close(); }
 }
 
 impl io::Reader<effect(io::OsStream)> for UnixStream {

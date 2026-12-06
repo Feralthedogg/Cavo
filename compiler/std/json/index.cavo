@@ -20,7 +20,7 @@ impl Document {
     @effects(*)
     &'a str member_key<'a>(&'a self, usize node) {
         return match (self.nodes.as_slice()[node].key) {
-            Option::Some(span) => self.text_at(span), _ => "",
+            .Some(span) => self.text_at(span), _ => "",
         };
     }
 
@@ -28,10 +28,10 @@ impl Document {
     Option<usize> find_member(&self, usize first, usize end, usize root, &str key) {
         if (root != NO_MEMBER) { return self.find_indexed_member(root, key); }
         while (first < end) {
-            if (std::str::cmp(key, self.member_key(first)) == 0) { return some(first); }
+            if (std::str::cmp(key, self.member_key(first)) == 0) { return Some(first); }
             first = self.nodes.as_slice()[first].next;
         }
-        return none;
+        return None;
     }
 
     @effects(*)
@@ -39,15 +39,15 @@ impl Document {
         while (root != NO_MEMBER) {
             auto entry = self.members.as_slice()[root];
             i32 order = std::str::cmp(key, self.member_key(entry.node));
-            if (order == 0) { return some(entry.node); }
+            if (order == 0) { return Some(entry.node); }
             root = if (order < 0) { entry.left } else { entry.right };
         }
-        return none;
+        return None;
     }
 
     @effects(*)
     Result<void, AllocError> reserve_members(&mut self, Frame frame) {
-        if (!frame.object || frame.count < LINEAR_MEMBERS) { return Result::Ok(()); }
+        if (!frame.object || frame.count < LINEAR_MEMBERS) { return Ok(()); }
         usize needed = if (frame.member_root == NO_MEMBER) { frame.count + 1 } else { 1 };
         return self.members.reserve(needed);
     }
@@ -67,7 +67,7 @@ impl Document {
             frame.member_root = self.append_member(frame.member_root, child)?;
         }
         frame.count += 1;
-        return Result::Ok(frame);
+        return Ok(frame);
     }
 
     @effects(*)
@@ -84,7 +84,7 @@ impl Document {
     Result<usize, AllocError> append_member(&mut self, usize root, usize node) {
         usize leaf = self.members.len();
         self.members.push(MemberNode { node, left: NO_MEMBER, right: NO_MEMBER, height: 1 })?;
-        return Result::Ok(self.insert_member(root, leaf, node));
+        return Ok(self.insert_member(root, leaf, node));
     }
 
     @effects(*)

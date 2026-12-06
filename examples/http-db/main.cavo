@@ -13,35 +13,35 @@ struct App { db::Database store; http::Router<u8> routes; }
 Result<http::Handled, http::Error> send_value(http::ResponseWriter writer, &db::Database store, &[u8] key) {
     auto headers = http::Headers::new();
     return match (store.get_bytes(key)) {
-        Result::Ok(Option::Some(value)) => writer.send(200, &headers, value.as_slice()),
-        Result::Ok(Option::None) => writer.send(404, &headers, std::str::as_bytes("missing key")),
-        Result::Err(_) => writer.send(500, &headers, std::str::as_bytes("database read failed")),
+        .Ok(.Some(value)) => writer.send(200, &headers, value.as_slice()),
+        .Ok(.None) => writer.send(404, &headers, b"missing key"),
+        .Err(_) => writer.send(500, &headers, b"database read failed"),
     };
 }
 
 @effects(*)
 Result<http::Handled, http::Error> save_value(http::ResponseWriter writer, &db::Database store, &[u8] key) {
     auto data = match (writer.collect_body()) {
-        Result::Ok(data) => move data,
-        Result::Err(error) => { auto closed = writer.abort(); return Result::Err(move error); },
+        .Ok(data) => move data,
+        .Err(error) => { auto closed = writer.abort(); return Err(move error); },
     };
     auto headers = http::Headers::new();
     if (store.put_bytes(key, data.as_slice()).is_err()) {
-        return writer.send(500, &headers, std::str::as_bytes("database write failed"));
+        return writer.send(500, &headers, b"database write failed");
     }
-    return writer.send(204, &headers, std::str::as_bytes(""));
+    return writer.send(204, &headers, b"");
 }
 
 impl http::Handler for App {
     @effects(*)
     Result<http::Handled, http::Error> handle(&self, &http::Request request, http::ResponseWriter writer) {
         auto route = match (self.routes.route(request.method.as_str(), request.target.as_str())) {
-            Result::Ok(Option::Some(route)) => move route,
-            Result::Ok(Option::None) => { return writer.send(404, &http::Headers::new(), std::str::as_bytes("missing route")); },
-            Result::Err(error) => { auto closed = writer.abort(); return Result::Err(move error); },
+            .Ok(.Some(route)) => move route,
+            .Ok(.None) => { return writer.send(404, &http::Headers::new(), b"missing route"); },
+            .Err(error) => { auto closed = writer.abort(); return Err(move error); },
         };
         auto key = match (route.param("key")) {
-            Option::Some(key) => key, _ => { return writer.send(400, &http::Headers::new(), std::str::as_bytes("missing key")); },
+            .Some(key) => key, _ => { return writer.send(400, &http::Headers::new(), b"missing key"); },
         };
         if (route.id == 1) { return send_value(move writer, &self.store, key); }
         return save_value(move writer, &self.store, key);
@@ -51,11 +51,11 @@ impl http::Handler for App {
 @effects(*)
 Option<u16> port() {
     return match (env::arg(1)) {
-        Result::Ok(Option::None) => some(8080u16),
-        Result::Ok(Option::Some(text)) => match (num::parse_u64(text.as_str(), 10)) {
-            Result::Ok(value) => if (value <= 65535) { some(value as u16) } else { none }, _ => none,
+        .Ok(.None) => Some(8080u16),
+        .Ok(.Some(text)) => match (num::parse_u64(text.as_str(), 10)) {
+            .Ok(value) => if (value <= 65535) { Some(value as u16) } else { None }, _ => None,
         },
-        _ => none,
+        _ => None,
     };
 }
 
@@ -71,12 +71,12 @@ Result<void, http::Error> run(&net::TcpListener listener, db::Database store) {
 }
 
 i32 main() {
-    u16 selected = match (port()) { Option::Some(selected) => selected, _ => { return 1; } };
+    u16 selected = match (port()) { .Some(selected) => selected, _ => { return 1; } };
     auto listener = match (net::TcpListener::bind_loopback(selected)) {
-        Result::Ok(listener) => move listener, _ => { return 2; },
+        .Ok(listener) => move listener, _ => { return 2; },
     };
     auto store = match (db::Database::new()) {
-        Result::Ok(store) => move store, _ => { return 3; },
+        .Ok(store) => move store, _ => { return 3; },
     };
     return if (run(&listener, move store).is_ok()) { 0 } else { 4 };
 }

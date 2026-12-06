@@ -9,9 +9,9 @@ pub enum TaskResultError<E> { Task(TaskError), Work(E) }
 @must_use @effects(park, poll, cancel, drop(T), drop(E))
 pub Result<T, TaskResultError<E>> join_result<'scope, T, E>(Task<'scope, Result<T, E>> task) {
     return match (task.join()) {
-        Result::Ok(Result::Ok(value)) => Result::Ok(move value),
-        Result::Ok(Result::Err(error)) => Result::Err(TaskResultError::Work(move error)),
-        Result::Err(fault) => Result::Err(TaskResultError::Task(move fault)),
+        .Ok(.Ok(value)) => Ok(move value),
+        .Ok(.Err(error)) => Err(TaskResultError::Work(move error)),
+        .Err(fault) => Err(TaskResultError::Task(move fault)),
     };
 }
 
@@ -44,9 +44,9 @@ impl Supervisor {
     @effects(write_memory,poll,park,cancel)
     pub Result<void,SupervisorError> wait(&self){
         return match(self.wait_raw()){
-            Result::Ok(_)=>Result::Ok(()),
-            Result::Err(false)=>Result::Err(SupervisorError::SelfJoin),
-            Result::Err(true)=>Result::Err(SupervisorError::Runtime),
+            .Ok(_)=>Ok(()),
+            .Err(false)=>Err(SupervisorError::SelfJoin),
+            .Err(true)=>Err(SupervisorError::Runtime),
         };
     }
     @effects(alloc,write_memory,free_memory,ffi,poll,cancel,drop(F))
@@ -93,7 +93,7 @@ impl ThreadExecutor {
     @effects(write_memory,poll,park,cancel)
     pub Result<void,SupervisorError> wait(&self){
         return match(self.wait_raw()){
-            Result::Ok(_)=>Result::Ok(()),Result::Err(false)=>Result::Err(SupervisorError::SelfJoin),Result::Err(true)=>Result::Err(SupervisorError::Runtime),
+            .Ok(_)=>Ok(()),.Err(false)=>Err(SupervisorError::SelfJoin),.Err(true)=>Err(SupervisorError::Runtime),
         };
     }
     @effects(write_memory,poll,park,cancel)

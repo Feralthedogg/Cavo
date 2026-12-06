@@ -1,25 +1,34 @@
 use super::*;
 use crate::{
     external::json::{Json, parse_rpc, quote},
-    source::{FileId, SourceFile, Span},
+    source::{EditBuffer, FileId, SourceFile, Span},
 };
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
     io::{BufRead, Read},
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, SyncSender},
+    },
 };
 mod completion;
+mod completion_kind;
+mod diagnostics;
 mod editing;
 mod incremental;
 mod members;
 mod navigation;
+mod projects;
 mod rename;
 mod signature;
 mod symbols;
 mod workspace;
+mod workspace_symbols;
 use incremental::{Background, Completed};
-use workspace::Workspace;
+use projects::{Affected, Documents, FileChange, ProjectId, Projects};
+use workspace::{SourceSnapshot, Workspace};
+use workspace_symbols::FolderSymbols;
 
 const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 const MAX_HEADER: usize = 8192;
@@ -37,20 +46,22 @@ enum Session {
 #[derive(Default)]
 struct Server {
     session: Session,
-    documents: BTreeMap<String, Document>,
-    workspace: Option<Box<Workspace>>,
-    folders: Vec<String>,
-    background: Background,
+    // Background checks hold a stable view of this map across editor changes.
+    documents: Arc<Documents>,
+    projects: Projects,
+    folders: FolderSymbols,
+    diagnostics: diagnostics::Publisher,
 }
 
 enum Event {
     Input(io::Result<Option<Vec<u8>>>),
-    Checked(Box<Completed>),
+    Checked(ProjectId, Box<Completed>),
 }
 
 #[derive(Clone)]
 struct Document {
-    source: String,
+    // Sharing an unchanged document keeps its original string allocation.
+    source: Arc<String>,
     version: i64,
 }
 
@@ -93,10 +104,10 @@ fn event_loop(
     output: &mut dyn Write,
 ) -> io::Result<u8> {
     loop {
-        let Some(event) = server.background.receive(events)? else {
-            server
-                .background
-                .start(sender, server.workspace.as_deref(), &server.documents)?;
+        let next = server.projects.next_check();
+        let Some(event) = Background::receive(next.map(|(at, _)| at), events)? else {
+            let (_, project) = next.expect("elapsed project deadline");
+            server.projects.start(project, sender, &server.documents)?;
             continue;
         };
         let body = match event {
@@ -104,8 +115,14 @@ fn event_loop(
                 Some(body) => body,
                 None => return Ok(0),
             },
-            Event::Checked(completed) => {
-                server.accept_diagnostics(*completed, output)?;
+            Event::Checked(project, completed) => {
+                let affected = server.projects.finish(
+                    project,
+                    *completed,
+                    server.session == Session::Ready,
+                    &server.documents,
+                );
+                server.publish_diagnostics(affected, output)?;
                 continue;
             }
         };
@@ -160,10 +177,20 @@ impl Server {
         params: Option<&Json>,
         output: &mut dyn Write,
     ) -> io::Result<()> {
+        let mut affected = Affected::new();
         let result = match (self.session, method) {
             (Session::Initial, "initialize") => {
                 self.session = Session::Ready;
-                self.folders = params.map(workspace_folders).unwrap_or_default();
+                if let Some(params) = params {
+                    let folders = field(params, "workspaceFolders");
+                    if matches!(folders, Some(Json::Array(_))) {
+                        for uri in folder_uris(folders) {
+                            self.folders.add(uri);
+                        }
+                    } else if let Some(uri) = text(params, "rootUri") {
+                        self.folders.add(uri);
+                    }
+                }
                 Ok(capabilities())
             }
             (Session::Initial, _) => Err((-32002, "Server not initialized")),
@@ -172,8 +199,12 @@ impl Server {
                 Ok("null".into())
             }
             (Session::Shutdown, _) | (_, "initialize") => Err((-32600, "Invalid request")),
-            (Session::Ready, method) => self.ready_request(method, params),
+            (Session::Ready, method) => {
+                affected = self.projects.refresh_dirty(&self.documents);
+                self.ready_request(method, params, &mut affected)
+            }
         };
+        self.publish_diagnostics(affected, output)?;
         match result {
             Ok(result) => write_frame(
                 output,
@@ -187,6 +218,7 @@ impl Server {
         &mut self,
         method: &str,
         params: Option<&Json>,
+        affected: &mut Affected,
     ) -> Result<String, (i32, &'static str)> {
         let reply = match method {
             "textDocument/definition"
@@ -199,14 +231,16 @@ impl Server {
                 let params = params.ok_or((-32602, "Missing document parameters"))?;
                 let (uri, position) =
                     position_params(params).ok_or((-32602, "Invalid document position"))?;
-                self.point_query(uri, position, method, params)
+                self.point_query(uri, position, method, params, affected)
             }
             "textDocument/rename" => params
-                .and_then(|params| self.rename(params))
+                .and_then(|params| self.rename(params, affected))
                 .ok_or((-32602, "No safe rename for that name and symbol"))?,
-            "workspace/symbol" => {
-                self.workspace_symbols(params.and_then(|p| text(p, "query")).unwrap_or(""))
-            }
+            "workspace/symbol" => self.folders.search(
+                &self.projects,
+                &self.documents,
+                params.and_then(|p| text(p, "query")).unwrap_or(""),
+            ),
             "cavo/standardSource" => params
                 .and_then(|p| text(p, "uri"))
                 .and_then(workspace::standard_source)
@@ -217,97 +251,175 @@ impl Server {
                 let uri = params
                     .and_then(query_uri)
                     .ok_or((-32602, "Invalid document URI"))?;
-                self.document_query(uri, method)
+                self.document_query(uri, method, affected)
             }
             "textDocument/inlayHint" | "textDocument/codeAction" => {
                 let params = params.ok_or((-32602, "Missing document parameters"))?;
                 let (uri, start, end) =
                     range_params(params).ok_or((-32602, "Invalid document range"))?;
-                self.range_query(uri, start, end, method, params)
+                self.range_query(uri, (start, end), method, params, affected)
             }
             _ => return Err((-32601, "Method not found")),
         };
         Ok(reply)
     }
 
-    fn open_workspace(&mut self, uri: &str) -> Option<FileId> {
-        if self.workspace.as_ref().and_then(|w| w.file(uri)).is_none() {
-            self.set_workspace(Workspace::load_live(uri, &self.documents));
+    /// Find the current source and indicate whether its workspace was reloaded.
+    fn open_workspace(&mut self, uri: &str, affected: &mut Affected) -> Option<(FileId, bool)> {
+        if self.projects.select(uri) {
+            let workspace = self.projects.workspace()?;
+            let file = workspace.file(uri)?;
+            if !self.unopened_source_changed(uri, workspace.source(file)) {
+                return Some((file, false));
+            }
+            affected.extend(self.projects.refresh(uri, false, &self.documents));
+            if self.projects.select(uri) {
+                return Some((self.projects.workspace()?.file(uri)?, true));
+            }
         }
-        self.workspace.as_ref()?.file(uri)
+        self.set_workspace(Workspace::load_live(uri, &self.documents), affected);
+        Some((self.projects.workspace()?.file(uri)?, true))
     }
 
-    fn offsets(&mut self, uri: &str, at: Position, end: Position) -> Option<Span> {
-        let file = self.open_workspace(uri)?;
-        let workspace = self.workspace.as_ref()?;
+    fn offsets(
+        &mut self,
+        uri: &str,
+        at: Position,
+        end: Position,
+        affected: &mut Affected,
+    ) -> Option<Span> {
+        let (file, _) = self.open_workspace(uri, affected)?;
+        let workspace = self.projects.workspace()?;
         let start = workspace.offset(file, at.0, at.1)?;
         let end = workspace.offset(file, end.0, end.1)?;
         (start <= end).then_some(Span::new(file, start, end))
     }
 
-    fn point_query(&mut self, uri: &str, at: Position, method: &str, params: &Json) -> String {
+    fn point_query(
+        &mut self,
+        uri: &str,
+        at: Position,
+        method: &str,
+        params: &Json,
+        affected: &mut Affected,
+    ) -> String {
         if method == "textDocument/definition" {
-            return self.definition(uri, at).unwrap_or_else(|| "null".into());
+            return self
+                .definition(uri, at, affected)
+                .unwrap_or_else(|| "null".into());
         }
-        let query = self.offsets(uri, at, at).and_then(|span| {
-            let workspace = self.workspace.as_ref()?;
+        if method == "textDocument/prepareRename" {
+            return self
+                .snapshot_cursor(uri, at, affected)
+                .and_then(|(_, span)| self.projects.workspace()?.prepare_rename(span))
+                .unwrap_or_else(|| "null".into());
+        }
+        if method == "textDocument/references" {
+            return self
+                .references(uri, at, params, affected)
+                .unwrap_or_else(|| "null".into());
+        }
+        let query = self.offsets(uri, at, at, affected).and_then(|span| {
+            let workspace = self.projects.workspace()?;
             match method {
                 "textDocument/completion" => Some(workspace.completion(span)),
-                "textDocument/prepareRename" => workspace.prepare_rename(span),
                 "textDocument/signatureHelp" => workspace.signature_help(span),
                 "textDocument/implementation" => workspace.implementations(span),
-                "textDocument/references" => {
-                    let declaration = matches!(
-                        field(params, "context").and_then(|c| field(c, "includeDeclaration")),
-                        Some(Json::Bool(true))
-                    );
-                    Some(workspace.references(span, declaration))
-                }
                 _ => workspace.hover(span),
             }
         });
         query.unwrap_or_else(|| "null".into())
     }
 
-    fn definition(&mut self, uri: &str, at: Position) -> Option<String> {
-        let cursor = self.offsets(uri, at, at)?;
-        let workspace = self.workspace.as_ref()?;
-        let target = workspace.definition(cursor)?;
-        // Disk notifications can be delayed or absent. Check only an unopened
-        // definition target. Open buffers are authoritative, including unsaved edits.
-        let stale = target.source.is_some_and(|source| {
-            !self.documents.contains_key(target.uri.as_ref()) && !workspace::disk_matches(source)
+    fn definition(&mut self, uri: &str, at: Position, affected: &mut Affected) -> Option<String> {
+        let (file, reloaded) = self.open_workspace(uri, affected)?;
+        let workspace = self.projects.workspace()?;
+        let offset = workspace.offset(file, at.0, at.1)?;
+        let refresh = match workspace.definition(Span::new(file, offset, offset)) {
+            Some(target)
+                if target.uri.as_ref() != uri
+                    && self.unopened_source_changed(&target.uri, target.source) =>
+            {
+                target.uri.into_owned()
+            }
+            Some(target) => return Some(target.reply()),
+            // An unopened dependency may now define a previously unresolved name.
+            None if !reloaded && workspace.package_key.is_some() => uri.to_owned(),
+            None => return None,
+        };
+        affected.extend(self.projects.refresh(&refresh, false, &self.documents));
+        let cursor = self.offsets(uri, at, at, affected)?;
+        Some(self.projects.workspace()?.definition(cursor)?.reply())
+    }
+
+    fn unopened_source_changed(&self, uri: &str, source: Option<&SourceFile>) -> bool {
+        !self.documents.contains_key(uri)
+            && source.is_some_and(|source| !workspace::disk_matches(source))
+    }
+
+    fn references(
+        &mut self,
+        uri: &str,
+        at: Position,
+        params: &Json,
+        affected: &mut Affected,
+    ) -> Option<String> {
+        let (_, cursor) = self.snapshot_cursor(uri, at, affected)?;
+        let workspace = self.projects.workspace()?;
+        let target = workspace.target_at(cursor).and_then(|(view, target)| {
+            let (uri, _, declaration) = workspace.project(view, target.definition?)?;
+            Some((uri.to_owned(), declaration))
         });
-        if !stale {
-            return Some(target.reply());
-        }
-        self.set_workspace(Workspace::load_live(&workspace.anchor, &self.documents));
-        let cursor = self.offsets(uri, at, at)?;
-        Some(self.workspace.as_ref()?.definition(cursor)?.reply())
-    }
-
-    fn rename(&mut self, params: &Json) -> Option<String> {
-        let (uri, at) = position_params(params)?;
-        let name = text(params, "newName")?;
-        let span = self.offsets(uri, at, at)?;
-        self.workspace.as_ref()?.rename(span, name, &self.documents)
-    }
-
-    fn workspace_symbols(&mut self, query: &str) -> String {
-        if self.workspace.is_none() {
-            let workspace = self.folders.iter().find_map(|folder| {
-                let anchor = workspace::project_anchor(folder)?;
-                Workspace::load_live(&anchor, &self.documents)
-            });
-            self.set_workspace(workspace);
-        }
-        self.workspace.as_ref().map_or_else(
-            || "[]".into(),
-            |workspace| workspace.workspace_symbols(query),
+        let Some((uri, declaration)) = target else {
+            return Some("[]".into());
+        };
+        affected.extend(
+            self.projects
+                .refresh_reference_projects(&uri, &self.documents),
+        );
+        let include_declaration = matches!(
+            field(params, "context").and_then(|c| field(c, "includeDeclaration")),
+            Some(Json::Bool(true))
+        );
+        Some(
+            navigation::references(&self.projects, &uri, declaration, include_declaration)
+                .unwrap_or_else(|| "[]".into()),
         )
     }
 
-    fn document_query(&mut self, uri: &str, method: &str) -> String {
+    fn rename(&mut self, params: &Json, affected: &mut Affected) -> Option<String> {
+        let (uri, at) = position_params(params)?;
+        let name = text(params, "newName")?;
+        let (snapshot, span) = self.snapshot_cursor(uri, at, affected)?;
+        rename::rename(&self.projects, snapshot, span, name, &self.documents)
+    }
+
+    fn snapshot_cursor(
+        &mut self,
+        uri: &str,
+        at: Position,
+        affected: &mut Affected,
+    ) -> Option<(SourceSnapshot, Span)> {
+        self.projects.select(uri);
+        let anchor = self
+            .projects
+            .workspace()
+            .map_or(uri, |workspace| workspace.anchor.as_str());
+        let snapshot = SourceSnapshot::read(anchor, &self.documents);
+        if !self
+            .projects
+            .workspace()
+            .is_some_and(|workspace| snapshot.matches(workspace, &self.documents))
+        {
+            self.set_workspace(snapshot.check(&self.documents), affected);
+        }
+        let workspace = self.projects.workspace()?;
+        let file = workspace.file(uri)?;
+        let offset = workspace.offset(file, at.0, at.1)?;
+        Some((snapshot, Span::new(file, offset, offset)))
+    }
+
+    fn document_query(&mut self, uri: &str, method: &str, affected: &mut Affected) -> String {
         if method == "textDocument/formatting" {
             return self
                 .documents
@@ -315,10 +427,10 @@ impl Server {
                 .and_then(format_document)
                 .unwrap_or_else(|| "[]".into());
         }
-        let Some(file) = self.open_workspace(uri) else {
+        let Some((file, _)) = self.open_workspace(uri, affected) else {
             return "null".into();
         };
-        let workspace = self.workspace.as_ref().expect("loaded workspace");
+        let workspace = self.projects.workspace().expect("loaded workspace");
         if method == "textDocument/documentSymbol" {
             workspace.document_symbols(file)
         } else {
@@ -329,15 +441,15 @@ impl Server {
     fn range_query(
         &mut self,
         uri: &str,
-        start: Position,
-        end: Position,
+        (start, end): (Position, Position),
         method: &str,
         params: &Json,
+        affected: &mut Affected,
     ) -> String {
-        let Some(span) = self.offsets(uri, start, end) else {
+        let Some(span) = self.offsets(uri, start, end, affected) else {
             return "[]".into();
         };
-        let workspace = self.workspace.as_ref().expect("loaded workspace");
+        let workspace = self.projects.workspace().expect("loaded workspace");
         if method == "textDocument/inlayHint" {
             workspace.inlay_hints(span)
         } else {
@@ -352,7 +464,18 @@ impl Server {
         output: &mut dyn Write,
     ) -> io::Result<()> {
         if method == "workspace/didChangeWatchedFiles" {
-            self.set_workspace(None);
+            self.watched_files_changed(params);
+            return Ok(());
+        }
+        if method == "workspace/didChangeWorkspaceFolders" {
+            if let Some(event) = field(params, "event") {
+                for uri in folder_uris(field(event, "removed")) {
+                    self.folders.remove(uri);
+                }
+                for uri in folder_uris(field(event, "added")) {
+                    self.folders.add(uri);
+                }
+            }
             return Ok(());
         }
         let Some(document) = field(params, "textDocument") else {
@@ -363,9 +486,13 @@ impl Server {
             return Ok(());
         };
         if method == "textDocument/didClose" {
-            if self.documents.remove(uri).is_some() {
-                publish(output, uri, None, "")?;
-                self.refresh(uri, false, output)?;
+            if self.documents.contains_key(uri) {
+                Arc::make_mut(&mut self.documents).remove(uri);
+                self.folders.buffer_changed(uri);
+                let mut affected = self.projects.close(uri, &self.documents);
+                self.diagnostics.close(uri, &self.projects, output)?;
+                affected.remove(uri);
+                self.publish_diagnostics(affected, output)?;
             }
             return Ok(());
         }
@@ -373,6 +500,23 @@ impl Server {
             return self.refresh(uri, false, output);
         }
         self.apply_document(method, params, document, uri, output)
+    }
+
+    fn watched_files_changed(&mut self, params: &Json) {
+        let Some(Json::Array(changes)) = field(params, "changes") else {
+            return;
+        };
+        let changes: Vec<_> = changes
+            .iter()
+            .map(|change| {
+                FileChange::new(
+                    text(change, "uri"),
+                    field(change, "type").and_then(integer) == Some(2),
+                )
+            })
+            .collect();
+        self.projects.watched_files_changed(&changes);
+        self.folders.files_changed(&changes);
     }
 
     fn apply_document(
@@ -402,7 +546,14 @@ impl Server {
                     .get(uri)
                     .is_some_and(|old| version > old.version) =>
             {
-                changed_source(params, &self.documents[uri].source)
+                let previous = self.documents[uri].source.as_str();
+                changed_source(params, previous, || {
+                    self.projects.analyses(uri).find_map(|(workspace, file)| {
+                        workspace
+                            .source(file)
+                            .filter(|source| source.text() == previous)
+                    })
+                })
             }
             _ => return Ok(()),
         };
@@ -431,69 +582,39 @@ impl Server {
                 r#"{"jsonrpc":"2.0","method":"window/logMessage","params":{"type":1,"message":"cavoite has reached its open document byte limit"}}"#,
             );
         }
-        self.documents
-            .insert(uri.into(), Document { source, version });
-        self.refresh(uri, true, output)
+        let opened = !self.documents.contains_key(uri);
+        Arc::make_mut(&mut self.documents).insert(
+            uri.into(),
+            Document {
+                source: Arc::new(source),
+                version,
+            },
+        );
+        self.folders.buffer_changed(uri);
+        if opened {
+            let affected = self.projects.open(uri, &self.documents);
+            self.publish_diagnostics(affected, output)
+        } else {
+            self.refresh(uri, true, output)
+        }
     }
 
     fn refresh(&mut self, uri: &str, edited: bool, output: &mut dyn Write) -> io::Result<()> {
-        let previous = self
-            .workspace
-            .take()
-            .filter(|workspace| workspace.file(uri).is_some());
-        let anchor = previous
-            .as_ref()
-            .map_or_else(|| uri.to_owned(), |workspace| workspace.anchor.clone());
-        let workspace = if edited {
-            Workspace::update(&anchor, uri, &self.documents, previous)
-        } else {
-            Workspace::load_live(&anchor, &self.documents)
-        };
-        self.set_workspace(workspace);
-        self.publish_diagnostics(output)
+        let affected = self.projects.refresh(uri, edited, &self.documents);
+        self.publish_diagnostics(affected, output)
     }
 
-    fn set_workspace(&mut self, workspace: Option<Box<Workspace>>) {
-        self.background.reschedule(
-            workspace
-                .as_ref()
-                .is_some_and(|w| !w.full_analysis && w.compilation.diagnostics.is_empty()),
-        );
-        self.workspace = workspace;
+    fn set_workspace(&mut self, workspace: Option<Box<Workspace>>, affected: &mut Affected) {
+        affected.extend(self.projects.replace_selected(workspace, &self.documents));
     }
 
-    fn accept_diagnostics(
+    fn publish_diagnostics(
         &mut self,
-        completed: Completed,
+        affected: Affected,
         output: &mut dyn Write,
     ) -> io::Result<()> {
-        if let Some(mut workspace) = self
-            .background
-            .finish(completed, self.session == Session::Ready)
-        {
-            if !workspace.checked {
-                workspace.reused = self.workspace.as_mut().and_then(|w| w.reused.take());
-            }
-            self.workspace = Some(workspace);
-            self.publish_diagnostics(output)?;
-        }
-        Ok(())
-    }
-
-    fn publish_diagnostics(&self, output: &mut dyn Write) -> io::Result<()> {
-        if let Some(workspace) = &self.workspace {
-            for (uri, document) in &self.documents {
-                if let Some(id) = workspace.file(uri) {
-                    publish(
-                        output,
-                        uri,
-                        Some(document.version),
-                        &diagnostics(workspace, id),
-                    )?;
-                }
-            }
-        }
-        Ok(())
+        self.diagnostics
+            .update(affected, &self.projects, &self.documents, output)
     }
 }
 
@@ -504,6 +625,7 @@ fn capabilities() -> String {
         r#""referencesProvider":true,"renameProvider":{"prepareProvider":true},"#,
         r#""signatureHelpProvider":{"triggerCharacters":["(",","]},"#,
         r#""implementationProvider":true,"documentSymbolProvider":true,"workspaceSymbolProvider":true,"documentFormattingProvider":true,"#,
+        r#""workspace":{"workspaceFolders":{"supported":true,"changeNotifications":true}},"#,
         r#""inlayHintProvider":true,"codeActionProvider":{"codeActionKinds":["quickfix"]},"semanticTokensProvider":{"full":true,"legend":"#,
     ));
     result.push_str(symbols::LEGEND);
@@ -511,32 +633,34 @@ fn capabilities() -> String {
     result
 }
 
-fn workspace_folders(params: &Json) -> Vec<String> {
-    match field(params, "workspaceFolders") {
-        Some(Json::Array(folders)) if !folders.is_empty() => folders
-            .iter()
-            .filter_map(|folder| text(folder, "uri"))
-            .take(32)
-            .map(str::to_owned)
-            .collect(),
-        _ => text(params, "rootUri")
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-    }
+fn folder_uris(folders: Option<&Json>) -> impl Iterator<Item = &str> {
+    let folders = match folders {
+        Some(Json::Array(folders)) => folders.as_slice(),
+        _ => &[],
+    };
+    folders.iter().filter_map(|folder| text(folder, "uri"))
 }
 
 fn format_document(document: &Document) -> Option<String> {
-    let formatted = super::format::format_text(&document.source)?;
-    if formatted == document.source {
-        return None;
+    let edits = super::format::formatting_edits(&document.source)?;
+    let mut result = String::from("[");
+    for (index, edit) in edits.into_iter().enumerate() {
+        if index > 0 {
+            result.push(',');
+        }
+        let line = edit.line;
+        // The prefix contains ASCII spaces or tabs, so its byte length is also its UTF-16 length.
+        let before = edit.before;
+        write!(
+            result,
+            r#"{{"range":{{"start":{{"line":{line},"character":0}},"end":{{"line":{line},"character":{before}}}}},"newText":""#,
+        )
+        .expect("writing to String");
+        result.extend(std::iter::repeat_n(' ', edit.spaces));
+        result.push_str(r#""}"#);
     }
-    let (line, last) = document.source.split('\n').enumerate().last()?;
-    let character = last.encode_utf16().count();
-    Some(format!(
-        r#"[{{"range":{{"start":{{"line":0,"character":0}},"end":{{"line":{line},"character":{character}}}}},"newText":{}}}]"#,
-        quote(&formatted),
-    ))
+    result.push(']');
+    Some(result)
 }
 
 type Position = (usize, usize);
@@ -586,114 +710,54 @@ fn integer(value: &Json) -> Option<i64> {
     }
 }
 
-fn changed_source(params: &Json, previous: &str) -> Option<String> {
+fn changed_source<'a>(
+    params: &'a Json,
+    previous: &'a str,
+    indexed: impl FnOnce() -> Option<&'a SourceFile>,
+) -> Option<String> {
     let Json::Array(changes) = field(params, "contentChanges")? else {
         return None;
     };
-    let mut source = previous.to_owned();
-    for change in changes {
+    let mut changes = changes.iter().peekable();
+    let cached = field(changes.peek()?, "range").and_then(|_| indexed());
+    let mut source = cached.map_or_else(|| EditBuffer::new(previous), EditBuffer::indexed);
+    while let Some(change) = changes.next() {
         let replacement = text(change, "text")?;
         if let Some(range) = field(change, "range") {
-            let (row, col) = position(field(range, "start")?)?;
-            let (end_row, end_col) = position(field(range, "end")?)?;
-            let mut map = crate::source::SourceMap::default();
-            let file = map.add("<document>", source).ok()?;
-            let file = map.file(file);
-            let start = file.utf16_offset(row, col)? as usize;
-            let end = file.utf16_offset(end_row, end_col)? as usize;
-            if end < start || file.text().len() - (end - start) + replacement.len() > MAX_OPEN_BYTES
-            {
-                return None;
+            let start = position(field(range, "start")?)?;
+            let end = position(field(range, "end")?)?;
+            if changes.peek().is_none() {
+                return source.replace_last(start, end, replacement, MAX_OPEN_BYTES);
             }
-            source = file.text().to_owned();
-            source.replace_range(start..end, replacement);
+            source.replace(start, end, replacement, MAX_OPEN_BYTES)?;
         } else {
-            source = replacement.to_owned();
+            source.reset(replacement);
         }
     }
-    (!changes.is_empty()).then_some(source)
-}
-
-fn diagnostics(workspace: &Workspace, id: FileId) -> String {
-    let compilation = &workspace.compilation;
-    let mut diagnostics = String::new();
-    for (reports, severity) in [(&compilation.diagnostics, 1), (&compilation.warnings, 2)] {
-        for diagnostic in reports.iter().filter(|d| d.primary.file == id) {
-            let Some((_, range)) = workspace.location(diagnostic.primary) else {
-                continue;
-            };
-            if !diagnostics.is_empty() {
-                diagnostics.push(',');
-            }
-            let code = quote(diagnostic.code);
-            let message = quote(&diagnostic.message);
-            let related = related_information(workspace, &diagnostic.labels);
-            let _ = write!(
-                diagnostics,
-                r#"{{"range":{range},"severity":{severity},"code":{code},"source":"cavoite","message":{message},"relatedInformation":[{related}]}}"#
-            );
-        }
-    }
-    diagnostics
-}
-
-fn related_information(workspace: &Workspace, labels: &[crate::diagnostic::Label]) -> String {
-    let mut related = String::new();
-    for label in labels {
-        let Some((uri, range)) = workspace.location(label.span) else {
-            continue;
-        };
-        if !related.is_empty() {
-            related.push(',');
-        }
-        let uri = quote(uri);
-        let message = quote(&label.message);
-        let _ = write!(
-            related,
-            r#"{{"location":{{"uri":{uri},"range":{range}}},"message":{message}}}"#
-        );
-    }
-    related
+    Some(source.into_text())
 }
 
 fn range(file: &SourceFile, span: Span) -> String {
+    range_at(
+        file.utf16_position(span.start),
+        file.utf16_position(span.end),
+    )
+}
+
+fn range_at(start: Position, end: Position) -> String {
     format!(
         r#"{{"start":{},"end":{}}}"#,
-        lsp_position(file, span.start),
-        lsp_position(file, span.end)
+        position_json(start),
+        position_json(end)
     )
 }
 
 fn lsp_position(file: &SourceFile, byte: u32) -> String {
-    let (line, character) = utf16_position(file, byte);
+    position_json(file.utf16_position(byte))
+}
+
+fn position_json((line, character): Position) -> String {
     format!(r#"{{"line":{line},"character":{character}}}"#)
-}
-
-fn utf16_position(file: &SourceFile, byte: u32) -> (usize, usize) {
-    let (row, scalar_column) = file.location(byte);
-    let character: usize = file
-        .line(row)
-        .chars()
-        .take(scalar_column - 1)
-        .map(char::len_utf16)
-        .sum();
-    (row - 1, character)
-}
-
-fn publish(
-    output: &mut dyn Write,
-    uri: &str,
-    version: Option<i64>,
-    diagnostics: &str,
-) -> io::Result<()> {
-    let uri = quote(uri);
-    let version = version.map_or_else(String::new, |n| format!(r#","version":{n}"#));
-    write_frame(
-        output,
-        &format!(
-            r#"{{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":{uri}{version},"diagnostics":[{diagnostics}]}}}}"#
-        ),
-    )
 }
 
 fn rpc_error(output: &mut dyn Write, id: &str, code: i32, message: &str) -> io::Result<()> {

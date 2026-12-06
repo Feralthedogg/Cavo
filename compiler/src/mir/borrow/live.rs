@@ -1,34 +1,42 @@
 use super::*;
-use std::collections::BTreeMap;
+mod locals;
+pub(crate) use locals::Live;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Use {
     Access,
     Drop,
 }
-pub(crate) type Live = BTreeMap<usize, Use>;
 pub(crate) struct Liveness {
     pub before: Vec<Vec<Live>>,
+    pub(super) postorder: Vec<usize>,
 }
 
 impl Liveness {
-    pub fn compute(body: &Body, properties: &Properties) -> Option<Self> {
+    pub fn compute(body: &Body, properties: &Structural) -> Option<Self> {
         let mut budget = WORK_LIMIT;
-        let inputs = solve(body, properties, &mut budget)?;
-        snapshots(body, properties, &inputs, &mut budget)
+        let (queue, postorder) = postorder(body);
+        let inputs = solve(body, properties, queue, &mut budget)?;
+        let before = snapshots(body, properties, &inputs, &mut budget)?;
+        Some(Self { before, postorder })
     }
 }
 
-fn solve(body: &Body, properties: &Properties, budget: &mut usize) -> Option<Vec<Live>> {
+fn solve(
+    body: &Body,
+    properties: &Structural,
+    mut queue: VecDeque<usize>,
+    budget: &mut usize,
+) -> Option<Vec<Live>> {
     let predecessors = predecessors(body);
-    let mut inputs = vec![Live::new(); body.blocks.len()];
-    let mut queue = postorder(body);
+    let mut inputs = vec![Live::default(); body.blocks.len()];
     let mut queued = vec![true; body.blocks.len()];
     let mut retained = body.blocks.len();
     while let Some(index) = queue.pop_front() {
         queued[index] = false;
-        let incoming: usize = successors(&body.blocks[index].terminator)
-            .iter()
+        let incoming: usize = body.blocks[index]
+            .terminator
+            .successors()
             .map(|target| inputs[target.0 as usize].len() + 1)
             .sum();
         *budget = budget.checked_sub(incoming + 1)?;
@@ -51,12 +59,12 @@ fn solve(body: &Body, properties: &Properties, budget: &mut usize) -> Option<Vec
 
 fn snapshots(
     body: &Body,
-    properties: &Properties,
+    properties: &Structural,
     inputs: &[Live],
     budget: &mut usize,
-) -> Option<Liveness> {
-    // These maps are sparse. Bound the entries actually retained, including
-    // input maps during replay, rather than locals × every program point.
+) -> Option<Vec<Vec<Live>>> {
+    // Charge all logical entries per point, including input maps during
+    // replay. Sharing a map does not relax the state or work limit.
     let mut retained = inputs.iter().map(|input| input.len() + 1).sum::<usize>();
     let mut before = Vec::with_capacity(body.blocks.len());
     for (index, block) in body.blocks.iter().enumerate() {
@@ -66,7 +74,7 @@ fn snapshots(
         if retained > STATE_LIMIT {
             return None;
         }
-        let mut points = vec![Live::new(); block.statements.len() + 1];
+        let mut points = vec![Live::default(); block.statements.len() + 1];
         points[block.statements.len()] = live.clone();
         for (index, statement) in block.statements.iter().enumerate().rev() {
             *budget = budget.checked_sub(live.len() + 1)?;
@@ -79,12 +87,13 @@ fn snapshots(
         }
         before.push(points);
     }
-    Some(Liveness { before })
+    Some(before)
 }
 
-fn postorder(body: &Body) -> VecDeque<usize> {
+fn postorder(body: &Body) -> (VecDeque<usize>, Vec<usize>) {
     let mut seen = vec![false; body.blocks.len()];
     let mut order = VecDeque::with_capacity(body.blocks.len());
+    let mut positions = vec![0; body.blocks.len()];
     let mut stack = Vec::new();
     for root in std::iter::once(body.entry.0 as usize).chain(0..body.blocks.len()) {
         if seen[root] {
@@ -93,6 +102,7 @@ fn postorder(body: &Body) -> VecDeque<usize> {
         stack.push((root, false));
         while let Some((index, expanded)) = stack.pop() {
             if expanded {
+                positions[index] = order.len();
                 order.push_back(index);
                 continue;
             }
@@ -101,14 +111,14 @@ fn postorder(body: &Body) -> VecDeque<usize> {
             }
             seen[index] = true;
             stack.push((index, true));
-            for target in successors(&body.blocks[index].terminator).into_iter().rev() {
+            for target in body.blocks[index].terminator.successors().rev() {
                 if !seen[target.0 as usize] {
                     stack.push((target.0 as usize, false));
                 }
             }
         }
     }
-    order
+    (order, positions)
 }
 
 fn enqueue(predecessors: &[usize], queue: &mut VecDeque<usize>, queued: &mut [bool]) {
@@ -123,65 +133,20 @@ fn enqueue(predecessors: &[usize], queue: &mut VecDeque<usize>, queued: &mut [bo
 pub(super) fn predecessors(body: &Body) -> Vec<Vec<usize>> {
     let mut incoming = vec![Vec::new(); body.blocks.len()];
     for (index, block) in body.blocks.iter().enumerate() {
-        for successor in successors(&block.terminator) {
+        for successor in block.terminator.successors() {
             incoming[successor.0 as usize].push(index);
         }
     }
     incoming
 }
 
-pub(crate) fn successors(terminator: &Terminator) -> Vec<BlockId> {
-    match terminator {
-        Terminator::Poll { normal, cancel, .. } => vec![*normal, *cancel],
-        Terminator::Spawn {
-            normal,
-            panic,
-            cancel,
-            ..
-        } => vec![*normal, *panic, *cancel],
-        Terminator::TaskDrain { next, abort, .. } => vec![*next, *abort],
-        Terminator::Goto(next) => vec![*next],
-        Terminator::IteratorNext { some, none, .. } => vec![*some, *none],
-        Terminator::Switch {
-            condition:
-                Operand::Constant {
-                    value: hir::Constant::Bool(value),
-                    ..
-                },
-            yes,
-            no,
-        } => vec![if *value { *yes } else { *no }],
-        Terminator::Switch { yes, no, .. } => vec![*yes, *no],
-        Terminator::Call {
-            normal,
-            panic,
-            cancel,
-            ..
-        }
-        | Terminator::DynCall {
-            normal,
-            panic,
-            cancel,
-            ..
-        } => vec![*normal, *panic, *cancel],
-        Terminator::Checked { normal, trap, .. } | Terminator::Bounds { normal, trap, .. } => {
-            vec![*normal, *trap]
-        }
-        Terminator::Drop { next, unwind, .. } => vec![*next, *unwind],
-        Terminator::Return
-        | Terminator::Resume(_)
-        | Terminator::Abort
-        | Terminator::Unreachable => Vec::new(),
-    }
-}
-
-fn terminator(body: &Body, index: usize, inputs: &[Live], properties: &Properties) -> Live {
+fn terminator(body: &Body, index: usize, inputs: &[Live], properties: &Structural) -> Live {
     let exit = &body.blocks[index].terminator;
-    let mut live = Live::new();
-    for successor in successors(exit) {
+    let mut live = Live::default();
+    for successor in exit.successors() {
         let mut edge = inputs[successor.0 as usize].clone();
         kill_result(exit, successor, &mut edge);
-        merge(&mut live, edge);
+        live.merge(edge);
     }
     match exit {
         Terminator::Switch { condition, .. } => operand_uses(condition, &mut live),
@@ -190,7 +155,7 @@ fn terminator(body: &Body, index: usize, inputs: &[Live], properties: &Propertie
             destination,
             ..
         } => {
-            live.insert(iterator.0 as usize, Use::Access);
+            live.include(iterator.0 as usize, Use::Access);
             address_uses(destination, &mut live);
         }
         Terminator::Call {
@@ -221,32 +186,18 @@ fn terminator(body: &Body, index: usize, inputs: &[Live], properties: &Propertie
         }
         Terminator::Bounds { base, index, .. } => {
             address_uses(base, &mut live);
-            live.insert(index.0 as usize, Use::Access);
+            live.include(index.0 as usize, Use::Access);
         }
         Terminator::Drop { place, .. } => drop_uses(place, body, properties, &mut live),
         Terminator::Return => {
-            live.insert(body.return_local.0 as usize, Use::Access);
+            live.include(body.return_local.0 as usize, Use::Access);
         }
         Terminator::TaskDrain { registry, .. } => {
-            live.insert(registry.0 as usize, Use::Access);
+            live.include(registry.0 as usize, Use::Access);
         }
         _ => {}
     }
     live
-}
-
-fn merge(live: &mut Live, incoming: Live) {
-    for (local, usage) in incoming {
-        // Any ordinary use requires the entire value. Drop-only paths cannot
-        // overwrite that stronger obligation when successor states join.
-        live.entry(local)
-            .and_modify(|old| {
-                if usage == Use::Access {
-                    *old = usage;
-                }
-            })
-            .or_insert(usage);
-    }
 }
 
 fn call_uses(callee: &Operand, arguments: &[Operand], destination: &Place, live: &mut Live) {
@@ -257,10 +208,10 @@ fn call_uses(callee: &Operand, arguments: &[Operand], destination: &Place, live:
     address_uses(destination, live);
 }
 
-fn drop_uses(place: &Place, body: &Body, properties: &Properties, live: &mut Live) {
+fn drop_uses(place: &Place, body: &Body, properties: &Structural, live: &mut Live) {
     address_uses(place, live);
     if properties.get(body.local(place.local).ty).may_drop {
-        live.entry(place.local.0 as usize).or_insert(Use::Drop);
+        live.include(place.local.0 as usize, Use::Drop);
     }
 }
 
@@ -304,7 +255,7 @@ fn kill(place: &Place, live: &mut Live) {
 fn statement_before(statement: &StatementKind, live: &mut Live) {
     match statement {
         StatementKind::EndDeferCapture(local) => {
-            live.insert(local.0 as usize, Use::Access);
+            live.include(local.0 as usize, Use::Access);
         }
         StatementKind::RegistryStart(local) => {
             live.remove(&(local.0 as usize));
@@ -334,7 +285,7 @@ fn statement_before(statement: &StatementKind, live: &mut Live) {
 
 fn operand_uses(operand: &Operand, live: &mut Live) {
     if let Operand::Copy(place) | Operand::Move(place) = operand {
-        live.insert(place.local.0 as usize, Use::Access);
+        live.include(place.local.0 as usize, Use::Access);
         address_uses(place, live);
     }
 }
@@ -343,10 +294,10 @@ fn address_uses(place: &Place, live: &mut Live) {
     for projection in &place.projection {
         match projection {
             Projection::Deref => {
-                live.insert(place.local.0 as usize, Use::Access);
+                live.include(place.local.0 as usize, Use::Access);
             }
             Projection::Index(index) => {
-                live.insert(index.0 as usize, Use::Access);
+                live.include(index.0 as usize, Use::Access);
             }
             Projection::Field(_) | Projection::Downcast(_) => {}
         }
@@ -368,7 +319,7 @@ fn rvalue_uses(value: &Rvalue, live: &mut Live) {
             operand_uses(right, live);
         }
         Rvalue::Borrow { place, .. } => {
-            live.insert(place.local.0 as usize, Use::Access);
+            live.include(place.local.0 as usize, Use::Access);
             address_uses(place, live);
         }
         Rvalue::AddressOf(place) | Rvalue::Length(place) | Rvalue::IsVariant { place, .. } => {

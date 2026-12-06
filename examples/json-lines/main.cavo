@@ -6,29 +6,28 @@ i32 main() {
     auto input = io::stdin();
     auto records = json::Lines::new(json::Limits::defaults());
     usize line = 1;
-    while (true) {
-        match (records.next::<effect(io::OsStream)>(&mut input, none)) {
-            Result::Ok(Option::Some(document)) => {
+    loop {
+        match (records.next(&mut input, None)) {
+            .Ok(.Some(document)) => {
                 if (!emit(&document)) {
-                    auto output_error = io::eprintln("could not write JSON");
+                    _ = io::eprintln("could not write JSON");
                     return 3;
                 }
                 line += 1;
             },
-            Result::Ok(Option::None) => { return 0; },
-            Result::Err(_) => {
-                auto input_error = io::eprintln(f"invalid JSON or input error on line {line}");
+            .Ok(.None) => { return 0; },
+            .Err(_) => {
+                _ = io::eprintln(f"invalid JSON or input error on line {line}");
                 return 2;
             },
-        };
+        }
     }
-    return 0;
 }
 
 bool emit(&json::Document document) {
     auto bytes = match (json::encode(document)) {
-        Result::Ok(bytes) => move bytes,
-        Result::Err(_) => { return false; },
+        .Ok(bytes) => move bytes,
+        .Err(_) => { return false; },
     };
     return io::println_bytes(bytes.as_slice(), bytes.len()).is_ok();
 }

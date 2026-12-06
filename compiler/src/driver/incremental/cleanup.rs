@@ -1,11 +1,10 @@
 //! Inventory only the two compiler cache directories under the output lock.
 use super::{
     codec::{MAX_FILE, Record},
-    frontend::CHECK_MAGIC,
     identity,
     native::bundled,
     read,
-    receipt::Action,
+    receipt::{Action, CheckReceipt},
 };
 use crate::{driver::outputs::Clean, external::Digest, native::owns_cache_object};
 use std::{
@@ -86,6 +85,14 @@ fn classify<'a>(directory: &str, path: &'a Path) -> Option<Kind<'a>> {
         if name == "stdlib.check" {
             return Some(Kind::Bundled);
         }
+        if let Some(hash) = name
+            .strip_prefix("native-warnings-")
+            .and_then(|name| name.strip_suffix(".check"))
+            && hash.len() == 64
+            && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Some(Kind::Check);
+        }
         let (namespace, suffix) = name.split_once('.')?;
         let hash = namespace.strip_prefix("__cavo_pkg_")?;
         if hash.len() != 24 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -125,9 +132,7 @@ fn paths(path: &Path, kind: Kind<'_>, directory: &fs::Metadata) -> Result<Vec<Pa
     check_file(path, directory)?;
     let owned = match kind {
         Kind::Interface(namespace) => owns_interface(path, namespace),
-        Kind::Check => read(path, 41).is_some_and(|bytes| {
-            bytes.starts_with(CHECK_MAGIC) && matches!(bytes.get(40), Some(0 | 1))
-        }),
+        Kind::Check => CheckReceipt::owns(path),
         Kind::Bundled => read(path, 40)
             .is_some_and(|bytes| bytes.len() == 40 && bytes.starts_with(bundled::MAGIC)),
         Kind::BundledInterface => read(path, crate::stdlib::interface::MAX_BYTES)

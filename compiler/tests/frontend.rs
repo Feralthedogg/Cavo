@@ -111,8 +111,8 @@ fn grouped_types_keep_generic_suffixes_references_and_expression_groups() {
 }
 
 #[test]
-fn grouped_types_reject_empty_tuple_and_unclosed_forms() {
-    for ty in ["()", "(i32, i32)", "(i32,)", "(fn(i32) -> i32", "((i32)"] {
+fn grouped_types_reject_tuple_and_unclosed_forms() {
+    for ty in ["(i32, i32)", "(i32,)", "(fn(i32) -> i32", "((i32)"] {
         let source = format!("type Bad = {ty}; i32 good() {{ return 0; }}");
         let compilation = parse(&source);
         assert!(!compilation.diagnostics.is_empty(), "accepted {ty}");

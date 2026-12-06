@@ -4,13 +4,23 @@ mod manifest;
 mod namespace;
 mod resolve;
 use crate::modular::capsule::Source;
+pub(crate) use crate::source::Offsets;
 pub use manifest::{Dependency, Manifest};
-pub(crate) use namespace::{MappedSource, Offsets};
+pub(crate) use namespace::MappedSource;
+pub(crate) use resolve::EditorInputs;
 pub use resolve::{Graph, Package};
 use std::path::Path;
 
+/// Editor snapshots compare package topology and the original source bytes.
+pub(crate) type EditorGraph = Graph<()>;
+
 pub fn resolve(path: &Path, locked: bool, offline: bool) -> Result<Graph, String> {
-    let graph = resolve::load(path, offline)?;
+    let graph = resolve::load(
+        path,
+        offline,
+        resolve::SourceInputs::Disk,
+        resolve::content_digest,
+    )?;
     if locked {
         let actual = resolve::read_bounded(&graph.lock_path, 1024 * 1024)
             .map_err(|e| format!("--locked requires {}: {e}", graph.lock_path.display()))?;
@@ -21,24 +31,41 @@ pub fn resolve(path: &Path, locked: bool, offline: bool) -> Result<Graph, String
     Ok(graph)
 }
 
+pub(crate) fn resolve_editor<'a>(
+    path: &Path,
+    buffers: impl IntoIterator<Item = (&'a Path, &'a str)>,
+    byte_limit: usize,
+) -> Result<(EditorGraph, EditorInputs), String> {
+    let mut watched = EditorInputs::default();
+    let graph = resolve::load(
+        path,
+        true,
+        resolve::SourceInputs::Editor {
+            buffers: buffers.into_iter().collect(),
+            byte_limit,
+            watched: &mut watched,
+        },
+        |_, _| (),
+    )?;
+    Ok((graph, watched))
+}
+
 impl Graph {
     pub fn sources(&self) -> Result<Vec<Source>, String> {
-        namespace::sources(self, None, false)
+        self.mapped_sources(None)
             .map(|files| files.into_iter().map(|f| f.source).collect())
     }
-    pub(crate) fn test_sources(&self, test: &Source) -> Result<Vec<Source>, String> {
-        namespace::sources(self, Some(test), false)
-            .map(|files| files.into_iter().map(|f| f.source).collect())
-    }
-    pub(crate) fn editor_sources(&self) -> Result<Vec<MappedSource>, String> {
-        namespace::sources(self, None, true)
+    pub(crate) fn mapped_sources<'a>(
+        &'a self,
+        test: Option<&'a Source>,
+    ) -> Result<Vec<MappedSource<'a>>, String> {
+        namespace::sources(self, test, false)
     }
     pub(crate) fn validate_namespaces(&self) -> Result<(), String> {
         namespace::validate(self)
     }
-    pub(crate) fn package_sources(&self, index: usize) -> Result<Vec<Source>, String> {
+    pub(crate) fn package_sources(&self, index: usize) -> Result<Vec<MappedSource<'_>>, String> {
         namespace::package_sources(self, index, None, false)
-            .map(|files| files.into_iter().map(|file| file.source).collect())
     }
     pub(crate) fn tests(&self) -> Result<Vec<Source>, String> {
         let package = &self.packages[self.root];
@@ -60,5 +87,11 @@ impl Graph {
             return Err("lock destination must be an ordinary file".into());
         }
         std::fs::write(&self.lock_path, self.lock_text()).map_err(|e| e.to_string())
+    }
+}
+
+impl EditorGraph {
+    pub(crate) fn editor_sources(&self) -> Result<Vec<MappedSource<'_>>, String> {
+        namespace::sources(self, None, true)
     }
 }

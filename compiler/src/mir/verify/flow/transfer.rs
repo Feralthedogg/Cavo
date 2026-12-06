@@ -5,21 +5,21 @@ impl Flow<'_, '_> {
         &mut self,
         id: BlockId,
         block: &Block,
-        state: &mut State,
+        mut state: State,
     ) -> Result<Edges, InvariantError> {
         for (index, statement) in block.statements.iter().enumerate() {
             self.source_span = statement.span;
             self.statement(
                 &statement.kind,
                 self.sites.blocks[id.0 as usize][index],
-                state,
+                &mut state,
             )
             .map_err(|error| error.at(statement.span))?;
         }
         self.source_span = block.span;
         match &block.terminator {
             Terminator::Drop { place, .. } => {
-                self.check_resource_drop(block.cleanup, place, state)?;
+                self.check_resource_drop(block.cleanup, place, &state)?;
             }
             Terminator::Call {
                 callee: Operand::Function { definition, .. },
@@ -50,7 +50,7 @@ impl Flow<'_, '_> {
                     "task registry was initialized twice or after admission",
                 )?;
                 self.initialize(&Place::local(*local), state)?;
-                state.registries[local.0 as usize] = Registry::Empty;
+                state.registries.set(local.0 as usize, Registry::Empty);
             }
             StatementKind::Contract(contract) => {
                 for argument in &contract.atom.arguments {
@@ -85,7 +85,7 @@ impl Flow<'_, '_> {
             "scope exit does not match the active scope",
         )?;
         require(
-            state.live.values.iter().all(|(&index, live)| {
+            state.live.iter().all(|(&index, live)| {
                 let local = &self.verifier.body.locals[index];
                 local.scope != scope || local.kind == LocalKind::Return || !live
             }),
@@ -104,17 +104,17 @@ impl Flow<'_, '_> {
                 state.registries[index] != Registry::MayOwn,
                 "task registry storage ended before the cancellation-immune drain",
             )?;
-            state.registries[index] = Registry::Closed;
+            state.registries.set(index, Registry::Closed);
         }
         require(
             binding.kind == LocalKind::Return || state.scopes.contains(&binding.scope),
             "storage starts outside its declaring scope",
         )?;
-        state.live[index] = true;
+        state.live.set(index, true);
         self.paths
             .set(&Access::owned(self.paths.roots[index]), state, Init::No);
-        state.captures[index] = None;
-        state.predicates[index] = None;
+        state.captures.set(index, None);
+        state.predicates.set(index, None);
         state.bounds.retain(|(base, element)| {
             base.local != local
                 && *element != local
@@ -135,7 +135,7 @@ impl Flow<'_, '_> {
                 state.registries[index] == Registry::Drained,
                 "task registry storage ended before the cancellation-immune drain",
             )?;
-            state.registries[index] = Registry::Closed;
+            state.registries.set(index, Registry::Closed);
         }
         let root = Access::owned(self.paths.roots[index]);
         let needs_cleanup = binding.kind == LocalKind::ArrayIterator
@@ -146,12 +146,16 @@ impl Flow<'_, '_> {
                 || !self.paths.may_live(self.paths.roots[index], state),
             "storage ended before dropping its initialized values",
         )?;
-        self.invalidate_captures(&root, state);
+        if binding.kind == LocalKind::Address {
+            self.forget_address_dependents(local, state);
+        } else {
+            self.invalidate_captures(&root, state);
+        }
         self.invalidate_write(&Place::local(local), false, state);
-        state.live[index] = false;
+        state.live.set(index, false);
         self.paths.set(&root, state, Init::No);
-        state.captures[index] = None;
-        state.predicates[index] = None;
+        state.captures.set(index, None);
+        state.predicates.set(index, None);
         Ok(())
     }
 
@@ -195,10 +199,13 @@ impl Flow<'_, '_> {
             let index = destination.local.0 as usize;
             require(state.live[index], "capture assigned to dead address local")?;
             let fresh = !self.paths.may_live(self.paths.roots[index], state);
+            if !fresh {
+                self.forget_address_dependents(destination.local, state);
+            }
             self.invalidate_write(destination, fresh, state);
             self.paths
                 .set(&Access::owned(self.paths.roots[index]), state, Init::Yes);
-            state.captures[index] = Some(capture);
+            state.captures.set(index, Some(capture));
             return Ok(());
         }
         let predicate = match site {
@@ -218,7 +225,9 @@ impl Flow<'_, '_> {
         }
         self.invalidate_write(destination, fresh, state);
         if destination.projection.is_empty() {
-            state.predicates[destination.local.0 as usize] = predicate;
+            state
+                .predicates
+                .set(destination.local.0 as usize, predicate);
         }
         Ok(())
     }
@@ -234,10 +243,12 @@ impl Flow<'_, '_> {
             .flatten()
     }
 
-    fn exit(&self, exit: &Terminator, state: &mut State) -> Result<Edges, InvariantError> {
+    // Give one successor the original state. Only distinct outgoing edges
+    // need separate snapshots, since the caller has finished with this input.
+    fn exit(&self, exit: &Terminator, state: State) -> Result<Edges, InvariantError> {
         match exit {
             Terminator::Poll { normal, cancel, .. } => {
-                Ok(vec![(*normal, state.clone()), (*cancel, state.clone())])
+                Ok(vec![(*normal, state.clone()), (*cancel, state)])
             }
             Terminator::Spawn { .. } => self.spawn(exit, state),
             Terminator::TaskDrain {
@@ -246,7 +257,7 @@ impl Flow<'_, '_> {
                 abort,
                 ..
             } => self.drain(*registry, *next, *abort, state),
-            Terminator::Goto(target) => Ok(vec![(*target, state.clone())]),
+            Terminator::Goto(target) => Ok(vec![(*target, state)]),
             Terminator::Switch { condition, yes, no } => self.switch(condition, *yes, *no, state),
             Terminator::Call { .. } | Terminator::DynCall { .. } => self.call(exit, state),
             Terminator::Checked {
@@ -273,12 +284,12 @@ impl Flow<'_, '_> {
                 unwind,
             } => self.drop_value(place, *next, *unwind, state),
             Terminator::Return => {
-                self.returned(state)?;
+                self.returned(&state)?;
                 Ok(Vec::new())
             }
             Terminator::Resume(_) => {
                 require(
-                    state.scopes.is_empty() && state.live.values.values().all(|live| !live),
+                    state.scopes.is_empty() && state.live.iter().all(|(_, live)| !live),
                     "abnormal exit bypasses cleanup",
                 )?;
                 Ok(Vec::new())
@@ -287,7 +298,7 @@ impl Flow<'_, '_> {
         }
     }
 
-    fn spawn(&self, exit: &Terminator, state: &mut State) -> Result<Edges, InvariantError> {
+    fn spawn(&self, exit: &Terminator, mut state: State) -> Result<Edges, InvariantError> {
         let Terminator::Spawn {
             registry,
             callee,
@@ -308,17 +319,17 @@ impl Flow<'_, '_> {
             ),
             "spawn attempted after admission was sealed or before registry initialization",
         )?;
-        self.read(&Place::local(*registry), state)?;
-        self.consume(callee, state)?;
+        self.read(&Place::local(*registry), &state)?;
+        self.consume(callee, &mut state)?;
         for argument in arguments {
-            self.consume(argument, state)?;
+            self.consume(argument, &mut state)?;
         }
-        state.registries[registry.0 as usize] = Registry::MayOwn;
+        state.registries.set(registry.0 as usize, Registry::MayOwn);
         let failure = state.clone();
-        self.initialize(destination, state)?;
+        self.initialize(destination, &mut state)?;
         state.forget_guards();
         Ok(vec![
-            (*normal, state.clone()),
+            (*normal, state),
             (*panic, failure.clone()),
             (*cancel, failure),
         ])
@@ -329,7 +340,7 @@ impl Flow<'_, '_> {
         registry: LocalId,
         next: BlockId,
         abort: BlockId,
-        state: &mut State,
+        mut state: State,
     ) -> Result<Edges, InvariantError> {
         require(
             matches!(
@@ -338,10 +349,10 @@ impl Flow<'_, '_> {
             ),
             "task drain repeated, uninitialized, or path-inconsistent",
         )?;
-        self.read(&Place::local(registry), state)?;
-        state.registries[registry.0 as usize] = Registry::Drained;
+        self.read(&Place::local(registry), &state)?;
+        state.registries.set(registry.0 as usize, Registry::Drained);
         state.forget_guards();
-        Ok(vec![(next, state.clone()), (abort, state.clone())])
+        Ok(vec![(next, state.clone()), (abort, state)])
     }
 
     fn switch(
@@ -349,7 +360,7 @@ impl Flow<'_, '_> {
         condition: &Operand,
         yes: BlockId,
         no: BlockId,
-        state: &mut State,
+        mut state: State,
     ) -> Result<Edges, InvariantError> {
         let predicate = match condition {
             Operand::Copy(place) | Operand::Move(place) if place.projection.is_empty() => {
@@ -357,38 +368,37 @@ impl Flow<'_, '_> {
             }
             _ => None,
         };
-        self.consume(condition, state)?;
+        self.consume(condition, &mut state)?;
         if let Operand::Constant {
             value: hir::Constant::Bool(value),
             ..
         } = condition
         {
-            return Ok(vec![(if *value { yes } else { no }, state.clone())]);
+            return Ok(vec![(if *value { yes } else { no }, state)]);
         }
+        let Some(predicate) = predicate else {
+            return Ok(vec![(yes, state.clone()), (no, state)]);
+        };
+        if state.variants.contains(&predicate) {
+            return Ok(vec![(yes, state)]);
+        }
+        let test = &self.sites.tests[predicate];
+        if state.variants.iter().any(|&id| {
+            self.sites.tests[id].place == test.place && self.sites.tests[id].variant != test.variant
+        }) {
+            return Ok(vec![(no, state)]);
+        }
+        require(
+            state.variants.len() < 1024,
+            "MIR variant fact budget exceeded",
+        )?;
         let mut matched = state.clone();
-        let mut unmatched = state.clone();
-        if let Some(predicate) = predicate {
-            if state.variants.contains(&predicate) {
-                return Ok(vec![(yes, state.clone())]);
-            }
-            let test = &self.sites.tests[predicate];
-            if state.variants.iter().any(|&id| {
-                self.sites.tests[id].place == test.place
-                    && self.sites.tests[id].variant != test.variant
-            }) {
-                return Ok(vec![(no, state.clone())]);
-            }
-            require(
-                matched.variants.len() < 1024,
-                "MIR variant fact budget exceeded",
-            )?;
-            matched.variants.insert(predicate);
-            self.narrow_switch_variant(test.place, test.variant, &mut matched, &mut unmatched);
-        }
-        Ok(vec![(yes, matched), (no, unmatched)])
+        matched.variants.insert(predicate);
+        self.narrow_switch_variant(test.place, test.variant, &mut matched, &mut state);
+        Ok(vec![(yes, matched), (no, state)])
     }
 
-    fn call(&self, exit: &Terminator, state: &mut State) -> Result<Edges, InvariantError> {
+    fn call(&self, exit: &Terminator, mut state: State) -> Result<Edges, InvariantError> {
         let (prefix, arguments, destination, normal, panic, cancel) = match exit {
             Terminator::Call {
                 callee,
@@ -410,23 +420,26 @@ impl Flow<'_, '_> {
             } => (receiver, arguments, destination, normal, panic, cancel),
             _ => unreachable!("call edge handling"),
         };
-        self.access(destination, state, 0)?;
-        self.consume(prefix, state)?;
+        let output = self.access(destination, &state, 0)?;
+        self.consume(prefix, &mut state)?;
         for argument in arguments {
-            self.consume(argument, state)?;
+            self.consume(argument, &mut state)?;
         }
+        // The ABI supplies the result slot to the callee separately from the
+        // source arguments, so this write needs its own invalidation.
+        self.invalidate_captures(&output, &mut state);
         if self.may_mutate(prefix)?
             || arguments
                 .iter()
                 .any(|argument| self.may_mutate(argument).unwrap_or(true))
         {
-            self.forget_guarded_captures(state);
+            self.forget_guarded_captures(&mut state);
         }
         state.forget_guards();
         let failure = state.clone();
-        self.initialize(destination, state)?;
+        self.initialize(destination, &mut state)?;
         Ok(vec![
-            (*normal, state.clone()),
+            (*normal, state),
             (*panic, failure.clone()),
             (*cancel, failure),
         ])
@@ -437,27 +450,29 @@ impl Flow<'_, '_> {
         match self.verifier.ty(ty)? {
             Ty::Reference { mutable: false, .. } => Ok(false),
             Ty::Pointer { .. } | Ty::Reference { mutable: true, .. } => Ok(true),
-            _ => Ok(self.verifier.properties.get(ty).references),
+            _ => Ok(self.verifier.properties.carries_origins(ty)),
         }
     }
 
     fn forget_guarded_captures(&self, state: &mut State) {
-        let invalid: Vec<_> = state
-            .captures
-            .values
-            .iter()
-            .filter_map(|(&local, capture)| {
-                let place = self.sites.captures[(*capture)?];
-                let guarded = guarded(place)
-                    || self
-                        .access(place, state, 1)
-                        .is_ok_and(|access| !access.tags.is_empty());
-                guarded.then_some(local)
-            })
-            .collect();
-        for local in invalid {
-            state.captures[local] = None;
-        }
+        state.forget_captures(|capture, state| {
+            self.capture_may_be_changed_by_call(self.sites.captures[capture], state)
+        });
+    }
+
+    fn capture_may_be_changed_by_call(&self, place: &Place, state: &State) -> bool {
+        let Ok(access) = self.access(place, state, 1) else {
+            return true;
+        };
+        // Only direct, unexposed discriminants are independent of callee
+        // writes. Indirect and indexed projections retain conservative checks.
+        access.depends_on_variant
+            && (access.borrowed
+                || access.indexed
+                || access
+                    .tags
+                    .iter()
+                    .any(|&tag| self.paths.tag_exposed(tag, state)))
     }
 
     fn checked(
@@ -466,15 +481,15 @@ impl Flow<'_, '_> {
         destination: &Place,
         normal: BlockId,
         trap: BlockId,
-        state: &mut State,
+        mut state: State,
     ) -> Result<Edges, InvariantError> {
-        let access = self.access(destination, state, 0)?;
-        self.evaluate(value, state)?;
+        let access = self.access(destination, &state, 0)?;
+        self.evaluate(value, &mut state)?;
         let failure = state.clone();
-        self.invalidate_captures(&access, state);
-        self.initialize(destination, state)?;
-        self.invalidate_write(destination, true, state);
-        Ok(vec![(normal, state.clone()), (trap, failure)])
+        self.invalidate_captures(&access, &mut state);
+        self.initialize(destination, &mut state)?;
+        self.invalidate_write(destination, true, &mut state);
+        Ok(vec![(normal, state), (trap, failure)])
     }
 
     fn bounds(
@@ -483,14 +498,14 @@ impl Flow<'_, '_> {
         index: LocalId,
         normal: BlockId,
         trap: BlockId,
-        state: &mut State,
+        mut state: State,
     ) -> Result<Edges, InvariantError> {
-        self.read(base, state)?;
-        self.read(&Place::local(index), state)?;
+        self.read(base, &state)?;
+        self.read(&Place::local(index), &state)?;
         let failure = state.clone();
         require(state.bounds.len() < 1024, "MIR bounds fact budget exceeded")?;
         state.bounds.insert((base.clone(), index));
-        Ok(vec![(normal, state.clone()), (trap, failure)])
+        Ok(vec![(normal, state), (trap, failure)])
     }
 
     fn iterator_next(
@@ -499,20 +514,20 @@ impl Flow<'_, '_> {
         destination: &Place,
         some: BlockId,
         none: BlockId,
-        state: &mut State,
+        mut state: State,
     ) -> Result<Edges, InvariantError> {
-        self.read(&Place::local(iterator), state)?;
-        let target = self.access(destination, state, 0)?;
+        self.read(&Place::local(iterator), &state)?;
+        let target = self.access(destination, &state, 0)?;
         require(
             target
                 .node
-                .is_some_and(|node| !self.paths.may_live(node, state)),
+                .is_some_and(|node| !self.paths.may_live(node, &state)),
             "iterator output must be uninitialized before selecting an edge",
         )?;
         let exhausted = state.clone();
-        self.initialize(destination, state)?;
-        self.invalidate_write(destination, true, state);
-        Ok(vec![(some, state.clone()), (none, exhausted)])
+        self.initialize(destination, &mut state)?;
+        self.invalidate_write(destination, true, &mut state);
+        Ok(vec![(some, state), (none, exhausted)])
     }
 
     fn drop_value(
@@ -520,16 +535,16 @@ impl Flow<'_, '_> {
         place: &Place,
         next: BlockId,
         unwind: BlockId,
-        state: &mut State,
+        mut state: State,
     ) -> Result<Edges, InvariantError> {
-        let access = self.access(place, state, 0)?;
+        let access = self.access(place, &state, 0)?;
         if access.borrowed && access.node.is_none() {
             self.drop_replacement(place, next)?;
         }
-        self.invalidate_captures(&access, state);
-        self.paths.set(&access, state, Init::No);
-        self.invalidate_write(place, false, state);
-        Ok(vec![(next, state.clone()), (unwind, state.clone())])
+        self.invalidate_captures(&access, &mut state);
+        self.paths.set(&access, &mut state, Init::No);
+        self.invalidate_write(place, false, &mut state);
+        Ok(vec![(next, state.clone()), (unwind, state)])
     }
 
     fn drop_replacement(&self, place: &Place, next: BlockId) -> Result<(), InvariantError> {
@@ -571,7 +586,6 @@ impl Flow<'_, '_> {
         require(
             state
                 .live
-                .values
                 .iter()
                 .all(|(&index, live)| index == returned || !live),
             "return leaves ordinary local storage live",

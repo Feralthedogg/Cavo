@@ -23,30 +23,30 @@ impl Engine {
                 READER_FREE, READER_PINNING,
                 atomic::Ordering::SeqCst, atomic::Ordering::SeqCst))
             {
-                Result::Ok(_) => {
+                .Ok(_) => {
                     defer(cancel) { slots[i].store(READER_FREE, atomic::Ordering::SeqCst); }
                     u64 snapshot = self.clock.load(atomic::Ordering::SeqCst);
                     slots[i].store(snapshot + READER_OFFSET, atomic::Ordering::SeqCst);
-                    return Result::Ok(Claim { slot: i, snapshot });
+                    return Ok(Claim { slot: i, snapshot });
                 },
-                Result::Err(_) => {}
-            };
+                .Err(_) => {}
+            }
         }
-        return Result::Err(DbError::Busy);
+        return Err(DbError::Busy);
     }
 
     @effects(write_memory) @bounded
     void release(&self, usize slot) {
         match (self.readers.get(slot)) {
-            Option::Some(reader) => { reader.store(READER_FREE, atomic::Ordering::SeqCst); },
-            Option::None => {}
-        };
+            .Some(reader) => { reader.store(READER_FREE, atomic::Ordering::SeqCst); },
+            .None => {}
+        }
     }
 
     @effects(ReadCore)
     Result<ReadPin<'a>, DbError> pin<'a>(&'a self) {
         auto claim = self.claim()?;
-        return Result::Ok(ReadPin { engine: self, claim });
+        return Ok(ReadPin { engine: self, claim });
     }
 
     @effects(ReadCore)
@@ -63,8 +63,8 @@ impl Engine {
     Result<Option<Vec<u8>>, DbError> read(&self, &[u8] key, Option<u64> snapshot) {
         auto place = self.place(key);
         return match (self.shards.get(place.shard)) {
-            Option::Some(shard) => read_shard(shard, key, snapshot, &self.clock),
-            Option::None => Result::Err(DbError::Invalid)
+            .Some(shard) => read_shard(shard, key, snapshot, &self.clock),
+            .None => Err(DbError::Invalid)
         };
     }
 
@@ -73,9 +73,9 @@ impl Engine {
         if (attempt == 0) { return; }
         u64 shift = if (attempt > 10) { 10 } else { attempt as u64 };
         match (time::Deadline::after(time::Duration::from_nanos(1000u64 << shift))) {
-            Option::Some(deadline) => { time::sleep_until(deadline); },
-            Option::None => {}
-        };
+            .Some(deadline) => { time::sleep_until(deadline); },
+            .None => {}
+        }
     }
 
     @effects(write_memory, poll, park, cancel)
@@ -95,19 +95,19 @@ impl Engine {
         for (usize i = 0; i < slice::len(&*writes); i += 1) {
             auto place = self.place(writes[i].key.as_slice());
             auto shard = match (self.shards.get(place.shard)) {
-                Option::Some(found) => found,
-                Option::None => { return Result::Err(DbError::Invalid); }
+                .Some(found) => found,
+                .None => { return Err(DbError::Invalid); }
             };
             match (stage_version(shard, &mut writes[i], view, ticket, tombstone_absent)) {
-                Result::Ok(_) => {},
-                Result::Err(DbError::Conflict { version }) => {
+                .Ok(_) => {},
+                .Err(DbError::Conflict { version }) => {
                     self.counters.conflicts.fetch_add(1, atomic::Ordering::Relaxed);
-                    return Result::Err(DbError::Conflict { version });
+                    return Err(DbError::Conflict { version });
                 },
-                Result::Err(error) => { return Result::Err(error); }
-            };
+                .Err(error) => { return Err(error); }
+            }
         }
-        return Result::Ok(());
+        return Ok(());
     }
 
     // No checkpoint between the ticket and clock stores.
@@ -138,15 +138,15 @@ impl Engine {
     @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel, panic, async_preempt)
     Result<Vec<Row>, DbError> scan_at(&self, &[u8] prefix, &dyn Filter filter, u64 snapshot, usize limit,
                                       Option<time::Deadline> deadline) {
-        ScanQuery query = ScanQuery { bounds: ScanBounds::Prefix(prefix), after: Option::None };
+        ScanQuery query = ScanQuery { bounds: ScanBounds::Prefix(prefix), after: None };
         return self.scan_query(query, filter, ScanView { snapshot, deadline }, limit);
     }
 
     @effects(ScanFull)
     Result<Vec<Row>, DbError> scan_query(&self, ScanQuery query, &dyn Filter filter, ScanView view, usize limit) {
         Vec<Row> merged = Vec::new();
-        if (limit == 0) { return Result::Ok(move merged); }
-        u64 wait_until = match (view.deadline) { Option::Some(at) => at.as_nanos(), Option::None => NO_DEADLINE };
+        if (limit == 0) { return Ok(move merged); }
+        u64 wait_until = match (view.deadline) { .Some(at) => at.as_nanos(), .None => NO_DEADLINE };
         Vec<channel::Receiver<Result<Vec<Row>, DbError>>> inboxes = Vec::<channel::Receiver<Result<Vec<Row>, DbError>>>::with_capacity(self.shards.len())?;
         Vec<bool> delivered = Vec::<bool>::with_capacity(self.shards.len())?;
         auto shards = self.shards.as_slice();
@@ -154,9 +154,9 @@ impl Engine {
             for (usize i = 0; i < slice::len(shards); i += 1) {
                 auto pipe = channel::bounded::<Result<Vec<Row>, DbError>>(1)?;
                 match (spawn scan_child(&shards[i], query, filter, view, limit, move pipe.sender)) {
-                    Result::Ok(child) => { child.ignore_result(); },
-                    Result::Err(_) => {}
-                };
+                    .Ok(child) => { child.ignore_result(); },
+                    .Err(_) => {}
+                }
                 inboxes.push(move pipe.receiver)?;
                 delivered.push(false)?;
             }
@@ -165,8 +165,8 @@ impl Engine {
         self.scan_missing(&delivered, &mut merged, query, filter, view, limit)?;
         sort_rows(&mut merged);
         merged.truncate(limit);
-        if (expired(view.deadline)) { return Result::Err(DbError::Timeout); }
-        return Result::Ok(move merged);
+        if (expired(view.deadline)) { return Err(DbError::Timeout); }
+        return Ok(move merged);
     }
 
     // Scans inline every shard whose child never delivered a batch. The
@@ -176,12 +176,12 @@ impl Engine {
                                        &dyn Filter filter, ScanView view, usize limit) {
         auto shards = self.shards.as_slice();
         for (usize i = 0; i < slice::len(shards); i += 1) {
-            bool done = match (delivered.get(i)) { Option::Some(flag) => *flag, Option::None => true };
+            bool done = match (delivered.get(i)) { .Some(flag) => *flag, .None => true };
             if (done) { continue; }
             auto kept = scan_shard(&shards[i], query, filter, view, limit)?;
             append_rows(merged, move kept)?;
         }
-        return Result::Ok(());
+        return Ok(());
     }
 
     // The clock is read once, before the reader slots, and fixed as the
@@ -192,9 +192,9 @@ impl Engine {
         u64 cutoff = self.clock.load(atomic::Ordering::SeqCst);
         Vec<u64> marks = Vec::new();
         match (marks.reserve(self.readers.len() + 1)) {
-            Result::Ok(_) => {},
-            Result::Err(_) => { return Compaction { horizon: cutoff, pruned: 0, retired: 0 }; }
-        };
+            .Ok(_) => {},
+            .Err(_) => { return Compaction { horizon: cutoff, pruned: 0, retired: 0 }; }
+        }
         insert_mark(&mut marks, cutoff);
         auto slots = self.readers.as_slice();
         for (usize i = 0; i < slice::len(slots); i += 1) {
@@ -207,17 +207,17 @@ impl Engine {
             }
             if (held >= READER_OFFSET) { insert_mark(&mut marks, held - READER_OFFSET); }
         }
-        u64 horizon = match (marks.get(0)) { Option::Some(low) => *low, Option::None => cutoff };
+        u64 horizon = match (marks.get(0)) { .Some(low) => *low, .None => cutoff };
         Compaction total = Compaction { horizon, pruned: 0, retired: 0 };
         for (usize i = 0; i < self.shards.len(); i += 1) {
             match (self.shards.get(i)) {
-                Option::Some(shard) => {
+                .Some(shard) => {
                     auto part = compact_shard(shard, cutoff, marks.as_slice());
                     total.pruned += part.pruned;
                     total.retired += part.retired;
                 },
-                Option::None => {}
-            };
+                .None => {}
+            }
         }
         self.counters.compactions.fetch_add(1, atomic::Ordering::Relaxed);
         self.counters.pruned.fetch_add(total.pruned, atomic::Ordering::Relaxed);

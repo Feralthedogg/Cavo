@@ -173,7 +173,7 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
             for &assumption in &summary.assumptions {
                 self.reporter.assumption(assumption);
             }
-            if summary.limited {
+            if summary.coverage_gap().is_some() {
                 edges.extend(self.unknown_call(call, state.clone()));
                 continue;
             }

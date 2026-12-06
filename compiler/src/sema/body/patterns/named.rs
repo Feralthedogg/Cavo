@@ -1,14 +1,25 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+struct FieldPattern<'a> {
+    source: &'a ast::Pattern,
+    shorthand: bool,
+}
+
 impl Body<'_, '_> {
     pub(super) fn named_pattern(
         &mut self,
         source: &ast::Pattern,
         subject: Subject,
-        properties: &Properties,
         depth: usize,
     ) -> PatternKind {
-        let ast::PatternKind::Record { path, fields, rest } = &source.kind else {
+        let ast::PatternKind::Record {
+            path,
+            contextual,
+            fields,
+            rest,
+        } = &source.kind
+        else {
             unreachable!("named pattern syntax")
         };
         let span = source.span;
@@ -38,10 +49,10 @@ impl Body<'_, '_> {
             }
             return PatternKind::Wildcard;
         }
-        if let Some(fields) = self.record_pattern_fields(source, subject, properties, depth) {
+        if !contextual && let Some(fields) = self.record_pattern_fields(source, subject, depth) {
             return PatternKind::Record(fields);
         }
-        let Some(variant) = self.pattern_variant(path, subject.ty) else {
+        let Some(variant) = self.pattern_variant(path, subject.ty, *contextual) else {
             if !self.reference_pattern_error(subject.ty, span) {
                 self.context.error(
                     "E-MATCH-FIELDS",
@@ -66,7 +77,7 @@ impl Body<'_, '_> {
         };
         let selected = self.named_pattern_fields(&names, fields, *rest, depth, span);
         let types = self.variant_fields(subject.ty, variant);
-        let fields = self.typed_pattern_fields(selected, types, properties, depth, span);
+        let fields = self.typed_pattern_fields(selected, types, depth, span);
         PatternKind::Variant {
             definition: variant,
             fields,
@@ -75,9 +86,8 @@ impl Body<'_, '_> {
 
     fn typed_pattern_fields(
         &mut self,
-        selected: Vec<Option<&ast::Pattern>>,
+        selected: Vec<Option<FieldPattern<'_>>>,
         types: Vec<TyId>,
-        properties: &Properties,
         depth: usize,
         span: Span,
     ) -> Vec<Pattern> {
@@ -85,7 +95,9 @@ impl Body<'_, '_> {
             .into_iter()
             .zip(types)
             .map(|(source, ty)| match source {
-                Some(source) => self.pattern(source, Subject { ty }, properties, depth + 1),
+                Some(FieldPattern { source, shorthand }) => {
+                    self.pattern(source, Subject { ty, shorthand }, depth + 1)
+                }
                 None => Pattern {
                     kind: PatternKind::Wildcard,
                     ty,
@@ -102,7 +114,7 @@ impl Body<'_, '_> {
         rest: bool,
         depth: usize,
         span: Span,
-    ) -> Vec<Option<&'a ast::Pattern>> {
+    ) -> Vec<Option<FieldPattern<'a>>> {
         let mut selected = vec![None; names.len()];
         for (name, pattern) in fields {
             let Some(index) = names.iter().position(|n| *n == name.symbol) else {
@@ -122,7 +134,11 @@ impl Body<'_, '_> {
                 );
                 self.recover_pattern_bindings(pattern, depth + 1);
             } else {
-                selected[index] = Some(pattern);
+                selected[index] = Some(FieldPattern {
+                    source: pattern,
+                    shorthand: name.span == pattern.span,
+                });
+                self.context.field_shorthand(name.span, pattern.span);
             }
         }
         if !rest && selected.iter().any(Option::is_none) {
@@ -139,10 +155,12 @@ impl Body<'_, '_> {
         &mut self,
         source: &ast::Pattern,
         subject: Subject,
-        properties: &Properties,
         depth: usize,
     ) -> Option<Vec<Pattern>> {
-        let ast::PatternKind::Record { path, fields, rest } = &source.kind else {
+        let ast::PatternKind::Record {
+            path, fields, rest, ..
+        } = &source.kind
+        else {
             return None;
         };
         let span = source.span;
@@ -169,14 +187,10 @@ impl Body<'_, '_> {
         }
         let declared = self.context.program.records[slot].fields.clone();
         if self.context.navigation.is_some() {
-            for (name, pattern) in fields {
+            for (name, _) in fields {
                 if let Some(field) = declared.iter().find(|field| field.name == name.symbol) {
-                    self.context.field_reference(
-                        name.span,
-                        field.span,
-                        field.ty,
-                        name.span == pattern.span,
-                    );
+                    self.context
+                        .field_reference(name.span, field.span, field.ty);
                 }
             }
         }
@@ -190,7 +204,7 @@ impl Body<'_, '_> {
                     .types
                     .substitute(field.ty, definition, &arguments),
             );
-            if let Some(source) = source
+            if let Some(FieldPattern { source, .. }) = source
                 && !self
                     .context
                     .field_visible(definition, field.visibility, self.module)
@@ -199,6 +213,6 @@ impl Body<'_, '_> {
                     .error("E-NAME-PRIVATE", "pattern field is private", source.span);
             }
         }
-        Some(self.typed_pattern_fields(selected, types, properties, depth, span))
+        Some(self.typed_pattern_fields(selected, types, depth, span))
     }
 }

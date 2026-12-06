@@ -287,6 +287,32 @@ fn nested_external_return_paths_resolve_the_inner_reference() {
 }
 
 #[test]
+fn mir_qualifies_nested_external_return_paths() {
+    let mut c = loaded(
+        "extern \"C\" { @effects(*) &'b i32 inner<'a,'b>(&'a &'b i32 x); } i32 f() { i32 x=1; auto r=&x; auto result=inner(&r); return *result; }",
+        r#""0.*""#,
+        PURE,
+        true,
+    );
+    assert!(c.check_mir().is_some(), "{:#?}", c.diagnostics);
+    let borrows = &c.mir_analysis.as_ref().unwrap().borrows;
+    assert_eq!(
+        borrows.functions[0].verdict,
+        cavo_compiler::mir::borrow::Verdict::Assumed
+    );
+    assert_eq!(borrows.functions[0].assumptions.len(), 1);
+
+    let mut c = loaded(
+        "extern \"C\" { @effects(*) &'static i32 inner<'a,'b>(&'a &'b i32 x); }",
+        r#""0.*""#,
+        PURE,
+        true,
+    );
+    assert!(c.check_mir().is_none());
+    assert!(c.diagnostics.iter().any(|d| d.code == "E-SUMMARY-EFFECT"));
+}
+
+#[test]
 fn unknown_or_unmodeled_effects_cannot_be_assumed_safe() {
     for effects in [
         PURE.replace("\"no_free\":true", "\"no_free\":null"),

@@ -104,7 +104,7 @@ impl CallableEffects {
         format!(" [requires {requirements}]")
     }
 
-    pub(crate) fn suffix(
+    pub(super) fn suffix(
         &self,
         types: &super::TypeContext,
         symbols: &crate::symbol::Interner,

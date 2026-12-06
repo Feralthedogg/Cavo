@@ -107,6 +107,14 @@ pub(super) fn check(
         LiteralKind::String | LiteralKind::FormatText => {
             string_literal(text, kind, span, types, diagnostics)
         }
+        LiteralKind::ByteString => byte_string(text, span, types, diagnostics),
+        LiteralKind::Byte(value) => (
+            types.builtin("u8").expect("primitive"),
+            Constant::Integer {
+                magnitude: value.into(),
+                negative: false,
+            },
+        ),
         LiteralKind::LinkedText(slot) => (static_str(types), Constant::LinkedText(slot)),
         LiteralKind::Char => {
             let value = decode_quoted(text).and_then(|s| {
@@ -185,6 +193,29 @@ fn static_str(types: &mut TypeContext) -> TyId {
         mutable: false,
         inner: TyId::STR,
     })
+}
+
+fn byte_string(
+    text: &str,
+    span: Span,
+    types: &mut TypeContext,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> (TyId, Constant) {
+    let Some(bytes) = crate::syntax::bytes::decode(text) else {
+        report(
+            diagnostics,
+            Diagnostic::error("E-LITERAL-001", "invalid byte string literal", span),
+        );
+        return (TyId::ERROR, Constant::Bytes(Default::default()));
+    };
+    let byte = types.builtin("u8").expect("primitive");
+    let inner = types.intern(Ty::Slice(byte));
+    let ty = types.intern(Ty::Reference {
+        region: Region::Static,
+        mutable: false,
+        inner,
+    });
+    (ty, Constant::Bytes(bytes.into()))
 }
 
 pub(crate) fn decode_format_text(text: &str) -> Option<String> {

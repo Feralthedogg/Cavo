@@ -208,12 +208,7 @@ impl Module<'_> {
             ir.line(format!("br i1 {ok},label %{done},label %{fatal}"));
         }
         ir.start(&fatal);
-        self.runtime_import(
-            "cavo_rt_abort",
-            "declare void @cavo_rt_abort() cold noreturn nounwind",
-        )?;
-        ir.line("call void @cavo_rt_abort()".into());
-        ir.line("unreachable".into());
+        self.abort(ir)?;
         ir.start(&done);
         Ok(())
     }

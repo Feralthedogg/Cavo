@@ -2,7 +2,7 @@ mod format;
 use super::token::{Keyword, Token, TokenKind};
 use crate::{
     diagnostic::Diagnostic,
-    source::{SourceFile, Span},
+    source::{FileId, SourceFile, Span},
     symbol::Interner,
 };
 
@@ -11,8 +11,19 @@ pub fn lex(
     symbols: &mut Interner,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<Token> {
+    lex_text(source.id, source.text(), symbols, diagnostics)
+}
+
+pub(crate) fn lex_text(
+    file: FileId,
+    text: &str,
+    symbols: &mut Interner,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<Token> {
+    debug_assert!(u32::try_from(text.len()).is_ok());
     Lexer {
-        source,
+        file,
+        text,
         symbols,
         diagnostics,
         offset: 0,
@@ -22,7 +33,8 @@ pub fn lex(
 }
 
 struct Lexer<'a> {
-    source: &'a SourceFile,
+    file: FileId,
+    text: &'a str,
     symbols: &'a mut Interner,
     diagnostics: &'a mut Vec<Diagnostic>,
     offset: usize,
@@ -32,7 +44,7 @@ struct Lexer<'a> {
 impl Lexer<'_> {
     fn run(mut self) -> Vec<Token> {
         let mut tokens = Vec::new();
-        while self.offset < self.source.text().len() {
+        while self.offset < self.text.len() {
             if let Some(token) = self.next_token(&mut tokens) {
                 tokens.push(token);
             }
@@ -40,14 +52,14 @@ impl Lexer<'_> {
         let end = self.offset as u32;
         tokens.push(Token {
             kind: TokenKind::Eof,
-            span: Span::new(self.source.id, end, end),
+            span: Span::new(self.file, end, end),
         });
         tokens
     }
 
     fn next_token(&mut self, tokens: &mut Vec<Token>) -> Option<Token> {
         self.trivia();
-        if self.offset == self.source.text().len() {
+        if self.offset == self.text.len() {
             return None;
         }
         if self.bytes()[self.offset..].starts_with(b"f\"") {
@@ -56,12 +68,14 @@ impl Lexer<'_> {
         }
         let start = self.offset;
         let byte = self.bytes()[self.offset];
-        let kind = if byte.is_ascii_alphabetic() || byte == b'_' {
+        let kind = if let Some(kind) = self.quoted_token(start) {
+            kind
+        } else if byte.is_ascii_alphabetic() || byte == b'_' {
             self.offset += 1;
             while self.peek().is_some_and(is_ident_continue) {
                 self.offset += 1;
             }
-            let word = &self.source.text()[start..self.offset];
+            let word = &self.text[start..self.offset];
             if word == "_" {
                 TokenKind::Underscore
             } else {
@@ -77,16 +91,11 @@ impl Lexer<'_> {
             }
         } else if byte.is_ascii_digit() {
             self.number(start)
-        } else if byte == b'"' {
-            self.quoted(start, b'"');
-            TokenKind::String
-        } else if byte == b'\'' {
-            self.apostrophe(start)
         } else if let Some((length, kind)) = self.punctuation() {
             self.offset += length;
             kind
         } else {
-            let ch = self.source.text()[self.offset..]
+            let ch = self.text[self.offset..]
                 .chars()
                 .next()
                 .expect("nonempty source tail");
@@ -104,14 +113,67 @@ impl Lexer<'_> {
         })
     }
 
+    fn quoted_token(&mut self, start: usize) -> Option<TokenKind> {
+        Some(match self.bytes()[start..] {
+            [b'b', delimiter @ (b'"' | b'\''), ..] => self.quoted_bytes(start, delimiter),
+            [b'"', ..] => {
+                self.quoted(start, b'"');
+                TokenKind::String
+            }
+            [b'\'', ..] => self.apostrophe(start),
+            _ => return None,
+        })
+    }
+
+    fn quoted_bytes(&mut self, start: usize, delimiter: u8) -> TokenKind {
+        self.offset += 2;
+        let mut count = 0;
+        let mut first = 0;
+        while let Some(byte) = self.peek() {
+            if byte == delimiter {
+                self.offset += 1;
+                if delimiter == b'"' {
+                    return TokenKind::ByteString;
+                }
+                if count != 1 {
+                    self.error(
+                        "E-LEX-003",
+                        "byte literal must contain exactly one byte",
+                        start,
+                    );
+                }
+                return TokenKind::Byte(first);
+            }
+            if matches!(byte, b'\n' | b'\r') {
+                break;
+            }
+            let at = self.offset;
+            let mut rest = &self.text[at..];
+            let decoded = super::bytes::take(&mut rest);
+            self.offset = self.text.len() - rest.len();
+            match decoded {
+                Ok(value) if count == 0 => first = value,
+                Ok(_) => {}
+                Err(message) => self.error("E-LEX-003", message, at),
+            }
+            count += 1;
+        }
+        self.error("E-LEX-003", "unterminated byte literal", start);
+        if delimiter == b'"' {
+            TokenKind::ByteString
+        } else {
+            TokenKind::Byte(first)
+        }
+    }
+
     fn bytes(&self) -> &[u8] {
-        self.source.text().as_bytes()
+        self.text.as_bytes()
     }
     fn peek(&self) -> Option<u8> {
         self.bytes().get(self.offset).copied()
     }
     fn span(&self, start: usize) -> Span {
-        Span::new(self.source.id, start as u32, self.offset as u32)
+        Span::new(self.file, start as u32, self.offset as u32)
     }
 
     fn error(&mut self, code: &'static str, message: impl Into<String>, start: usize) {
@@ -128,7 +190,7 @@ impl Lexer<'_> {
             }
             let tail = &self.bytes()[self.offset..];
             if tail.starts_with(b"//") {
-                while self.peek().is_some_and(|b| b != b'\n') {
+                while self.peek().is_some_and(|b| !matches!(b, b'\r' | b'\n')) {
                     self.offset += 1;
                 }
             } else if tail.starts_with(b"/*") {
@@ -168,7 +230,7 @@ impl Lexer<'_> {
         while self.peek().is_some_and(is_ident_continue) {
             self.offset += 1;
         }
-        let suffix = &self.source.text()[suffix..self.offset];
+        let suffix = &self.text[suffix..self.offset];
         float |= suffix == "f32" || suffix == "f64";
         if radix != 10 && suffix.starts_with(|c: char| c.is_ascii_digit()) {
             self.error("E-LEX-004", "digit is invalid for this radix", start);
@@ -264,9 +326,7 @@ impl Lexer<'_> {
                 self.offset += 1;
             }
             if self.peek() != Some(b'\'') {
-                return TokenKind::Lifetime(
-                    self.symbols.intern(&self.source.text()[name..self.offset]),
-                );
+                return TokenKind::Lifetime(self.symbols.intern(&self.text[name..self.offset]));
             }
         }
         self.offset = start;
@@ -296,7 +356,7 @@ impl Lexer<'_> {
             if byte == b'\\' {
                 self.escape(start);
             } else {
-                let ch = self.source.text()[self.offset..]
+                let ch = self.text[self.offset..]
                     .chars()
                     .next()
                     .expect("nonempty literal tail");
@@ -313,7 +373,7 @@ impl Lexer<'_> {
             Some(b'x') => self.hex_escape(start),
             Some(b'u') => self.unicode_escape(start),
             Some(_) => {
-                self.offset += self.source.text()[self.offset..]
+                self.offset += self.text[self.offset..]
                     .chars()
                     .next()
                     .expect("escape tail")

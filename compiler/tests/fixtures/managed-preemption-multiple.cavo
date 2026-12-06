@@ -5,8 +5,8 @@ i32 main() {
     i32 status = 85;
     scope {
         match (spawn preemption_kernel(&first_progress, &release)) {
-            Result::Ok(first) => match (spawn preemption_kernel(&second_progress, &release)) {
-                Result::Ok(second) => {
+            .Ok(first) => match (spawn preemption_kernel(&second_progress, &release)) {
+                .Ok(second) => {
                     usize seen_first = 0;
                     usize seen_second = 0;
                     // Each child needs the one processor before either can finish.
@@ -17,11 +17,11 @@ i32 main() {
                     }
                     release.store(true, atomic::Ordering::Release);
                     i32 first_status = match (first.join()) {
-                        Result::Ok(value) => check_sample(seen_first, &value),
+                        .Ok(value) => check_sample(seen_first, &value),
                         _ => 86,
                     };
                     i32 second_status = match (second.join()) {
-                        Result::Ok(value) => check_sample(seen_second, &value),
+                        .Ok(value) => check_sample(seen_second, &value),
                         _ => 87,
                     };
                     status = if (first_status == 42) { second_status } else { first_status };
@@ -32,7 +32,7 @@ i32 main() {
                 },
             },
             _ => {},
-        };
+        }
     }
     return status;
 }

@@ -1,8 +1,34 @@
 use super::{InvariantError, Program, Ty, TyId, require, validate_graph};
 use crate::{
     hir::DefId,
-    types::{ConstKind, GenericArg, GenericParamKind, Region},
+    types::{ConstId, ConstKind, GenericArg, GenericParamKind, Region, TypeContext},
 };
+
+/// Successful scope checks of complete type roots in one immutable type arena.
+/// A child reached under a binder does not establish validity as a root.
+pub(super) struct RegionScopes<'a> {
+    types: &'a TypeContext,
+    valid_roots: Vec<bool>,
+}
+
+impl<'a> RegionScopes<'a> {
+    pub fn new(types: &'a TypeContext) -> Self {
+        Self {
+            types,
+            valid_roots: vec![false; types.values().len()],
+        }
+    }
+
+    pub fn valid(&mut self, ty: TyId) -> bool {
+        let Some(valid) = self.valid_roots.get_mut(ty.0 as usize) else {
+            return false;
+        };
+        if !*valid {
+            *valid = self.types.valid_region_scope(ty);
+        }
+        *valid
+    }
+}
 
 pub(super) fn validate(program: &Program) -> Result<(), InvariantError> {
     let types = program.types.values();
@@ -21,10 +47,9 @@ pub(super) fn validate(program: &Program) -> Result<(), InvariantError> {
                 crate::types::EffectTerm::Parameter { owner, index } => {
                     parameter(program, *owner, *index, GenericParamKind::Effect)?
                 }
-                crate::types::EffectTerm::Drop(ty) => require(
-                    *ty != TyId::ERROR && (ty.0 as usize) < types.len(),
-                    "invalid type in effect row",
-                )?,
+                crate::types::EffectTerm::Drop(ty) => {
+                    require(program.types.active_type(*ty), "invalid type in effect row")?
+                }
             }
         }
     }
@@ -32,7 +57,9 @@ pub(super) fn validate(program: &Program) -> Result<(), InvariantError> {
         validate_type(program, index, ty)?;
     }
     for (index, term) in constants.iter().enumerate() {
-        validate_constant(program, index, term)?;
+        if term.ty != TyId::ERROR {
+            validate_constant(program, index, term)?;
+        }
     }
     // Two individually acyclic arenas can still form a cycle through a
     // symbolic array length and a constant call's type argument.
@@ -42,8 +69,11 @@ pub(super) fn validate(program: &Program) -> Result<(), InvariantError> {
         |node, visit| {
             if node < types.len() {
                 type_children(program, &types[node], types.len(), visit);
-            } else {
-                constant_children(program, &constants[node - types.len()], types.len(), visit);
+            } else if let Some(term) = program
+                .types
+                .active_const_term(ConstId((node - types.len()) as u32))
+            {
+                constant_children(program, term, types.len(), visit);
             }
         },
     )
@@ -51,8 +81,9 @@ pub(super) fn validate(program: &Program) -> Result<(), InvariantError> {
 
 fn validate_type(program: &Program, index: usize, ty: &Ty) -> Result<(), InvariantError> {
     let mut invalid = false;
-    type_ids(program, ty, &mut |child| {
+    program.types.visit_type_ids(ty, |child| {
         invalid |= child.0 as usize >= index
+            || (child != TyId::ERROR && !program.types.active_type(child));
     });
     require(!invalid, "type has a non-earlier structural child ID")?;
     match ty {
@@ -87,13 +118,9 @@ fn validate_type(program: &Program, index: usize, ty: &Ty) -> Result<(), Invaria
         }
         Ty::Reference { region, .. } => region_valid(program, *region)?,
         Ty::SymbolicArray { length, .. } => {
-            let term = program
-                .types
-                .constant_terms()
-                .get(length.0 as usize)
-                .ok_or_else(|| {
-                    InvariantError("symbolic array has an invalid constant ID".into())
-                })?;
+            let term = program.types.active_const_term(*length).ok_or_else(|| {
+                InvariantError("symbolic array has an invalid constant ID".into())
+            })?;
             require(
                 matches!(
                     program.types.get(term.ty),
@@ -119,7 +146,11 @@ fn validate_type(program: &Program, index: usize, ty: &Ty) -> Result<(), Invaria
     Ok(())
 }
 
-pub(super) fn argument(program: &Program, argument: GenericArg) -> Result<(), InvariantError> {
+pub(super) fn argument(
+    program: &Program,
+    argument: GenericArg,
+    scopes: &mut RegionScopes<'_>,
+) -> Result<(), InvariantError> {
     program
         .types
         .validate_generic_arg(argument)
@@ -129,7 +160,7 @@ pub(super) fn argument(program: &Program, argument: GenericArg) -> Result<(), In
             for term in &program.types.effect_row(id).terms {
                 if let crate::types::EffectTerm::Drop(ty) = term {
                     require(
-                        program.types.valid_region_scope(*ty),
+                        scopes.valid(*ty),
                         "effect argument has an escaping bound region",
                     )?;
                 }
@@ -138,7 +169,7 @@ pub(super) fn argument(program: &Program, argument: GenericArg) -> Result<(), In
         }
 
         GenericArg::Type(ty) => require(
-            ty != TyId::ERROR && program.types.valid_region_scope(ty),
+            ty != TyId::ERROR && scopes.valid(ty),
             "generic type argument has an error or escaping bound region",
         ),
         GenericArg::Const(_) => Ok(()),
@@ -212,16 +243,24 @@ fn validate_constant(
     term: &crate::types::ConstTerm,
 ) -> Result<(), InvariantError> {
     require(
-        term.ty != TyId::ERROR && (term.ty.0 as usize) < program.types.values().len(),
+        program.types.active_type(term.ty),
         "constant term has an invalid type",
     )?;
     let mut invalid = false;
-    constant_children(program, term, program.types.values().len(), &mut |child| {
-        if child >= program.types.values().len() && child - program.types.values().len() >= index {
-            invalid = true;
+    let types = program.types.values().len();
+    constant_children(program, term, types, &mut |child| {
+        if let Some(term) = child.checked_sub(types) {
+            invalid |= term >= index
+                || program
+                    .types
+                    .active_const_term(ConstId(term as u32))
+                    .is_none();
         }
     });
-    require(!invalid, "constant term has a non-earlier constant child")?;
+    require(
+        !invalid,
+        "constant term has an invalid or non-earlier constant child",
+    )?;
     match &term.kind {
         ConstKind::Global(id) => {
             require(
@@ -274,7 +313,7 @@ fn generic_children(
 }
 
 fn type_children(program: &Program, ty: &Ty, offset: usize, visit: &mut dyn FnMut(usize)) {
-    type_ids(program, ty, &mut |id| visit(id.0 as usize));
+    program.types.visit_type_ids(ty, |id| visit(id.0 as usize));
     match ty {
         Ty::Named { arguments, .. } | Ty::Dynamic { arguments, .. } => {
             for argument in arguments {
@@ -284,49 +323,6 @@ fn type_children(program: &Program, ty: &Ty, offset: usize, visit: &mut dyn FnMu
             }
         }
         Ty::SymbolicArray { length, .. } => visit(offset + length.0 as usize),
-        _ => {}
-    }
-}
-
-fn type_ids(program: &Program, ty: &Ty, visit: &mut dyn FnMut(TyId)) {
-    match ty {
-        Ty::Named { arguments, .. } | Ty::Dynamic { arguments, .. } => {
-            for argument in arguments {
-                if let GenericArg::Type(ty) = argument {
-                    visit(*ty);
-                }
-                if let GenericArg::Effect(id) = argument {
-                    program.types.effect_row(*id).visit_arguments(|arg| {
-                        if let GenericArg::Type(ty) = arg {
-                            visit(ty);
-                        }
-                    });
-                }
-            }
-        }
-        Ty::Reference { inner, .. }
-        | Ty::Pointer { inner, .. }
-        | Ty::Array { inner, .. }
-        | Ty::SymbolicArray { inner, .. }
-        | Ty::Slice(inner)
-        | Ty::ForAll { inner, .. } => visit(*inner),
-        Ty::Function {
-            parameters,
-            result,
-            effects,
-        } => {
-            if let Some(row) = effects.row {
-                program.types.effect_row(row).visit_arguments(|arg| {
-                    if let GenericArg::Type(ty) = arg {
-                        visit(ty);
-                    }
-                });
-            }
-            for ty in parameters {
-                visit(*ty);
-            }
-            visit(*result);
-        }
         _ => {}
     }
 }

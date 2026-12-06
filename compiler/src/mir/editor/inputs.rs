@@ -1,15 +1,18 @@
 //! Prove that a previously typed MIR body is an input to the same analysis.
 //! File identities, declaration inputs and generated IDs are checked separately
-//! from the MIR itself. The source proof is limited to an ordinary body edit.
+//! from the MIR itself. The source proof allows edits inside ordinary bodies.
 
 use crate::{
     hir::{self, DefId},
-    source::{FileId, SourceMap, Span},
+    source::{
+        FileId, SourceMap, Span,
+        changes::{self, BodyComparison, Revision, TextEdit},
+    },
     symbol::{Interner, Symbol},
     syntax::ast::Visibility,
     types::{GenericArg, Region, TyId, TypeContext},
 };
-use std::{collections::BTreeMap, ops::Range, path::PathBuf};
+use std::{cmp::Reverse, collections::BTreeMap, path::PathBuf};
 
 pub(super) struct Inputs {
     files: Vec<(PathBuf, String)>,
@@ -29,8 +32,8 @@ impl Inputs {
             .collect();
         Self {
             files,
-            editable: editable_bodies(hir),
-            types: hir.types.clone(),
+            editable: editable_bodies(hir, sources),
+            types: hir.types.editor_snapshot(),
             shape: Shape::new(hir),
             signatures: hir.contracts.signatures.clone(),
             predicates: hir.contracts.predicates.clone(),
@@ -38,8 +41,8 @@ impl Inputs {
     }
 
     pub fn compare(&self, next: &Self) -> Result<SpanMap, &'static str> {
-        let spans = self.source_edit(next).ok_or("sources")?;
-        if self.types != next.types {
+        let spans = self.source_edits(next).ok_or("sources")?;
+        if next.types.editor_compatibility(&self.types).is_none() {
             return Err("types");
         }
         if self.shape != next.shape {
@@ -71,11 +74,11 @@ impl Inputs {
             })
     }
 
-    fn source_edit(&self, next: &Self) -> Option<SpanMap> {
+    fn source_edits(&self, next: &Self) -> Option<SpanMap> {
         if self.files.len() != next.files.len() {
             return None;
         }
-        let mut change = None;
+        let mut edits = BTreeMap::new();
         for (index, ((path, old), (new_path, new))) in
             self.files.iter().zip(&next.files).enumerate()
         {
@@ -85,102 +88,83 @@ impl Inputs {
             if old == new {
                 continue;
             }
-            if change.is_some() {
-                return None;
-            }
-            let edit = Edit::between(FileId(index as u32), old, new);
-            let (&owner, &body) = self.editable.iter().find(|(_, span)| edit.inside(**span))?;
-            let current = *next.editable.get(&owner)?;
-            if current.file != body.file
-                || current.start != body.start
-                || i64::from(current.end) != i64::from(body.end) + edit.delta()
-            {
-                return None;
-            }
-            change = Some(edit);
+            let file = FileId(index as u32);
+            edits.insert(file, self.file_edits(next, file, old, new)?);
         }
-        Some(SpanMap { edit: change })
+        Some(SpanMap { edits })
+    }
+
+    fn file_edits(&self, next: &Self, file: FileId, old: &str, new: &str) -> Option<Vec<TextEdit>> {
+        let mut ordered: Vec<_> = self
+            .editable
+            .iter()
+            .filter(|(_, body)| body.file == file)
+            .map(|(&owner, &body)| (owner, body))
+            .collect();
+        ordered.sort_unstable_by_key(|&(owner, body)| (body.start, Reverse(body.end), owner));
+        let mut comparison = BodyComparison::new(old, new);
+        let mut edits = Vec::new();
+        let mut end = 0;
+        for (owner, body) in ordered {
+            // Generated bodies within an ordinary function are covered by its
+            // text comparison. Their HIR is still compared individually.
+            if body.start < end {
+                if body.end <= end {
+                    continue;
+                }
+                return None;
+            }
+            let current = *next.editable.get(&owner)?;
+            if current.file != file {
+                return None;
+            }
+            edits.extend(comparison.next(body, current)?.edit());
+            end = body.end;
+        }
+        comparison.finished().then_some(edits)
     }
 }
 
-fn editable_bodies(hir: &hir::Program) -> BTreeMap<DefId, Span> {
+fn editable_bodies(hir: &hir::Program, sources: &SourceMap) -> BTreeMap<DefId, Span> {
     hir.functions
         .iter()
         .filter_map(|f| {
             let name = hir.definitions[f.definition].span;
             let body = f.body.span;
+            let source = sources.files().get(body.file.0 as usize)?.text();
             (name.file == body.file
                 && name.end <= body.start
                 && !hir.constants.functions.contains_key(&f.definition)
                 && !hir.contracts.predicates.contains_key(&f.definition)
-                && f.clauses.is_empty())
+                && f.clauses.is_empty()
+                && changes::body_interior(source, body).is_some())
             .then_some((f.definition, body))
         })
         .collect()
 }
 
-struct Edit {
-    file: FileId,
-    old: Range<u32>,
-    new_end: u32,
-}
-
-impl Edit {
-    fn between(file: FileId, old: &str, new: &str) -> Self {
-        let start = old
-            .bytes()
-            .zip(new.bytes())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let suffix = old.as_bytes()[start..]
-            .iter()
-            .rev()
-            .zip(new.as_bytes()[start..].iter().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
-        Self {
-            file,
-            old: start as u32..(old.len() - suffix) as u32,
-            new_end: (new.len() - suffix) as u32,
-        }
-    }
-
-    fn inside(&self, span: Span) -> bool {
-        span.file == self.file && span.start < self.old.start && self.old.end < span.end
-    }
-
-    fn delta(&self) -> i64 {
-        i64::from(self.new_end) - i64::from(self.old.end)
-    }
-}
-
 pub(crate) struct SpanMap {
-    edit: Option<Edit>,
+    edits: BTreeMap<FileId, Vec<TextEdit>>,
 }
 
 impl SpanMap {
     pub fn unchanged(&self) -> bool {
-        self.edit.is_none()
+        self.edits.is_empty()
     }
 
     pub fn project(&self, old: Span) -> Option<Span> {
-        let Some(edit) = &self.edit else {
+        let Some(edits) = self.edits.get(&old.file) else {
             return Some(old);
         };
-        if old.file != edit.file || old.end <= edit.old.start && old.start < edit.old.start {
-            return Some(old);
-        }
-        if old.start < edit.old.end || old.start == old.end && old.start == edit.old.start {
-            return None;
-        }
-        let shift = |offset: u32| (i64::from(offset) + edit.delta()).try_into().ok();
-        Some(Span::new(old.file, shift(old.start)?, shift(old.end)?))
+        let range = changes::translate(old.start..old.end, edits, Revision::Baseline)?;
+        Some(Span::new(old.file, range.start, range.end))
     }
 }
 
 pub(crate) struct Reuse {
     pub spans: SpanMap,
     pub same: Vec<bool>,
+    pub same_layout_types: bool,
 }
 
 // For a body-only source edit, global declarations, const bodies and imported
@@ -310,4 +294,51 @@ impl Shape {
 
 pub(super) fn compatible_symbols(old: &Interner, new: &Interner) -> bool {
     old.entries().all(|(id, name)| new.lookup(name) == Some(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Compilation;
+
+    fn inputs(sources: [&str; 2]) -> Inputs {
+        let mut compilation = Compilation::default();
+        for (name, source) in ["a.cavo", "b.cavo"].into_iter().zip(sources) {
+            let file = compilation.sources.add(name, source.to_owned()).unwrap();
+            compilation.parse(file);
+        }
+        let checked = compilation
+            .check_types()
+            .unwrap_or_else(|| panic!("{:?}", compilation.diagnostics));
+        Inputs::new(&compilation.sources, &checked)
+    }
+
+    #[test]
+    fn independently_projects_unchanged_locations_after_edits_in_two_files() {
+        let before = [
+            "module edits; i32 first() { return 1; } i32 kept_a() { return first(); }",
+            "module edits; i32 second() { return 2; } i32 kept_b() { return second(); }",
+        ];
+        let after = [
+            "module edits; i32 first() { return 100; } i32 kept_a() { return first(); }",
+            "module edits; i32 second() { return 2000; } i32 kept_b() { return second(); }",
+        ];
+        let map = inputs(before).compare(&inputs(after)).unwrap();
+        assert!(!map.unchanged());
+        for (index, (before, after)) in before.into_iter().zip(after).enumerate() {
+            let file = FileId(index as u32);
+            let kept = before.find("kept_").unwrap() as u32;
+            let moved = after.find("kept_").unwrap() as u32;
+            assert_eq!(
+                map.project(Span::new(file, kept, kept + 6)),
+                Some(Span::new(file, moved, moved + 6))
+            );
+            let body = Span::new(
+                file,
+                before.find('{').unwrap() as u32,
+                before.find('}').unwrap() as u32 + 1,
+            );
+            assert!(map.project(body).is_none());
+        }
+    }
 }

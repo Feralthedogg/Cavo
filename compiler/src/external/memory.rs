@@ -1,7 +1,7 @@
+pub(crate) mod summary;
+
 use super::*;
-use crate::local::{
-    MemoryLoan, MemoryOrigin, MemoryPlace, MemorySummary, MemoryValue, MemoryWrite,
-};
+use summary::{MemoryLoan, MemoryOrigin, MemoryPlace, MemoryValue, MemoryWrite};
 
 pub(super) fn build(
     program: &hir::Program,

@@ -183,6 +183,7 @@ fn enumeration(
             pattern,
             guard: None,
             value,
+            binding_span: b.origin,
         });
     }
     let operand = b.path(&["self"]);

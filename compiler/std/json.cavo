@@ -71,7 +71,7 @@ impl Document {
     @effects() @bounded
     &'a str text_at<'a>(&'a self, Span span) {
         return match (std::str::range(self.text.as_str(), span.first, span.end)) {
-            Option::Some(text) => text, _ => "",
+            .Some(text) => text, _ => "",
         };
     }
 }
@@ -90,47 +90,47 @@ impl<'a> Value<'a> {
 
     @effects(*)
     pub Option<bool> as_bool(&self) {
-        return match (self.node().data) { Data::Bool(value) => some(value), _ => none };
+        return match (self.node().data) { Data::Bool(value) => Some(value), _ => None };
     }
 
     @effects(*)
     pub Option<&'a str> as_str(&self) {
-        return match (self.node().data) { Data::String(span) => some(self.owner.text_at(span)), _ => none };
+        return match (self.node().data) { Data::String(span) => Some(self.owner.text_at(span)), _ => None };
     }
 
     @effects(*)
     pub Option<&'a str> number(&self) {
-        return match (self.node().data) { Data::Number(span) => some(self.owner.text_at(span)), _ => none };
+        return match (self.node().data) { Data::Number(span) => Some(self.owner.text_at(span)), _ => None };
     }
 
     @effects(*)
     pub Option<i64> as_i64(&self) {
         return match (self.number()) {
-            Option::Some(text) => match (num::parse_i64(text, 10)) { Result::Ok(value) => some(value), _ => none },
-            _ => none,
+            .Some(text) => match (num::parse_i64(text, 10)) { .Ok(value) => Some(value), _ => None },
+            _ => None,
         };
     }
 
     @effects(*)
     pub Option<u64> as_u64(&self) {
         return match (self.number()) {
-            Option::Some(text) => match (num::parse_u64(text, 10)) { Result::Ok(value) => some(value), _ => none },
-            _ => none,
+            .Some(text) => match (num::parse_u64(text, 10)) { .Ok(value) => Some(value), _ => None },
+            _ => None,
         };
     }
 
     @effects(*)
     pub Option<f64> as_f64(&self) {
         return match (self.number()) {
-            Option::Some(text) => match (num::parse_f64(text)) { Result::Ok(value) => some(value), _ => none },
-            _ => none,
+            .Some(text) => match (num::parse_f64(text)) { .Ok(value) => Some(value), _ => None },
+            _ => None,
         };
     }
 
     @effects(*)
     pub Option<usize> len(&self) {
         return match (self.node().data) {
-            Data::Array(size) => some(size), Data::Object(members) => some(members.count), _ => none,
+            Data::Array(size) => Some(size), Data::Object(members) => Some(members.count), _ => None,
         };
     }
 
@@ -141,12 +141,12 @@ impl<'a> Value<'a> {
 
     @effects(*)
     pub Option<Value<'a>> at(&self, usize index) {
-        match (self.node().data) { Data::Array(size) => { if (index >= size) { return none; } }, _ => { return none; } };
+        match (self.node().data) { Data::Array(size) => { if (index >= size) { return None; } }, _ => { return None; } }
         usize cursor = self.index + 1;
         for (usize skipped = 0; skipped < index; skipped += 1) {
             cursor = self.owner.nodes.as_slice()[cursor].next;
         }
-        return some(Value { owner: self.owner, index: cursor });
+        return Some(Value { owner: self.owner, index: cursor });
     }
 
     @effects(*)
@@ -154,9 +154,9 @@ impl<'a> Value<'a> {
         auto node = self.node();
         return match (node.data) {
             Data::Object(members) => match (self.owner.find_member(self.index + 1, node.next, members.root, key)) {
-                Option::Some(index) => some(Value { owner: self.owner, index }), _ => none,
+                .Some(index) => Some(Value { owner: self.owner, index }), _ => None,
             },
-            _ => none,
+            _ => None,
         };
     }
 }
@@ -165,11 +165,11 @@ impl<'a> Children<'a> {
     @effects(*)
     pub Option<Child<'a>> next(&mut self) {
         usize index = self.next;
-        if (index >= self.end) { return none; }
+        if (index >= self.end) { return None; }
         auto node = self.owner.nodes.as_slice()[index];
         self.next = node.next;
-        Option<&'a str> key = match (node.key) { Option::Some(span) => some(self.owner.text_at(span)), _ => none };
-        return some(Child { key, value: Value { owner: self.owner, index } });
+        Option<&'a str> key = match (node.key) { .Some(span) => Some(self.owner.text_at(span)), _ => None };
+        return Some(Child { key, value: Value { owner: self.owner, index } });
     }
 }
 

@@ -187,6 +187,121 @@ fn known_function_values_returned_by_factories_keep_their_call_summary() {
 }
 
 #[test]
+fn indirect_returns_and_stores_keep_fresh_reborrow_sites() {
+    let declarations = "
+        type RefFn = for<'a> fn(&'a mut i32) -> &'a mut i32;
+        type Factory = fn() -> RefFn;
+        &'a mut i32 reborrow<'a>(&'a mut i32 value) { return &mut *value; }
+        &'a mut i32 forward<'a>(&'a mut i32 value) { return move value; }
+    ";
+    for (provider, select) in [
+        (
+            "RefFn factory() { return reborrow; } Factory make_factory() { return factory; }",
+            "Factory make = make_factory(); RefFn saved = make();",
+        ),
+        (
+            "void install(&mut RefFn destination) { *destination = reborrow; }",
+            "RefFn saved = forward; install(&mut saved);",
+        ),
+    ] {
+        let source = format!(
+            "{declarations} {provider} i32 main() {{
+                i32 value = 4;
+                {select}
+                auto view = saved(&mut value);
+                *view = 5;
+                return *view;
+            }}"
+        );
+        established(&analyze(&source));
+        let conflict = source.replace("return *view;", "value = 6; return *view;");
+        let report = analyze(&conflict);
+        assert!(
+            report.functions.iter().any(|function| function
+                .findings
+                .iter()
+                .any(|finding| finding.kind == FindingKind::Conflict)),
+            "{report:#?}"
+        );
+    }
+}
+
+#[test]
+fn spawn_result_summary_is_independent_of_mir_body_order() {
+    use mir::borrow::summary::Origin;
+
+    let source = "
+        &'a mut i32 read_child<'a>(&'a mut i32 value) { return move value; }
+        &'a mut i32 relay<'a>(&'a mut i32 first, &'a mut i32 second) {
+            scope {
+                match (spawn read_child(move first)) {
+                    Result::Ok(task) => match (task.join()) {
+                        Result::Ok(joined) => { return move joined; },
+                        Result::Err(_) => {}
+                    },
+                    Result::Err(_) => {}
+                };
+            }
+            return move second;
+        }
+        i32 main() {
+            i32 first = 41; i32 second = 42;
+            auto joined = relay(&mut first, &mut second);
+            return *joined;
+        }
+    ";
+    let mut compilation = Compilation::with_std();
+    let file = compilation
+        .sources
+        .add("spawn-order.cavo", source.into())
+        .unwrap();
+    compilation.parse(file);
+    let (mut hir, mut program) = compilation.check_mir().unwrap();
+    let parent = move_spawn_before_callee(&mut program, file);
+    let report = mir::borrow::analyze(&program, &mut hir).unwrap();
+    let summary = report
+        .summaries
+        .iter()
+        .find(|f| f.definition == parent)
+        .unwrap();
+    let returned = &summary.normal.as_ref().unwrap().returned;
+    assert!(summary.complete && !returned.unknown, "{summary:#?}");
+    assert_eq!(
+        returned.fields[&[][..]],
+        [Origin::Input(0), Origin::Input(1)].into()
+    );
+}
+
+fn move_spawn_before_callee(
+    program: &mut mir::Program,
+    file: cavo_compiler::source::FileId,
+) -> hir::DefId {
+    let (owner, callee) = program
+        .functions
+        .iter()
+        .enumerate()
+        .find_map(|(index, body)| {
+            body.blocks.iter().find_map(|block| match block.terminator {
+                mir::Terminator::Spawn {
+                    callee: mir::Operand::Function { definition, .. },
+                    ..
+                } if block.span.file == file => Some((index, definition)),
+                _ => None,
+            })
+        })
+        .expect("direct spawn");
+    program.functions.swap(0, owner);
+    let target = program
+        .functions
+        .iter()
+        .position(|body| body.definition == callee)
+        .unwrap();
+    let last = program.functions.len() - 1;
+    program.functions.swap(target, last);
+    program.functions[0].definition
+}
+
+#[test]
 fn reference_stores_replace_origins_in_callers() {
     let source = "void put<'a>(&mut &'a i32 slot, &'a i32 next) { *slot = next; } i32 f() { i32 old = 1; i32 fresh = 2; &i32 slot = &old; put(&mut slot, &fresh); old = 3; return *slot; }";
     established(&analyze(source));

@@ -25,6 +25,28 @@ pub(crate) fn workers(tasks: usize) -> usize {
         .min(tasks.max(1))
 }
 
+pub(crate) fn collect_worker_results<T, E>(
+    results: impl Iterator<Item = Result<T, E>>,
+    terminal: impl Fn(&E) -> bool,
+) -> Result<Vec<T>, E> {
+    let mut completed = Vec::new();
+    let mut failure = None;
+    for result in results {
+        match result {
+            Ok(value) => completed.push(value),
+            Err(error) => {
+                if failure
+                    .as_ref()
+                    .is_none_or(|earlier| !terminal(earlier) && terminal(&error))
+                {
+                    failure = Some(error);
+                }
+            }
+        }
+    }
+    failure.map_or(Ok(completed), Err)
+}
+
 pub(crate) fn identity(domain: &str, fields: &[&[u8]]) -> Digest {
     identity_with(BUILD_ID, domain, fields)
 }

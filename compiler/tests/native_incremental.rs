@@ -71,6 +71,19 @@ impl Project {
         flags: &[&str],
         donor: Option<&Path>,
     ) -> Output {
+        self.command(compiler, mode, runtime, flags, donor)
+            .output()
+            .unwrap()
+    }
+
+    fn command(
+        &self,
+        compiler: &Path,
+        mode: &str,
+        runtime: &str,
+        flags: &[&str],
+        donor: Option<&Path>,
+    ) -> Command {
         let mut command = Command::new(compiler);
         // Cold-cache tests also run against SDKs that ship standard objects.
         command.env("CAVO_PREBUILT_STD", donor.unwrap_or(&self.0));
@@ -84,9 +97,8 @@ impl Project {
             .args(flags)
             .env("CAVO_CACHE_TRACE", "1")
             .env_remove("DYLD_FALLBACK_LIBRARY_PATH")
-            .env_remove("LD_LIBRARY_PATH")
-            .output()
-            .unwrap()
+            .env_remove("LD_LIBRARY_PATH");
+        command
     }
 
     fn clean(&self) -> Output {
@@ -115,6 +127,178 @@ fn missing_native(result: &Output) -> bool {
         && ["E-LLVM-TOOLS", "E-LLVM-VERSION", "E-LLAM-SDK"]
             .into_iter()
             .any(|code| String::from_utf8_lossy(&result.stderr).contains(code))
+}
+
+#[cfg(unix)]
+fn llvm_tool_wrappers(project: &Project) -> Option<PathBuf> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let llvm = std::env::var_os("CAVO_LLVM_BIN")
+        .or_else(|| std::env::var_os("LLAM_LLVM_BIN"))
+        .map(PathBuf::from)
+        .or_else(|| {
+            ["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"]
+                .into_iter()
+                .map(PathBuf::from)
+                .chain(std::env::split_paths(
+                    &std::env::var_os("PATH").unwrap_or_default(),
+                ))
+                .find(|bin| bin.join("clang").is_file() && bin.join("llc").is_file())
+        })?;
+    let llvm = llvm.canonicalize().ok()?;
+    let wrapper = r#"#!/bin/sh
+tool=${0##*/}
+fail() {
+    printf '%s\n' "$1" >>"$CAVO_TEST_TOOL_CALLS"
+    printf 'injected %s failure\n' "$1" >&2
+    exit 23
+}
+case "$tool:$CAVO_TEST_FAIL_PHASE" in
+    opt:opt)
+        case "$1" in -passes=*) fail opt ;; esac
+        ;;
+    clang:link)
+        for arg do
+            case "$arg" in */program) fail link ;; esac
+        done
+        ;;
+esac
+exec "$CAVO_TEST_REAL_LLVM/$tool" "$@"
+"#;
+    for tool in ["clang", "opt"] {
+        project.put(&format!("llvm/{tool}"), wrapper);
+        fs::set_permissions(
+            project.0.join("llvm").join(tool),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    for tool in ["llc", "llvm-link", "llvm-nm", "llvm-objcopy"] {
+        symlink(llvm.join(tool), project.0.join("llvm").join(tool)).unwrap();
+    }
+    Some(llvm)
+}
+
+#[cfg(unix)]
+#[test]
+fn native_tool_errors_preserve_the_last_successful_build() {
+    let project = Project::new();
+    let Some(llvm) = llvm_tool_wrappers(&project) else {
+        assert!(std::env::var_os("CAVO_NATIVE_REQUIRED").is_none());
+        return;
+    };
+    let executable = project.0.join("app/target/verified");
+    let calls = project.0.join("tool-calls");
+    let build = |phase: &str| {
+        project
+            .command(
+                Path::new(env!("CARGO_BIN_EXE_cavoite")),
+                "build",
+                "--runtime=none",
+                &["--no-std", "-O2"],
+                None,
+            )
+            .arg("--llvm-bin")
+            .arg(project.0.join("llvm"))
+            .arg("-o")
+            .arg(&executable)
+            .env("CAVO_TEST_REAL_LLVM", &llvm)
+            .env("CAVO_TEST_FAIL_PHASE", phase)
+            .env("CAVO_TEST_TOOL_CALLS", &calls)
+            .output()
+            .unwrap()
+    };
+    let first = build("");
+    if missing_native(&first) {
+        return;
+    }
+    trace(&first, 0);
+    let original = fs::read(&executable).unwrap();
+
+    project.put(
+        "lib/src/lib.cavo",
+        "module math; @effects(bounded, pure) pub i32 value() { return 9; }",
+    );
+    for phase in ["opt", "link"] {
+        fs::write(&calls, "").unwrap();
+        let log = trace(&build(phase), 1);
+        assert!(log.contains("E-LLVM-TOOL"), "{log}");
+        assert!(log.contains(&format!("injected {phase} failure")), "{log}");
+        assert!(!log.contains("fallback"), "{log}");
+        assert_eq!(fs::read_to_string(&calls).unwrap().trim(), phase);
+        assert_eq!(fs::read(&executable).unwrap(), original);
+    }
+
+    trace(&build(""), 0);
+    assert_eq!(Command::new(&executable).status().unwrap().code(), Some(9));
+    let log = trace(&build(""), 0);
+    assert!(log.contains("executable hit"), "{log}");
+}
+
+#[test]
+fn warned_build_reuses_the_executable_and_replays_diagnostics() {
+    fn diagnostic_text(log: &str) -> String {
+        log.lines()
+            .filter(|line| !line.starts_with("cavo cache:") && !line.starts_with("cavo timing:"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    let project = Project::new();
+    let runtime = "--runtime=none";
+    let flags = ["--no-std"];
+    let source = concat!(
+        "module app; import dep::math;\n",
+        "@must_use(\"observe this status\") i32 observed() { return 0; }\n",
+        "i32 main() { observed(); return math::value(); }\n",
+    );
+    project.put("app/src/main.cavo", source);
+    let cold = project.call("build", runtime, &flags);
+    if missing_native(&cold) {
+        return;
+    }
+    let expected = diagnostic_text(&trace(&cold, 0));
+    assert!(
+        expected.contains("W-MUST-USE") && expected.contains("observe this status"),
+        "{expected}"
+    );
+
+    for (mode, status) in [("build", 0), ("run", 7)] {
+        let hit = trace(&project.call(mode, runtime, &flags), status);
+        assert!(
+            hit.contains("executable hit") && !hit.contains("whole-check-mono"),
+            "{hit}"
+        );
+        assert_eq!(diagnostic_text(&hit), expected);
+    }
+
+    let receipt = find_cache(&project.0.join("app/target/cavo/incremental"), |name| {
+        name.starts_with("native-warnings-") && name.ends_with(".check")
+    });
+    let mut damaged = fs::read(&receipt).unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&receipt, damaged).unwrap();
+    let recovered = trace(&project.call("build", runtime, &flags), 0);
+    assert!(
+        !recovered.contains("executable hit") && recovered.contains("link hit"),
+        "{recovered}"
+    );
+    assert_eq!(diagnostic_text(&recovered), expected);
+
+    project.put(
+        "app/src/main.cavo",
+        &source.replace("observe this status", "observe the revised status"),
+    );
+    let revised = trace(&project.call("build", runtime, &flags), 0);
+    assert!(!revised.contains("executable hit"), "{revised}");
+    let hit = trace(&project.call("build", runtime, &flags), 0);
+    assert!(
+        hit.contains("executable hit") && hit.contains("observe the revised status"),
+        "{hit}"
+    );
+    assert_eq!(diagnostic_text(&hit), diagnostic_text(&revised));
+    assert!(project.clean().status.success());
+    assert!(!receipt.exists());
 }
 
 #[test]
@@ -524,6 +708,7 @@ fn bundled_database_interface_and_object_survive_root_edits() {
         core_modified
     );
     verify_prebuilt_consumer(&cache);
+    verify_prebuilt_source_checks(&cache);
     verify_profile_isolation(&cache);
     trace(&project.clean(), 0);
     assert!(!interface.exists() && !object.exists() && !core_interface.exists() && !core.exists());
@@ -606,6 +791,77 @@ fn verify_prebuilt_consumer(cache: &Path) {
     );
     let log = trace(&project.call("check", "", &[]), 1);
     assert!(log.contains("E-BORROW-RETURN"), "{log}");
+}
+
+fn verify_prebuilt_source_checks(cache: &Path) {
+    let project = Project::new();
+    let app = "app/src/main.cavo";
+    project.put(app, BUNDLED_DB_APP);
+    let result = source_only_command(&project)
+        .env("CAVO_PREBUILT_STD", cache)
+        .output()
+        .unwrap();
+    let source_log = trace(&result, 0);
+    assert_source_interfaces(&source_log);
+
+    let sdk = project.0.join("source-sdk");
+    let installed = install_source_interfaces(cache, &sdk);
+    let check_installed = || {
+        source_only_command(&project)
+            .env("CAVO_LLAM_SDK", &sdk)
+            .output()
+            .unwrap()
+    };
+    let changed = BUNDLED_DB_APP.replace("new(40)", "new(41)");
+    project.put(app, &changed);
+    let installed_log = trace(&check_installed(), 0);
+    assert_source_interfaces(&installed_log);
+
+    let database = installed.join("stdlib-db.cavi");
+    let mut damaged = fs::read(&database).unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&database, damaged).unwrap();
+    project.put(app, &format!("{changed}\n// force a new source receipt\n"));
+    let fallback = trace(&check_installed(), 0);
+    assert!(
+        fallback.contains("stdlib-core source interface imported"),
+        "{fallback}"
+    );
+    assert!(
+        !fallback.contains("stdlib-db source interface imported"),
+        "{fallback}"
+    );
+
+    let consumer = project.0.join("app/target/cavo");
+    assert!(!consumer.join("deps").exists());
+    assert!(!consumer.join("incremental/stdlib-core.cavi").exists());
+    assert!(!consumer.join("incremental/stdlib-db.cavi").exists());
+}
+
+fn assert_source_interfaces(log: &str) {
+    for name in ["core", "db"] {
+        assert!(
+            log.contains(&format!("stdlib-{name} source interface imported")),
+            "{log}"
+        );
+    }
+}
+
+fn install_source_interfaces(cache: &Path, sdk: &Path) -> PathBuf {
+    let interfaces = cache.join("incremental");
+    let core = fs::read(interfaces.join("stdlib-core.cavi")).unwrap();
+    let revision = cavo_compiler::external::Digest(core[8..40].try_into().unwrap()).to_string();
+    let revision = revision.strip_prefix("sha256:").unwrap();
+    let destination = sdk
+        .join("lib/cavo/std")
+        .join(revision)
+        .join("0".repeat(64))
+        .join("incremental");
+    fs::create_dir_all(&destination).unwrap();
+    for name in ["stdlib-core.cavi", "stdlib-db.cavi"] {
+        fs::copy(interfaces.join(name), destination.join(name)).unwrap();
+    }
+    destination
 }
 
 fn verify_damaged_prebuilt(project: &Project, cache: &Path) {
@@ -1501,15 +1757,136 @@ const SCOPED_CHECK_APP: &str = r#"module app;
     i32 main() { auto c = Counter { value: 4 }; return invoke(&c); }
 "#;
 
-fn source_only_check(project: &Project) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_cavoite"))
+fn source_only_command(project: &Project) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cavoite"));
+    command
         .args(["check", "--offline", "--manifest-path"])
         .arg(project.0.join("app/Cavo.toml"))
+        .env_remove("CAVO_NO_INCREMENTAL")
+        .env_remove("CAVO_PREBUILT_STD")
         .env("CAVO_CACHE_TRACE", "1")
         .env("CAVO_LLVM_BIN", project.0.join("absent-llvm"))
-        .env("CAVO_LLAM_SDK", project.0.join("absent-sdk"))
+        .env("CAVO_LLAM_SDK", project.0.join("absent-sdk"));
+    command
+}
+
+fn source_only_check(project: &Project) -> Output {
+    source_only_command(project).output().unwrap()
+}
+
+fn coverage_diagnostics(log: &str) -> Vec<&str> {
+    log.split("\n\n")
+        .filter_map(|block| {
+            let start = block.find("warning[W-MIR-")?;
+            Some(&block[start..])
+        })
+        .collect()
+}
+
+#[test]
+fn source_check_replays_coverage_after_isolated_handler_edits() {
+    let project = Project::new();
+    project.put(
+        "app/Cavo.toml",
+        include_str!("../../examples/todo-api/Cavo.toml"),
+    );
+    project.put(
+        "app/src/json_api.cavo",
+        include_str!("../../examples/todo-api/src/json_api.cavo"),
+    );
+    project.put(
+        "app/src/store.cavo",
+        include_str!("../../examples/todo-api/src/store.cavo"),
+    );
+    let source = include_str!("../../examples/todo-api/main.cavo");
+    project.put("app/main.cavo", source);
+    let cold = trace(&source_only_check(&project), 0);
+    assert!(cold.contains("check root-support"), "{cold}");
+    let coverage = coverage_diagnostics(&cold);
+    assert!(!coverage.is_empty(), "{cold}");
+    assert!(
+        coverage
+            .iter()
+            .any(|warning| warning.contains("routes.add(\"GET\", \"/todos\"")),
+        "{cold}"
+    );
+
+    let status = "return send_json(move writer, 200, body.as_slice());";
+    let edited = source.replacen(status, &format!("\n\n    {status}"), 1);
+    project.put("app/main.cavo", &edited);
+    let changed = trace(&source_only_check(&project), 0);
+    assert!(
+        changed.contains("root function handle_health checked"),
+        "{changed}"
+    );
+    assert!(!changed.contains("check root-support"), "{changed}");
+    assert_eq!(
+        changed.matches("cavo cache: root function ").count(),
+        1,
+        "{changed}"
+    );
+    let updated = coverage_diagnostics(&changed);
+    let full = source_only_command(&project)
+        .env("CAVO_NO_INCREMENTAL", "1")
         .output()
-        .unwrap()
+        .unwrap();
+    let full = trace(&full, 0);
+    let canonical = coverage_diagnostics(&full);
+    assert_eq!(updated.len(), coverage.len(), "{changed}");
+    assert!(
+        updated.iter().all(|warning| canonical.contains(warning)),
+        "{changed}\n{full}"
+    );
+    let replayed = trace(&source_only_check(&project), 0);
+    assert!(replayed.contains("whole-graph check hit"), "{replayed}");
+    assert_eq!(coverage_diagnostics(&replayed), updated);
+}
+
+#[test]
+fn source_check_reports_coverage_gaps_in_dependencies() {
+    let project = Project::new();
+    project.put(
+        "lib/src/lib.cavo",
+        r#"module math;
+import std::http;
+@derive(Copy) enum Endpoint { Health, List }
+@effects(*) Result<void, http::Error> configure() {
+    auto routes = http::Router::<Endpoint>::new();
+    routes.add("GET", "/health", Endpoint::Health)?;
+    return routes.add("GET", "/todos", Endpoint::List);
+}
+@effects(bounded, pure) pub i32 value() { return 7; }
+"#,
+    );
+    let first = trace(&source_only_check(&project), 0);
+    assert!(first.contains("package lib requires full check"), "{first}");
+    let coverage = coverage_diagnostics(&first);
+    assert!(
+        coverage
+            .iter()
+            .any(|warning| warning.contains("lib/src/lib.cavo")),
+        "{first}"
+    );
+    let cached = trace(&source_only_check(&project), 0);
+    assert!(cached.contains("whole-graph check hit"), "{cached}");
+    assert_eq!(coverage_diagnostics(&cached), coverage);
+}
+
+#[test]
+fn source_check_reuses_the_parse_when_the_entry_has_no_native_receipt() {
+    let project = Project::new();
+    // Calling the handler directly makes `main` eligible for its own native
+    // slot. The first source-only check must keep it in the shared image.
+    let source = SCOPED_CHECK_APP.replace("return invoke(&c);", "return response(&c);");
+    project.put("app/src/main.cavo", &source);
+    let log = trace(&source_only_check(&project), 0);
+    assert!(log.contains("root function response checked"), "{log}");
+    assert!(!log.contains("root function main checked"), "{log}");
+    assert_eq!(
+        log.matches("cavo timing: plan-syntax app ").count(),
+        1,
+        "{log}"
+    );
 }
 
 #[test]
@@ -1526,7 +1903,6 @@ fn standalone_root_check_uses_body_proofs_and_rejects_invalid_edits() {
         cold.contains("check root-support") && cold.contains("root function response checked"),
         "{cold}"
     );
-
     let edited = source.replace("offset(c) + extra_total()", "offset(c) + extra_total() + 1");
     project.put(file, &edited);
     let log = trace(&source_only_check(&project), 0);

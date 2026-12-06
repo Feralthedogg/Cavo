@@ -1,7 +1,7 @@
 use super::{memory::*, *};
 use crate::{
-    hir, layout,
-    local::properties::Properties,
+    hir::{self, properties::Properties},
+    layout,
     mir::*,
     source::SourceMap,
     symbol::Interner,
@@ -11,6 +11,7 @@ use crate::{
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    sync::Arc,
 };
 
 pub(crate) mod editor;
@@ -45,22 +46,45 @@ impl From<String> for AnalysisError {
     }
 }
 
-pub(crate) fn analyze(
-    mir: &Program,
-    hir: &mut hir::Program,
+/// Owns the fresh report and keeps its exact inputs borrowed until task
+/// analysis consumes it. Neither the report nor the inputs can change first.
+pub(crate) struct BoundReport<'a> {
+    mir: &'a Program,
+    hir: &'a mut hir::Program,
+    report: Report,
+}
+
+impl<'a> BoundReport<'a> {
+    pub(crate) fn with_snapshot(mut self) -> Self {
+        self.report.artifact = Some(source::artifact_key(self.mir, self.hir));
+        self
+    }
+
+    pub(crate) fn into_task_input(
+        self,
+    ) -> Result<(&'a Program, &'a mut hir::Program, Report), String> {
+        if !self.hir.tasks.scopes.is_empty() {
+            self.report.verify_guards(self.mir, self.hir)?;
+        }
+        Ok((self.mir, self.hir, self.report))
+    }
+}
+
+pub(crate) fn analyze<'a>(
+    mir: &'a Program,
+    hir: &'a mut hir::Program,
     symbols: &Interner,
     sources: &SourceMap,
     external: &[crate::external::SummaryReport],
-) -> Result<Report, AnalysisError> {
+) -> Result<BoundReport<'a>, AnalysisError> {
     let mut report = if needs_memory_analysis(hir) {
         memory_findings(mir, hir, symbols, sources, external)?
     } else {
         Report::default()
     };
     super::checks::collect(mir, hir, symbols, &mut report)?;
-    report.artifact = Some(source::artifact_key(mir, hir));
     report.validate()?;
-    Ok(report)
+    Ok(BoundReport { mir, hir, report })
 }
 
 fn needs_memory_analysis(hir: &hir::Program) -> bool {
@@ -94,7 +118,7 @@ fn memory_findings(
     sources: &SourceMap,
     external: &[crate::external::SummaryReport],
 ) -> Result<Report, AnalysisError> {
-    let memory = Memory::new(mir, hir, symbols, sources, external)?;
+    let memory = Memory::new(mir, hir, symbols, sources, external, None)?;
     let mut report = Report::default();
     for body in &mir.functions {
         memory.check(body, &mut report, None)?;
@@ -107,7 +131,7 @@ struct Memory<'a> {
     hir: &'a hir::Program,
     symbols: &'a Interner,
     properties: Properties,
-    layouts: HashMap<TyId, Size>,
+    layouts: Arc<MemoryLayouts>,
     dependencies: BTreeMap<hir::DefId, BTreeSet<Trust>>,
     call_names: HashMap<Span, &'a str>,
     purity: RefCell<HashMap<hir::DefId, bool>>,
@@ -121,10 +145,11 @@ impl<'a> Memory<'a> {
         symbols: &'a Interner,
         sources: &'a SourceMap,
         external: &[crate::external::SummaryReport],
+        previous_layouts: Option<&Arc<MemoryLayouts>>,
     ) -> Result<Self, AnalysisError> {
         let properties = Properties::compute(hir);
         let dependencies = super::trust_dependencies(mir, hir, external, &properties)?;
-        let layouts = memory_layouts(mir, hir, symbols, sources);
+        let layouts = memory_layouts(mir, hir, symbols, sources, previous_layouts);
         let call_names = source_call_names(hir, sources);
         let has_unions = hir
             .definitions
@@ -343,7 +368,7 @@ impl Context<'_> {
         if let Some(reads) = self.reads {
             reads.borrow_mut().layouts.insert(ty);
         }
-        self.memory.layouts.get(&ty).copied()
+        self.memory.layouts.sizes.get(&ty).copied()
     }
 
     fn call_name(&self, span: Span) -> Option<&str> {
@@ -354,12 +379,19 @@ impl Context<'_> {
     }
 }
 
+struct MemoryLayouts {
+    roots: Vec<TyId>,
+    sizes: HashMap<TyId, Size>,
+    reusable: bool,
+}
+
 fn memory_layouts(
     mir: &Program,
     hir: &mut hir::Program,
     symbols: &Interner,
     sources: &SourceMap,
-) -> HashMap<TyId, Size> {
+    previous: Option<&Arc<MemoryLayouts>>,
+) -> Arc<MemoryLayouts> {
     let mut types = std::collections::HashSet::new();
     for body in &mir.functions {
         for local in &body.locals {
@@ -370,23 +402,36 @@ fn memory_layouts(
             }
         }
     }
-    let types: Vec<_> = types.into_iter().collect();
-    let Ok(table) = layout::available(hir, symbols, sources, &types) else {
-        return HashMap::new();
+    let mut roots: Vec<_> = types.into_iter().collect();
+    roots.sort_unstable();
+    if let Some(previous) = previous.filter(|old| old.reusable && old.roots == roots) {
+        return Arc::clone(previous);
+    }
+    let before = hir.types.interning_state();
+    let mut layouts = MemoryLayouts {
+        roots,
+        sizes: HashMap::new(),
+        reusable: false,
     };
-    types
-        .into_iter()
-        .filter_map(|ty| {
-            let storage = table.get(ty)?;
-            Some((
-                ty,
-                Size {
-                    bytes: storage.size,
-                    alignment: storage.alignment,
-                },
-            ))
-        })
-        .collect()
+    if let Ok(table) = layout::available(hir, symbols, sources, &layouts.roots) {
+        layouts.sizes = layouts
+            .roots
+            .iter()
+            .filter_map(|&ty| {
+                let storage = table.get(ty)?;
+                Some((
+                    ty,
+                    Size {
+                        bytes: storage.size,
+                        alignment: storage.alignment,
+                    },
+                ))
+            })
+            .collect();
+        // Reusing a result cannot omit types or terms interned by layout/CTFE.
+        layouts.reusable = hir.types.interning_state() == before;
+    }
+    Arc::new(layouts)
 }
 
 struct Engine<'a> {

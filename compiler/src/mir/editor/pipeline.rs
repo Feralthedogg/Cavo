@@ -1,11 +1,14 @@
 //! Cache only the compiler's own successful lowering and local verification.
 //! Signature preparation and cross-body resource obligations run on current MIR.
 
-use super::{Failure, SpanMap};
+use super::{Failure, SpanMap, entries::ActiveEntries};
 use crate::{
-    hir,
-    mir::{Body, Program, lower, verify::Validated},
-    types::TypeContext,
+    hir::{self, properties::Properties},
+    mir::{
+        Body, Program, lower,
+        verify::{self, Validated},
+    },
+    types::{TypeCompatibility, TypeContext},
 };
 use std::{collections::BTreeSet, time::Instant};
 
@@ -17,9 +20,46 @@ pub(super) struct Pipeline {
     verified: Validated,
 }
 
+impl Pipeline {
+    pub(super) fn verified_types(&self) -> &TypeContext {
+        self.verified.types()
+    }
+
+    pub(super) fn properties(&self) -> &Properties {
+        self.verified.properties()
+    }
+}
+
 struct LowerInputs {
     polls: bool,
     pure: BTreeSet<hir::DefId>,
+}
+
+struct Lowered {
+    mir: Program,
+    inputs: Vec<LowerInputs>,
+    same: Vec<bool>,
+    same_calls: bool,
+}
+
+struct SavedBody<'a> {
+    mir: Body,
+    source: hir::Function,
+    input: LowerInputs,
+    spans: &'a SpanMap,
+}
+
+struct Previous<'a> {
+    pipeline: &'a mut Pipeline,
+    spans: &'a SpanMap,
+    types: TypeCompatibility,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyReuse {
+    Identical,
+    SameCalls,
+    ChangedCalls,
 }
 
 pub(super) fn build(
@@ -28,19 +68,38 @@ pub(super) fn build(
 ) -> Result<(Pipeline, Vec<bool>), Failure> {
     let start = Instant::now();
     let prepared = lower::prepare(hir).map_err(Failure::Lower)?;
-    let prepared_types = prepared.program.types.clone();
-    let mut previous = previous.filter(|(old, _)| old.prepared_types == prepared_types);
-    let (mir, inputs, same) = lower_bodies(
-        &prepared,
-        previous.as_mut().map(|(old, spans)| (&mut **old, *spans)),
-    )
-    .map_err(Failure::Lower)?;
+    let prepared_types = prepared.program.types.editor_snapshot();
+    let mut previous = previous.and_then(|(pipeline, spans)| {
+        let types = prepared_types.editor_compatibility(&pipeline.prepared_types)?;
+        Some(Previous {
+            pipeline,
+            spans,
+            types,
+        })
+    });
+    let same_types = previous
+        .as_ref()
+        .is_some_and(|old| prepared_types.same_active_types(&old.pipeline.prepared_types));
+    let Lowered {
+        mir,
+        inputs,
+        same,
+        same_calls,
+    } = lower_bodies(&prepared, previous.as_mut()).map_err(Failure::Lower)?;
+    let reuse_setup = same_types
+        && (same_calls
+            || previous
+                .as_ref()
+                .is_some_and(|old| old.pipeline.verified.matches_calls(&mir)));
     let lower_ms = super::milliseconds(start.elapsed());
     let start = Instant::now();
     let (verified, checked) = mir
         .validate_editor(
             hir,
-            previous.as_ref().map(|(old, _)| (&old.verified, &same[..])),
+            previous
+                .as_ref()
+                .map(|old| (&old.pipeline.verified, &same[..])),
+            reuse_setup,
         )
         .map_err(Failure::Verify)?;
     if std::env::var_os("CAVO_LSP_TRACE").is_some() {
@@ -49,6 +108,7 @@ pub(super) fn build(
             checked,
             lower_ms,
             super::milliseconds(start.elapsed()),
+            reuse_setup,
         );
     }
     Ok((
@@ -63,69 +123,93 @@ pub(super) fn build(
     ))
 }
 
-fn trace(same: &[bool], checked: usize, lower_ms: f64, verify_ms: f64) {
+fn trace(same: &[bool], checked: usize, lower_ms: f64, verify_ms: f64, same_calls: bool) {
     let lowered = same.iter().filter(|&&reused| !reused).count();
+    let setup = if same_calls { "reused" } else { "rebuilt" };
     eprintln!(
-        "cavo-lsp mir-lower-validate elapsed_ms={:.2} lowered={lowered} validated={checked} lower_ms={lower_ms:.2} verify_ms={verify_ms:.2}",
+        "cavo-lsp mir-lower-validate elapsed_ms={:.2} lowered={lowered} validated={checked} lower_ms={lower_ms:.2} verify_ms={verify_ms:.2} setup={setup}",
         lower_ms + verify_ms
     );
 }
 
 fn lower_bodies(
     prepared: &lower::Prepared<'_>,
-    previous: Option<(&mut Pipeline, &SpanMap)>,
-) -> Result<(Program, Vec<LowerInputs>, Vec<bool>), lower::LowerError> {
-    let mut saved = previous.map(|(old, spans)| {
-        let bodies = std::mem::take(&mut old.mir.functions);
-        let source = std::mem::take(&mut old.source);
-        let inputs = std::mem::take(&mut old.inputs);
-        (bodies.into_iter().zip(source).zip(inputs), spans)
+    previous: Option<&mut Previous<'_>>,
+) -> Result<Lowered, lower::LowerError> {
+    let active = previous
+        .as_ref()
+        .filter(|old| old.types.has_retired)
+        .map(|_| ActiveEntries(&prepared.program.types));
+    let mut saved = previous.map(|old| {
+        let bodies = std::mem::take(&mut old.pipeline.mir.functions);
+        let source = std::mem::take(&mut old.pipeline.source);
+        let inputs = std::mem::take(&mut old.pipeline.inputs);
+        (bodies.into_iter().zip(source).zip(inputs), old.spans)
     });
     let mut functions = Vec::with_capacity(prepared.program.functions.len());
     let mut inputs = Vec::with_capacity(functions.capacity());
     let mut same = Vec::with_capacity(functions.capacity());
+    let mut same_calls = saved.is_some();
     for function in &prepared.program.functions {
-        let polls = prepared.polls(function.definition);
         let prior = saved.as_mut().and_then(|(saved, spans)| {
             let ((mir, source), input) = saved.next()?;
-            reuse_body(
-                prepared.program,
-                function,
-                (mir, source, input),
-                polls,
+            Some(SavedBody {
+                mir,
+                source,
+                input,
                 spans,
-            )
+            })
         });
-        same.push(prior.is_some());
-        let (mir, input) = match prior {
-            Some(prior) => prior,
-            None => {
-                let (mir, pure) = prepared.build(function, true)?;
-                (mir, LowerInputs { polls, pure })
-            }
-        };
+        let (mir, input, reuse) = lower_body(prepared, function, prior, active.as_ref())?;
+        same.push(reuse == BodyReuse::Identical);
+        same_calls &= reuse != BodyReuse::ChangedCalls;
         functions.push(mir);
         inputs.push(input);
     }
-    Ok((Program { functions }, inputs, same))
+    Ok(Lowered {
+        mir: Program { functions },
+        inputs,
+        same,
+        same_calls,
+    })
 }
 
-fn reuse_body(
-    hir: &hir::Program,
+fn lower_body(
+    prepared: &lower::Prepared<'_>,
     current: &hir::Function,
-    saved: (Body, hir::Function, LowerInputs),
-    polls: bool,
-    spans: &SpanMap,
-) -> Option<(Body, LowerInputs)> {
-    let (mir, source, input) = saved;
-    if input.polls != polls
-        || !spans.same_hir(source, current)
-        || input
-            .pure
-            .iter()
-            .any(|&definition| !crate::contracts::purity::eligible(hir, definition))
+    saved: Option<SavedBody<'_>>,
+    active: Option<&ActiveEntries<'_>>,
+) -> Result<(Body, LowerInputs, BodyReuse), lower::LowerError> {
+    let polls = prepared.polls(current.definition);
+    let mut old_mir = None;
+    if let Some(SavedBody {
+        mut mir,
+        source,
+        input,
+        spans,
+    }) = saved
     {
-        return None;
+        if input.polls == polls
+            && spans.same_hir(source, current)
+            && input
+                .pure
+                .iter()
+                .all(|&definition| crate::contracts::purity::eligible(prepared.program, definition))
+            && active.is_none_or(|entries| entries.body(&mir))
+            && spans.project_mir(&mut mir).is_some()
+        {
+            return Ok((mir, input, BodyReuse::Identical));
+        }
+        old_mir = Some(mir);
     }
-    Some((spans.mir_body(mir)?, input))
+    let (mir, pure) = prepared.build(current, true)?;
+    let reuse = if old_mir
+        .as_ref()
+        .is_some_and(|old| verify::same_call_inputs(old, &mir))
+    {
+        BodyReuse::SameCalls
+    } else {
+        BodyReuse::ChangedCalls
+    };
+    Ok((mir, LowerInputs { polls, pure }, reuse))
 }

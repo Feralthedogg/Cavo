@@ -28,23 +28,23 @@ Result<Vec<u8>, CompileError> collect_commands(&[u8] source) {
         col += 1;
         if (!is_bf_command(ch)) { continue; }
         if (ch == 91 && brackets.push(BracketPos { line, col }).is_err()) {
-            return Result::Err(CompileError::Allocation);
+            return Err(CompileError::Allocation);
         }
         if (ch == 93 && brackets.pop().is_none()) {
-            return Result::Err(CompileError::UnmatchedClose(line, col));
+            return Err(CompileError::UnmatchedClose(line, col));
         }
-        if (commands.push(ch).is_err()) { return Result::Err(CompileError::Allocation); }
+        if (commands.push(ch).is_err()) { return Err(CompileError::Allocation); }
     }
     return match (brackets.pop()) {
-        Option::Some(pos) => Result::Err(CompileError::UnmatchedOpen(pos.line, pos.col)),
-        Option::None => Result::Ok(move commands),
+        .Some(pos) => Err(CompileError::UnmatchedOpen(pos.line, pos.col)),
+        .None => Ok(move commands),
     };
 }
 
 @effects(PureCompute)
 Result<void, CompileError> push_op(&mut Vec<Op> ops, Op op) {
-    if (ops.push(op).is_err()) { return Result::Err(CompileError::Allocation); }
-    return Result::Ok(());
+    if (ops.push(op).is_err()) { return Err(CompileError::Allocation); }
+    return Ok(());
 }
 
 @effects(write_memory, panic, poll, cancel)
@@ -100,7 +100,7 @@ Result<Vec<Op>, CompileError> encode_runs(&[u8] commands) {
         push_op(&mut ops, op)?;
         cursor += 1;
     }
-    return Result::Ok(move ops);
+    return Ok(move ops);
 }
 
 @effects(PureCompute)
@@ -109,45 +109,45 @@ Result<void, CompileError> record_effect(&mut Vec<EffectEntry> effects, i64 offs
     for (usize i = 0; i < slice::len(&*entries); i += 1) {
         if (entries[i].offset == offset) {
             entries[i].delta = wrap_add(entries[i].delta, delta);
-            return Result::Ok(());
+            return Ok(());
         }
     }
     if (effects.push(EffectEntry { offset, delta }).is_err()) {
-        return Result::Err(CompileError::Allocation);
+        return Err(CompileError::Allocation);
     }
-    return Result::Ok(());
+    return Ok(());
 }
 
 @effects(PureCompute)
 Result<usize, CompileError> fold_short_loop(&[Op] ops, usize open, &mut Vec<Op> out, &mut CompileStats stats) {
-    if (open + 2 >= slice::len(ops)) { return Result::Ok(0); }
+    if (open + 2 >= slice::len(ops)) { return Ok(0); }
     match (ops[open + 2]) {
         Op::JumpIfNonZero(_) => {},
-        _ => { return Result::Ok(0); },
-    };
+        _ => { return Ok(0); },
+    }
     match (ops[open + 1]) {
         Op::Add(delta, span) if (delta == 1 || delta == 255) => {
             push_op(out, Op::Clear(delta, command_count(span)))?;
             stats.clear_loops += 1;
-            return Result::Ok(3);
+            return Ok(3);
         },
         Op::Move(path) if (path.net != 0) => {
             push_op(out, Op::Scan(path))?;
             stats.scan_loops += 1;
-            return Result::Ok(3);
+            return Ok(3);
         },
-        _ => { return Result::Ok(0); },
-    };
+        _ => { return Ok(0); },
+    }
 }
 
 @effects(PureCompute)
 Result<Option<LinearLoop>, CompileError> linear_loop(&[Op] ops, usize open) {
     usize i = open + 1;
-    if (i >= slice::len(ops)) { return Result::Ok(none); }
+    if (i >= slice::len(ops)) { return Ok(None); }
     usize start = match (ops[i]) {
         Op::Add(_, span) => span.start,
         Op::Move(path) => path.commands.start,
-        _ => { return Result::Ok(none); },
+        _ => { return Ok(None); },
     };
     auto path = PointerPath { net: 0, low: 0, high: 0, commands: CommandSpan { start, end: start } };
     auto changes = Vec::<EffectEntry>::new();
@@ -164,28 +164,28 @@ Result<Option<LinearLoop>, CompileError> linear_loop(&[Op] ops, usize open) {
                 path.commands.end = movement.commands.end;
             },
             Op::JumpIfNonZero(_) => {
-                return Result::Ok(some(LinearLoop { path, changes: move changes, close: i }));
+                return Ok(Some(LinearLoop { path, changes: move changes, close: i }));
             },
-            _ => { return Result::Ok(none); },
-        };
+            _ => { return Ok(None); },
+        }
         i += 1;
     }
-    return Result::Ok(none);
+    return Ok(None);
 }
 
 @effects(PureCompute)
 Result<usize, CompileError> fold_multiply_loop(&[Op] ops, usize open, &mut Vec<Op> out, &mut CompileStats stats) {
     auto folded = match (linear_loop(ops, open)?) {
-        Option::Some(found) => move found,
-        Option::None => { return Result::Ok(0); },
+        .Some(found) => move found,
+        .None => { return Ok(0); },
     };
-    if (folded.path.net != 0) { return Result::Ok(0); }
+    if (folded.path.net != 0) { return Ok(0); }
     auto changes = folded.changes.as_slice();
     bool decrements_base = false;
     for (usize i = 0; i < slice::len(changes); i += 1) {
         if (changes[i].offset == 0 && changes[i].delta == 255) { decrements_base = true; }
     }
-    if (!decrements_base) { return Result::Ok(0); }
+    if (!decrements_base) { return Ok(0); }
     push_op(out, Op::CheckRange(folded.path))?;
     for (usize i = 0; i < slice::len(changes); i += 1) {
         auto change = changes[i];
@@ -195,7 +195,7 @@ Result<usize, CompileError> fold_multiply_loop(&[Op] ops, usize open, &mut Vec<O
     }
     push_op(out, Op::SetZero)?;
     stats.mul_loops += 1;
-    return Result::Ok(folded.close - open + 1);
+    return Ok(folded.close - open + 1);
 }
 
 @effects(PureCompute)
@@ -211,7 +211,7 @@ Result<Vec<Op>, CompileError> optimize_loops(&[Op] rle, &mut CompileStats stats)
             match (rle[i]) {
                 Op::JumpIfZero(_) => { consumed = fold_multiply_loop(rle, i, &mut out, stats)?; },
                 _ => {},
-            };
+            }
         }
         if (consumed > 0) {
             i += consumed;
@@ -220,7 +220,7 @@ Result<Vec<Op>, CompileError> optimize_loops(&[Op] rle, &mut CompileStats stats)
             i += 1;
         }
     }
-    return Result::Ok(move out);
+    return Ok(move out);
 }
 
 @effects(PureCompute)
@@ -230,20 +230,20 @@ Result<void, CompileError> patch_jumps(&mut Vec<Op> ops) {
     for (usize i = 0; i < slice::len(&*buf); i += 1) {
         match (buf[i]) {
             Op::JumpIfZero(_) => {
-                if (stack.push(i).is_err()) { return Result::Err(CompileError::Allocation); }
+                if (stack.push(i).is_err()) { return Err(CompileError::Allocation); }
             },
             Op::JumpIfNonZero(_) => {
                 usize open = match (stack.pop()) {
-                    Option::Some(idx) => idx,
-                    Option::None => { return Result::Err(CompileError::UnmatchedClose(0, 0)); },
+                    .Some(idx) => idx,
+                    .None => { return Err(CompileError::UnmatchedClose(0, 0)); },
                 };
                 buf[open] = Op::JumpIfZero(i + 1);
                 buf[i] = Op::JumpIfNonZero(open + 1);
             },
             _ => {},
-        };
+        }
     }
-    return Result::Ok(());
+    return Ok(());
 }
 
 @effects(PureCompute)
@@ -257,5 +257,5 @@ pub Result<CompiledProgram, CompileError> compile_bf(&[u8] source) {
     auto optimized = optimize_loops(rle.as_slice(), &mut stats)?;
     patch_jumps(&mut optimized)?;
     stats.opt_ops = optimized.len();
-    return Result::Ok(CompiledProgram { commands: move commands, ops: move optimized, stats });
+    return Ok(CompiledProgram { commands: move commands, ops: move optimized, stats });
 }

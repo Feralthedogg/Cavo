@@ -31,7 +31,7 @@ pub(super) fn load_package(
     test: Option<&Source>,
     error: &mut dyn Write,
 ) -> io::Result<Option<usize>> {
-    let sources = match test.map_or_else(|| graph.sources(), |test| graph.test_sources(test)) {
+    let sources = match graph.mapped_sources(test) {
         Ok(sources) => sources,
         Err(message) => {
             writeln!(error, "cavoite: {message}")?;
@@ -41,11 +41,11 @@ pub(super) fn load_package(
     let entry = test.map(|test| format!("{}/{}", graph.packages[graph.root].namespace, test.name));
     let count = sources.len();
     for source in sources {
-        let id = compilation
-            .sources
-            .add(&source.name, source.text)
+        let is_entry = entry.as_ref() == Some(&source.source.name);
+        let id = source
+            .add_to(&mut compilation.sources)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if entry.as_ref() == Some(&source.name) {
+        if is_entry {
             compilation.executable_entry_file = Some(id);
         }
         compilation.parse(id);

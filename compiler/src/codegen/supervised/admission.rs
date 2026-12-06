@@ -127,12 +127,7 @@ impl Emitter<'_, '_> {
             ir.line(format!("ret i32 {status}"));
             ir.start(&next);
         }
-        self.module.runtime_import(
-            "cavo_rt_abort",
-            "declare void @cavo_rt_abort() cold noreturn nounwind",
-        )?;
-        ir.line("call void @cavo_rt_abort()".into());
-        ir.line("unreachable".into());
+        self.module.abort(&mut ir)?;
         writeln!(self.module.output,
             "define internal i32 {name}(ptr %context,ptr %out,ptr %job,ptr %input) #0 {{\nentry:\n{}{}}}\n",
             ir.allocations,ir.text,

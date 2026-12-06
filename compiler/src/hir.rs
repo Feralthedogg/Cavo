@@ -5,6 +5,8 @@ pub(crate) mod callables;
 mod closures;
 pub(crate) mod function_values;
 pub(crate) mod patterns;
+pub(crate) mod properties;
+pub(crate) mod regions;
 pub mod traits;
 mod verify;
 pub use closures::{Closure, ClosureKind};
@@ -16,6 +18,7 @@ use crate::{
     syntax::ast::{BinaryOp, ClauseKind, UnaryOp, Visibility},
     types::{GenericArg, GenericParamKind, TyId, TypeContext},
 };
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DefId(pub u32);
@@ -28,7 +31,7 @@ pub struct ExprId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StmtId(pub u32);
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Program {
     pub cell: Option<DefId>,
     pub thread_executor: Option<DefId>,
@@ -69,6 +72,58 @@ pub struct Program {
     pub(crate) obligations: crate::obligations::Resources,
     pub implementations: traits::Implementations,
     pub vtables: Vec<traits::Vtable>,
+}
+
+impl Clone for Program {
+    fn clone(&self) -> Self {
+        self.clone_with_bodies(self.functions.clone())
+    }
+}
+
+impl Program {
+    pub(crate) fn clone_with_bodies(&self, functions: Vec<Function>) -> Self {
+        Self {
+            cell: self.cell,
+            thread_executor: self.thread_executor,
+            local_spawner: self.local_spawner,
+            supervisor: self.supervisor,
+            observation: self.observation,
+            local_key: self.local_key,
+            select_op: self.select_op,
+            select_result: self.select_result,
+            sender: self.sender,
+            receiver: self.receiver,
+            mutex: self.mutex,
+            mutex_guard: self.mutex_guard,
+            condvar: self.condvar,
+            arc: self.arc,
+            weak: self.weak,
+            atomic: self.atomic,
+            atomic_ordering: self.atomic_ordering,
+            owned: self.owned,
+            vector: self.vector,
+            owned_string: self.owned_string,
+            option: self.option,
+            modular: self.modular.clone(),
+            tasks: self.tasks.clone(),
+            contracts: self.contracts.clone(),
+            constants: self.constants.clone(),
+            stage: self.stage,
+            modules: self.modules.clone(),
+            definitions: self.definitions.clone(),
+            types: self.types.clone(),
+            records: self.records.clone(),
+            enums: self.enums.clone(),
+            functions,
+            closures: self.closures.clone(),
+            traits: self.traits.clone(),
+            associated: self.associated.clone(),
+            specialized_drops: self.specialized_drops.clone(),
+            obligations: self.obligations.clone(),
+            implementations: self.implementations.clone(),
+            vtables: self.vtables.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,9 +353,24 @@ pub enum Constant {
     Bool(bool),
     Char(char),
     String(String),
+    Bytes(Arc<[u8]>),
     /// A compiler-owned, immutable native string descriptor, filled at link time.
     LinkedText(u32),
     Null,
+}
+
+impl Constant {
+    pub(crate) fn has_static_origin(&self) -> bool {
+        matches!(self, Self::String(_) | Self::Bytes(_) | Self::LinkedText(_))
+    }
+
+    pub(crate) fn literal_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::String(text) => Some(text.as_bytes()),
+            Self::Bytes(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
 }
 
 impl PartialEq for Constant {
@@ -320,6 +390,7 @@ impl PartialEq for Constant {
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Char(a), Self::Char(b)) => a == b,
             (Self::String(a), Self::String(b)) => a == b,
+            (Self::Bytes(a), Self::Bytes(b)) => a == b,
             (Self::LinkedText(a), Self::LinkedText(b)) => a == b,
             (Self::Null, Self::Null) => true,
             _ => false,
@@ -396,6 +467,7 @@ pub enum StmtKind {
         initializer: Option<ExprId>,
     },
     Expression(ExprId),
+    Discard(ExprId),
     Assign {
         target: ExprId,
         op: Option<BinaryOp>,

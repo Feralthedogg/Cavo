@@ -28,9 +28,11 @@ exec "$root/libexec/cavoite" "$@"
 """
 INSTALL = """Cavo release candidate
 
-This bundle requires the LLVM version in sdk/cavo-sdk.json and a native system
-linker. Set CAVO_LLVM_BIN to the matching LLVM bin directory, then run
+Native builds require the LLVM version in sdk/cavo-sdk.json, a native system
+linker and python3 for the LLAM managed driver. Set CAVO_LLVM_BIN to the
+matching LLVM bin directory, then run
 bin/cavoite doctor. Put bin on PATH to use cavoite from another directory.
+The check command can use the bundled standard interfaces before LLVM is configured.
 
 The compiler loads the bundled LLAM SDK and validates compatible prebuilt
 standard libraries. With a different LLVM or system SDK installation, run
@@ -139,6 +141,25 @@ def checksum_line(archive: Path) -> str:
     return f"{digest}  {archive.name}\n"
 
 
+def verify_source_check(launcher: Path, project: Path, env: dict[str, str]) -> None:
+    check = subprocess.run(
+        [launcher, "check", "--offline", "--manifest-path", project / "Cavo.toml"],
+        cwd=project,
+        env={**env, "CAVO_CACHE_TRACE": "1", "CAVO_LLVM_BIN": str(project / "absent-llvm")},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    print(check.stdout, end="", flush=True)
+    if check.returncode != 0:
+        raise RuntimeError("the extracted compiler's source check failed")
+    for library in ("core", "db", "app"):
+        if f"stdlib-{library} source interface imported" not in check.stdout:
+            raise RuntimeError(f"the source check did not load the installed {library} interface")
+    if (project / "target/cavo/deps").exists():
+        raise RuntimeError("the source check created a native object directory")
+
+
 def verify_install(bundle: Path, project: Path, env: dict[str, str]) -> None:
     if (bundle / "LICENSE").read_bytes() != (ROOT / "LICENSE").read_bytes():
         raise RuntimeError("the extracted Cavo license does not match the source")
@@ -154,6 +175,7 @@ def verify_install(bundle: Path, project: Path, env: dict[str, str]) -> None:
     (project / "Cavo.toml").write_text(SMOKE_MANIFEST, encoding="utf-8")
     (project / "main.cavo").write_text(SMOKE_SOURCE, encoding="utf-8")
     launcher = bundle / "bin/cavoite"
+    verify_source_check(launcher, project, env)
     doctor = subprocess.check_output([launcher, "doctor"], cwd=project, env=env, text=True)
     print(doctor, end="", flush=True)
     admission = ("effective policy: async-required", "runtime admission probe: passed")
@@ -181,7 +203,7 @@ def package(compiler: Path, sdk: Path, destination: Path) -> Path:
         raise ValueError(f"output already exists: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
-    for key in ("CAVO_LLAM_SDK", "CAVO_PREBUILT_STD", "CAVO_SHARED_LIBRARY_SDK"):
+    for key in ("CAVO_LLAM_SDK", "CAVO_PREBUILT_STD", "CAVO_SHARED_LIBRARY_SDK", "CAVO_NO_INCREMENTAL"):
         env.pop(key, None)
     with tempfile.TemporaryDirectory(prefix=".cavo-release-", dir=destination.parent) as scratch:
         work = Path(scratch)

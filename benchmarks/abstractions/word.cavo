@@ -1,0 +1,29 @@
+import std::env;
+
+u64 rotate(u64 value) { return (value << 13) | (value >> 51); }
+
+u64 wrapped(u64 value, u64 word) {
+    u128 pair = ((word as u128) << 64) | (value as u128);
+    u128 low = (pair ^ ((word as u128) << 7)) & 0xffffffffffffffffu128;
+    return rotate(low as u64);
+}
+
+u64 direct(u64 value, u64 word) { return rotate(value ^ (word << 7)); }
+
+u64 run_wrapped(u64 seed) {
+    for (u64 word = 0; word < 8000000; word += 1) { seed = wrapped(seed, word); }
+    return seed;
+}
+
+u64 run_direct(u64 seed) {
+    for (u64 word = 0; word < 8000000; word += 1) { seed = direct(seed, word); }
+    return seed;
+}
+
+i32 main() {
+    usize count = env::args_len();
+    u64 seed = 0x6a09e667f3bcc909u64 ^ ((count as u64) & 1);
+    u64 outcome = if (count > 2) { run_wrapped(seed) } else { run_direct(seed) };
+    io::println(f"{outcome}");
+    return 0;
+}

@@ -25,7 +25,7 @@ i32 main() {
     i32 status = 85;
     scope {
         match (spawn stage(&progress, &release)) {
-            Result::Ok(task) => {
+            .Ok(task) => {
                 // On one processor the child must start, publish progress and
                 // give the processor back before this task can release it.
                 usize seen = 0;
@@ -34,12 +34,12 @@ i32 main() {
                 }
                 release.store(true, atomic::Ordering::Release);
                 match (task.join()) {
-                    Result::Ok(value) => { status = check_sample(seen, &value); },
+                    .Ok(value) => { status = check_sample(seen, &value); },
                     _ => { status = 86; }
                 };
             },
             _ => {}
-        };
+        }
     }
     return status;
 }

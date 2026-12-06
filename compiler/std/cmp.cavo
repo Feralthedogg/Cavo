@@ -32,7 +32,7 @@ Ordering order_u8(u8 left, u8 right) {
 impl PartialOrd for u8 {
     @effects() @bounded
     Option<Ordering> partial_cmp(&self, &Self other) {
-        return some(order_u8(*self, *other));
+        return Some(order_u8(*self, *other));
     }
 }
 
@@ -51,7 +51,7 @@ Ordering order_u16(u16 left, u16 right) {
 impl PartialOrd for u16 {
     @effects() @bounded
     Option<Ordering> partial_cmp(&self, &Self other) {
-        return some(order_u16(*self, *other));
+        return Some(order_u16(*self, *other));
     }
 }
 
@@ -70,7 +70,7 @@ Ordering order_u32(u32 left, u32 right) {
 impl PartialOrd for u32 {
     @effects() @bounded
     Option<Ordering> partial_cmp(&self, &Self other) {
-        return some(order_u32(*self, *other));
+        return Some(order_u32(*self, *other));
     }
 }
 
@@ -89,7 +89,7 @@ Ordering order_u64(u64 left, u64 right) {
 impl PartialOrd for u64 {
     @effects() @bounded
     Option<Ordering> partial_cmp(&self, &Self other) {
-        return some(order_u64(*self, *other));
+        return Some(order_u64(*self, *other));
     }
 }
 
@@ -108,7 +108,7 @@ Ordering order_u128(u128 left, u128 right) {
 impl PartialOrd for u128 {
     @effects() @bounded
     Option<Ordering> partial_cmp(&self, &Self other) {
-        return some(order_u128(*self, *other));
+        return Some(order_u128(*self, *other));
     }
 }
 
@@ -127,7 +127,7 @@ Ordering order_usize(usize left, usize right) {
 impl PartialOrd for usize {
     @effects() @bounded
     Option<Ordering> partial_cmp(&self, &Self other) {
-        return some(order_usize(*self, *other));
+        return Some(order_usize(*self, *other));
     }
 }
 
@@ -146,7 +146,7 @@ Ordering order_i8(i8 left, i8 right) {
 impl PartialOrd for i8 {
     @effects() @bounded
     Option<Ordering> partial_cmp(&self, &Self other) {
-        return some(order_i8(*self, *other));
+        return Some(order_i8(*self, *other));
     }
 }
 
@@ -165,7 +165,7 @@ Ordering order_i16(i16 left, i16 right) {
 impl PartialOrd for i16 {
     @effects() @bounded
     Option<Ordering> partial_cmp(&self, &Self other) {
-        return some(order_i16(*self, *other));
+        return Some(order_i16(*self, *other));
     }
 }
 
@@ -184,7 +184,7 @@ Ordering order_i32(i32 left, i32 right) {
 impl PartialOrd for i32 {
     @effects() @bounded
     Option<Ordering> partial_cmp(&self, &Self other) {
-        return some(order_i32(*self, *other));
+        return Some(order_i32(*self, *other));
     }
 }
 
@@ -203,7 +203,7 @@ Ordering order_i64(i64 left, i64 right) {
 impl PartialOrd for i64 {
     @effects() @bounded
     Option<Ordering> partial_cmp(&self, &Self other) {
-        return some(order_i64(*self, *other));
+        return Some(order_i64(*self, *other));
     }
 }
 
@@ -222,7 +222,7 @@ Ordering order_i128(i128 left, i128 right) {
 impl PartialOrd for i128 {
     @effects() @bounded
     Option<Ordering> partial_cmp(&self, &Self other) {
-        return some(order_i128(*self, *other));
+        return Some(order_i128(*self, *other));
     }
 }
 
@@ -241,7 +241,7 @@ Ordering order_isize(isize left, isize right) {
 impl PartialOrd for isize {
     @effects() @bounded
     Option<Ordering> partial_cmp(&self, &Self other) {
-        return some(order_isize(*self, *other));
+        return Some(order_isize(*self, *other));
     }
 }
 
@@ -260,7 +260,7 @@ Ordering order_char(char left, char right) {
 impl PartialOrd for char {
     @effects() @bounded
     Option<Ordering> partial_cmp(&self, &Self other) {
-        return some(order_char(*self, *other));
+        return Some(order_char(*self, *other));
     }
 }
 
@@ -279,7 +279,7 @@ Ordering order_bool(bool left, bool right) {
 impl PartialOrd for bool {
     @effects() @bounded
     Option<Ordering> partial_cmp(&self, &Self other) {
-        return some(order_bool(*self, *other));
+        return Some(order_bool(*self, *other));
     }
 }
 
@@ -291,26 +291,26 @@ impl Ord for bool {
 impl PartialOrd for f32 {
     @effects() @bounded
     Option<Ordering> partial_cmp(&self, &Self other) {
-        if (*self < *other) { return some(Ordering::Less); }
-        if (*self > *other) { return some(Ordering::Greater); }
-        if (*self == *other) { return some(Ordering::Equal); }
-        return none;
+        if (*self < *other) { return Some(Ordering::Less); }
+        if (*self > *other) { return Some(Ordering::Greater); }
+        if (*self == *other) { return Some(Ordering::Equal); }
+        return None;
     }
 }
 
 impl PartialOrd for f64 {
     @effects() @bounded
     Option<Ordering> partial_cmp(&self, &Self other) {
-        if (*self < *other) { return some(Ordering::Less); }
-        if (*self > *other) { return some(Ordering::Greater); }
-        if (*self == *other) { return some(Ordering::Equal); }
-        return none;
+        if (*self < *other) { return Some(Ordering::Less); }
+        if (*self > *other) { return Some(Ordering::Greater); }
+        if (*self == *other) { return Some(Ordering::Equal); }
+        return None;
     }
 }
 
 impl PartialOrd for String {
     @effects(write_memory, poll, cancel)
-    Option<Ordering> partial_cmp(&self, &Self other) { return some(string_order(self, other)); }
+    Option<Ordering> partial_cmp(&self, &Self other) { return Some(string_order(self, other)); }
 }
 
 @effects(write_memory, poll, cancel)

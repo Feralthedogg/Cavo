@@ -63,6 +63,8 @@ impl Parser<'_> {
             depth: self.depth,
             self_type: self.self_type,
             parameter_scope: self.parameter_scope,
+            argument_lists: None,
+            active_arguments: None,
         };
         let mut output = Vec::new();
         let mut depth = 0usize;

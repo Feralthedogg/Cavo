@@ -393,7 +393,7 @@ fn valid_argument(program: &Program, argument: GenericArg) -> Result<(), Invaria
             .map_err(|error| InvariantError(error.to_string())),
         GenericArg::Type(ty) => valid_type(program, ty),
         GenericArg::Const(value) => require(
-            (value.0 as usize) < program.types.constant_terms().len(),
+            program.types.active_const_term(value).is_some(),
             "invalid const argument in trait metadata",
         ),
         GenericArg::Lifetime(crate::types::Region::Named { owner, name }) => require(

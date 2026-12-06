@@ -5,8 +5,8 @@ impl Transaction {
     @effects() @bounded
     Option<u64> serialization_snapshot(&self) {
         return match (self.isolation) {
-            Isolation::Snapshot => Option::None,
-            Isolation::Serializable => Option::Some(self.view)
+            Isolation::Snapshot => None,
+            Isolation::Serializable => Some(self.view)
         };
     }
 }
@@ -18,9 +18,9 @@ impl Engine {
         u64 current = self.version();
         if (snapshot != current) {
             self.counters.conflicts.fetch_add(1, atomic::Ordering::Relaxed);
-            return Result::Err(DbError::Serialization { version: current });
+            return Err(DbError::Serialization { version: current });
         }
-        return Result::Ok(self.publish_locked(ticket, guard.get_mut()));
+        return Ok(self.publish_locked(ticket, guard.get_mut()));
     }
 }
 
@@ -33,15 +33,15 @@ void validate_wal_order(&mut Vec<WalAppend> batch, &Counters counters, u64 curre
     usize accepted = 0;
     for (usize i = 0; i < slice::len(&*items); i += 1) {
         bool stale = match (items[i].record.snapshot) {
-            Option::Some(snapshot) => snapshot != current || accepted > 0,
-            Option::None => false
+            .Some(snapshot) => snapshot != current || accepted > 0,
+            .None => false
         };
         if (stale) {
             auto ticket = items[i].record.ticket.state.get();
             auto aborted = ticket.compare_exchange(PENDING, ABORTED, atomic::Ordering::SeqCst, atomic::Ordering::SeqCst);
             counters.conflicts.fetch_add(1, atomic::Ordering::Relaxed);
             counters.aborts.fetch_add(1, atomic::Ordering::Relaxed);
-            auto sent = send_reply(&items[i].reply, Result::Err(DbError::Serialization { version: current }));
+            auto sent = send_reply(&items[i].reply, Err(DbError::Serialization { version: current }));
             continue;
         }
         if (accepted != i) { slice::swap(items, accepted, i); }
@@ -56,7 +56,7 @@ impl Database {
         where F: FnMut(&mut Transaction) -> Result<T, DbError> @effects(E)
     {
         auto committed = self.transact_commit::<T, F, effect(E)>(isolation, move body)?;
-        return Result::Ok(move committed.value);
+        return Ok(move committed.value);
     }
 
     @effects(E, StoreIo, drop(F))
@@ -64,7 +64,7 @@ impl Database {
         where F: FnMut(&mut Transaction) -> Result<void, DbError> @effects(E)
     {
         auto committed = self.transact_commit::<void, F, effect(E)>(isolation, move body)?;
-        return Result::Ok(committed.version);
+        return Ok(committed.version);
     }
 }
 
@@ -74,7 +74,7 @@ impl PersistentDatabase {
         where F: FnMut(&mut Transaction) -> Result<T, DbError> @effects(E)
     {
         auto committed = self.transact_commit::<T, F, effect(E)>(isolation, move body)?;
-        return Result::Ok(move committed.value);
+        return Ok(move committed.value);
     }
 
     @effects(E, StoreIo, drop(F))
@@ -82,6 +82,6 @@ impl PersistentDatabase {
         where F: FnMut(&mut Transaction) -> Result<void, DbError> @effects(E)
     {
         auto committed = self.transact_commit::<void, F, effect(E)>(isolation, move body)?;
-        return Result::Ok(committed.version);
+        return Ok(committed.version);
     }
 }

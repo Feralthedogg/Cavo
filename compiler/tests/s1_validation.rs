@@ -54,14 +54,14 @@ fn capsules_roundtrip_the_s1_revision_and_reject_stale_or_missing_revisions() {
     }])
     .unwrap();
     let encoded = module.encode();
-    assert!(encoded.contains("\"syntax_revision\":\"S1.1\""));
+    assert!(encoded.contains("\"syntax_revision\":\"S1.2\""));
     assert_eq!(
         Module::decode(&encoded).unwrap().interface(),
         module.interface()
     );
     for stale in [
-        encoded.replace("\"S1.1\"", "\"S1\""),
-        encoded.replace("\"syntax_revision\":\"S1.1\",", ""),
+        encoded.replace("\"S1.2\"", "\"S1.1\""),
+        encoded.replace("\"syntax_revision\":\"S1.2\",", ""),
     ] {
         let error = Module::decode(&stale).unwrap_err();
         assert!(error.contains("syntax revision"), "{error}");
@@ -141,7 +141,7 @@ fn exported_interfaces_identify_both_transport_and_grammar_versions() {
         cavo_compiler::external::interface::interfaces(&p, &c.symbols, &c.sources).unwrap();
     let json = cavo_compiler::external::interface::render(&interfaces);
     assert!(json.contains("\"schema\": 2"));
-    assert!(json.contains("\"syntax_revision\": \"S1.1\""));
+    assert!(json.contains("\"syntax_revision\": \"S1.2\""));
 }
 
 fn rejected(source: &str, code: &str) {

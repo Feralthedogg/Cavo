@@ -1,20 +1,24 @@
 //! Check each implementation and all of its callers in one semantic program.
 //! Calls resolve to the original opaque declaration, including recursive calls.
 //! The private implementation keeps the source body and signature for checking.
-use super::{Plan, timing};
+use super::{Plan, coverage::Coverage, timing};
 use crate::{
     Compilation,
     driver::incremental::native::functions,
     hir,
-    modular::capsule::{CheckedInterface, VerifiedImport, checked_frames},
-    source::FileId,
+    modular::capsule::{CheckedInterface, VerifiedImport},
+    source::{FileId, SourceMap},
     symbol::Symbol,
     syntax::ast::{Function, Item, ItemId, ItemKind, Name, Visibility},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-pub(super) fn check(inputs: (Compilation, Vec<FileId>), plan: &Plan) -> Option<BTreeSet<u16>> {
+pub(super) fn check(
+    inputs: (Compilation, Vec<FileId>),
+    plan: &Plan,
+    sources: &SourceMap,
+) -> Option<(BTreeSet<u16>, Coverage)> {
     let (mut c, files) = inputs;
     if !CheckedInterface::can_separate(&c, &files) {
         return None;
@@ -22,19 +26,42 @@ pub(super) fn check(inputs: (Compilation, Vec<FileId>), plan: &Plan) -> Option<B
     c.validate_input_modules()?;
     let names = separate(&mut c, &files, plan)?;
     let started = Instant::now();
-    let (mut hir, mir) = c.check_cached_interface()?;
+    let checked = c.check_package_interface()?;
     timing("check", "root-templates", started.elapsed());
+    if !c.warnings.is_empty() {
+        return None;
+    }
+    c.report_mir_coverage(&checked.mir, &checked.hir);
+    let (coverage, pending) =
+        Coverage::capture(std::mem::take(&mut c.warnings), &c.sources, sources, plan)?;
+    let helpers = prove_helpers(
+        &c,
+        &checked.hir,
+        &checked.frames.ok()?,
+        plan,
+        &names,
+        &pending,
+    )?;
+    Some((helpers, coverage))
+}
+
+fn prove_helpers(
+    c: &Compilation,
+    hir: &hir::Program,
+    frames: &BTreeSet<hir::DefId>,
+    plan: &Plan,
+    names: &BTreeMap<Symbol, usize>,
+    pending: &BTreeSet<usize>,
+) -> Option<BTreeSet<u16>> {
     let analysis = c.mir_analysis.as_ref()?;
-    if !c.warnings.is_empty()
-        || analysis
-            .contracts
-            .dependencies
-            .values()
-            .any(|s| !s.is_empty())
+    if analysis
+        .contracts
+        .dependencies
+        .values()
+        .any(|s| !s.is_empty())
     {
         return None;
     }
-    let frames = checked_frames(&c, &mut hir, &mir).ok()?;
     let proved: BTreeSet<_> = analysis
         .borrows
         .summaries
@@ -57,16 +84,16 @@ pub(super) fn check(inputs: (Compilation, Vec<FileId>), plan: &Plan) -> Option<B
     if concrete.len() != names.len() {
         return None;
     }
-    let helpers = helper_slots(&c, &hir, plan, &proved);
+    let helpers = helper_slots(c, hir, plan, &proved);
     let pending: Vec<_> = concrete
         .into_iter()
-        .filter(|id| !proved.contains(id))
+        .filter(|&id| !proved.contains(&id) || pending.contains(&names[&hir.definitions[id].name]))
         .collect();
     if !pending.is_empty() {
         let started = Instant::now();
         if let Err(problem) = functions::check_definitions(
-            &c,
-            &hir,
+            c,
+            hir,
             &pending,
             "source bodies",
             &helpers.keys().copied().collect(),

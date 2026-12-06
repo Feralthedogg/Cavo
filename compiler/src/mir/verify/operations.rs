@@ -20,8 +20,7 @@ impl Verifier<'_> {
                 let term = self
                     .program
                     .types
-                    .constant_terms()
-                    .get(count.0 as usize)
+                    .active_const_term(*count)
                     .ok_or_else(|| InvariantError::new("invalid repeat constant".into()))?;
                 require(
                     matches!(

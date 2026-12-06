@@ -59,8 +59,9 @@ pub(super) fn check(context: &mut Context<'_>) {
     for &n in &nominals {
         queued[n] = true;
     }
-    let size =
-        program.types.values().len() + count + fields.iter().flatten().map(Vec::len).sum::<usize>();
+    let size = program.types.interned_type_count()
+        + count
+        + fields.iter().flatten().map(Vec::len).sum::<usize>();
     let parameters = program
         .definitions
         .iter()

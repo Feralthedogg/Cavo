@@ -1,18 +1,27 @@
 //! Session-local diagnostics from verified compiler-owned inputs. Native guard
 //! certification and code generation use the independent full pipeline.
 
+mod entries;
 mod inputs;
 mod pipeline;
 mod spans;
 mod tail;
 
 use super::{
-    analysis::{self, AnalysisError, Checks},
+    analysis::{self, AnalysisError},
     borrow, drop, effects,
 };
-use crate::{diagnostic::Diagnostic, hir, source::SourceMap, symbol::Interner, types::TypeContext};
+use crate::{
+    diagnostic::Diagnostic,
+    hir,
+    source::{FileId, SourceMap},
+    symbol::Interner,
+    types::TypeContext,
+};
+pub(super) use entries::ActiveEntries;
 use inputs::Inputs;
 pub(crate) use inputs::{Reuse, SpanMap};
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 pub(crate) struct Cache {
@@ -20,6 +29,7 @@ pub(crate) struct Cache {
     inputs: Inputs,
     types: TypeContext,
     symbols: Interner,
+    drops: drop::editor::Cache,
     checks: SavedChecks,
     tail: tail::Cache,
 }
@@ -32,18 +42,27 @@ pub(crate) enum Failure {
 
 pub(crate) struct Report {
     pub diagnostics: Vec<Diagnostic>,
+    pub warnings: Vec<Diagnostic>,
     pub effects: effects::Report,
 }
 
 struct SavedChecks {
-    drops: drop::Program,
     borrow: borrow::memo::Cache,
     effects: effects::memo::Cache,
+}
+
+struct Reports {
+    effects: effects::Report,
+    borrows: borrow::Report,
 }
 
 impl Cache {
     pub(crate) fn symbols(&self) -> &Interner {
         &self.symbols
+    }
+
+    pub(crate) fn editor_context(&self) -> Option<TypeContext> {
+        self.types.editor_context()
     }
 
     fn compare(&self, inputs: &Inputs, symbols: &Interner) -> Result<SpanMap, &'static str> {
@@ -58,6 +77,7 @@ pub(crate) fn analyze(
     hir: &mut hir::Program,
     symbols: &Interner,
     sources: &SourceMap,
+    bundled: &BTreeSet<FileId>,
     cache: &mut Option<Box<Cache>>,
 ) -> Result<Report, Failure> {
     let mut previous = cache.take();
@@ -73,24 +93,30 @@ pub(crate) fn analyze(
             .zip(spans.as_ref().ok())
             .map(|(old, spans)| (&mut old.pipeline, spans)),
     )?;
-    let start = Instant::now();
-    let drops = analysis::elaborate(&pipeline.mir, hir).map_err(Failure::Analysis)?;
-    let drop_ms = milliseconds(start.elapsed());
-    let types = hir.types.clone();
+    let previous_drops = previous
+        .as_deref()
+        .zip(spans.as_ref().ok())
+        .map(|(old, _)| (old, same.as_slice()));
+    let (drops, drop_ms) = elaborate_drops(&pipeline, hir, previous_drops)?;
+    let types = hir.types.editor_snapshot();
     let reuse = spans.and_then(|spans| {
-        if previous.as_deref().is_some_and(|old| old.types == types) {
-            Ok(Reuse { spans, same })
-        } else {
-            Err("analysis-types")
-        }
+        let old = previous.as_deref().ok_or("analysis-types")?;
+        types
+            .editor_compatibility(&old.types)
+            .ok_or("analysis-types")?;
+        Ok(Reuse {
+            spans,
+            same,
+            same_layout_types: types.same_active_types(&old.types),
+        })
     });
     let valid = previous.as_deref().zip(reuse.as_ref().ok());
     let (checks, saved) = check_borrows_and_effects(
         &pipeline.mir,
         hir,
         symbols,
-        drops,
-        valid.map(|(old, reuse)| (&old.checks, reuse)),
+        &drops.effects,
+        valid,
         reuse.as_ref().map_err(|&reason| reason),
         drop_ms,
     )
@@ -104,39 +130,88 @@ pub(crate) fn analyze(
         valid.map(|(old, reuse)| (&old.tail, reuse)),
     )
     .map_err(Failure::Analysis)?;
+    let warnings = if diagnostics.is_empty() {
+        analysis::coverage_warnings(
+            &pipeline.mir,
+            hir,
+            &checks.borrows,
+            &checks.effects,
+            bundled,
+        )
+    } else {
+        Vec::new()
+    };
     pipeline.source = std::mem::take(&mut hir.functions);
     *cache = Some(Box::new(Cache {
         pipeline,
         inputs,
         symbols: symbols.clone(),
         types,
+        drops,
         checks: saved,
         tail,
     }));
     Ok(Report {
         diagnostics,
+        warnings,
         effects: checks.effects,
     })
+}
+
+fn elaborate_drops(
+    pipeline: &pipeline::Pipeline,
+    hir: &mut hir::Program,
+    previous: Option<(&Cache, &[bool])>,
+) -> Result<(drop::editor::Cache, f64), Failure> {
+    let start = Instant::now();
+    let (drops, reused) = drop::editor::elaborate(
+        &pipeline.mir,
+        hir,
+        pipeline.properties(),
+        pipeline.verified_types(),
+        previous.map(|(old, same)| drop::editor::Previous {
+            cache: &old.drops,
+            types: &old.types,
+            properties: old.pipeline.properties(),
+            same,
+        }),
+    )
+    .map_err(|error| Failure::Analysis(analysis::drop_error(error)))?;
+    let elapsed = milliseconds(start.elapsed());
+    if std::env::var_os("CAVO_LSP_TRACE").is_some() {
+        let rebuilt = pipeline.mir.functions.len() - reused;
+        eprintln!(
+            "cavo-lsp drop-elaborate reused={reused} rebuilt={rebuilt} elapsed_ms={elapsed:.2}"
+        );
+    }
+    Ok((drops, elapsed))
 }
 
 fn check_borrows_and_effects(
     mir: &super::Program,
     hir: &mut hir::Program,
     symbols: &Interner,
-    drops: drop::Program,
-    previous: Option<(&SavedChecks, &Reuse)>,
+    drops: &drop::editor::EffectInputs,
+    previous: Option<(&Cache, &Reuse)>,
     reuse: Result<&Reuse, &str>,
     drop_ms: f64,
-) -> Result<(Checks, SavedChecks), AnalysisError> {
-    let mut effect_memo =
-        effects::memo::Memo::new(previous.map(|(old, reuse)| (&old.effects, reuse, &old.drops)));
+) -> Result<(Reports, SavedChecks), AnalysisError> {
+    let mut effect_memo = effects::memo::Memo::new(
+        previous.map(|(old, reuse)| (&old.checks.effects, reuse, &old.drops.effects)),
+    );
     let start = Instant::now();
-    let effects =
-        effects::analyze_inner(mir, hir, symbols, &[], Some(&drops), Some(&mut effect_memo))
-            .map_err(analysis::effect_error)?;
+    let effects = effects::analyze_inner(
+        mir,
+        hir,
+        symbols,
+        &[],
+        Some(effects::Cleanup::Editor(drops)),
+        Some(&mut effect_memo),
+    )
+    .map_err(analysis::effect_error)?;
     let effect_ms = milliseconds(start.elapsed());
     let mut borrow_memo =
-        borrow::memo::Memo::new(previous.map(|(old, reuse)| (&old.borrow, reuse)));
+        borrow::memo::Memo::new(previous.map(|(old, reuse)| (&old.checks.borrow, reuse)));
     let start = Instant::now();
     let borrows = borrow::analyze_memoized(mir, hir, &[], Some(&mut borrow_memo));
     trace_checks(
@@ -147,18 +222,10 @@ fn check_borrows_and_effects(
         [drop_ms, effect_ms, milliseconds(start.elapsed())],
     );
     let saved = SavedChecks {
-        drops: drops.clone(),
-        borrow: borrow_memo.next,
+        borrow: borrow_memo.next.expect("borrow memo keeps editor results"),
         effects: effect_memo.next,
     };
-    Ok((
-        Checks {
-            drops,
-            effects,
-            borrows,
-        },
-        saved,
-    ))
+    Ok((Reports { effects, borrows }, saved))
 }
 
 fn trace_checks(
@@ -177,9 +244,10 @@ fn trace_checks(
     };
     let [drop, effect, loans] = elapsed;
     eprintln!(
-        "cavo-lsp mir-cache state={state} bodies={bodies} reused={reused} summaries={} loans={} effect_scans={} effect_updates={} drop_ms={drop:.2} effect_ms={effect:.2} summary_ms={:.2} borrow_ms={loans:.2}",
+        "cavo-lsp mir-cache state={state} bodies={bodies} reused={reused} summaries={} loans={} shared_loans={} effect_scans={} effect_updates={} drop_ms={drop:.2} effect_ms={effect:.2} summary_ms={:.2} borrow_ms={loans:.2}",
         borrow.inferred,
         borrow.checked,
+        borrow.shared,
         effects.scanned,
         effects.propagated,
         milliseconds(borrow.inference)

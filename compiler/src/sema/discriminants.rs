@@ -88,11 +88,11 @@ impl Context<'_> {
 /// HIR/MIR use variant identity. Only concrete layout turns it into a physical
 /// unsigned tag, after evaluating the instance's const arguments.
 pub(crate) fn enum_discriminants(
-    program: &mut hir::Program,
+    constants: &mut ctfe::TypeQueries<'_>,
     owner: DefId,
     arguments: &[GenericArg],
-    limits: ctfe::Limits,
 ) -> Result<Vec<u64>, ctfe::Error> {
+    let program = constants.program();
     let declaration = program
         .enums
         .iter()
@@ -109,12 +109,11 @@ pub(crate) fn enum_discriminants(
     let mut values = Vec::with_capacity(terms.len());
     let mut seen = HashSet::new();
     for term in terms {
-        let term = program
-            .types
-            .const_substitute(term, owner, arguments)
+        let term = constants
+            .substitute_term(term, owner, arguments)
             .map_err(|error| ctfe::Error::new("E-CONST-EVAL", error.to_string(), span))?;
-        let term = ctfe::evaluate_term(program, term, limits)?;
-        let value = program.types.const_usize(term).ok_or_else(|| {
+        let term = constants.evaluate(term)?;
+        let value = constants.program().types.const_usize(term).ok_or_else(|| {
             ctfe::Error::new(
                 "E-CONST-CONTEXT",
                 "enum discriminant must be a concrete usize",

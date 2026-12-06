@@ -184,11 +184,7 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
     }
 
     fn tracked_cell_store(&self, target: &Resolved, t: TyId) -> bool {
-        if target.unknown
-            || target.locations.is_empty()
-            || std::ops::Deref::deref(self.context.properties)
-                .get(t)
-                .raw_pointers
+        if target.unknown || target.locations.is_empty() || self.context.properties.raw_pointers(t)
         {
             return false;
         }

@@ -64,15 +64,15 @@ Result<Vec<u64>, AllocError> input(usize length, u64 seed) {
         value = word_after(value);
         items.push(value)?;
     }
-    return Result::Ok(move items);
+    return Ok(move items);
 }
 
 i32 main() {
     usize mode = env::args_len();
     usize length = if (mode <= 3) { 262139 } else { 2097143 };
     auto values = match (input(length, 0x6a09e667f3bcc909u64)) {
-        Result::Ok(items) => move items,
-        Result::Err(_) => { return 2; }
+        .Ok(items) => move items,
+        .Err(_) => { return 2; }
     };
     u64 seed = 0x243f6a8885a308d3u64;
     auto begin = time::Instant::now();

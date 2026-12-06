@@ -49,7 +49,7 @@ impl Frontier {
         self.pending.reserve(count)?;
         self.seen.reserve(count)?;
         for (usize index = 0; index < count; index += 1) { self.seen.push(0usize)?; }
-        return Result::Ok(());
+        return Ok(());
     }
 
     @effects(write_memory, free_memory, poll, cancel)
@@ -62,15 +62,15 @@ impl Frontier {
 @effects() @bounded
 Position position(Option<std::str::IndexedChar> character, usize length) {
     return match (character) {
-        Option::Some(item) => Position { scalar: some(char_codepoint(item.value)), offset: item.index, last: false },
-        Option::None => Position { scalar: none, offset: length, last: true },
+        .Some(item) => Position { scalar: Some(char_codepoint(item.value)), offset: item.index, last: false },
+        .None => Position { scalar: None, offset: length, last: true },
     };
 }
 
 impl Regex {
     @effects(alloc, write_memory, free_memory, poll, cancel)
     pub Result<bool, AllocError> is_match(&self, &str text) {
-        return Result::Ok(self.search(text, true)?.is_some());
+        return Ok(self.search(text, true)?.is_some());
     }
 
     @effects(alloc, write_memory, free_memory, poll, cancel)
@@ -86,17 +86,17 @@ impl Regex {
         frontier.allocate(self.instructions.len())?;
         auto input = std::str::char_indices(text);
         usize length = std::str::len(text);
-        Option<Match> best = none;
-        while (true) {
+        Option<Match> best = None;
+        loop {
             auto point = position(input.next(), length);
             frontier.epoch += 1;
             best = self.search_point(&mut frontier, point, best, first_hit)?;
             if (point.last || (best.is_some() && (first_hit || frontier.next.is_empty()))) {
-                return Result::Ok(best);
+                return Ok(best);
             }
             frontier.advance();
         }
-        return Result::Ok(best);
+        return Ok(best);
     }
 
     // Seeds arrive in start order. Completing each epsilon closure before the
@@ -107,19 +107,19 @@ impl Regex {
     ) {
         for (usize index = 0; index < frontier.current.len(); index += 1) {
             auto seed = frontier.current.as_slice()[index];
-            if (match (best) { Option::Some(found) => found.start < seed.start, _ => false }) { break; }
+            if (match (best) { .Some(found) => found.start < seed.start, _ => false }) { break; }
             if (self.advance_seed(frontier, point, seed, first_hit)?) {
-                best = some(Match { start: seed.start, end: point.offset });
-                if (first_hit) { return Result::Ok(best); }
+                best = Some(Match { start: seed.start, end: point.offset });
+                if (first_hit) { return Ok(best); }
             }
         }
         if (best.is_none()) {
             auto seed = Seed { instruction: self.entry, start: point.offset };
             if (self.advance_seed(frontier, point, seed, first_hit)?) {
-                best = some(Match { start: point.offset, end: point.offset });
+                best = Some(Match { start: point.offset, end: point.offset });
             }
         }
-        return Result::Ok(best);
+        return Ok(best);
     }
 
     @effects(alloc, write_memory, free_memory, poll, cancel)
@@ -128,21 +128,21 @@ impl Regex {
         frontier.pending.push(seed.instruction)?;
         while (!frontier.pending.is_empty()) {
             usize index = match (frontier.pending.pop()) {
-                Option::Some(index) => index,
-                Option::None => { return Result::Ok(matched); },
+                .Some(index) => index,
+                .None => { return Ok(matched); },
             };
             if (frontier.seen.as_slice()[index] == frontier.epoch) { continue; }
             frontier.seen.as_mut_slice()[index] = frontier.epoch;
             auto instruction = self.instructions.as_slice()[index];
             match (instruction.op) {
                 Op::Accept => {
-                    if (first_hit) { return Result::Ok(true); }
+                    if (first_hit) { return Ok(true); }
                     matched = true;
                 },
                 _ => { self.step(frontier, point, instruction, seed.start)?; },
-            };
+            }
         }
-        return Result::Ok(matched);
+        return Ok(matched);
     }
 
     @effects(alloc, write_memory, free_memory, poll, cancel)
@@ -158,16 +158,16 @@ impl Regex {
             Op::End => { if (point.last) { frontier.pending.push(instruction.first)?; } },
             _ => {
                 match (point.scalar) {
-                    Option::Some(code) => {
+                    .Some(code) => {
                         if (self.consumes(instruction.op, code)) {
                             frontier.next.push(Seed { instruction: instruction.first, start })?;
                         }
                     },
-                    Option::None => {},
+                    .None => {},
                 };
             },
-        };
-        return Result::Ok(());
+        }
+        return Ok(());
     }
 
     @effects(write_memory, poll, cancel)

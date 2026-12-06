@@ -7,28 +7,28 @@ i32 arrays() {
     auto indices = simd::Vector::<usize, 4>::from_array([3, 999, 1, 999]);
     auto duplicate = simd::Vector::<usize, 4>::from_array([1, 999, 1, 999]);
     match (simd::scatter(&mut target, duplicate, hidden, values)) {
-        Result::Err(simd::AccessError::Overlap) => {},
+        .Err(simd::AccessError::Overlap) => {},
         _ => { return 1; }
-    };
+    }
     if (target[1] != 5) { return 2; }
     match (simd::scatter(&mut target, indices, hidden, values)) {
-        Result::Ok(_) => {},
+        .Ok(_) => {},
         _ => { return 3; }
-    };
+    }
     auto gathered = match (simd::gather(&target, indices, hidden, values)) {
-        Result::Ok(value) => value,
+        .Ok(value) => value,
         _ => { return 4; }
     };
     if (simd::reduce_add(gathered) != 100) { return 5; }
     auto loaded = match (simd::load(&target, 1usize, hidden, values)) {
-        Result::Ok(value) => value.to_array(),
+        .Ok(value) => value.to_array(),
         _ => { return 6; }
     };
     if (loaded[0] != 30 || loaded[2] != 10 || loaded[1] != 20) { return 7; }
     match (simd::store(&mut target, 2usize, hidden, values)) {
-        Result::Err(simd::AccessError::Bounds) => {},
+        .Err(simd::AccessError::Bounds) => {},
         _ => { return 8; }
-    };
+    }
     return if (target[2] == 6 && target[3] == 10) { 42 } else { 9 };
 }
 

@@ -2,6 +2,11 @@
 #include <limits.h>
 #include <stddef.h>
 #include <stdlib.h>
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <sched.h>
+#endif
 
 extern _Noreturn void cavo_rt_abort(void);
 
@@ -65,8 +70,10 @@ void cavo_rt_supervised_begin(void)
 void *cavo_rt_supervised_create(void *group, void *executor)
 {
     if (atomic_load_explicit(&sealed, memory_order_acquire) != 0) return NULL;
-    atomic_fetch_add_explicit(&creating, 1, memory_order_acq_rel);
-    if (atomic_load_explicit(&sealed, memory_order_acquire) != 0) {
+    /* A creator that observes an open registry must precede seal's close in
+     * the SC order. Its lease then also precedes seal's wait for zero. */
+    atomic_fetch_add_explicit(&creating, 1, memory_order_seq_cst);
+    if (atomic_load_explicit(&sealed, memory_order_seq_cst) != 0) {
         atomic_fetch_sub_explicit(&creating, 1, memory_order_release);
         return NULL;
     }
@@ -105,10 +112,18 @@ void *cavo_rt_supervised_seal(void)
 {
     uint32_t expected = 0;
     if (!atomic_compare_exchange_strong_explicit(
-            &sealed, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
+            &sealed, &expected, 1, memory_order_seq_cst, memory_order_acquire)) {
         cavo_rt_abort();
     }
-    while (atomic_load_explicit(&creating, memory_order_acquire) != 0) {
+    unsigned spins = 0;
+    while (atomic_load_explicit(&creating, memory_order_seq_cst) != 0) {
+        if (++spins < 64) continue;
+        spins = 0;
+#if defined(_WIN32)
+        SwitchToThread();
+#else
+        sched_yield();
+#endif
     }
     cavo_supervisor *list = NULL;
     for (uint64_t i = 0; i < MAX_CONTROLS; i++) {
@@ -173,15 +188,18 @@ int32_t cavo_rt_supervised_drain_claim(cavo_supervisor *c)
             &c->drainer, &state, 1, memory_order_acq_rel, memory_order_acquire)) {
         return 1;
     }
-    return state == 2 ? 2 : 0;
+    return (atomic_load_explicit(&c->lifecycle, memory_order_acquire) & DRAINED_BIT) != 0 ? 2 : 0;
 }
 
 void cavo_rt_supervised_drain_done(cavo_supervisor *c, uint32_t success)
 {
     if (success) {
+        // Completion and reclaim eligibility have one publication point.
+        // The lifecycle update must be the final access to the control.
         atomic_fetch_or_explicit(&c->lifecycle, DRAINED_BIT, memory_order_acq_rel);
+        return;
     }
-    atomic_store_explicit(&c->drainer, success ? 2 : 0, memory_order_release);
+    atomic_store_explicit(&c->drainer, 0, memory_order_release);
 }
 
 void *cavo_rt_supervised_handle_release(cavo_supervisor *c)

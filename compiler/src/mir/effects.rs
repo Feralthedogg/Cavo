@@ -9,18 +9,21 @@ mod source;
 
 pub(crate) use contracts::validate_contract_calls;
 
-pub(super) use source::defer_errors;
 pub(crate) use source::validate_defers;
 pub use source::{CleanupCandidates, CleanupError, cleanup_candidates, validate_cleanup_body};
+pub(super) use source::{cleanup_candidates_validated, defer_errors};
 
-use super::{BlockId, Body, ExitKind, InvariantError, Operand, Program, Terminator};
+use super::drop::{self, Glue, GlueId, editor::EffectInputs};
+use super::{Body, ExitKind, InvariantError, Operand, Program, Terminator};
 use crate::{
     external::{AssumptionId, SummaryReport, SummaryStatus},
     graph, hir,
     source::Span,
     symbol::Interner,
     syntax::token::TokenKind,
+    types::TyId,
 };
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -189,7 +192,49 @@ pub(crate) fn analyze_with_cleanup(
     external: &[SummaryReport],
     cleanup: &super::drop::Program,
 ) -> Result<Report, InvariantError> {
-    analyze_inner(mir, hir, symbols, external, Some(cleanup), None)
+    analyze_inner(
+        mir,
+        hir,
+        symbols,
+        external,
+        Some(Cleanup::Full(cleanup)),
+        None,
+    )
+}
+
+/// Effects need canonical glue and its invocations. The editor keeps those
+/// inputs after the temporary flag CFG has served its validation purpose.
+#[derive(Clone, Copy)]
+pub(super) enum Cleanup<'a> {
+    Full(&'a drop::Program),
+    Editor(&'a EffectInputs),
+}
+
+impl<'a> Cleanup<'a> {
+    fn glue(self) -> &'a [Glue] {
+        match self {
+            Self::Full(plan) => &plan.glue,
+            Self::Editor(inputs) => &inputs.glue,
+        }
+    }
+
+    fn value_glue(self, ty: TyId) -> Option<GlueId> {
+        match self {
+            Self::Full(plan) => plan.value_glue(ty),
+            Self::Editor(inputs) => inputs.value_glue(ty),
+        }
+    }
+
+    fn invocations(self, index: usize, definition: hir::DefId) -> Option<Vec<GlueId>> {
+        match self {
+            Self::Full(plan) => plan
+                .functions
+                .get(index)
+                .filter(|body| body.definition == definition)
+                .map(|body| body.invoked_glues().collect()),
+            Self::Editor(inputs) => inputs.invocations(index, definition).map(<[_]>::to_vec),
+        }
+    }
 }
 
 pub(super) fn analyze_inner(
@@ -197,12 +242,13 @@ pub(super) fn analyze_inner(
     hir: &hir::Program,
     symbols: &Interner,
     external: &[SummaryReport],
-    cleanup: Option<&super::drop::Program>,
+    cleanup: Option<Cleanup<'_>>,
     mut memo: Option<&mut memo::Memo<'_>>,
 ) -> Result<Report, InvariantError> {
     let targets = Targets {
         hir,
         cleanup,
+        value_reads: memo.is_some().then(RefCell::default),
         declared: hir
             .modular
             .functions
@@ -220,25 +266,18 @@ pub(super) fn analyze_inner(
             .collect(),
     };
     let direct = direct_effects(mir, &targets, memo.as_deref_mut())?;
-    let mut summaries = direct
-        .iter()
-        .map(|local| local.effects.clone())
-        .collect::<Vec<_>>();
-    let calls = direct
-        .iter()
-        .map(|local| local.calls.clone())
-        .collect::<Vec<_>>();
-    mark_recursive_bodies(&direct, &mut summaries);
-    if let Some(memo) = memo {
-        memo.finish(direct, &calls, &mut summaries)?;
+    let summaries = if let Some(memo) = memo {
+        memo.finish(direct)?
     } else {
+        let (calls, mut summaries) = effect_graph(&direct);
         propagate(&calls, &mut summaries)?;
-    }
+        summaries
+    };
     let alias_conflicts = conflicts::collect(mir, &targets, &summaries)?;
     let mut violations = check_bounds(hir, symbols, &summaries, &alias_conflicts);
     violations.extend(check_cleanup_calls(mir, hir, &targets, &summaries));
     if let Some(cleanup) = cleanup {
-        violations.extend(check_drop_bodies(cleanup, &targets, &summaries));
+        violations.extend(check_drop_bodies(cleanup.glue(), &targets, &summaries));
     }
     Ok(Report {
         functions: summaries,
@@ -253,43 +292,62 @@ pub(super) fn analyze_inner(
     })
 }
 
+fn effect_graph(direct: &[memo::Direct]) -> (Vec<Vec<usize>>, Vec<FunctionEffects>) {
+    let mut summaries: Vec<_> = direct.iter().map(|local| local.effects.clone()).collect();
+    let calls = direct.iter().map(|local| local.calls.clone()).collect();
+    mark_recursive_bodies(direct, &mut summaries);
+    (calls, summaries)
+}
+
 fn direct_effects(
     mir: &Program,
     targets: &Targets<'_>,
     mut memo: Option<&mut memo::Memo<'_>>,
 ) -> Result<Vec<memo::Direct>, InvariantError> {
-    if let Some(memo) = memo.as_deref_mut()
-        && let Some(drops) = targets.cleanup
-    {
-        memo.matching_drops(drops);
-    }
+    let matching = match (memo.as_deref(), targets.cleanup) {
+        (Some(memo), Some(Cleanup::Editor(inputs))) => memo.matching_drops(inputs),
+        _ => None,
+    };
     mir.functions
         .iter()
         .enumerate()
         .map(|(index, body)| {
+            if let Some(memo) = memo.as_deref_mut()
+                && let Some(old) = matching
+                    .as_ref()
+                    .and_then(|drops| memo.direct(index, drops))
+            {
+                return Ok(old);
+            }
+            let direct = scan_direct(body, targets)?;
             if let Some(memo) = memo.as_deref_mut() {
-                if let Some(old) = targets.cleanup.and_then(|drops| memo.direct(index, drops)) {
-                    return Ok(old);
-                }
-                memo.scanned += 1;
+                let reads = targets
+                    .value_reads
+                    .as_ref()
+                    .map_or_else(Vec::new, RefCell::take);
+                memo.record_scan(reads);
             }
-            let (mut effects, mut calls) = scan_body(body, targets, targets.cleanup.is_some())?;
-            if let Some(cleanup) = targets.cleanup {
-                scan_cleanup(body, cleanup, targets, &mut effects, &mut calls)?;
-            }
-            let mut recursion = calls.clone();
-            recursion.extend(
-                dispatch::recursion_targets(body, targets.hir)
-                    .into_iter()
-                    .filter_map(|id| targets.bodies.get(id.0 as usize).copied().flatten()),
-            );
-            Ok(memo::Direct {
-                effects,
-                calls: calls.into_iter().collect(),
-                recursion: recursion.into_iter().collect(),
-            })
+            Ok(direct)
         })
         .collect()
+}
+
+fn scan_direct(body: &Body, targets: &Targets<'_>) -> Result<memo::Direct, InvariantError> {
+    let (mut effects, mut calls) = scan_body(body, targets, targets.cleanup.is_some())?;
+    if let Some(cleanup) = targets.cleanup {
+        scan_cleanup(body, cleanup, targets, &mut effects, &mut calls)?;
+    }
+    let mut recursion = calls.clone();
+    recursion.extend(
+        dispatch::recursion_targets(body, targets.hir)
+            .into_iter()
+            .filter_map(|id| targets.bodies.get(id.0 as usize).copied().flatten()),
+    );
+    Ok(memo::Direct {
+        effects,
+        calls: calls.into_iter().collect(),
+        recursion: recursion.into_iter().collect(),
+    })
 }
 
 fn body_indices(mir: &Program, hir: &hir::Program) -> Result<Vec<Option<usize>>, InvariantError> {
@@ -339,7 +397,8 @@ fn external_index(
 
 struct Targets<'a> {
     hir: &'a hir::Program,
-    cleanup: Option<&'a super::drop::Program>,
+    cleanup: Option<Cleanup<'a>>,
+    value_reads: Option<RefCell<Vec<TyId>>>,
     declared: std::collections::BTreeMap<hir::DefId, &'a crate::modular::Contract>,
     intrinsics: &'a std::collections::BTreeMap<hir::DefId, crate::contracts::Intrinsic>,
     bodies: Vec<Option<usize>>,
@@ -347,18 +406,28 @@ struct Targets<'a> {
     foreign: Vec<bool>,
 }
 
+impl Targets<'_> {
+    fn value_glue(&self, ty: TyId) -> Option<GlueId> {
+        let cleanup = self.cleanup?;
+        if let Some(reads) = &self.value_reads {
+            // A missing value glue can change the result of an effect scan.
+            reads.borrow_mut().push(ty);
+        }
+        cleanup.value_glue(ty)
+    }
+}
+
 fn scan_body(
     body: &Body,
     targets: &Targets<'_>,
     has_cleanup: bool,
 ) -> Result<(FunctionEffects, BTreeSet<usize>), InvariantError> {
-    let edges = cfg_edges(body)?;
-    let reachable = reachable_blocks(body.entry, &edges)?;
+    let (visits, cyclic) = visit_cfg(body)?;
     let mut summary = FunctionEffects::empty(body.definition);
     let mut dependencies = BTreeSet::new();
     let witnesses = dispatch::Witnesses::compute(body);
-    for (index, block) in body.blocks.iter().enumerate() {
-        if !reachable[index] {
+    for (block, visit) in body.blocks.iter().zip(visits) {
+        if visit == Visit::Unseen {
             continue;
         }
         scan_statements(block, &mut summary);
@@ -403,10 +472,10 @@ fn scan_body(
             _ => {}
         }
     }
-    if has_cycle(&edges, &reachable) {
+    if cyclic {
         summary.bounded = Boundedness::MayDiverge;
     }
-    record_direct_resumes(body, &edges, &mut summary)?;
+    record_direct_resumes(body, &mut summary);
     Ok((summary, dependencies))
 }
 
@@ -469,41 +538,35 @@ fn scan_statements(block: &super::Block, summary: &mut FunctionEffects) {
 
 fn scan_cleanup(
     core: &Body,
-    cleanup: &super::drop::Program,
+    cleanup: Cleanup<'_>,
     targets: &Targets<'_>,
     summary: &mut FunctionEffects,
     dependencies: &mut BTreeSet<usize>,
 ) -> Result<(), InvariantError> {
-    use super::drop::Terminator as T;
-    let body = cleanup
-        .functions
-        .iter()
-        .find(|body| body.definition == core.definition)
+    // Canonical drop elaboration emits bodies in MIR function order.
+    let mut pending = targets
+        .bodies
+        .get(core.definition.0 as usize)
+        .copied()
+        .flatten()
+        .and_then(|index| cleanup.invocations(index, core.definition))
         .ok_or_else(|| error("effect analysis has no matching cleanup body"))?;
-    let mut pending: Vec<_> = body
-        .blocks
-        .iter()
-        .filter_map(|block| match block.terminator {
-            T::InvokeGlue { glue, .. } => Some(glue),
-            _ => None,
-        })
-        .collect();
     // The registry, not the observation handle, owns every pending result.
     // Include possible unobserved-result destructors in this scope's effects.
     for block in &core.blocks {
         if let Terminator::Spawn { child_result, .. } = block.terminator {
-            let value = cleanup
+            let value = targets
                 .value_glue(child_result)
                 .ok_or_else(|| error("scope result has no verified drop glue"))?;
             pending.push(value);
         }
     }
-    scan_glue_worklist(pending, cleanup, targets, summary, dependencies)
+    scan_glue_worklist(pending, cleanup.glue(), targets, summary, dependencies)
 }
 
 fn scan_glue_worklist(
     mut pending: Vec<super::drop::GlueId>,
-    cleanup: &super::drop::Program,
+    glues: &[Glue],
     targets: &Targets<'_>,
     summary: &mut FunctionEffects,
     dependencies: &mut BTreeSet<usize>,
@@ -516,8 +579,7 @@ fn scan_glue_worklist(
         if seen.len() > 200_000 {
             return Err(error("cleanup effect graph exceeds its work budget"));
         }
-        let glue = cleanup
-            .glue
+        let glue = glues
             .get(id.0 as usize)
             .ok_or_else(|| error("invalid effect glue ID"))?;
         scan_cleanup_glue(&glue.kind, &mut pending, targets, summary, dependencies)?;
@@ -647,14 +709,14 @@ fn scan_destructor(
 }
 
 fn check_drop_bodies(
-    cleanup: &super::drop::Program,
+    glues: &[Glue],
     targets: &Targets<'_>,
     summaries: &[FunctionEffects],
 ) -> Vec<EffectViolation> {
     use super::drop::GlueKind;
     let mut seen = HashSet::new();
     let mut failures = Vec::new();
-    for glue in &cleanup.glue {
+    for glue in glues {
         let definition = match &glue.kind {
             GlueKind::User { destructor, .. } | GlueKind::Destructor { destructor, .. } => {
                 destructor.definition
@@ -801,9 +863,9 @@ fn scan_vector_drop(
         return Ok(());
     }
     if let Some(cleanup) = targets.cleanup
-        && let Some(glue) = cleanup.value_glue(element)
+        && let Some(glue) = targets.value_glue(element)
     {
-        return scan_glue_worklist(vec![glue], cleanup, targets, summary, dependencies);
+        return scan_glue_worklist(vec![glue], cleanup.glue(), targets, summary, dependencies);
     }
     summary.effects.insert(Effect::Ffi);
     Ok(())
@@ -1149,143 +1211,81 @@ fn combine_component(
     }
     result
 }
-fn cfg_edges(body: &Body) -> Result<Vec<Vec<usize>>, InvariantError> {
-    if body.blocks.len() > 200_000 {
+fn validate_cfg(body: &Body) -> Result<(), InvariantError> {
+    let blocks = body.blocks.len();
+    if blocks > 200_000 {
         return Err(error("effect CFG exceeds its resource limit"));
     }
-    let mut edges = Vec::with_capacity(body.blocks.len());
     for block in &body.blocks {
-        let targets = successors(&block.terminator);
-        if targets
-            .iter()
-            .any(|target| target.0 as usize >= body.blocks.len())
+        if block
+            .terminator
+            .successors()
+            .any(|target| target.0 as usize >= blocks)
         {
             return Err(error("effect CFG has an invalid successor"));
         }
-        edges.push(
-            targets
-                .into_iter()
-                .map(|target| target.0 as usize)
-                .collect(),
-        );
     }
-    Ok(edges)
-}
-
-fn successors(terminator: &Terminator) -> Vec<BlockId> {
-    match terminator {
-        Terminator::Poll { normal, cancel, .. } => vec![*normal, *cancel],
-        Terminator::Spawn {
-            normal,
-            panic,
-            cancel,
-            ..
-        } => vec![*normal, *panic, *cancel],
-        Terminator::TaskDrain { next, abort, .. } => vec![*next, *abort],
-        Terminator::Goto(target) => vec![*target],
-        Terminator::IteratorNext { some, none, .. } => vec![*some, *none],
-        Terminator::Switch { condition, yes, no } => match condition {
-            Operand::Constant {
-                value: hir::Constant::Bool(value),
-                ..
-            } => {
-                vec![if *value { *yes } else { *no }]
-            }
-            _ => vec![*yes, *no],
-        },
-        Terminator::Call {
-            normal,
-            panic,
-            cancel,
-            ..
-        }
-        | Terminator::DynCall {
-            normal,
-            panic,
-            cancel,
-            ..
-        } => vec![*normal, *panic, *cancel],
-        Terminator::Checked { normal, trap, .. } | Terminator::Bounds { normal, trap, .. } => {
-            vec![*normal, *trap]
-        }
-        Terminator::Drop { next, unwind, .. } => vec![*next, *unwind],
-        Terminator::Return
-        | Terminator::Resume(_)
-        | Terminator::Abort
-        | Terminator::Unreachable => Vec::new(),
-    }
-}
-
-fn reachable_blocks(entry: BlockId, edges: &[Vec<usize>]) -> Result<Vec<bool>, InvariantError> {
-    if entry.0 as usize >= edges.len() {
+    if body.entry.0 as usize >= blocks {
         return Err(error("effect CFG has an invalid entry"));
     }
-    let mut seen = vec![false; edges.len()];
-    let mut pending = vec![entry.0 as usize];
-    while let Some(block) = pending.pop() {
-        if std::mem::replace(&mut seen[block], true) {
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Visit {
+    Unseen,
+    Active,
+    Complete,
+}
+
+fn visit_cfg(body: &Body) -> Result<(Vec<Visit>, bool), InvariantError> {
+    validate_cfg(body)?;
+    let mut visits = vec![Visit::Unseen; body.blocks.len()];
+    visits[body.entry.0 as usize] = Visit::Active;
+    let mut pending = vec![(body.entry, body.block(body.entry).terminator.successors())];
+    let mut cyclic = false;
+    while let Some((block, targets)) = pending.last_mut() {
+        let Some(target) = targets.next() else {
+            visits[block.0 as usize] = Visit::Complete;
+            pending.pop();
             continue;
+        };
+        let visit = &mut visits[target.0 as usize];
+        match *visit {
+            Visit::Unseen => {
+                *visit = Visit::Active;
+                pending.push((target, body.block(target).terminator.successors()));
+            }
+            Visit::Active => cyclic = true,
+            Visit::Complete => {}
         }
-        pending.extend(&edges[block]);
     }
-    Ok(seen)
+    Ok((visits, cyclic))
 }
 
-fn has_cycle(edges: &[Vec<usize>], reachable: &[bool]) -> bool {
-    graph::components(edges).into_iter().any(|component| {
-        reachable[component[0]]
-            && (component.len() > 1 || edges[component[0]].contains(&component[0]))
-    })
-}
-
-fn record_direct_resumes(
-    body: &Body,
-    edges: &[Vec<usize>],
-    summary: &mut FunctionEffects,
-) -> Result<(), InvariantError> {
-    let reachable = reachable_without_call_failure(body, edges)?;
-    for (index, block) in body.blocks.iter().enumerate() {
-        if !reachable[index] {
+fn record_direct_resumes(body: &Body, summary: &mut FunctionEffects) {
+    let mut seen = vec![false; body.blocks.len()];
+    let mut pending = vec![body.entry];
+    while let Some(block) = pending.pop() {
+        if std::mem::replace(&mut seen[block.0 as usize], true) {
             continue;
         }
-        match block.terminator {
+        // Call effects are accounted for by the callee. Spawn admission
+        // returns its failure on the normal edge, and child panic is joined.
+        let exit = &body.block(block).terminator;
+        match *exit {
+            Terminator::Call { normal, .. }
+            | Terminator::DynCall { normal, .. }
+            | Terminator::Spawn { normal, .. } => pending.push(normal),
             Terminator::Resume(ExitKind::Panic) => {
                 summary.effects.insert(Effect::Panic);
             }
             Terminator::Resume(ExitKind::Cancel) => {
                 summary.effects.insert(Effect::Cancel);
             }
-            _ => {}
+            _ => pending.extend(exit.successors()),
         }
     }
-    Ok(())
-}
-
-fn reachable_without_call_failure(
-    body: &Body,
-    edges: &[Vec<usize>],
-) -> Result<Vec<bool>, InvariantError> {
-    if body.entry.0 as usize >= edges.len() {
-        return Err(error("effect CFG has an invalid entry"));
-    }
-    let mut seen = vec![false; edges.len()];
-    let mut pending = vec![body.entry.0 as usize];
-    while let Some(block) = pending.pop() {
-        if std::mem::replace(&mut seen[block], true) {
-            continue;
-        }
-        // Call effects are accounted for by the callee. Spawn admission
-        // returns its failure on the normal edge, and child panic is joined.
-        if let Terminator::Call { normal, .. }
-        | Terminator::DynCall { normal, .. }
-        | Terminator::Spawn { normal, .. } = body.blocks[block].terminator
-        {
-            pending.push(normal.0 as usize);
-        } else {
-            pending.extend(&edges[block]);
-        }
-    }
-    Ok(seen)
 }
 
 fn check_bounds(

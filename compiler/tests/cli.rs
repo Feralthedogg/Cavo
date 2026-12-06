@@ -338,17 +338,27 @@ fn parser_accepts_runtime_syntax_and_semantics_require_real_library_providers() 
             .unwrap()
             .contains("Contract")
     );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_cavoite"))
+        .arg("check")
+        .arg(sample("syntax.cavo"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
     let output = isolated_compiler()
         .arg("check")
         .arg(sample("syntax.cavo"))
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
-    assert!(
-        String::from_utf8(output.stderr)
-            .unwrap()
-            .contains("E-NAME-UNKNOWN")
-    );
+    let errors = String::from_utf8(output.stderr).unwrap();
+    assert!(errors.contains("E-NAME-UNKNOWN"), "{errors}");
+    assert!(errors.contains("E-TASK-LIBRARY"), "{errors}");
 }
 
 #[test]
@@ -498,7 +508,7 @@ fn source_diagnostics_use_stderr_and_exit_one_without_internal_mir_ids() {
         (
             "diagnostic-lifetime.cavo",
             "E-BORROW-LIFETIME",
-            "reference used after this storage ends",
+            "this borrow may outlive `value`",
         ),
     ] {
         let output = isolated_compiler()
@@ -589,8 +599,11 @@ fn partial_moves_and_nll_run_without_a_backend_and_reject_future_borrow_uses() {
     let error = String::from_utf8(bad.stderr).unwrap();
     assert!(error.contains("error[E-BORROW-CONFLICT]"), "{error}");
     assert!(error.contains("nll-borrow.cavo:4:5"), "{error}");
-    assert!(error.contains("conflicting borrow starts here"), "{error}");
-    assert!(error.contains("including possible cleanup use"), "{error}");
+    assert!(
+        error.contains("related reference or borrow starts here"),
+        "{error}"
+    );
+    assert!(error.contains("borrow may be used later here"), "{error}");
 }
 
 #[test]

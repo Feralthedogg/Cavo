@@ -48,7 +48,7 @@ impl Body<'_, '_> {
                 value
             }
             ast::PatternKind::Negative(span) => self.negative_pattern(*span, ty),
-            ast::PatternKind::Path { path, fields } if fields.is_empty() => {
+            ast::PatternKind::Path { path, fields: None } => {
                 let Some(value) = self.qualified_pattern_constant(path, ty, source.span) else {
                     self.context.error(
                         "E-MATCH-RANGE",
@@ -158,7 +158,6 @@ impl Body<'_, '_> {
         &mut self,
         sources: &[ast::Pattern],
         subject: Subject,
-        properties: &Properties,
         depth: usize,
         span: Span,
     ) -> PatternKind {
@@ -167,7 +166,7 @@ impl Body<'_, '_> {
         let mut alternatives = Vec::new();
         for source in sources {
             *self.scopes.last_mut().expect("match scope") = base.clone();
-            let mut pattern = self.pattern(source, subject, properties, depth + 1);
+            let mut pattern = self.pattern(source, subject, depth + 1);
             let bindings = pattern_bindings(&pattern, &self.function.locals);
             if let Some(expected) = &canonical {
                 if !same_bindings(expected, &bindings, &self.context.program.types) {
@@ -177,7 +176,12 @@ impl Body<'_, '_> {
                         span,
                     );
                 }
-                remap_bindings(&mut pattern, expected, &self.function.locals);
+                remap_bindings(
+                    &mut pattern,
+                    expected,
+                    &self.function.locals,
+                    self.context.navigation.as_deref_mut(),
+                );
             } else {
                 canonical = Some(bindings);
             }
@@ -235,12 +239,27 @@ fn same_bindings(left: &Bindings, right: &Bindings, types: &crate::types::TypeCo
         })
 }
 
-fn remap_bindings(pattern: &mut Pattern, canonical: &Bindings, locals: &[hir::Local]) {
+fn remap_bindings(
+    pattern: &mut Pattern,
+    canonical: &Bindings,
+    locals: &[hir::Local],
+    mut navigation: Option<&mut crate::sema::Navigation>,
+) {
     let mut pending = vec![pattern];
     while let Some(pattern) = pending.pop() {
         match &mut pattern.kind {
             PatternKind::Binding { local, .. } => {
-                if let Some((target, _, _)) = canonical.get(&locals[local.0 as usize].name) {
+                let binding = &locals[local.0 as usize];
+                if let Some((target, _, _)) = canonical.get(&binding.name) {
+                    if let Some(navigation) = &mut navigation {
+                        navigation.locals.insert(
+                            binding.span,
+                            crate::sema::LocalReference {
+                                definition: locals[target.0 as usize].span,
+                                ty: binding.ty,
+                            },
+                        );
+                    }
                     *local = *target;
                 }
             }

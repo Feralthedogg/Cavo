@@ -71,9 +71,9 @@ impl Timeouts {
 
 @effects(ffi) @bounded
 Result<time::Deadline, Error> deadline_after(u64 nanos) {
-    if (nanos == 0) { return Result::Err(Error::Deadline); }
+    if (nanos == 0) { return Err(Error::Deadline); }
     return match (time::Deadline::after(time::Duration::from_nanos(nanos))) {
-        Option::Some(end) => Result::Ok(end), _ => Result::Err(Error::Deadline),
+        .Some(end) => Ok(end), _ => Err(Error::Deadline),
     };
 }
 
@@ -97,18 +97,18 @@ impl Headers {
         auto fields = self.fields.as_slice();
         for (usize i = 0; i < slice::len(fields); i += 1) {
             if (ascii_equal(std::str::as_bytes(fields[i].name.as_str()), std::str::as_bytes(name))) {
-                return some(fields[i].value.as_slice());
+                return Some(fields[i].value.as_slice());
             }
         }
-        return none;
+        return None;
     }
 
     @effects(alloc, write_memory, free_memory, poll, cancel)
     pub Result<void, Error> append(&mut self, &str name, &[u8] value) {
-        if (!token(std::str::as_bytes(name)) || !field_value(value)) { return Result::Err(Error::InvalidMessage); }
+        if (!token(std::str::as_bytes(name)) || !field_value(value)) { return Err(Error::InvalidMessage); }
         auto field = Header { name: String::from_str(name)?, value: copy_bytes(value)? };
-        if (self.fields.push(move field).is_err()) { return Result::Err(Error::Allocation); }
-        return Result::Ok(());
+        if (self.fields.push(move field).is_err()) { return Err(Error::Allocation); }
+        return Ok(());
     }
 }
 
@@ -116,7 +116,7 @@ impl Headers {
 Result<Vec<u8>, Error> copy_bytes(&[u8] source) {
     auto output = Vec::<u8>::new();
     std::vec::extend_bytes(&mut output, source, 0, slice::len(source))?;
-    return Result::Ok(move output);
+    return Ok(move output);
 }
 
 @effects() @bounded
@@ -143,20 +143,20 @@ bool same_text(&str left, &str right) { return std::str::cmp(left, right) == 0; 
 @effects() @bounded
 &'a [u8] bytes_part<'a>(&'a [u8] bytes, usize start, usize end) {
     return match (slice::range(bytes, start, end)) {
-        Option::Some(part) => part, _ => std::str::as_bytes(""),
+        .Some(part) => part, _ => b"",
     };
 }
 
 @effects(write_memory, poll, cancel)
 Result<&'a str, Error> text_of<'a>(&'a [u8] bytes) {
     return match (std::str::from_utf8(bytes)) {
-        Result::Ok(text) => Result::Ok(text),
-        Result::Err(_) => Result::Err(Error::InvalidMessage),
+        .Ok(text) => Ok(text),
+        .Err(_) => Err(Error::InvalidMessage),
     };
 }
 
 @effects(alloc, write_memory, free_memory, poll, cancel)
-Result<String, Error> own_text(&[u8] bytes) { return Result::Ok(String::from_str(text_of(bytes)?)?); }
+Result<String, Error> own_text(&[u8] bytes) { return Ok(String::from_str(text_of(bytes)?)?); }
 
 pub struct Request {
     pub String method;
@@ -194,8 +194,8 @@ impl<S, effect R> Connection<S, effect(R)> {
 
     @effects(*)
     pub Result<S, Error> into_stream(move self) {
-        if (!self.can_reuse() || self.input.buffered_len() != 0) { return Result::Err(Error::InvalidState); }
-        return Result::Ok((move self.input).into_inner());
+        if (!self.can_reuse() || self.input.buffered_len() != 0) { return Err(Error::InvalidState); }
+        return Ok(self.input.into_inner());
     }
 
     @effects(write_memory) @bounded
@@ -205,7 +205,7 @@ impl<S, effect R> Connection<S, effect(R)> {
 impl<S, effect R> Connection<S, effect(R)> where S: io::Reader<effect(R)> {
     @effects(*)
     Result<bool, io::Error> has_input(&mut self, time::Deadline deadline) {
-        auto bytes = self.input.fill_buf(some(deadline))?;
-        return Result::Ok(slice::len(bytes) != 0);
+        auto bytes = self.input.fill_buf(Some(deadline))?;
+        return Ok(slice::len(bytes) != 0);
     }
 }

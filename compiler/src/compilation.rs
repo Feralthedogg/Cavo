@@ -1,4 +1,5 @@
 //! Frontend inputs, diagnostics, and checked artifacts for one compilation.
+mod bundled;
 mod check;
 mod modules;
 mod resolve;
@@ -13,6 +14,20 @@ use crate::{
     symbol::Interner,
     syntax::ast::Ast,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Debug)]
+pub(crate) struct Cancelled;
+
+impl Cancelled {
+    pub fn checkpoint(cancel: Option<&AtomicBool>) -> Result<(), Self> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            Err(Self)
+        } else {
+            Ok(())
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct Compilation {
@@ -20,6 +35,7 @@ pub struct Compilation {
     pub(crate) stdlib_loaded: bool,
     pub(crate) stdlib_files: std::collections::BTreeSet<FileId>,
     pub(crate) stdlib_imported: std::collections::BTreeSet<&'static str>,
+    reuse_bundled_tokens: bool,
     pub(crate) bundled_interfaces: Vec<stdlib::interface::Interface>,
     pub(crate) checked_dependency_files: std::collections::BTreeSet<FileId>,
     pub(crate) omit_bundled_bodies: bool,

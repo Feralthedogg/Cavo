@@ -1,6 +1,6 @@
 use crate::{source::Span, symbol::Symbol};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Keyword {
     Module,
     Import,
@@ -148,7 +148,7 @@ impl Keyword {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TokenKind {
     Ident(Symbol),
     Lifetime(Symbol),
@@ -157,6 +157,8 @@ pub enum TokenKind {
     Integer,
     Float,
     String,
+    ByteString,
+    Byte(u8),
     FormatStart,
     FormatText,
     FormatSpec(super::format::Spec),
@@ -224,6 +226,8 @@ impl std::fmt::Display for TokenKind {
             Self::Integer => "an integer literal",
             Self::Float => "a floating-point literal",
             Self::String => "a string literal",
+            Self::ByteString => "a byte string literal",
+            Self::Byte(_) => "a byte literal",
             Self::FormatStart => "a format string",
             Self::FormatText => "format string text",
             Self::FormatSpec(_) => "a format specification",

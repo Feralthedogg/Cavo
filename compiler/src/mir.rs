@@ -17,7 +17,10 @@ pub mod effects;
 pub mod tasks;
 
 pub use analysis::Analysis;
-pub(crate) use analysis::analyze;
+pub(crate) use analysis::{
+    AnalysisError, BorrowCheck, BoundAnalysis, ReportLifetime, analyze, analyze_bound,
+    analyze_for_frames, coverage_warnings,
+};
 pub use lower::{LowerError, lower};
 pub use verify::InvariantError;
 
@@ -312,6 +315,55 @@ pub enum Terminator {
     Resume(ExitKind),
     Abort,
     Unreachable,
+}
+
+impl Terminator {
+    /// Dataflow successors in terminator order. A boolean constant switch
+    /// contributes only its selected edge.
+    pub(crate) fn successors(
+        &self,
+    ) -> impl ExactSizeIterator<Item = BlockId> + DoubleEndedIterator + use<> {
+        let unused = BlockId(0);
+        let one = |target| ([target, unused, unused], 1);
+        let two = |first, second| ([first, second, unused], 2);
+        let (targets, count) = match self {
+            Self::Goto(target) => one(*target),
+            Self::Poll { normal, cancel, .. } => two(*normal, *cancel),
+            Self::TaskDrain { next, abort, .. } => two(*next, *abort),
+            Self::IteratorNext { some, none, .. } => two(*some, *none),
+            Self::Checked { normal, trap, .. } | Self::Bounds { normal, trap, .. } => {
+                two(*normal, *trap)
+            }
+            Self::Drop { next, unwind, .. } => two(*next, *unwind),
+            Self::Spawn {
+                normal,
+                panic,
+                cancel,
+                ..
+            }
+            | Self::Call {
+                normal,
+                panic,
+                cancel,
+                ..
+            }
+            | Self::DynCall {
+                normal,
+                panic,
+                cancel,
+                ..
+            } => ([*normal, *panic, *cancel], 3),
+            Self::Switch { condition, yes, no } => match condition {
+                Operand::Constant {
+                    value: hir::Constant::Bool(value),
+                    ..
+                } => one(if *value { *yes } else { *no }),
+                _ => two(*yes, *no),
+            },
+            Self::Return | Self::Resume(_) | Self::Abort | Self::Unreachable => ([unused; 3], 0),
+        };
+        targets.into_iter().take(count)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

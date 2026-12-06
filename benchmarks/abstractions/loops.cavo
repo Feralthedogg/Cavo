@@ -22,10 +22,10 @@ struct Counter { u64 index; u64 end; }
 impl iter::Iterator for Counter {
     type Item = u64;
     @effects(write_memory) @bounded Option<u64> next(&mut self) {
-        if (self.index == self.end) { return none; }
+        if (self.index == self.end) { return None; }
         u64 current = self.index;
         self.index += 1;
-        return some(current);
+        return Some(current);
     }
 }
 

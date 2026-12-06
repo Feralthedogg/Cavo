@@ -35,6 +35,14 @@ impl Report {
                 "contract certificates are stale for this MIR and declaration snapshot".into(),
             );
         }
+        self.verify_guards(mir, hir)
+    }
+
+    pub(crate) fn verify_guards(
+        &self,
+        mir: &crate::mir::Program,
+        hir: &hir::Program,
+    ) -> Result<(), String> {
         super::checks::verify(mir, hir, &self.guards, &self.certificates)
     }
     pub fn validate(&self) -> Result<(), String> {

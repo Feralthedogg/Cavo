@@ -2,7 +2,28 @@
 #[path = "src/external/digest.rs"]
 mod digest;
 
-use std::{fs, path::Path};
+#[path = "src/stdlib/build_completion_index.rs"]
+mod completion_index;
+#[path = "src/driver/lsp/completion_kind.rs"]
+mod completion_kind;
+#[path = "src/stdlib/sources.rs"]
+mod stdlib_sources;
+
+// Export indexing uses the compiler's lexer and parser. Their editor APIs
+// and source diagnostic renderers are used by the library crate.
+#[allow(dead_code, unused_imports)]
+#[path = "src"]
+mod frontend {
+    pub mod diagnostic;
+    pub mod source;
+    pub mod symbol;
+    pub mod syntax;
+}
+use frontend::{diagnostic, source, symbol, syntax};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 fn include(path: &Path, input: &mut Vec<u8>) {
     if path.is_dir() {
@@ -56,4 +77,7 @@ fn main() {
     println!("cargo:rerun-if-changed=std");
     include(Path::new("std"), &mut input);
     println!("cargo:rustc-env=CAVO_BUILD_ID={}", digest::sha256(&input));
+    let output = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo output directory"));
+    completion_index::write(&output.join("stdlib-exports.tsv"))
+        .expect("write bundled completion index");
 }

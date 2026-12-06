@@ -1,6 +1,5 @@
 use super::*;
 use crate::types::GenericArg;
-use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct Signatures {
@@ -8,13 +7,10 @@ pub(super) struct Signatures {
     dynamic: HashMap<(TyId, hir::DefId), TyId>,
 }
 
-impl Signatures {
-    pub fn same_dynamic(&self, current: &Self) -> bool {
-        self.dynamic == current.dynamic
-    }
-
-    pub fn same_direct(&self, current: &Self, body: &Body) -> bool {
-        body.blocks.iter().all(|block| match &block.terminator {
+pub(super) fn direct_calls(body: &Body) -> impl Iterator<Item = (hir::DefId, &[GenericArg])> {
+    body.blocks
+        .iter()
+        .filter_map(|block| match &block.terminator {
             Terminator::Call {
                 callee: Operand::Function { definition, .. },
                 type_arguments,
@@ -24,51 +20,65 @@ impl Signatures {
                 callee: Operand::Function { definition, .. },
                 type_arguments,
                 ..
-            } => {
-                self.direct(*definition, type_arguments)
-                    == current.direct(*definition, type_arguments)
-            }
-            _ => true,
+            } => Some((*definition, type_arguments.as_slice())),
+            _ => None,
         })
+}
+
+fn unique_calls(mir: &Program) -> HashSet<(hir::DefId, &[GenericArg])> {
+    mir.functions.iter().flat_map(direct_calls).collect()
+}
+
+impl Signatures {
+    pub fn same_dynamic(&self, current: &Self) -> bool {
+        self.dynamic == current.dynamic
+    }
+
+    pub fn same_direct(&self, current: &Self, body: &Body) -> bool {
+        direct_calls(body).all(|(definition, arguments)| {
+            self.direct(definition, arguments) == current.direct(definition, arguments)
+        })
+    }
+
+    pub fn matches_calls(&self, mir: &Program) -> bool {
+        let current = unique_calls(mir);
+        current.len() == self.direct.values().map(HashMap::len).sum::<usize>()
+            && current
+                .into_iter()
+                .all(|(definition, arguments)| self.direct(definition, arguments).is_some())
     }
 
     pub fn prepare(mir: &Program, hir: &mut hir::Program) -> Result<Self, InvariantError> {
         let mut result = Self::default();
-        for body in &mir.functions {
-            for block in &body.blocks {
-                if let Terminator::Call {
-                    callee: Operand::Function { definition, .. },
-                    type_arguments,
-                    ..
-                }
-                | Terminator::Spawn {
-                    callee: Operand::Function { definition, .. },
-                    type_arguments,
-                    ..
-                } = &block.terminator
-                {
-                    let signatures = result.direct.entry(*definition).or_default();
-                    if !signatures.contains_key(type_arguments.as_slice()) {
-                        let ty = instantiate(hir, *definition, type_arguments)?;
-                        prepare_call_row(hir, *definition, type_arguments)?;
-                        signatures.insert(type_arguments.clone(), ty);
-                    }
-                }
-            }
+        // Call signatures can intern types, constants and effects. Prepare
+        // distinct instances in the same order regardless of call locations.
+        let mut calls: Vec<_> = unique_calls(mir).into_iter().collect();
+        calls.sort_unstable();
+        for (definition, arguments) in calls {
+            let ty = instantiate(hir, definition, arguments)?;
+            prepare_call_row(hir, definition, arguments)?;
+            result
+                .direct
+                .entry(definition)
+                .or_default()
+                .insert(arguments.to_vec(), ty);
         }
+        result.prepare_dynamic_types(hir)?;
+        Ok(result)
+    }
+
+    fn prepare_dynamic_types(&mut self, hir: &mut hir::Program) -> Result<(), InvariantError> {
         let dynamic_types: Vec<_> = hir
             .types
-            .values()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, ty)| {
+            .interned_types()
+            .filter_map(|(id, ty)| {
                 if let Ty::Dynamic {
                     trait_definition,
                     arguments,
                 } = ty
                 {
                     Some((
-                        TyId(index as u32),
+                        id,
                         hir::traits::TraitRef {
                             definition: *trait_definition,
                             arguments: arguments.clone(),
@@ -80,9 +90,9 @@ impl Signatures {
             })
             .collect();
         for (ty, principal) in dynamic_types {
-            result.prepare_dynamic(hir, ty, &principal)?;
+            self.prepare_dynamic(hir, ty, &principal)?;
         }
-        Ok(result)
+        Ok(())
     }
 
     fn prepare_dynamic(

@@ -1,6 +1,7 @@
 use super::{Error, TargetLayout};
 use crate::{
-    hir, source::SourceMap, symbol::Interner, syntax::token::TokenKind, types::GenericArg,
+    ctfe::TypeQueries, hir, source::SourceMap, symbol::Interner, syntax::token::TokenKind,
+    types::GenericArg,
 };
 
 pub(super) struct Instance<'a> {
@@ -17,7 +18,7 @@ pub(super) struct Options {
 }
 
 pub(super) fn parse(
-    program: &mut hir::Program,
+    constants: &mut TypeQueries<'_>,
     instance: Instance<'_>,
     target: TargetLayout,
     symbols: &Interner,
@@ -51,8 +52,7 @@ pub(super) fn parse(
                 if aligned {
                     return Err(problem(definition, "duplicate alignment annotation"));
                 }
-                options.alignment =
-                    resolved_alignment(attribute, &instance, program, target, sources)?;
+                options.alignment = resolved_alignment(attribute, &instance, constants, sources)?;
                 if !options.alignment.is_power_of_two()
                     || options.alignment > target.maximum_alignment
                 {
@@ -78,33 +78,30 @@ pub(super) fn parse(
 fn resolved_alignment(
     attribute: &hir::Attribute,
     instance: &Instance<'_>,
-    program: &mut hir::Program,
-    target: TargetLayout,
+    constants: &mut TypeQueries<'_>,
     sources: &SourceMap,
 ) -> Result<u64, Error> {
     let Some(constant) = attribute.constant else {
-        return alignment(attribute, instance.declaration, program, sources);
+        return alignment(attribute, instance.declaration, constants, sources);
     };
-    let constant = program
-        .types
-        .const_substitute(constant, instance.owner, instance.arguments)
+    let constant = constants
+        .substitute_term(constant, instance.owner, instance.arguments)
         .map_err(|error| problem(instance.declaration, &error.to_string()))?;
-    let limits = crate::ctfe::Limits {
-        pointer_bits: target.pointer_bits,
-        ..crate::ctfe::Limits::default()
-    };
-    let constant =
-        crate::ctfe::evaluate_term(program, constant, limits).map_err(|error| Error {
-            ty: instance.declaration.ty,
-            span: Some(error.span),
-            message: error.message,
-        })?;
-    program.types.const_usize(constant).ok_or_else(|| {
-        problem(
-            instance.declaration,
-            "alignment constant must have target usize type",
-        )
-    })
+    let constant = constants.evaluate(constant).map_err(|error| Error {
+        ty: instance.declaration.ty,
+        span: Some(error.span),
+        message: error.message,
+    })?;
+    constants
+        .program()
+        .types
+        .const_usize(constant)
+        .ok_or_else(|| {
+            problem(
+                instance.declaration,
+                "alignment constant must have target usize type",
+            )
+        })
 }
 
 fn is_c(attribute: &hir::Attribute, symbols: &Interner) -> bool {
@@ -114,7 +111,7 @@ fn is_c(attribute: &hir::Attribute, symbols: &Interner) -> bool {
 fn alignment(
     attribute: &hir::Attribute,
     definition: &hir::Definition,
-    program: &hir::Program,
+    constants: &mut TypeQueries<'_>,
     sources: &SourceMap,
 ) -> Result<u64, Error> {
     let [token] = attribute.arguments.as_slice() else {
@@ -124,7 +121,7 @@ fn alignment(
         ));
     };
     if let TokenKind::Ident(name) = token.kind {
-        return named_alignment(name, definition, program);
+        return named_alignment(name, definition, constants);
     }
     if token.kind != TokenKind::Integer {
         return Err(problem(
@@ -157,9 +154,10 @@ fn alignment(
 fn named_alignment(
     name: crate::symbol::Symbol,
     definition: &hir::Definition,
-    program: &hir::Program,
+    constants: &mut TypeQueries<'_>,
 ) -> Result<u64, Error> {
-    let constant = program
+    let constant = constants
+        .program()
         .definitions
         .iter()
         .position(|candidate| {
@@ -169,7 +167,8 @@ fn named_alignment(
         })
         .map(|index| hir::DefId(index as u32))
         .ok_or_else(|| problem(definition, "alignment name is not a module constant"))?;
-    let value = crate::ctfe::evaluate_global(program, constant, crate::ctfe::Limits::default())
+    let value = constants
+        .evaluate_global(constant)
         .map_err(|error| problem(definition, &error.message))?;
     value.usize_value().ok_or_else(|| {
         problem(

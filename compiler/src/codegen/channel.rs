@@ -77,12 +77,7 @@ pub(super) fn require(
     let no = ir.fresh("channel_invalid");
     ir.line(format!("br i1 {condition}, label %{yes}, label %{no}"));
     ir.start(&no);
-    module.runtime_import(
-        "cavo_rt_abort",
-        "declare void @cavo_rt_abort() cold noreturn nounwind",
-    )?;
-    ir.line("call void @cavo_rt_abort()".into());
-    ir.line("unreachable".into());
+    module.abort(ir)?;
     ir.start(&yes);
     Ok(())
 }

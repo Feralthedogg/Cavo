@@ -30,11 +30,14 @@ struct BodyReport {
     result: FunctionReport,
 }
 
+#[derive(Default)]
 pub(in crate::mir) struct Memo<'a> {
     previous: Option<(&'a Cache, &'a Reuse)>,
-    pub next: Cache,
+    provisional: BTreeMap<DefId, BodyReport>,
+    pub next: Option<Cache>,
     pub inferred: usize,
     pub checked: usize,
+    pub shared: usize,
     pub inference: std::time::Duration,
 }
 
@@ -42,15 +45,14 @@ impl<'a> Memo<'a> {
     pub fn new(previous: Option<(&'a Cache, &'a Reuse)>) -> Self {
         Self {
             previous,
-            next: Cache::default(),
-            inferred: 0,
-            checked: 0,
-            inference: Default::default(),
+            next: Some(Cache::default()),
+            ..Self::default()
         }
     }
 
     pub(super) fn set_static_origin(&mut self, static_origin: bool) {
-        self.next.static_origin = static_origin;
+        let Some(next) = &mut self.next else { return };
+        next.static_origin = static_origin;
         self.previous = self
             .previous
             .filter(|(previous, _)| previous.static_origin == static_origin);
@@ -65,6 +67,9 @@ impl<'a> Memo<'a> {
         let Some((previous, reuse)) = self.previous else {
             return false;
         };
+        let Some(next) = &mut self.next else {
+            return false;
+        };
         let Some(component) = previous.components.get(&members[0]) else {
             return false;
         };
@@ -77,18 +82,35 @@ impl<'a> Memo<'a> {
         for (&definition, value) in members.iter().zip(&component.summaries) {
             summaries.functions[definition.0 as usize] = Some(Arc::clone(value));
         }
-        self.next.components.insert(members[0], component.clone());
+        next.components.insert(members[0], component.clone());
         true
     }
 
-    pub(super) fn save_component(&mut self, members: Vec<DefId>, summaries: &Summaries) {
+    pub(super) fn save_component(
+        &mut self,
+        members: Vec<DefId>,
+        summaries: &Summaries,
+        mut reads: Reads,
+        provisional: Option<FunctionReport>,
+    ) {
+        if let Some(result) = provisional {
+            let snapshot = if self.next.is_some() {
+                reads.clone()
+            } else {
+                std::mem::take(&mut reads)
+            };
+            self.provisional.insert(
+                result.definition,
+                BodyReport {
+                    result,
+                    reads: snapshot,
+                },
+            );
+        }
+        let Some(next) = &mut self.next else { return };
         // All members start at bottom. Only facts read from outside the SCC
         // can affect its fixed point when the bodies and membership match.
-        let reads = summaries
-            .take_reads()
-            .into_iter()
-            .filter(|(definition, _)| !members.contains(definition))
-            .collect();
+        reads.retain(|(definition, _)| !members.contains(definition));
         let values = members
             .iter()
             .map(|id| {
@@ -100,7 +122,7 @@ impl<'a> Memo<'a> {
             })
             .collect();
         self.inferred += members.len();
-        self.next.components.insert(
+        next.components.insert(
             members[0],
             Component {
                 members,
@@ -110,19 +132,47 @@ impl<'a> Memo<'a> {
         );
     }
 
+    fn promote(&mut self, definition: DefId, summaries: &Summaries) -> Option<FunctionReport> {
+        let mut saved = self.provisional.remove(&definition)?;
+        if !same_reads(&saved.reads, summaries) {
+            return None;
+        }
+        self.checked += 1;
+        self.shared += 1;
+        let Some(next) = &mut self.next else {
+            return Some(saved.result);
+        };
+        // A report also depends on whether its own inference hit a limit.
+        // Only add the final self-summary after checking the initial reads.
+        if !saved.reads.iter().any(|(id, _)| *id == definition) {
+            saved.reads.push((
+                definition,
+                summaries.functions[definition.0 as usize].clone(),
+            ));
+        }
+        let result = saved.result.clone();
+        next.bodies.insert(definition, saved);
+        Some(result)
+    }
+
     pub(super) fn body_report(
         &mut self,
         index: usize,
         mir: &Program,
         summaries: &Summaries,
     ) -> Option<FunctionReport> {
+        let definition = mir.functions[index].definition;
+        if let Some(current) = self.promote(definition, summaries) {
+            return Some(current);
+        }
         let (previous, reuse) = self.previous?;
-        let old = previous.bodies.get(&mir.functions[index].definition)?;
+        let next = self.next.as_mut()?;
+        let old = previous.bodies.get(&definition)?;
         if !reuse.same[index] || !same_reads(&old.reads, summaries) {
             return None;
         }
         let result = project_report(old.result.clone(), &reuse.spans)?;
-        self.next.bodies.insert(
+        next.bodies.insert(
             result.definition,
             BodyReport {
                 reads: old.reads.clone(),
@@ -134,7 +184,11 @@ impl<'a> Memo<'a> {
 
     pub(super) fn save_body(&mut self, result: &FunctionReport, summaries: &Summaries) {
         self.checked += 1;
-        self.next.bodies.insert(
+        let Some(next) = &mut self.next else {
+            summaries.clear_reads();
+            return;
+        };
+        next.bodies.insert(
             result.definition,
             BodyReport {
                 result: result.clone(),
@@ -167,4 +221,85 @@ fn project_report(mut report: FunctionReport, spans: &SpanMap) -> Option<Functio
         }
     }
     Some(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Compilation, hir::properties::Structural, mir};
+
+    fn typed(source: &str) -> (crate::hir::Program, Program) {
+        let mut compilation = Compilation::default();
+        let file = compilation
+            .sources
+            .add("borrow-report.cavo", source.into())
+            .unwrap();
+        compilation.parse(file);
+        let mut hir = compilation.check_types().unwrap();
+        let program = mir::lower(&mut hir).unwrap();
+        program.validate(&mut hir).unwrap();
+        (hir, program)
+    }
+
+    #[test]
+    fn shared_borrow_report_requires_the_final_callee_summary() {
+        let (mut hir, program) = typed("i32 leaf() { return 7; } i32 caller() { return leaf(); }");
+        let properties = Structural::compute(&mut hir);
+        let mut memo = Memo::new(None);
+        let mut summaries =
+            super::super::summary::infer(&program, &hir, &properties, &[], Some(&mut memo));
+        let leaf = program.functions[0].definition;
+        let caller = program.functions[1].definition;
+        assert!(
+            memo.provisional[&caller]
+                .reads
+                .iter()
+                .any(|(id, _)| *id == leaf)
+        );
+        let late = summaries.functions[leaf.0 as usize].as_mut().unwrap();
+        Arc::make_mut(late).complete = false;
+
+        assert!(memo.promote(caller, &summaries).is_none());
+        assert!(memo.promote(leaf, &summaries).is_some());
+    }
+
+    #[test]
+    fn transient_borrow_reports_match_separate_analysis() {
+        use super::super::{Verdict, analyze_memoized};
+
+        let (hir, program) = typed(
+            "
+            &'a mut i32 reborrow<'a>(&'a mut i32 value) { return &mut *value; }
+            &'a i32 walk<'a>(&'a i32 value, bool done) {
+                if (done) { return value; }
+                return walk(value, true);
+            }
+            i32 valid() {
+                i32 value = 1;
+                auto view = reborrow(&mut value);
+                *view = 2;
+                return *walk(&value, false);
+            }
+            i32 conflict() {
+                i32 value = 1;
+                auto view = reborrow(&mut value);
+                value = 3;
+                return *view;
+            }
+        ",
+        );
+        let separate = analyze_memoized(&program, &mut hir.clone(), &[], None);
+        let mut memo = Memo::default();
+        let shared = analyze_memoized(&program, &mut hir.clone(), &[], Some(&mut memo));
+        assert!(memo.shared > 0 && memo.shared < memo.checked);
+        assert!(memo.next.is_none() && memo.provisional.is_empty());
+        assert!(
+            shared
+                .functions
+                .iter()
+                .any(|body| body.verdict == Verdict::Rejected),
+            "{shared:?}"
+        );
+        assert_eq!(format!("{shared:?}"), format!("{separate:?}"));
+    }
 }

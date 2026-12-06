@@ -4,7 +4,7 @@ module std::algo;
 Result<Vec<usize>, AllocError> permutation(usize length) {
     auto order = Vec::<usize>::with_capacity(length)?;
     for (usize index = 0; index < length; index += 1) { order.push(index)?; }
-    return Result::Ok(move order);
+    return Ok(move order);
 }
 
 @effects(C, write_memory, poll, cancel)
@@ -62,7 +62,7 @@ pub Result<void, AllocError> stable_sort_by<T, effect C>(
     &mut [T] values, fn(&T, &T) -> cmp::Ordering @effects(C) compare
 ) {
     usize length = slice::len(&*values);
-    if (length < 2) { return Result::Ok(()); }
+    if (length < 2) { return Ok(()); }
     auto order = permutation(length)?;
     auto scratch = permutation(length)?;
     usize width = 1;
@@ -72,7 +72,7 @@ pub Result<void, AllocError> stable_sort_by<T, effect C>(
         width += smaller(width, length - width);
     }
     apply_permutation(values, order.as_slice(), scratch.as_mut_slice());
-    return Result::Ok(());
+    return Ok(());
 }
 
 @effects(*)

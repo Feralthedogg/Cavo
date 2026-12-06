@@ -70,7 +70,7 @@ impl Evaluator<'_> {
             ExprKind::Repeat { value, count } => {
                 self.repeat(*value, *count, expression.ty, frame, expression.span)
             }
-            ExprKind::Index { base, index } => self.index(*base, *index, frame, expression.span),
+            ExprKind::Index { base, index } => self.index(*base, *index, frame, expression),
         }
     }
     fn local_value(&self, local: u32, span: Span, frame: &Frame<'_>) -> EvalResult<Value> {
@@ -300,28 +300,35 @@ impl Evaluator<'_> {
         base: ExprId,
         index: ExprId,
         frame: &mut Frame<'_>,
-        span: Span,
+        expression: &Expr,
     ) -> EvalResult<Value> {
+        let span = expression.span;
         let base = self.eval(base, frame)?;
         let index = self
             .eval(index, frame)?
             .usize_value()
             .ok_or_else(|| Error::new("E-CONST-CONTEXT", "constant index must be usize", span))?;
-        let ValueKind::Array(values) = base.kind else {
-            return Err(Error::new(
-                "E-CONST-CONTEXT",
-                "constant indexing requires array data",
-                span,
-            )
-            .into());
+        let index = usize::try_from(index).unwrap_or(usize::MAX);
+        let result = match base.kind {
+            ValueKind::Array(values) => values.get(index).cloned(),
+            ValueKind::Bytes(bytes) => bytes.get(index).map(|&byte| Value {
+                ty: expression.ty,
+                kind: ValueKind::Integer {
+                    magnitude: byte.into(),
+                    negative: false,
+                },
+            }),
+            _ => {
+                return Err(Error::new(
+                    "E-CONST-CONTEXT",
+                    "constant indexing requires an array or byte string",
+                    span,
+                )
+                .into());
+            }
         };
-        Ok(values.get(index as usize).cloned().ok_or_else(|| {
-            Error::new(
-                "E-CONST-EVAL",
-                "constant array index is out of bounds",
-                span,
-            )
-        })?)
+        Ok(result
+            .ok_or_else(|| Error::new("E-CONST-EVAL", "constant index is out of bounds", span))?)
     }
 }
 
@@ -333,20 +340,19 @@ pub(super) fn value_cost(value: &Value, span: Span) -> Result<u64, Error> {
         if cost > 1_048_576 {
             return Err(limit(span));
         }
-        match &value.kind {
-            ValueKind::String(value) => {
-                cost = cost
-                    .checked_add(value.len() as u64)
-                    .ok_or_else(|| limit(span))?
-            }
+        let bytes = match &value.kind {
+            ValueKind::String(text) => text.len(),
+            ValueKind::Bytes(bytes) => bytes.len(),
             ValueKind::Array(values) | ValueKind::Record { fields: values, .. } => {
                 if pending.len().saturating_add(values.len()) > 65_536 {
                     return Err(limit(span));
                 }
                 pending.extend(values);
+                0
             }
-            _ => {}
-        }
+            _ => 0,
+        };
+        cost = cost.checked_add(bytes as u64).ok_or_else(|| limit(span))?;
     }
     Ok(cost)
 }

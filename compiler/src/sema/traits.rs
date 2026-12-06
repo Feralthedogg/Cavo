@@ -12,13 +12,67 @@ pub(crate) mod dynamic;
 
 use super::*;
 use crate::{hir::traits as model, types::GenericArg};
+use std::rc::Rc;
 
 #[derive(Default)]
 pub(super) struct State {
     pub method_owners: HashMap<DefId, DefId>,
     pub impl_indices: HashMap<DefId, usize>,
     pub trait_indices: HashMap<DefId, usize>,
+    receivers: Option<ReceiverImpls>,
     checks: BoundChecks,
+}
+
+struct ReceiverImpls {
+    nominal: HashMap<DefId, Rc<[usize]>>,
+    general: Rc<[usize]>,
+}
+
+impl ReceiverImpls {
+    fn new(program: &hir::Program) -> Self {
+        let mut nominal = HashMap::<DefId, Vec<usize>>::new();
+        let mut general = Vec::new();
+        for (index, item) in program.implementations.iter().enumerate() {
+            if let Ty::Named { definition, .. } = program.types.get(item.target) {
+                nominal.entry(*definition).or_default().push(index);
+            } else {
+                general.push(index);
+            }
+        }
+        Self {
+            nominal: nominal
+                .into_iter()
+                .map(|(definition, indices)| (definition, Rc::from(indices)))
+                .collect(),
+            general: Rc::from(general),
+        }
+    }
+
+    fn candidates(&self, receiver: &Ty) -> impl Iterator<Item = usize> + use<> {
+        let nominal = match receiver {
+            Ty::Named { definition, .. } => self.nominal.get(definition).cloned(),
+            _ => None,
+        };
+        let general = Rc::clone(&self.general);
+        let (mut specific_at, mut general_at) = (0, 0);
+        // Keep declaration order when merging a nominal bucket and the
+        // unclassified receivers, which include blanket implementations.
+        std::iter::from_fn(move || {
+            let specific = nominal.as_deref().and_then(|slots| slots.get(specific_at));
+            let other = general.get(general_at);
+            match (specific, other) {
+                (Some(&index), next) if next.is_none_or(|&next| index < next) => {
+                    specific_at += 1;
+                    Some(index)
+                }
+                (_, Some(&index)) => {
+                    general_at += 1;
+                    Some(index)
+                }
+                _ => None,
+            }
+        })
+    }
 }
 
 enum BoundChecks {
@@ -32,6 +86,28 @@ impl Default for BoundChecks {
 }
 
 impl Context<'_> {
+    pub(super) fn index_method_receivers(&mut self) {
+        // The implementation targets are sealed after declaration checking.
+        self.trait_state.receivers = Some(ReceiverImpls::new(&self.program));
+    }
+
+    pub(super) fn method_implementations(
+        &self,
+        target: TyId,
+    ) -> impl Iterator<Item = usize> + use<> {
+        let indexed = self
+            .trait_state
+            .receivers
+            .as_ref()
+            .map(|receivers| receivers.candidates(self.program.types.get(target)));
+        let fallback_end = if indexed.is_none() {
+            self.program.implementations.len()
+        } else {
+            0
+        };
+        indexed.into_iter().flatten().chain(0..fallback_end)
+    }
+
     pub(super) fn is_copy_type(&mut self, ty: TyId) -> bool {
         model::is_copy(&mut self.program, ty)
     }
@@ -217,26 +293,7 @@ impl Context<'_> {
     }
 
     pub(super) fn is_drop_method(&self, definition: DefId) -> bool {
-        let drop = self
-            .program
-            .traits
-            .iter()
-            .find(|trait_| trait_.language_item == Some(model::LanguageItem::Drop));
-        let Some(drop) = drop
-            .and_then(|trait_| trait_.methods.first())
-            .map(|method| method.definition)
-        else {
-            return false;
-        };
-        definition == drop
-            || self
-                .program
-                .implementations
-                .iter()
-                .flat_map(|implementation| &implementation.methods)
-                .any(|method| {
-                    method.declaration == Some(drop) && method.implementation == definition
-                })
+        model::is_drop_method(&self.program, definition)
     }
 
     pub(super) fn select_from_conversion(

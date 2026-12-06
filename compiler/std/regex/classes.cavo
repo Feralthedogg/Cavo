@@ -3,32 +3,34 @@ module std::regex;
 impl<'a> Parser<'a> {
     @effects(write_memory) @bounded
     Result<Op, Error> escape(&mut self) {
+        usize position = self.next;
         u32 code = self.take();
-        if (code == END) { return Result::Err(Error::Syntax(self.next)); }
-        return Result::Ok(match (code) {
-            100 => Op::Digit,
-            119 => Op::Word,
-            115 => Op::Space,
-            110 => Op::Literal(10),
-            114 => Op::Literal(13),
-            116 => Op::Literal(9),
-            _ => Op::Literal(code),
-        });
+        return match (code) {
+            100 => Ok(Op::Digit),
+            119 => Ok(Op::Word),
+            115 => Ok(Op::Space),
+            110 => Ok(Op::Literal(10)),
+            114 => Ok(Op::Literal(13)),
+            116 => Ok(Op::Literal(9)),
+            // Preserve punctuation escapes, including metacharacters in classes.
+            33..=47 | 58..=64 | 91..=96 | 123..=126 => Ok(Op::Literal(code)),
+            _ => Err(Error::Syntax(position)),
+        };
     }
 
     @effects(alloc, write_memory, free_memory, poll, cancel)
     Result<void, Error> add_span(&mut self, u32 first, u32 last) {
-        if (last < first) { return Result::Err(Error::Syntax(self.next)); }
-        if (self.spans.push(Span { first, last }).is_err()) { return Result::Err(Error::Allocation); }
-        return Result::Ok(());
+        if (last < first) { return Err(Error::Syntax(self.next)); }
+        if (self.spans.push(Span { first, last }).is_err()) { return Err(Error::Allocation); }
+        return Ok(());
     }
 
     @effects(write_memory) @bounded
     Result<Op, Error> class_symbol(&mut self) {
         u32 code = self.take();
-        if (code == END) { return Result::Err(Error::Syntax(self.next)); }
+        if (code == END) { return Err(Error::Syntax(self.next)); }
         if (code == 92) { return self.escape(); }
-        return Result::Ok(Op::Literal(code));
+        return Ok(Op::Literal(code));
     }
 
     @effects(alloc, write_memory, free_memory, poll, cancel)
@@ -46,7 +48,7 @@ impl<'a> Parser<'a> {
                 self.add_span(32, 32)
             },
             Op::Literal(first) => self.literal_span(first),
-            _ => Result::Err(Error::Syntax(self.next)),
+            _ => Err(Error::Syntax(self.next)),
         };
     }
 
@@ -60,7 +62,7 @@ impl<'a> Parser<'a> {
         }
         return match (self.class_symbol()?) {
             Op::Literal(last) => self.add_span(first, last),
-            _ => Result::Err(Error::Syntax(self.next)),
+            _ => Err(Error::Syntax(self.next)),
         };
     }
 
@@ -75,7 +77,7 @@ impl<'a> Parser<'a> {
         }
         self.take();
         usize end = self.spans.len();
-        if (start == end) { return Result::Err(Error::Syntax(self.next)); }
-        return Result::Ok(Class { first: start, end, negative });
+        if (start == end) { return Err(Error::Syntax(self.next)); }
+        return Ok(Class { first: start, end, negative });
     }
 }

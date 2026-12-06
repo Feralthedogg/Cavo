@@ -1,11 +1,21 @@
 //! Resolved packages are in dependency-first order. Work can complete out of
 //! order within a level, while result slots retain the original link order.
+use crate::build_cache::collect_worker_results;
 use std::thread;
 
 pub(in crate::driver::incremental) fn run<T: Send + Sync, E: Send>(
     dependencies: &[Vec<usize>],
     workers: usize,
     build: impl Fn(usize, &[Option<T>]) -> Result<T, E> + Sync,
+) -> Result<Vec<T>, E> {
+    run_prioritized(dependencies, workers, build, |_| false)
+}
+
+pub(super) fn run_prioritized<T: Send + Sync, E: Send>(
+    dependencies: &[Vec<usize>],
+    workers: usize,
+    build: impl Fn(usize, &[Option<T>]) -> Result<T, E> + Sync,
+    terminal: impl Fn(&E) -> bool,
 ) -> Result<Vec<T>, E> {
     assert!(workers > 0);
     let mut ready: Vec<Option<T>> = dependencies.iter().map(|_| None).collect();
@@ -21,10 +31,12 @@ pub(in crate::driver::incremental) fn run<T: Send + Sync, E: Send>(
                         .iter()
                         .map(|&index| scope.spawn(move || build(index, ready)))
                         .collect();
-                    pending
-                        .into_iter()
-                        .map(|job| job.join().expect("native package compiler panicked"))
-                        .collect::<Result<Vec<_>, _>>()
+                    collect_worker_results(
+                        pending
+                            .into_iter()
+                            .map(|job| job.join().expect("native package compiler panicked")),
+                        &terminal,
+                    )
                 })?
             };
             for (&index, unit) in batch.iter().zip(results) {
@@ -102,5 +114,16 @@ mod tests {
         });
         assert_eq!(result, Err("broken package"));
         assert!(finished.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn terminal_worker_failure_takes_precedence_over_a_retry() {
+        let results = run_prioritized(
+            &[vec![], vec![]],
+            2,
+            |id, _| Err::<(), _>(["wider build required", "LLVM tool failed"][id]),
+            |error| *error == "LLVM tool failed",
+        );
+        assert_eq!(results, Err("LLVM tool failed"));
     }
 }

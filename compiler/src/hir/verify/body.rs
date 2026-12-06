@@ -82,6 +82,7 @@ pub(super) fn expression(
     program: &Program,
     function: &Function,
     expression: &Expr,
+    scopes: &mut types::RegionScopes<'_>,
 ) -> Result<(), InvariantError> {
     match &expression.kind {
         ExprKind::TryScope { body, .. } => {
@@ -107,9 +108,9 @@ pub(super) fn expression(
             ..
         } => {
             for &argument in type_arguments {
-                types::argument(program, argument)?;
+                types::argument(program, argument, scopes)?;
             }
-            parameters(program, parameter_types, arguments.len())?;
+            parameters(program, parameter_types, arguments.len(), scopes)?;
         }
         ExprKind::DynCall {
             trait_method,
@@ -118,7 +119,7 @@ pub(super) fn expression(
             ..
         } => {
             definition(program, *trait_method)?;
-            parameters(program, parameter_types, arguments.len())?;
+            parameters(program, parameter_types, arguments.len(), scopes)?;
         }
         ExprKind::DynCoerce { vtable, .. } => require(
             (*vtable as usize) < program.vtables.len(),
@@ -165,8 +166,7 @@ pub(super) fn expression(
 fn repeat_count(program: &Program, count: crate::types::ConstId) -> Result<(), InvariantError> {
     let term = program
         .types
-        .constant_terms()
-        .get(count.0 as usize)
+        .active_const_term(count)
         .ok_or_else(|| InvariantError("repeat has an invalid constant ID".into()))?;
     require(
         matches!(
@@ -180,7 +180,12 @@ fn repeat_count(program: &Program, count: crate::types::ConstId) -> Result<(), I
     )
 }
 
-fn parameters(program: &Program, types: &[TyId], count: usize) -> Result<(), InvariantError> {
+fn parameters(
+    program: &Program,
+    types: &[TyId],
+    count: usize,
+    scopes: &mut types::RegionScopes<'_>,
+) -> Result<(), InvariantError> {
     require(
         types.len() == count,
         "call parameter dimensions do not match",
@@ -191,7 +196,7 @@ fn parameters(program: &Program, types: &[TyId], count: usize) -> Result<(), Inv
             "invalid call parameter type",
         )?;
         require(
-            program.types.valid_region_scope(ty),
+            scopes.valid(ty),
             "call parameter has an escaping bound region",
         )?;
     }
@@ -202,8 +207,7 @@ fn constant(program: &Program, id: crate::types::ConstId, ty: TyId) -> Result<()
     require(
         program
             .types
-            .constant_terms()
-            .get(id.0 as usize)
+            .active_const_term(id)
             .is_some_and(|term| term.ty == ty),
         "constant expression type/ID mismatch",
     )
@@ -272,6 +276,7 @@ pub(super) fn expression_statements(kind: &ExprKind, visit: &mut dyn FnMut(StmtI
 pub(super) fn locals_and_clauses(
     program: &Program,
     function: &Function,
+    scopes: &mut types::RegionScopes<'_>,
 ) -> Result<(), InvariantError> {
     let types = program.types.values().len();
     for local in &function.locals {
@@ -279,10 +284,7 @@ pub(super) fn locals_and_clauses(
             local.ty != TyId::ERROR && (local.ty.0 as usize) < types,
             "local has an invalid type",
         )?;
-        require(
-            program.types.valid_region_scope(local.ty),
-            "local has an escaping bound region",
-        )?;
+        require(scopes.valid(local.ty), "local has an escaping bound region")?;
     }
     for parameter in &function.parameters {
         require(

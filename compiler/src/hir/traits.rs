@@ -2,7 +2,7 @@
 
 use super::DefId;
 use crate::arena::Access as _;
-use crate::types::{GenericArg, TyId};
+use crate::types::{GenericArg, Ty, TyId};
 use std::{
     collections::BTreeMap,
     fmt,
@@ -21,9 +21,11 @@ pub(crate) use copy::implementations as copy_implementations;
 mod verify;
 pub(crate) use verify::{dynamic_methods, validate};
 mod select;
-pub(crate) use callable::{closure_selection, validate_closure_trait};
+pub(crate) use callable::validate_closure_trait;
 pub(crate) use select::Matcher;
+pub(crate) use select::infer_trait_effects;
 pub use select::supertraits;
+pub(crate) use select::{BoundProbe, supertraits_in};
 pub use select::{SelectionError, check_bounds, select_drop, select_method, select_trait};
 pub use select::{check_bounds as validate_arguments, require_trait};
 
@@ -41,6 +43,50 @@ pub fn has_drop(program: &super::Program, ty: TyId) -> bool {
         || crate::vector::element(program, ty).is_some()
         || matches!(program.types.get(ty), crate::types::Ty::Named { .. })
             && !matches!(select_drop(program, ty), Ok(None))
+}
+
+pub(crate) fn is_drop_method(program: &super::Program, definition: DefId) -> bool {
+    let drop = program
+        .traits
+        .iter()
+        .find(|trait_| trait_.language_item == Some(LanguageItem::Drop))
+        .and_then(|trait_| trait_.methods.first())
+        .map(|method| method.definition);
+    drop.is_some_and(|drop| {
+        definition == drop
+            || program
+                .implementations
+                .method_declarations(definition)
+                .contains(&Some(drop))
+    })
+}
+
+pub(crate) fn type_owner_is_unbound(program: &super::Program, owner: DefId, target: TyId) -> bool {
+    let Ty::Named {
+        definition,
+        arguments,
+    } = program.types.get(target)
+    else {
+        return false;
+    };
+    let declaration = &program.definitions[owner];
+    let arity = declaration.generic_parameter_kinds.len();
+    if declaration.ty != target || arity == 0 {
+        return false;
+    }
+    if *definition == owner {
+        return true;
+    }
+    // A full positional alias such as Box<T> is unbound. Fixed, repeated
+    // or reordered arguments must retain their selected substitutions.
+    arguments.len() == arity
+        && arguments.iter().enumerate().all(|(position, argument)| {
+            let GenericArg::Type(ty) = argument else {
+                return false;
+            };
+            matches!(program.types.get(*ty), Ty::Parameter { owner: parameter_owner, index }
+                if *parameter_owner == owner && *index as usize == position)
+        })
 }
 
 pub fn parameter_has_role(
@@ -172,10 +218,30 @@ pub struct Impl {
     pub methods: Vec<ImplMethod>,
 }
 
+impl Impl {
+    pub(crate) fn default_method_arguments(
+        &self,
+        types: &mut crate::types::TypeContext,
+        target: TyId,
+        arguments: &[GenericArg],
+    ) -> Result<Option<Vec<GenericArg>>, crate::types::ConstError> {
+        let Some(reference) = &self.trait_ref else {
+            return Ok(None);
+        };
+        let mut inherited = Vec::with_capacity(reference.arguments.len() + 1);
+        inherited.push(GenericArg::Type(target));
+        for &argument in &reference.arguments {
+            inherited.push(types.substitute_arg(argument, self.definition, arguments)?);
+        }
+        Ok(Some(inherited))
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Implementations {
     entries: Vec<Impl>,
     by_trait: OnceLock<BTreeMap<DefId, Vec<usize>>>,
+    by_method: OnceLock<BTreeMap<DefId, Vec<Option<DefId>>>>,
 }
 
 impl Implementations {
@@ -195,6 +261,20 @@ impl Implementations {
             .flatten()
             .map(|&slot| (slot, &self.entries[slot]))
     }
+
+    pub(crate) fn method_declarations(&self, definition: DefId) -> &[Option<DefId>] {
+        let index = self.by_method.get_or_init(|| {
+            let mut index = BTreeMap::<DefId, Vec<Option<DefId>>>::new();
+            for method in self.entries.iter().flat_map(|item| &item.methods) {
+                index
+                    .entry(method.implementation)
+                    .or_default()
+                    .push(method.declaration);
+            }
+            index
+        });
+        index.get(&definition).map_or(&[], Vec::as_slice)
+    }
 }
 
 impl Deref for Implementations {
@@ -208,6 +288,7 @@ impl Deref for Implementations {
 impl DerefMut for Implementations {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.by_trait.take();
+        self.by_method.take();
         &mut self.entries
     }
 }
@@ -251,7 +332,7 @@ pub struct ImplMethod {
     pub implementation: DefId,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MethodSelection {
     pub definition: DefId,
     pub type_arguments: Vec<GenericArg>,
@@ -271,4 +352,46 @@ pub struct VtableSlot {
     pub implementation: DefId,
     pub signature: TyId,
     pub type_arguments: Vec<GenericArg>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn method_declaration_index_tracks_order_and_mutations() {
+        let mut implementations = Implementations::default();
+        let method = DefId(1);
+        let inherited = DefId(2);
+        implementations.push(Impl {
+            negative: false,
+            definition: DefId(0),
+            target: TyId::ERROR,
+            trait_ref: None,
+            methods: vec![
+                ImplMethod {
+                    declaration: None,
+                    implementation: method,
+                },
+                ImplMethod {
+                    declaration: Some(inherited),
+                    implementation: method,
+                },
+            ],
+        });
+        let debug = format!("{implementations:?}");
+        assert_eq!(
+            implementations.method_declarations(method),
+            &[None, Some(inherited)]
+        );
+        assert_eq!(format!("{implementations:?}"), debug);
+
+        let replacement = DefId(3);
+        implementations[0].methods[1].implementation = replacement;
+        assert_eq!(implementations.method_declarations(method), &[None]);
+        assert_eq!(
+            implementations.method_declarations(replacement),
+            &[Some(inherited)]
+        );
+    }
 }

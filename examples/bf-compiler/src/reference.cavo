@@ -4,26 +4,26 @@ module bf_compiler;
 Result<Vec<usize>, VmError> reference_jumps(&[u8] commands) {
     usize count = slice::len(commands);
     auto jumps = match (Vec::<usize>::with_capacity(count)) {
-        Result::Ok(indices) => move indices,
-        Result::Err(_) => { return Result::Err(VmError::Allocation); },
+        .Ok(indices) => move indices,
+        .Err(_) => { return Err(VmError::Allocation); },
     };
     auto stack = Vec::<usize>::new();
     for (usize i = 0; i < count; i += 1) {
-        if (jumps.push(0).is_err()) { return Result::Err(VmError::Allocation); }
+        if (jumps.push(0).is_err()) { return Err(VmError::Allocation); }
         if (commands[i] == 91 && stack.push(i).is_err()) {
-            return Result::Err(VmError::Allocation);
+            return Err(VmError::Allocation);
         }
         if (commands[i] != 93) { continue; }
         usize open = match (stack.pop()) {
-            Option::Some(index) => index,
-            Option::None => { return Result::Err(VmError::InvalidProgram); },
+            .Some(index) => index,
+            .None => { return Err(VmError::InvalidProgram); },
         };
         auto indices = jumps.as_mut_slice();
         indices[open] = i + 1;
         indices[i] = open + 1;
     }
-    if (!stack.is_empty()) { return Result::Err(VmError::InvalidProgram); }
-    return Result::Ok(move jumps);
+    if (!stack.is_empty()) { return Err(VmError::InvalidProgram); }
+    return Ok(move jumps);
 }
 
 // One dispatch for each filtered source command. This interpreter uses its own
@@ -41,7 +41,7 @@ pub Result<RunResult, VmError> run_reference(&[u8] commands, &[u8] input, u64 st
     usize input_pos = 0;
     u64 executed = 0;
     while (pc < slice::len(commands)) {
-        if (executed == step_limit) { return Result::Err(VmError::StepLimit); }
+        if (executed == step_limit) { return Err(VmError::StepLimit); }
         executed += 1;
         u8 command = commands[pc];
         usize jump = indices[pc];
@@ -50,16 +50,16 @@ pub Result<RunResult, VmError> run_reference(&[u8] commands, &[u8] input, u64 st
             43 => { tape[dp] = (((tape[dp] as u16) + 1) & 255) as u8; },
             45 => { tape[dp] = (((tape[dp] as u16) + 255) & 255) as u8; },
             62 => {
-                if (dp == TAPE_SIZE - 1) { return Result::Err(VmError::PointerOverflow); }
+                if (dp == TAPE_SIZE - 1) { return Err(VmError::PointerOverflow); }
                 dp += 1;
                 if (dp > max_cell) { max_cell = dp; }
             },
             60 => {
-                if (dp == 0) { return Result::Err(VmError::PointerUnderflow); }
+                if (dp == 0) { return Err(VmError::PointerUnderflow); }
                 dp -= 1;
             },
             46 => {
-                if (output.push(tape[dp]).is_err()) { return Result::Err(VmError::Allocation); }
+                if (output.push(tape[dp]).is_err()) { return Err(VmError::Allocation); }
             },
             44 => {
                 tape[dp] = 0;
@@ -70,8 +70,8 @@ pub Result<RunResult, VmError> run_reference(&[u8] commands, &[u8] input, u64 st
             },
             91 => { if (tape[dp] == 0) { pc = jump; } },
             93 => { if (tape[dp] != 0) { pc = jump; } },
-            _ => { return Result::Err(VmError::InvalidProgram); },
-        };
+            _ => { return Err(VmError::InvalidProgram); },
+        }
     }
-    return Result::Ok(RunResult { output: move output, ops_executed: executed, max_cell });
+    return Ok(RunResult { output: move output, ops_executed: executed, max_cell });
 }

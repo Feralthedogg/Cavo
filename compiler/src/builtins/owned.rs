@@ -32,7 +32,7 @@ fn sized_payload(program: &hir::Program, ty: TyId) -> bool {
 
 pub(crate) fn erasable_payload(
     program: &hir::Program,
-    properties: &crate::local::properties::Properties,
+    properties: &crate::hir::properties::Structural,
     ty: TyId,
 ) -> bool {
     sized_payload(program, ty) && !properties.carries_origins(ty)

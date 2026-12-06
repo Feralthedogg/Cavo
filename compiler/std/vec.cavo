@@ -17,7 +17,7 @@ pub Result<Vec<u8>, AllocError> zeroed_bytes(usize length) {
         usize count = if (remaining < 256) { remaining } else { 256 };
         extend_bytes(&mut buffer, &zeroes, 0, count)?;
     }
-    return Result::Ok(move buffer);
+    return Ok(move buffer);
 }
 
 impl<T> Vec<T> {
@@ -73,6 +73,6 @@ impl<T: TryClone> TryClone for Vec<T> {
             auto item = std::prelude::TryClone::try_clone(&values[index])?;
             cloned.push(move item)?;
         }
-        return Result::Ok(move cloned);
+        return Ok(move cloned);
     }
 }

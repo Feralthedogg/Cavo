@@ -1,7 +1,6 @@
 use super::{body::Emitter, *};
 
 const LOOP_POLL_MASK: u16 = 1023;
-const LOOP_HANDOFF_TICK: u16 = !LOOP_POLL_MASK;
 
 impl Emitter<'_, '_> {
     pub(super) fn poll(&mut self, reason: mir::PollReason, labels: &[String]) -> Result<(), Error> {
@@ -90,72 +89,33 @@ impl Emitter<'_, '_> {
     }
 
     fn poll_loop(&mut self, normal: &str) -> Result<(), Error> {
-        let llam = self.module.runtime == Runtime::Llam;
-        let handoff = llam && self.module.linux_x86_64;
-        let counter = self.poll_budget(normal, handoff);
-        if llam {
+        self.poll_budget(normal);
+        if self.module.runtime == Runtime::Llam {
             self.module.declare(
                 "llam_task_safepoint",
                 "declare void @llam_task_safepoint()".into(),
             )?;
-            if handoff {
-                self.schedule_loop(&counter)?;
-            } else {
-                self.ir.line("call void @llam_task_safepoint()".into());
-            }
+            self.ir.line("call void @llam_task_safepoint()".into());
         }
         Ok(())
     }
 
-    fn poll_budget(&mut self, normal: &str, handoff: bool) -> String {
+    fn poll_budget(&mut self, normal: &str) {
         // Every loop site has a bounded interval. Storage and initialization
         // live in the function entry, never on a backedge or in a callee.
         let counter = self.ir.alloca(2, 2);
         let _ = writeln!(self.ir.allocations, "  store i16 0, ptr {counter}, align 2");
         let old = self.ir.temp(format!("load i16, ptr {counter}, align 2"));
         let incremented = self.ir.temp(format!("add i16 {old}, 1"));
-        let (next, poll) = if handoff {
-            (
-                incremented,
-                self.ir.temp(format!("and i16 {old}, {LOOP_POLL_MASK}")),
-            )
-        } else {
-            (
-                self.ir
-                    .temp(format!("and i16 {incremented}, {LOOP_POLL_MASK}")),
-                old.clone(),
-            )
-        };
+        let next = self
+            .ir
+            .temp(format!("and i16 {incremented}, {LOOP_POLL_MASK}"));
         self.ir
             .line(format!("store i16 {next}, ptr {counter}, align 2"));
-        let due = self.ir.temp(format!("icmp eq i16 {poll}, 0"));
+        let due = self.ir.temp(format!("icmp eq i16 {old}, 0"));
         let check = self.ir.fresh("poll_due");
         self.ir
             .line(format!("br i1 {due}, label %{check}, label %{normal}"));
         self.ir.start(&check);
-        old
-    }
-
-    fn schedule_loop(&mut self, counter: &str) -> Result<(), Error> {
-        self.module
-            .declare("llam_yield", "declare void @llam_yield()".into())?;
-        // Give a spinning task's peers a bounded opportunity to run even
-        // when the runtime's pressure-aware safepoint keeps it active.
-        let handoff = self.ir.fresh("poll_yield");
-        let safepoint = self.ir.fresh("poll_safepoint");
-        let observe = self.ir.fresh("poll_observe_cancel");
-        let due = self
-            .ir
-            .temp(format!("icmp eq i16 {counter}, {LOOP_HANDOFF_TICK}"));
-        self.ir
-            .line(format!("br i1 {due}, label %{handoff}, label %{safepoint}"));
-        self.ir.start(&handoff);
-        self.ir.line("call void @llam_yield()".into());
-        self.ir.line(format!("br label %{observe}"));
-        self.ir.start(&safepoint);
-        self.ir.line("call void @llam_task_safepoint()".into());
-        self.ir.line(format!("br label %{observe}"));
-        self.ir.start(&observe);
-        Ok(())
     }
 }

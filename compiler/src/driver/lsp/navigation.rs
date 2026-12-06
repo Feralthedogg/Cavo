@@ -1,9 +1,12 @@
-use super::{FileId, SourceFile, Span, quote, range, workspace::Workspace};
+use super::{FileId, SourceFile, Span, projects::Projects, quote, range, workspace::Workspace};
 use crate::{
     hir::{self, DefId, ExprKind},
     types::{Ty, TyId},
 };
-use std::{borrow::Cow, collections::BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 pub(super) struct Target {
     pub reference: Span,
@@ -29,23 +32,38 @@ impl Definition<'_> {
     }
 }
 
-impl Workspace {
-    pub fn references(&self, cursor: Span, include_declaration: bool) -> String {
-        let Some(sites) = self.reference_sites(cursor, include_declaration) else {
-            return "[]".into();
-        };
-        let locations = sites
-            .into_iter()
-            .filter_map(|(file, start, end)| {
-                let uri = self.uri(file)?;
-                let source = self.source(file)?;
-                let range = range(source, Span::new(source.id, start, end));
-                Some(format!(r#"{{"uri":{},"range":{range}}}"#, quote(uri)))
-            })
-            .collect::<Vec<_>>();
-        format!("[{}]", locations.join(","))
+pub(super) fn references(
+    projects: &Projects,
+    uri: &str,
+    declaration: Span,
+    include_declaration: bool,
+) -> Option<String> {
+    let workspace = projects.workspace()?;
+    let source = workspace.source(workspace.file(uri)?)?;
+    let mut sites = BTreeMap::new();
+    for (workspace, file) in projects.analyses(uri) {
+        if workspace.source(file)?.text() != source.text() {
+            continue;
+        }
+        for (file, start, end) in
+            workspace.reference_sites(uri, declaration, include_declaration)?
+        {
+            sites
+                .entry((workspace.uri(file)?, start, end))
+                .or_insert(workspace.source(file)?);
+        }
     }
+    let locations = sites
+        .into_iter()
+        .map(|((uri, start, end), source)| {
+            let selection = range(source, Span::new(source.id, start, end));
+            format!(r#"{{"uri":{},"range":{selection}}}"#, quote(uri))
+        })
+        .collect::<Vec<_>>();
+    Some(format!("[{}]", locations.join(",")))
+}
 
+impl Workspace {
     pub(super) fn target_at(&self, cursor: Span) -> Option<(&Self, Target)> {
         let (view, point) = self.view(cursor);
         let target = view.reference(view.program.as_ref()?, point.file, point.start)?;
@@ -54,28 +72,25 @@ impl Workspace {
 
     pub(super) fn reference_sites(
         &self,
-        cursor: Span,
+        uri: &str,
+        declaration: Span,
         include_declaration: bool,
     ) -> Option<BTreeSet<(FileId, u32, u32)>> {
-        let (view, target) = self.target_at(cursor)?;
-        let (uri, source, declaration) = self.project(view, target.definition?)?;
+        let file = self.file(uri)?;
+        let source = self.source(file)?;
+        let name = source
+            .text()
+            .get(declaration.start as usize..declaration.end as usize)?;
         let mut uses = BTreeSet::new();
         for view in self.views() {
-            let Some(file) = view.file(uri) else { continue };
-            let point = view.point_for_current(self, file, declaration.start);
-            let Some((program, definition)) = point.and_then(|point| {
-                let program = view.program.as_ref()?;
-                let definition = view.reference(program, file, point)?.definition?;
-                Some((program, definition))
-            }) else {
+            let Some(program) = view.program.as_ref() else {
                 continue;
             };
-            if !self
-                .project(view, definition)
-                .is_some_and(|(found, _, span)| found == uri && span == declaration)
-            {
+            // A shorthand can also name a field at the declaration's span.
+            // Preserve the resolved binding when looking in the other view.
+            let Some(definition) = self.span_in_view(view, uri, declaration) else {
                 continue;
-            }
+            };
             for (file, start, end) in view.uses_of(program, definition) {
                 let Some((uri, _, span)) = self.project(view, Span::new(file, start, end)) else {
                     continue;
@@ -85,9 +100,8 @@ impl Workspace {
             }
         }
         if include_declaration {
-            uses.insert((self.file(uri)?, declaration.start, declaration.end));
+            uses.insert((file, declaration.start, declaration.end));
         }
-        let name = source.slice(declaration);
         uses.retain(|&(file, start, end)| {
             self.source(file)
                 .and_then(|s| s.text().get(start as usize..end as usize))
@@ -100,6 +114,18 @@ impl Workspace {
         let mut uses = BTreeSet::new();
         let key = |span: Span| (span.file, span.start, span.end);
         if let Some(resolved) = &self.compilation.navigation {
+            let first = Span::new(definition.file, 0, 0);
+            let last = Span::new(definition.file, u32::MAX, u32::MAX);
+            uses.extend(
+                resolved
+                    .locals
+                    .range(first..=last)
+                    .filter_map(|(&site, local)| {
+                        (resolved.local_definition(local.definition) == definition
+                            && site != definition)
+                            .then_some(key(site))
+                    }),
+            );
             uses.extend(resolved.definitions.iter().filter_map(|(&site, &id)| {
                 (program.definitions[id].span == definition && site != definition)
                     .then_some(key(site))
@@ -126,10 +152,7 @@ impl Workspace {
             for expression in &function.expressions {
                 if !matches!(
                     expression.kind,
-                    ExprKind::Local(_)
-                        | ExprKind::Definition(_)
-                        | ExprKind::Field { .. }
-                        | ExprKind::DynCall { .. }
+                    ExprKind::Definition(_) | ExprKind::Field { .. } | ExprKind::DynCall { .. }
                 ) {
                     continue;
                 }
@@ -235,6 +258,21 @@ impl Workspace {
                 .find(|(span, _)| contains(**span, file, offset))
         }) {
             return Some(field_target(*span, field.definition, field.ty));
+        }
+        if let Some(navigation) = &self.compilation.navigation
+            && let Some((&span, local)) = navigation
+                .locals
+                .range(..=Span::new(file, offset, u32::MAX))
+                .next_back()
+            && contains(span, file, offset)
+        {
+            return Some(Target {
+                reference: span,
+                definition: Some(navigation.local_definition(local.definition)),
+                id: None,
+                callable: None,
+                ty: local.ty,
+            });
         }
         let typed = target(program, file, offset);
         let resolved = self.compilation.navigation.as_ref().and_then(|references| {

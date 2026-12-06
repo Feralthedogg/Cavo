@@ -220,13 +220,13 @@ fn collect_identity_failures(
             .is_some_and(|c| c.affinity);
         let direct = direct.contains(&id);
         let spawned = spawned.contains(&id);
-        if affinity && direct && !spawned && !protected {
-            affinity_failures.push(expression.span);
-        }
         let use_kind = if spawned {
             CallableUse::Spawn
         } else if direct {
-            CallableUse::Direct
+            if affinity && !protected {
+                affinity_failures.push(expression.span);
+            }
+            continue;
         } else {
             CallableUse::Value
         };
@@ -239,7 +239,6 @@ fn collect_identity_failures(
 #[derive(Clone, Copy)]
 enum CallableUse {
     Value,
-    Direct,
     Spawn,
 }
 
@@ -254,7 +253,7 @@ fn requires_direct_identity(
         unreachable!("definition identity")
     };
     let item = context.definition(definition);
-    let boundary = has_required_contract(&context.program, definition)
+    let boundary = hir::function_values::has_required_contract(&context.program, definition)
         || item.foreign_abi.is_some()
         || context
             .program
@@ -265,7 +264,6 @@ fn requires_direct_identity(
         return false;
     }
     match use_kind {
-        CallableUse::Direct => false,
         CallableUse::Value => {
             !(affinity
                 && !boundary
@@ -321,8 +319,4 @@ fn collect_callee(function: &hir::Function, mut id: hir::ExprId, sites: &mut Has
             _ => return,
         }
     }
-}
-
-fn has_required_contract(program: &hir::Program, definition: DefId) -> bool {
-    hir::function_values::has_required_contract(program, definition)
 }

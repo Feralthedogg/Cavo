@@ -1,5 +1,5 @@
 use super::*;
-use crate::local::memory::{MemoryLoan, MemoryOrigin, MemoryPlace, MemoryValue, MemoryWrite};
+use crate::local::{MemoryLoan, MemoryOrigin, MemoryPlace, MemoryValue, MemoryWrite};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]

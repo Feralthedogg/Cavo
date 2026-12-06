@@ -70,7 +70,7 @@ fn assertion_instances(
 ) -> Vec<(DefId, Vec<GenericArg>, Span)> {
     let mut instances = Vec::new();
     let mut seen = HashSet::new();
-    for ty in program.types.values() {
+    for (_, ty) in program.types.interned_types() {
         if let Ty::Named {
             definition,
             arguments,

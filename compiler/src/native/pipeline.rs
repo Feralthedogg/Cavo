@@ -1,5 +1,5 @@
 use super::*;
-use crate::build_cache::{timing, trace, workers};
+use crate::build_cache::{collect_worker_results, timing, trace, workers};
 use std::ffi::OsString;
 use std::thread;
 mod objects;
@@ -108,7 +108,10 @@ pub(super) fn build_package(
         options,
         Some(&incremental),
     );
-    if split && let Err(error) = &result {
+    if split
+        && let Err(error) = &result
+        && error.may_need_wider_unit()
+    {
         // The whole-module pipeline remains available for object shapes that
         // a target's machine qualification cannot admit across a linker edge.
         if trace() {
@@ -280,27 +283,18 @@ fn compile_input(
 ) -> Result<RuntimeSupport, Error> {
     let optimized = scratch.file("optimized.ll");
     let instrument = tools.sanitizer.uses_fibers();
-    optimize(
-        tools,
-        sdk.filter(|_| !instrument),
-        input,
-        &optimized,
-        optimization,
-    )?;
+    optimize(tools, sdk, input, &optimized, optimization)?;
     // Default MIR roots include checked std bodies. Only surviving helper
     // calls require I/O linkage, host state or a SIGPIPE policy change.
-    let x86_64 = tools.target.starts_with("x86_64-");
-    let support = retained_support(&read_optimized_ir(
-        &optimized,
-        sdk.is_some() && !instrument,
-        x86_64,
-    )?);
+    let support = retained_support(
+        &std::fs::read_to_string(&optimized)
+            .map_err(|error| failure("E-LLVM-TOOL", error.to_string()))?,
+    );
     let input = instrument_ir(tools, sdk, scratch, optimized)?;
     let qualified;
     let input = if let Some(sdk) = sdk.filter(|_| instrument) {
         qualified = scratch.file("instrumented-qualified.ll");
         qualify_optimized(tools, sdk, &input, &qualified)?;
-        drop(read_optimized_ir(&qualified, true, x86_64)?);
         &qualified
     } else {
         &input
@@ -434,10 +428,12 @@ fn compile_units(
                 })
             })
             .collect();
-        handles
-            .into_iter()
-            .map(|job| job.join().expect("native object compiler panicked"))
-            .collect::<Result<Vec<_>, _>>()
+        collect_worker_results(
+            handles
+                .into_iter()
+                .map(|job| job.join().expect("native object compiler panicked")),
+            |error| !error.may_need_wider_unit(),
+        )
     })?;
     let mut ordered: Vec<Option<PackageObject>> = (0..units.len()).map(|_| None).collect();
     for (index, object) in batches.into_iter().flatten() {
@@ -696,7 +692,8 @@ fn optimize(
     output: &Path,
     optimization: Optimization,
 ) -> Result<(), Error> {
-    let optimized = if sdk.is_some() {
+    let qualify = sdk.filter(|_| !tools.sanitizer.uses_fibers());
+    let optimized = if qualify.is_some() {
         output.with_extension("pre.ll")
     } else {
         output.into()
@@ -704,7 +701,7 @@ fn optimize(
     // Promote locals used only by loads and stores so facts such as a
     // masked cast's zero high bits reach the simplifier in debug builds.
     // The managed pipeline simplifies the resulting CFG after qualification.
-    let debug_passes = match (optimization, sdk.is_some()) {
+    let debug_passes = match (optimization, qualify.is_some()) {
         (Optimization::O0, true) => "function(mem2reg,instsimplify),",
         (Optimization::O0, false) => "function(mem2reg,instsimplify,simplifycfg),",
         (Optimization::O2, _) => "",
@@ -721,14 +718,13 @@ fn optimize(
         "-o".into(),
         optimized.as_os_str().into(),
     ];
-    if sdk.is_some() && tools.target.starts_with("x86_64-") {
-        // SimplifyCFG can encode cases as a shifted bit mask. The x86
-        // backend selects BT for the ensuing branch, outside LLAM 3.0.1's
-        // managed machine profile.
-        args.push("-switch-to-lookup=false".into());
+    if sdk.is_some() {
+        // Report a large local in its source function. Final machine frames
+        // still need checking after inlining, spills and alignment.
+        args.push(format!("-inline-max-stacksize={}", super::frames::FRAME_LIMIT).into());
     }
     tools.invoke("opt", args, false)?;
-    if let Some(sdk) = sdk {
+    if let Some(sdk) = qualify {
         qualify_optimized(tools, sdk, &optimized, output)?;
     }
     Ok(())
@@ -740,7 +736,6 @@ fn qualify_optimized(
     input: &Path,
     output: &Path,
 ) -> Result<(), Error> {
-    super::intrinsics::legalize(input)?;
     // Loading the plugin only for its named pass avoids the automatic
     // OptimizerLast hook and qualifies the module exactly once at O0/O2.
     tools.invoke(
@@ -759,109 +754,6 @@ fn qualify_optimized(
     Ok(())
 }
 
-fn read_optimized_ir(path: &Path, qualified: bool, x86_64: bool) -> Result<String, Error> {
-    let text = std::fs::read_to_string(path).map_err(|e| failure("E-LLVM-TOOL", e.to_string()))?;
-    if !qualified {
-        return Ok(text);
-    }
-    // Preserve distinct target sites through IR optimization and qualification.
-    // LLVM 23's MIR reader rejects the call flags it emits for nomerge.
-    let without_nomerge = strip_nomerge_ir(&text);
-    // SimplifyCFG in LLAM's IR pipeline can introduce packed predicate
-    // bitcasts. Legalize the final x86 IR before instruction selection.
-    let x86 = x86_64
-        .then(|| super::x86_ir::legalize(without_nomerge.as_deref().unwrap_or(&text)))
-        .flatten();
-    if let Some(rewritten) = x86.or(without_nomerge) {
-        std::fs::write(path, &rewritten).map_err(|e| failure("E-LLVM-TOOL", e.to_string()))?;
-        return Ok(rewritten);
-    }
-    Ok(text)
-}
-
-fn strip_nomerge_ir(text: &str) -> Option<String> {
-    if !text.contains("nomerge") {
-        return None;
-    }
-    let mut removed_groups = std::collections::HashSet::new();
-    let mut changed = false;
-    let mut pass1 = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        if let Some(group) = parse_attribute_group(line)
-            && let Some(rewritten) = rewrite_attribute_group(group.0, group.1, line.ends_with('\n'))
-        {
-            changed = true;
-            if rewritten.is_empty() {
-                removed_groups.insert(group.0);
-            } else {
-                pass1.push_str(&rewritten);
-            }
-            continue;
-        }
-        pass1.push_str(line);
-    }
-    if !changed {
-        return None;
-    }
-    if removed_groups.is_empty() {
-        return Some(pass1);
-    }
-    let mut pass2 = String::with_capacity(pass1.len());
-    for line in pass1.split_inclusive('\n') {
-        if line.starts_with("define ") || line.starts_with("declare ") || line.contains(" call ") {
-            strip_group_ref(line, &removed_groups, &mut pass2);
-        } else {
-            pass2.push_str(line);
-        }
-    }
-    Some(pass2)
-}
-
-fn parse_attribute_group(line: &str) -> Option<(&str, &str)> {
-    let rest = line.strip_prefix("attributes ")?;
-    let (group, body) = rest.split_once(" = {")?;
-    let body = body.trim_end_matches('\n').strip_suffix('}')?;
-    Some((group, body))
-}
-
-fn rewrite_attribute_group(group: &str, body: &str, newline: bool) -> Option<String> {
-    let tokens: Vec<&str> = body.split_whitespace().collect();
-    if !tokens.contains(&"nomerge") {
-        return None;
-    }
-    let remaining: Vec<&str> = tokens
-        .into_iter()
-        .filter(|&token| token != "nomerge")
-        .collect();
-    if remaining.is_empty() {
-        return Some(String::new());
-    }
-    let end = if newline { "\n" } else { "" };
-    Some(format!(
-        "attributes {group} = {{ {} }}{end}",
-        remaining.join(" ")
-    ))
-}
-
-fn strip_group_ref(line: &str, removed: &std::collections::HashSet<&str>, output: &mut String) {
-    let trimmed = line.trim_end_matches('\n');
-    let newline = if line.ends_with('\n') { "\n" } else { "" };
-    let (head, suffix) = if let Some(prefix) = trimmed.strip_suffix(" {") {
-        (prefix, " {")
-    } else {
-        (trimmed, "")
-    };
-    if let Some((before, token)) = head.rsplit_once(' ')
-        && removed.contains(token)
-    {
-        output.push_str(before);
-        output.push_str(suffix);
-        output.push_str(newline);
-        return;
-    }
-    output.push_str(line);
-}
-
 fn object_file(
     tools: &Tools,
     sdk: Option<&sdk::Sdk>,
@@ -873,13 +765,7 @@ fn object_file(
     if let Some(sdk) = sdk {
         let machine = scratch.file("program.mir");
         let labelled = scratch.file("labelled.mir");
-        let mut args = managed_machine_arguments(tools, input, &machine, optimization);
-        args.push("-stop-after=unpack-mi-bundles".into());
-        tools.invoke("llc", args, true)?;
-        super::frames::check(&machine)?;
-        if tools.target.starts_with("x86_64") {
-            super::machine::legalize_managed_x86(&machine, tools.target.contains("windows"))?;
-        }
+        prepare_managed_machine(tools, sdk, input, &machine, optimization)?;
         let mut args = managed_machine_arguments(tools, &machine, &labelled, optimization);
         args.extend([
             format!("-load={}", sdk.plugin().display()).into(),
@@ -901,6 +787,44 @@ fn object_file(
         let mut args = machine_arguments(tools, input, output, optimization);
         args.push("-filetype=obj".into());
         tools.invoke("llc", args, false)?;
+    }
+    Ok(())
+}
+
+fn prepare_managed_machine(
+    tools: &Tools,
+    sdk: &sdk::Sdk,
+    input: &Path,
+    machine: &Path,
+    optimization: Optimization,
+) -> Result<(), Error> {
+    let mut args = managed_machine_arguments(tools, input, machine, optimization);
+    args.push("-stop-after=unpack-mi-bundles".into());
+    tools.invoke("llc", args, true)?;
+    let text = std::fs::read_to_string(machine)
+        .map_err(|error| failure("E-LLVM-MACHINE", error.to_string()))?;
+    super::frames::check(&text)?;
+    if text.contains(" nomerge ") {
+        // Keep separate return PCs through LLVM's block layout. The pinned
+        // SDK removes only the printer flag LLVM 23 cannot read back.
+        tools::run(
+            Path::new("python3"),
+            [
+                "-I".into(),
+                "-B".into(),
+                "-c".into(),
+                concat!(
+                    "import sys\nfrom pathlib import Path\n",
+                    "sys.path.append(sys.argv[1])\n",
+                    "from managed_driver import normalize_mir_flags\n",
+                    "normalize_mir_flags(Path(sys.argv[2]))\n",
+                )
+                .into(),
+                sdk.root.join("libexec/llam").into_os_string(),
+                machine.as_os_str().to_owned(),
+            ],
+            false,
+        )?;
     }
     Ok(())
 }
@@ -938,13 +862,11 @@ fn managed_machine_arguments(
     let mut arguments = machine_arguments(tools, input, output, optimization);
     match tools.target.split('-').next() {
         Some("aarch64" | "arm64") => {
-            // The managed profile admits baseline Armv8 and LSE instructions.
-            // Keep RCpc loads disabled on hosts whose defaults enable them.
-            arguments.push("-mattr=+lse,-rcpc,-rcpc-immo".into());
+            // The producer records RCpc loads in the image's ISA requirement.
+            arguments.push("-mattr=+lse,-rcpc-immo".into());
         }
-        Some("x86_64") => {
-            // LLVM also lowers groups of switch cases directly to BT in ISel.
-            arguments.push("-min-bit-test-cmps=4294967295".into());
+        Some("x86_64") if tools.target.contains("-apple-") => {
+            arguments.push("-mcpu=x86-64".into());
         }
         _ => {}
     }
@@ -1025,32 +947,80 @@ fn managed_entry_count(report: &str) -> Result<u64, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::strip_nomerge_ir;
+    const X86_BIT_EXTRACTION: &str = "\
+target triple = \"x86_64-unknown-linux-gnu\"
+
+define i32 @bit32(i32 %word, i32 %index) {
+  %shift = lshr i32 %word, %index
+  %bit = trunc i32 %shift to i1
+  %result = zext i1 %bit to i32
+  ret i32 %result
+}
+define i32 @bit64(i64 %word, i64 %index) {
+  %shift = ashr i64 %word, %index
+  %bit = trunc i64 %shift to i1
+  %result = zext i1 %bit to i32
+  ret i32 %result
+}
+define i32 @mask128(i128 %word, i128 %index) {
+  %mask = shl i128 1, %index
+  %masked = and i128 %word, %mask
+  %bit = icmp ne i128 %masked, 0
+  %result = zext i1 %bit to i32
+  ret i32 %result
+}
+define i32 @bit128(i128 %word, i128 %index) {
+  %shift = lshr i128 %word, %index
+  %bit = trunc i128 %shift to i1
+  %result = zext i1 %bit to i32
+  ret i32 %result
+}
+";
 
     #[test]
-    fn strip_nomerge_removes_sole_and_mixed_attribute_groups_safely() {
-        let ir = concat!(
-            "declare ptr @__llam_managed_target(ptr) #0\n",
-            "define hidden i32 @caller() #1 {\n",
-            "  %a = notail call i32 @fn_a.llam.body() #0\n",
-            "  %b = notail call i32 @fn_b.llam.body() #10\n",
-            "  ret i32 %a\n",
-            "}\n",
-            "attributes #0 = { nomerge }\n",
-            "attributes #1 = { noinline nomerge }\n",
-            "attributes #10 = { noinline }\n",
-        );
-        let expected = concat!(
-            "declare ptr @__llam_managed_target(ptr)\n",
-            "define hidden i32 @caller() #1 {\n",
-            "  %a = notail call i32 @fn_a.llam.body()\n",
-            "  %b = notail call i32 @fn_b.llam.body() #10\n",
-            "  ret i32 %a\n",
-            "}\n",
-            "attributes #1 = { noinline }\n",
-            "attributes #10 = { noinline }\n",
-        );
-        assert_eq!(strip_nomerge_ir(ir).as_deref(), Some(expected));
-        assert_eq!(strip_nomerge_ir(expected), None);
+    fn direct_bit_extraction_passes_managed_x86_object_verification() {
+        use super::{Optimization, Path, Tools, compile_ir, run_verifier, scratch, sdk};
+        use crate::native::Options;
+
+        let options = Options::default();
+        let discovered = Tools::discover(&options)
+            .and_then(|tools| sdk::Sdk::load(&options).map(|sdk| (tools, sdk)));
+        let (mut tools, sdk) = match discovered {
+            Ok(pair) => pair,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("CAVO_NATIVE_REQUIRED").is_none()
+                        && std::env::var_os("CAVO_MANAGED_REQUIRED").is_none(),
+                    "{error}"
+                );
+                return;
+            }
+        };
+        let targets = tools
+            .invoke("llc", vec!["--version".into()], false)
+            .unwrap();
+        if !targets
+            .lines()
+            .any(|line| line.trim_start().starts_with("x86-64 "))
+        {
+            return;
+        }
+        tools.target = "x86_64-unknown-linux-gnu".into();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target");
+        std::fs::create_dir_all(&root).unwrap();
+        let scratch = scratch::Scratch::new(&root).unwrap();
+        for optimization in [Optimization::O0, Optimization::O2] {
+            let output = scratch.file("bits.o");
+            compile_ir(
+                &tools,
+                Some(&sdk),
+                &scratch,
+                X86_BIT_EXTRACTION,
+                &output,
+                optimization,
+            )
+            .unwrap();
+            run_verifier(&sdk, &output, Some("--verify-object")).unwrap();
+        }
     }
 }

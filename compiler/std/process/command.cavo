@@ -20,15 +20,15 @@ pub struct Command {
 
 @effects(alloc, write_memory, free_memory, poll, cancel)
 Result<String, Error> command_text(&str text, usize index) {
-    if (std::str::contains(text, "\0")) { return Result::Err(Error::InteriorNul(index)); }
-    return Result::Ok(String::from_str(text)?);
+    if (std::str::contains(text, "\0")) { return Err(Error::InteriorNul(index)); }
+    return Ok(String::from_str(text)?);
 }
 
 impl Command {
     @effects(alloc, write_memory, free_memory, poll, cancel)
     pub Result<Self, Error> new(&str program) {
-        if (std::str::is_empty(program)) { return Result::Err(Error::EmptyProgram); }
-        return Result::Ok(Self {
+        if (std::str::is_empty(program)) { return Err(Error::EmptyProgram); }
+        return Ok(Self {
             program: command_text(program, 0)?,
             arguments: Vec::new(), directory: String::new(),
             input: CommandInput::File(String::new()), environment: Vec::new(),
@@ -38,23 +38,23 @@ impl Command {
     @effects(alloc, write_memory, free_memory, poll, cancel)
     pub Result<void, Error> arg(&mut self, &str argument) {
         usize count = self.arguments.len();
-        if (count == MAX_ARGUMENTS) { return Result::Err(Error::TooManyArguments); }
+        if (count == MAX_ARGUMENTS) { return Err(Error::TooManyArguments); }
         auto stored = command_text(argument, count + 1)?;
-        if (self.arguments.push(move stored).is_err()) { return Result::Err(Error::Allocation); }
-        return Result::Ok(());
+        if (self.arguments.push(move stored).is_err()) { return Err(Error::Allocation); }
+        return Ok(());
     }
 
     @effects(alloc, write_memory, free_memory, poll, cancel)
     pub Result<void, Error> cwd(&mut self, &str directory) {
         auto previous = mem::replace(&mut self.directory, command_text(directory, 0)?);
-        return Result::Ok(());
+        return Ok(());
     }
 
     // Set a file for stdin or pass an empty path to inherit the stream.
     @effects(alloc, write_memory, free_memory, poll, cancel)
     pub Result<void, Error> stdin(&mut self, &str file) {
         auto previous = mem::replace(&mut self.input, CommandInput::File(command_text(file, 0)?));
-        return Result::Ok(());
+        return Ok(());
     }
 
     // Copy bytes into the command. An empty slice supplies immediate EOF.
@@ -63,13 +63,13 @@ impl Command {
         auto stored = Vec::<u8>::new();
         std::vec::extend_bytes(&mut stored, input, 0, slice::len(input))?;
         auto previous = mem::replace(&mut self.input, CommandInput::Bytes(move stored));
-        return Result::Ok(());
+        return Ok(());
     }
 
     @effects(alloc, write_memory, free_memory, poll, cancel)
     pub Result<void, Error> env(&mut self, &str key, &str value) {
         auto entry = environment_key(key)?;
-        if (std::str::contains(value, "\0")) { return Result::Err(Error::InteriorNul(0)); }
+        if (std::str::contains(value, "\0")) { return Err(Error::InteriorNul(0)); }
         entry.push_str("=")?;
         entry.push_str(value)?;
         return self.add_environment(move entry);
@@ -83,9 +83,9 @@ impl Command {
 
     @effects(alloc, write_memory, free_memory, poll, cancel)
     Result<void, Error> add_environment(&mut self, String entry) {
-        if (self.environment.len() == MAX_ARGUMENTS) { return Result::Err(Error::TooManyArguments); }
-        if (self.environment.push(move entry).is_err()) { return Result::Err(Error::Allocation); }
-        return Result::Ok(());
+        if (self.environment.len() == MAX_ARGUMENTS) { return Err(Error::TooManyArguments); }
+        if (self.environment.push(move entry).is_err()) { return Err(Error::Allocation); }
+        return Ok(());
     }
 
     @effects(alloc, write_memory, free_memory, poll, cancel)
@@ -96,19 +96,19 @@ impl Command {
         match (self.input) {
             CommandInput::File(ref path) => { append_argument(&mut data, path.as_str(), 0)?; },
             CommandInput::Bytes(_) => { append_argument(&mut data, "", 0)?; },
-        };
+        }
         encode_strings(&mut data, self.environment.as_slice())?;
         append_argument(&mut data, "", 0)?;
         append_argument(&mut data, self.program.as_str(), 0)?;
         encode_strings(&mut data, self.arguments.as_slice())?;
-        return Result::Ok(move data);
+        return Ok(move data);
     }
 
     @effects(io::OsStream, alloc, free_memory)
     pub Result<ExitStatus, Error> status(&self) {
         auto data = self.encode()?;
         return match (self.input) {
-            CommandInput::File(_) => status_encoded(data.as_slice(), std::str::as_bytes(""), false),
+            CommandInput::File(_) => status_encoded(data.as_slice(), b"", false),
             CommandInput::Bytes(ref bytes) => status_encoded(data.as_slice(), bytes.as_slice(), true),
         };
     }
@@ -118,10 +118,10 @@ impl Command {
 
     @effects(io::OsStream, alloc, free_memory)
     pub Result<Output, Error> output_with_limit(&self, usize limit) {
-        if (limit > MAX_CAPTURE_BYTES) { return Result::Err(Error::OutputLimit); }
+        if (limit > MAX_CAPTURE_BYTES) { return Err(Error::OutputLimit); }
         auto data = self.encode()?;
         return match (self.input) {
-            CommandInput::File(_) => output_encoded(data.as_slice(), std::str::as_bytes(""), false, limit),
+            CommandInput::File(_) => output_encoded(data.as_slice(), b"", false, limit),
             CommandInput::Bytes(ref bytes) => output_encoded(data.as_slice(), bytes.as_slice(), true, limit),
         };
     }
@@ -130,7 +130,7 @@ impl Command {
 @effects(alloc, write_memory, free_memory, poll, cancel)
 Result<String, Error> environment_key(&str key) {
     if (std::str::is_empty(key) || std::str::contains(key, "=")) {
-        return Result::Err(Error::Os(io::Error { code: io::INVALID_TRANSFER, written: 0 }));
+        return Err(Error::Os(io::Error { code: io::INVALID_TRANSFER, written: 0 }));
     }
     return command_text(key, 0);
 }
@@ -140,5 +140,5 @@ Result<void, Error> encode_strings(&mut Vec<u8> output, &[String] entries) {
     for (usize i = 0; i < slice::len(entries); i += 1) {
         append_argument(output, entries[i].as_str(), i + 1)?;
     }
-    return Result::Ok(());
+    return Ok(());
 }

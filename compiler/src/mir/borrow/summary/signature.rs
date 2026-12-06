@@ -55,7 +55,7 @@ impl Frame {
     pub fn declaration(
         definition: hir::DefId,
         hir: &hir::Program,
-        properties: &Properties,
+        properties: &Structural,
     ) -> Self {
         let signature = hir
             .types
@@ -88,7 +88,7 @@ impl Frame {
         parameters: &[TyId],
         result: TyId,
         hir: &hir::Program,
-        properties: &Properties,
+        properties: &Structural,
     ) -> Self {
         let mut frame = Self {
             inputs: Vec::new(),
@@ -132,7 +132,7 @@ impl Frame {
         ty: TyId,
         position: Position,
         hir: &hir::Program,
-        properties: &Properties,
+        properties: &Structural,
     ) {
         if position.path.len() >= 64 || self.inputs.len() >= 128 {
             self.complete = false;
@@ -181,7 +181,7 @@ impl Frame {
         ty: TyId,
         position: Position,
         hir: &hir::Program,
-        properties: &Properties,
+        properties: &Structural,
     ) {
         let Ty::Reference {
             inner,
@@ -223,7 +223,7 @@ impl Frame {
         arguments: (Region, TyId),
         position: Position,
         hir: &hir::Program,
-        properties: &Properties,
+        properties: &Structural,
     ) {
         let (scope, result) = arguments;
         if let Some(parent) = position.parent {
@@ -255,7 +255,7 @@ impl Frame {
     fn requirements(
         ty: TyId,
         hir: &hir::Program,
-        properties: &Properties,
+        properties: &Structural,
     ) -> (Vec<Requirement>, bool) {
         let mut result = Vec::new();
         let mut complete = true;
@@ -366,7 +366,7 @@ impl Storage {
 pub(in crate::mir::borrow) fn children(
     ty: TyId,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
 ) -> Option<Vec<(Vec<Step>, TyId)>> {
     if let Some(element) = crate::vector::element(hir, ty) {
         return Some(vec![(vec![Step::Element], element)]);
@@ -422,7 +422,7 @@ pub(in crate::mir::borrow) fn children(
 pub(in crate::mir::borrow) fn contains_origin_cell(
     ty: TyId,
     hir: &hir::Program,
-    properties: &Properties,
+    properties: &Structural,
 ) -> bool {
     let mut pending = vec![ty];
     let mut seen = BTreeSet::new();

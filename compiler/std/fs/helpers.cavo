@@ -16,18 +16,18 @@ Result<path::PathBuf, ReadTextError> query_path(&str name, i32 operation) {
     u8[4096] buffer = [0; 4096];
     usize used = 0;
     i32 status = path_job(name, "", operation, &mut buffer, &mut used);
-    if (status != 0) { return Result::Err(ReadTextError::Io(path_error(status))); }
+    if (status != 0) { return Err(ReadTextError::Io(path_error(status))); }
     auto prefix = match (slice::range(&buffer, 0, used)) {
-        Option::Some(bytes) => bytes,
-        Option::None => { return Result::Err(ReadTextError::Io(path_error(io::INVALID_TRANSFER))); },
+        .Some(bytes) => bytes,
+        .None => { return Err(ReadTextError::Io(path_error(io::INVALID_TRANSFER))); },
     };
     auto text = match (std::str::from_utf8(prefix)) {
-        Result::Ok(text) => text,
-        Result::Err(error) => { return Result::Err(ReadTextError::Utf8(error)); },
+        .Ok(text) => text,
+        .Err(error) => { return Err(ReadTextError::Utf8(error)); },
     };
     return match (path::PathBuf::from_str(text)) {
-        Result::Ok(path) => Result::Ok(move path),
-        Result::Err(_) => Result::Err(ReadTextError::Io(path_error(io::BUFFER_ALLOCATION_FAILED))),
+        .Ok(path) => Ok(move path),
+        .Err(_) => Err(ReadTextError::Io(path_error(io::BUFFER_ALLOCATION_FAILED))),
     };
 }
 
@@ -45,8 +45,8 @@ Result<void, io::Error> directory_job(&str name, i32 operation) {
     u8[0] unused = [];
     usize used = 0;
     i32 status = path_job(name, "", operation, &mut unused, &mut used);
-    if (status != 0) { return Result::Err(path_error(status)); }
-    return Result::Ok(());
+    if (status != 0) { return Err(path_error(status)); }
+    return Ok(());
 }
 
 @effects(io::OsStream)
@@ -60,13 +60,13 @@ pub Result<LinkMetadata, io::Error> symlink_metadata(&str name) {
     u8[9] encoded = [0; 9];
     usize used = 0;
     i32 status = path_job(name, "", 5, &mut encoded, &mut used);
-    if (status != 0) { return Result::Err(path_error(status)); }
-    if (used != 9) { return Result::Err(path_error(io::INVALID_TRANSFER)); }
+    if (status != 0) { return Err(path_error(status)); }
+    if (used != 9) { return Err(path_error(io::INVALID_TRANSFER)); }
     u64 size = bytes::from_le_bytes_u64([
         encoded[0], encoded[1], encoded[2], encoded[3], encoded[4], encoded[5], encoded[6], encoded[7],
     ]);
     u8 kind = encoded[8];
-    return Result::Ok(LinkMetadata { size, is_file: kind == 1, is_dir: kind == 2, is_symlink: kind == 4 });
+    return Ok(LinkMetadata { size, is_file: kind == 1, is_dir: kind == 2, is_symlink: kind == 4 });
 }
 
 @effects(io::OsStream)
@@ -74,29 +74,29 @@ pub Result<u64, io::Error> copy(&str from, &str to) {
     u8[8] encoded = [0; 8];
     usize used = 0;
     i32 status = path_job(from, to, 6, &mut encoded, &mut used);
-    if (status != 0) { return Result::Err(path_error(status)); }
-    if (used != 8) { return Result::Err(path_error(io::INVALID_TRANSFER)); }
-    return Result::Ok(bytes::from_le_bytes_u64(encoded));
+    if (status != 0) { return Err(path_error(status)); }
+    if (used != 8) { return Err(path_error(io::INVALID_TRANSFER)); }
+    return Ok(bytes::from_le_bytes_u64(encoded));
 }
 
 @effects(io::OsStream, alloc, free_memory)
 pub Result<Vec<u8>, io::Error> read_bytes(&str name) {
     auto file = File::open(name)?;
     auto buffer = io::Cursor::new(Vec::<u8>::new());
-    io::copy::<effect(io::OsStream), effect(io::GrowingStream)>(&mut file, &mut buffer, Option::None)?;
+    io::copy::<effect(io::OsStream), effect(io::GrowingStream)>(&mut file, &mut buffer, None)?;
     file.close()?;
-    return Result::Ok(buffer.into_inner());
+    return Ok(buffer.into_inner());
 }
 
 @effects(io::OsStream, alloc, free_memory)
 pub Result<String, ReadTextError> read_to_string(&str name) {
     auto data = match (read_bytes(name)) {
-        Result::Ok(bytes) => move bytes,
-        Result::Err(error) => { return Result::Err(ReadTextError::Io(error)); },
+        .Ok(bytes) => move bytes,
+        .Err(error) => { return Err(ReadTextError::Io(error)); },
     };
     return match (String::from_utf8(move data)) {
-        Result::Ok(text) => Result::Ok(move text),
-        Result::Err(error) => Result::Err(ReadTextError::Utf8(error.utf8_error())),
+        .Ok(text) => Ok(move text),
+        .Err(error) => Err(ReadTextError::Utf8(error.utf8_error())),
     };
 }
 
@@ -105,5 +105,5 @@ pub Result<usize, io::Error> write_bytes(&str name, &[u8] bytes) {
     auto file = File::create(name)?;
     usize count = file.write_all(bytes)?;
     file.close()?;
-    return Result::Ok(count);
+    return Ok(count);
 }

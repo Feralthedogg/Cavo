@@ -12,7 +12,7 @@ pub(crate) fn collect(
     mir: &mir::Program,
     hir: &hir::Program,
     external: &[SummaryReport],
-    properties: &crate::local::properties::Properties,
+    properties: &crate::hir::properties::Properties,
 ) -> Result<BTreeMap<hir::DefId, BTreeSet<Trust>>, String> {
     let mut trust = hir.modular.assumptions.clone();
     if hir
@@ -40,10 +40,11 @@ pub(crate) fn collect(
         .enumerate()
         .map(|(i, f)| (f.definition, i))
         .collect();
+    let mut drops = mir::borrow::summary::drops::Dependencies::new(hir, properties);
     let targets: Vec<_> = mir
         .functions
         .iter()
-        .map(|body| body_dependencies(body, hir, properties))
+        .map(|body| body_dependencies(body, hir, &mut drops))
         .collect();
     let edges: Vec<Vec<_>> = targets
         .iter()
@@ -61,24 +62,13 @@ pub(crate) fn collect(
 fn body_dependencies(
     body: &mir::Body,
     hir: &hir::Program,
-    properties: &crate::local::properties::Properties,
+    drops: &mut mir::borrow::summary::drops::Dependencies<'_>,
 ) -> BTreeSet<hir::DefId> {
     let mut targets = mir::borrow::summary::body_targets(body, hir);
-    targets.extend(mir::borrow::summary::drops::dependencies(
-        body, hir, properties,
-    ));
+    targets.extend(drops.for_body(body));
     for block in &body.blocks {
-        match &block.terminator {
-            mir::Terminator::Spawn {
-                callee: mir::Operand::Function { definition, .. },
-                ..
-            } => {
-                targets.insert(*definition);
-            }
-            mir::Terminator::DynCall { trait_method, .. } => {
-                targets.insert(*trait_method);
-            }
-            _ => {}
+        if let mir::Terminator::DynCall { trait_method, .. } = block.terminator {
+            targets.insert(trait_method);
         }
     }
     targets

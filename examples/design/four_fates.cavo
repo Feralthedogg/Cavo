@@ -36,10 +36,10 @@ Option<i32> raw_at(&[i32] words, usize index, usize end) {
     if (index < end && end <= slice::len(words)) {
         contract {
             auto base = ptr::slice_at(words, 0);
-            return Option::Some(ptr::read(ptr::offset_const(base, index)));
+            return Some(ptr::read(ptr::offset_const(base, index)));
         }
     }
-    return Option::None;
+    return None;
 }
 
 // ----------------------------------------- 2. thread-bound !Send / !Sync seed
@@ -77,42 +77,42 @@ Option<i32> compute_local_basis() {
     alias_a.set(&second);
     first = 2; // The previous referent is no longer held by either alias.
     if (*alias_b.get() != 19) {
-        return Option::None;
+        return None;
     }
 
     auto previous = alias_b.replace(&first);
-    return Option::Some(*previous + *alias_a.get()); // 19 + 2 = 21
+    return Some(*previous + *alias_a.get()); // 19 + 2 = 21
 }
 
 @thread_bound
 i32 local_seed(usize index) {
     i32 basis = match (compute_local_basis()) {
-        Option::Some(value) => value,
-        Option::None => { return -1; }
+        .Some(value) => value,
+        .None => { return -1; }
     };
 
     i32[3] words = [7, 19, 31];
     i32 word = match (raw_at(&words, index, 3)) {
-        Option::Some(value) => value,
-        Option::None => { return -1; }
+        .Some(value) => value,
+        .None => { return -1; }
     };
 
     auto shared = cell::Cell::new(basis);
     i32 seed = -1;
     scope {
         auto child = match (spawn mint_local(&shared, word)) {
-            Result::Ok(value) => move value,
-            Result::Err(_) => { return -1; }
+            .Ok(value) => move value,
+            .Err(_) => { return -1; }
         };
         auto token = match (child.join()) {
-            Result::Ok(value) => move value,
-            Result::Err(_) => { return -1; }
+            .Ok(value) => move value,
+            .Err(_) => { return -1; }
         };
 
         scope {
             auto bump = match (spawn bump_local(&token.value)) {
-                Result::Ok(value) => move value,
-                Result::Err(_) => { return -1; }
+                .Ok(value) => move value,
+                .Err(_) => { return -1; }
             };
             if (bump.join().is_err()) {
                 return -1;
@@ -128,13 +128,13 @@ Result<Option<i32>, AllocError> run_local_seed() {
     auto executor = task::ThreadExecutor::new()?;
     auto observation = executor.spawn_fn(local_seed, 1usize, u64::MAX)?;
     i32 seed = match (observation.join()) {
-        Result::Ok(value) => value,
-        Result::Err(_) => -1
+        .Ok(value) => value,
+        .Err(_) => -1
     };
     if (executor.wait().is_err() || seed != 41) {
-        return Result::Ok(Option::None);
+        return Ok(None);
     }
-    return Result::Ok(Option::Some(seed));
+    return Ok(Some(seed));
 }
 
 // ------------------------------- 3. traces, @must_finish transaction, receipt
@@ -298,22 +298,22 @@ Result<Box<Receipt>, LaneError> work_lane(
     match (mode) {
         LaneMode::Reject => {
             pending.discard();
-            return Result::Err(LaneError::Rejected);
+            return Err(LaneError::Rejected);
         },
         LaneMode::Panic => {
             panic("four fates: intentional child panic");
         },
         LaneMode::Commit => {}
-    };
+    }
 
     auto receipt = match (Box::new(Receipt {
         value: candidate,
         drops: receipts.clone()
     })) {
-        Result::Ok(value) => move value,
-        Result::Err(_) => {
+        .Ok(value) => move value,
+        .Err(_) => {
             pending.discard();
-            return Result::Err(LaneError::Capacity);
+            return Err(LaneError::Capacity);
         }
     };
 
@@ -321,7 +321,7 @@ Result<Box<Receipt>, LaneError> work_lane(
     if (committed != candidate) {
         panic("wrong commit");
     }
-    return Result::Ok(move receipt);
+    return Ok(move receipt);
 }
 
 // The grandchild owns a pending write and holds a borrow into its grandparent.
@@ -372,8 +372,8 @@ void cancel_branch(
         auto leaf = match (spawn cancel_leaf(
             move destination, trace, candidate, gate, changed
         )) {
-            Result::Ok(value) => move value,
-            Result::Err(_) => {
+            .Ok(value) => move value,
+            .Err(_) => {
                 {
                     auto guard = gate.lock();
                     *guard.get_mut() = 2;
@@ -420,59 +420,59 @@ Result<Option<FateSummary>, AllocError> execute_four_fates(
 ) {
     auto gate = sync::Mutex::new(0)?;
     auto changed = sync::Condvar::new()?;
-    Option<FateSummary> outcome = Option::None;
+    Option<FateSummary> outcome = None;
 
     scope {
         auto good = match (spawn work_lane(
             &mut (*ledger)[0], &traces.commit, receipts, candidate, LaneMode::Commit
         )) {
-            Result::Ok(value) => move value,
-            Result::Err(_) => { return Result::Ok(Option::None); }
+            .Ok(value) => move value,
+            .Err(_) => { return Ok(None); }
         };
         auto bad = match (spawn work_lane(
             &mut (*ledger)[1], &traces.reject, receipts, candidate + 1, LaneMode::Reject
         )) {
-            Result::Ok(value) => move value,
-            Result::Err(_) => { return Result::Ok(Option::None); }
+            .Ok(value) => move value,
+            .Err(_) => { return Ok(None); }
         };
         auto doomed = match (spawn work_lane(
             &mut (*ledger)[2], &traces.panic_lane, receipts, candidate + 2, LaneMode::Panic
         )) {
-            Result::Ok(value) => move value,
-            Result::Err(_) => { return Result::Ok(Option::None); }
+            .Ok(value) => move value,
+            .Err(_) => { return Ok(None); }
         };
         auto branch = match (spawn cancel_branch(
             &mut (*ledger)[3], &traces.cancel, candidate + 3, &gate, &changed
         )) {
-            Result::Ok(value) => move value,
-            Result::Err(_) => { return Result::Ok(Option::None); }
+            .Ok(value) => move value,
+            .Err(_) => { return Ok(None); }
         };
 
         if (!wait_until_armed(&gate, &changed)) {
-            return Result::Ok(Option::None);
+            return Ok(None);
         }
 
         bool receipt_ok = match (task::join_result(move good)) {
-            Result::Ok(receipt) => consume_receipt(move receipt, receipts, candidate),
-            Result::Err(_) => false
+            .Ok(receipt) => consume_receipt(move receipt, receipts, candidate),
+            .Err(_) => false
         };
         // These joins observe failures as distinct values; they do not kill siblings.
         bool rejected = match (task::join_result(move bad)) {
-            Result::Err(task::TaskResultError::Work(LaneError::Rejected)) => true,
+            .Err(task::TaskResultError::Work(LaneError::Rejected)) => true,
             _ => false
         };
         bool panicked = match (task::join_result(move doomed)) {
-            Result::Err(task::TaskResultError::Task(task::TaskError::Panicked)) => true,
+            .Err(task::TaskResultError::Task(task::TaskError::Panicked)) => true,
             _ => false
         };
 
         branch.cancel();
         bool cancelled = match (branch.join()) {
-            Result::Err(task::TaskError::Cancelled) => true,
+            .Err(task::TaskError::Cancelled) => true,
             _ => false
         };
 
-        outcome = Option::Some(FateSummary {
+        outcome = Some(FateSummary {
             receipt_ok,
             rejected,
             panicked,
@@ -480,7 +480,7 @@ Result<Option<FateSummary>, AllocError> execute_four_fates(
         });
     }
 
-    return Result::Ok(outcome);
+    return Ok(outcome);
 }
 
 bool verify_fates(
@@ -532,8 +532,8 @@ bool repair_slice(&mut [i32] values, i32 base, usize offset) {
     usize end = slice::len(&*values);
     for (usize i = 0; i < end; i += 1) {
         i32 before = match (raw_at(&*values, i, end)) {
-            Option::Some(value) => value,
-            Option::None => { return false; }
+            .Some(value) => value,
+            .None => { return false; }
         };
         i32 expected = base + (offset + i) as i32;
         if (before == 0) {
@@ -551,25 +551,25 @@ bool repair_ledger(&mut i32[4] ledger, i32 base, usize midpoint) {
 
     scope {
         auto halves = match (slice::split_at_mut(&mut *ledger, midpoint)) {
-            Option::Some(value) => move value,
-            Option::None => { return false; }
+            .Some(value) => move value,
+            .None => { return false; }
         };
         auto left = match (spawn repair_slice(move halves.left, base, 0usize)) {
-            Result::Ok(value) => move value,
-            Result::Err(_) => { return false; }
+            .Ok(value) => move value,
+            .Err(_) => { return false; }
         };
         auto right = match (spawn repair_slice(move halves.right, base, midpoint)) {
-            Result::Ok(value) => move value,
-            Result::Err(_) => { return false; }
+            .Ok(value) => move value,
+            .Err(_) => { return false; }
         };
 
         left_ok = match (left.join()) {
-            Result::Ok(value) => value,
-            Result::Err(_) => false
+            .Ok(value) => value,
+            .Err(_) => false
         };
         right_ok = match (right.join()) {
-            Result::Ok(value) => value,
-            Result::Err(_) => false
+            .Ok(value) => value,
+            .Err(_) => false
         };
     }
 
@@ -599,8 +599,8 @@ bool recover_ledger(&mut i32[4] ledger, i32 candidate) {
 
 Result<bool, AllocError> run() {
     i32 seed = match (run_local_seed()?) {
-        Option::Some(value) => value,
-        Option::None => { return Result::Ok(false); }
+        .Some(value) => value,
+        .None => { return Ok(false); }
     };
 
     i32 candidate = seed + 1;
@@ -611,20 +611,20 @@ Result<bool, AllocError> run() {
     auto receipts = sync::Arc::new(atomic::Atomic::new(0))?;
 
     auto summary = match (execute_four_fates(&mut ledger, &traces, &receipts, candidate)?) {
-        Option::Some(value) => value,
-        Option::None => { return Result::Ok(false); }
+        .Some(value) => value,
+        .None => { return Ok(false); }
     };
 
     if (!verify_fates(&ledger, &traces, &receipts, candidate, summary)) {
-        return Result::Ok(false);
+        return Ok(false);
     }
 
-    return Result::Ok(recover_ledger(&mut ledger, candidate));
+    return Ok(recover_ledger(&mut ledger, candidate));
 }
 
 i32 main() {
     return match (run()) {
-        Result::Ok(true) => {
+        .Ok(true) => {
             io::println("FOUR FATES: all checks passed");
             0
         },

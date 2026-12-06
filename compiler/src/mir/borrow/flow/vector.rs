@@ -67,7 +67,7 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
         let element = crate::vector::element(self.context.hir, ty).unwrap_or(TyId::ERROR);
         let stored = self.read_value(&target, ty, state);
         match role {
-            I::VectorReserve => Value::default(),
+            I::VectorReserve | I::VectorReserveExactBytes => Value::default(),
             I::VectorExtendBytes => {
                 let source = self.pointer_target(&arguments[1], state);
                 self.check(&source, Access::Read, state);

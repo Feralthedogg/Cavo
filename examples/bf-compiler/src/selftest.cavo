@@ -14,7 +14,7 @@ bool vm_error_eq(VmError a, VmError b) {
 @effects(write_memory, poll, cancel)
 bool same_run(&RunResult left, &RunResult right) {
     return left.max_cell == right.max_cell && left.ops_executed == right.ops_executed
-    && slice::eq_bytes(left.output.as_slice(), right.output.as_slice());
+        && slice::eq_bytes(left.output.as_slice(), right.output.as_slice());
 }
 
 struct SuccessCase {
@@ -38,48 +38,48 @@ impl Copy for FailureCase {}
 @effects(PureCompute)
 bool check_success(SuccessCase sample) {
     auto code = match (compile_bf(std::str::as_bytes(sample.source))) {
-        Result::Ok(compiled) => move compiled,
-        Result::Err(_) => { return false; },
+        .Ok(compiled) => move compiled,
+        .Err(_) => { return false; },
     };
     if (code.stats.clear_loops < sample.min_clear || code.stats.mul_loops < sample.min_mul
-    || code.stats.scan_loops < sample.min_scan) { return false; }
+        || code.stats.scan_loops < sample.min_scan) { return false; }
     auto input = std::str::as_bytes(sample.input);
     auto reference = match (run_reference(code.commands.as_slice(), input, sample.limit)) {
-        Result::Ok(ran) => move ran,
-        Result::Err(_) => { return false; },
+        .Ok(ran) => move ran,
+        .Err(_) => { return false; },
     };
     auto vm = match (run_vm(&code, input, sample.limit)) {
-        Result::Ok(ran) => move ran,
-        Result::Err(_) => { return false; },
+        .Ok(ran) => move ran,
+        .Err(_) => { return false; },
     };
     return same_run(&reference, &vm)
-    && slice::eq_bytes(vm.output.as_slice(), std::str::as_bytes(sample.output));
+        && slice::eq_bytes(vm.output.as_slice(), std::str::as_bytes(sample.output));
 }
 
 @effects(PureCompute)
 bool check_failure(FailureCase sample) {
     auto code = match (compile_bf(std::str::as_bytes(sample.source))) {
-        Result::Ok(compiled) => move compiled,
-        Result::Err(_) => { return false; },
+        .Ok(compiled) => move compiled,
+        .Err(_) => { return false; },
     };
-    bool reference = match (run_reference(code.commands.as_slice(), std::str::as_bytes(""), sample.limit)) {
-        Result::Err(error) => vm_error_eq(error, sample.error),
-        Result::Ok(_) => false,
+    bool reference = match (run_reference(code.commands.as_slice(), b"", sample.limit)) {
+        .Err(error) => vm_error_eq(error, sample.error),
+        .Ok(_) => false,
     };
-    return reference && match (run_vm(&code, std::str::as_bytes(""), sample.limit)) {
-        Result::Err(error) => vm_error_eq(error, sample.error),
-        Result::Ok(_) => false,
+    return reference && match (run_vm(&code, b"", sample.limit)) {
+        .Err(error) => vm_error_eq(error, sample.error),
+        .Ok(_) => false,
     };
 }
 
 @effects(PureCompute)
 bool bracket_diagnostics() {
-    bool open = match (compile_bf(std::str::as_bytes("++\n  [>++"))) {
-        Result::Err(CompileError::UnmatchedOpen(2, 3)) => true,
+    bool open = match (compile_bf(b"++\n  [>++")) {
+        .Err(CompileError::UnmatchedOpen(2, 3)) => true,
         _ => false,
     };
-    bool close = match (compile_bf(std::str::as_bytes("++>+]"))) {
-        Result::Err(CompileError::UnmatchedClose(1, 5)) => true,
+    bool close = match (compile_bf(b"++>+]")) {
+        .Err(CompileError::UnmatchedClose(1, 5)) => true,
         _ => false,
     };
     return open && close;
@@ -89,33 +89,33 @@ bool bracket_diagnostics() {
 i32 selftest_failed(&str source, usize test) {
     auto formatted = f"selftest case {test} failed for `{source}`".to_string();
     match (move formatted) {
-        Result::Ok(text) => { auto ignored = io::eprintln(text.as_str()); },
-        Result::Err(_) => { auto ignored = io::eprintln("selftest failed"); },
-    };
+        .Ok(text) => { auto ignored = io::eprintln(text.as_str()); },
+        .Err(_) => { auto ignored = io::eprintln("selftest failed"); },
+    }
     return 10;
 }
 
 @effects(CliIo)
 i32 run_selftest() {
     SuccessCase[8] success = [
-    SuccessCase { source: "++++++++[>++++[>++>+++>+++>+<<<<-]>+>+>->>+[<]<-]>>.>---.+++++++..+++.>>.<-.<.+++.------.--------.>>+.>++.", input: "", output: "Hello World!\n", limit: DEFAULT_STEP_LIMIT, min_clear: 0, min_mul: 1, min_scan: 1 },
-    SuccessCase { source: ",[+.,]", input: "HAL", output: "IBM", limit: DEFAULT_STEP_LIMIT, min_clear: 0, min_mul: 0, min_scan: 0 },
-    SuccessCase { source: "+++++++[>+++++++++<-]>++.[-]++++++++++.", input: "", output: "A\n", limit: DEFAULT_STEP_LIMIT, min_clear: 1, min_mul: 1, min_scan: 0 },
-    SuccessCase { source: ">++++++++[-<++++++++>>+++++++++<]<+.>>+.", input: "", output: "AI", limit: DEFAULT_STEP_LIMIT, min_clear: 0, min_mul: 1, min_scan: 0 },
-    SuccessCase { source: "[<+>-]", input: "", output: "", limit: 1, min_clear: 0, min_mul: 1, min_scan: 0 },
-    SuccessCase { source: ">+>+>+>+>+>+>+>+>+>+[<]", input: "", output: "", limit: 41, min_clear: 0, min_mul: 0, min_scan: 1 },
-    SuccessCase { source: ">+>+>+>+[>><]", input: "", output: "", limit: DEFAULT_STEP_LIMIT, min_clear: 0, min_mul: 0, min_scan: 1 },
-    SuccessCase { source: "ignored text", input: "", output: "", limit: 0, min_clear: 0, min_mul: 0, min_scan: 0 },
+        SuccessCase { source: "++++++++[>++++[>++>+++>+++>+<<<<-]>+>+>->>+[<]<-]>>.>---.+++++++..+++.>>.<-.<.+++.------.--------.>>+.>++.", input: "", output: "Hello World!\n", limit: DEFAULT_STEP_LIMIT, min_clear: 0, min_mul: 1, min_scan: 1 },
+        SuccessCase { source: ",[+.,]", input: "HAL", output: "IBM", limit: DEFAULT_STEP_LIMIT, min_clear: 0, min_mul: 0, min_scan: 0 },
+        SuccessCase { source: "+++++++[>+++++++++<-]>++.[-]++++++++++.", input: "", output: "A\n", limit: DEFAULT_STEP_LIMIT, min_clear: 1, min_mul: 1, min_scan: 0 },
+        SuccessCase { source: ">++++++++[-<++++++++>>+++++++++<]<+.>>+.", input: "", output: "AI", limit: DEFAULT_STEP_LIMIT, min_clear: 0, min_mul: 1, min_scan: 0 },
+        SuccessCase { source: "[<+>-]", input: "", output: "", limit: 1, min_clear: 0, min_mul: 1, min_scan: 0 },
+        SuccessCase { source: ">+>+>+>+>+>+>+>+>+>+[<]", input: "", output: "", limit: 41, min_clear: 0, min_mul: 0, min_scan: 1 },
+        SuccessCase { source: ">+>+>+>+[>><]", input: "", output: "", limit: DEFAULT_STEP_LIMIT, min_clear: 0, min_mul: 0, min_scan: 1 },
+        SuccessCase { source: "ignored text", input: "", output: "", limit: 0, min_clear: 0, min_mul: 0, min_scan: 0 },
     ];
     FailureCase[8] failure = [
-    FailureCase { source: "<>", limit: DEFAULT_STEP_LIMIT, error: VmError::PointerUnderflow },
-    FailureCase { source: ">+<<", limit: DEFAULT_STEP_LIMIT, error: VmError::PointerUnderflow },
-    FailureCase { source: "+[<+>-]", limit: DEFAULT_STEP_LIMIT, error: VmError::PointerUnderflow },
-    FailureCase { source: "+[<]", limit: DEFAULT_STEP_LIMIT, error: VmError::PointerUnderflow },
-    FailureCase { source: ">+>+>+>+>+>+>+>+>+>+[<]", limit: 40, error: VmError::StepLimit },
-    FailureCase { source: "+[<+>-]", limit: 2, error: VmError::StepLimit },
-    FailureCase { source: "+-", limit: 1, error: VmError::StepLimit },
-    FailureCase { source: "++[>+<-]", limit: 12, error: VmError::StepLimit },
+        FailureCase { source: "<>", limit: DEFAULT_STEP_LIMIT, error: VmError::PointerUnderflow },
+        FailureCase { source: ">+<<", limit: DEFAULT_STEP_LIMIT, error: VmError::PointerUnderflow },
+        FailureCase { source: "+[<+>-]", limit: DEFAULT_STEP_LIMIT, error: VmError::PointerUnderflow },
+        FailureCase { source: "+[<]", limit: DEFAULT_STEP_LIMIT, error: VmError::PointerUnderflow },
+        FailureCase { source: ">+>+>+>+>+>+>+>+>+>+[<]", limit: 40, error: VmError::StepLimit },
+        FailureCase { source: "+[<+>-]", limit: 2, error: VmError::StepLimit },
+        FailureCase { source: "+-", limit: 1, error: VmError::StepLimit },
+        FailureCase { source: "++[>+<-]", limit: 12, error: VmError::StepLimit },
     ];
     usize count = 0;
     for (usize i = 0; i < 8; i += 1) {
@@ -130,8 +130,8 @@ i32 run_selftest() {
     if (!bracket_diagnostics()) { return selftest_failed("bracket diagnostics", count); }
     auto summary = f"selftest passed: {count}/{count} (reference and optimized VM agree)".to_string();
     match (move summary) {
-        Result::Ok(text) => { auto ignored = io::println(text.as_str()); },
-        Result::Err(_) => {},
-    };
+        .Ok(text) => { auto ignored = io::println(text.as_str()); },
+        .Err(_) => {},
+    }
     return 0;
 }

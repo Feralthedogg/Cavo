@@ -2,19 +2,23 @@
 pub mod digest;
 pub mod interface;
 pub(crate) mod json;
-mod memory;
+pub(crate) mod memory;
 pub(crate) mod native;
 
 use crate::{
     diagnostic::{Diagnostic, report},
-    hir,
-    local::{RegionContract, RegionStep},
+    hir::{
+        self,
+        properties::Structural,
+        regions::{self, RegionContract, RegionStep},
+    },
     source::{SourceMap, Span},
     symbol::Interner,
     types::{Ty, TyId},
 };
 pub use digest::Digest;
 use json::Json;
+use memory::summary::MemorySummary;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
@@ -96,10 +100,11 @@ pub(crate) struct Binding {
     pub assumption: AssumptionId,
     pub returns: Vec<usize>,
     pub static_result: bool,
-    pub memory: Option<crate::local::MemorySummary>,
+    pub memory: Option<MemorySummary>,
 }
 #[derive(Debug, Default)]
 pub(crate) struct Bindings {
+    // Summary-free compilations leave this table empty.
     pub functions: Vec<Option<Binding>>,
     pub reports: Vec<SummaryReport>,
 }
@@ -214,6 +219,9 @@ impl Summaries {
         sources: &SourceMap,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Bindings {
+        if self.documents.is_empty() {
+            return Bindings::default();
+        }
         let mut result = Bindings {
             functions: (0..program.definitions.len()).map(|_| None).collect(),
             reports: Vec::new(),
@@ -304,6 +312,46 @@ impl Summaries {
 }
 
 impl Bindings {
+    /// Qualify bound summaries against declarations for execution MIR.
+    pub(crate) fn qualify(
+        mut self,
+        program: &mut hir::Program,
+        summaries: &Summaries,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Vec<SummaryReport> {
+        if self.reports.is_empty() {
+            return self.reports;
+        }
+        let properties = Structural::compute(program);
+        let mut contracts = vec![None; program.definitions.len()];
+        for record in &self.reports {
+            let definition = &program.definitions[record.function];
+            let Ty::Function {
+                parameters, result, ..
+            } = program.types.get(definition.ty)
+            else {
+                continue;
+            };
+            let (contract, problem) = regions::signature(
+                regions::Signature {
+                    definition: record.function,
+                    parameters,
+                    result: *result,
+                    span: definition.span,
+                    has_body: false,
+                },
+                program,
+                &properties,
+            );
+            if let Some(problem) = problem {
+                diagnostics.push(problem.diagnostic());
+            }
+            contracts[record.function.0 as usize] = Some(contract);
+        }
+        self.apply(&mut contracts, program, diagnostics, summaries);
+        self.reports
+    }
+
     pub(crate) fn apply(
         &mut self,
         contracts: &mut [Option<RegionContract>],
@@ -507,6 +555,9 @@ impl Bindings {
     /// Conservative dependency closure includes function values as well as
     /// calls. Violations retain the same assumptions as successful checks.
     pub(crate) fn dependencies(&self, program: &hir::Program) -> Option<Vec<Vec<AssumptionId>>> {
+        if self.functions.is_empty() {
+            return Some(vec![Vec::new(); program.definitions.len()]);
+        }
         let mut supports: Vec<BTreeSet<_>> = self
             .functions
             .iter()

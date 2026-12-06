@@ -1,12 +1,15 @@
+mod indentation;
+
 use super::*;
-use crate::{
-    source::FileId,
-    syntax::{
-        parser,
-        token::{Token, TokenKind},
-    },
-};
-use std::{fs, path::Path};
+use crate::{source::FileId, syntax::parser};
+use std::{borrow::Cow, fs, path::Path};
+
+pub(super) struct IndentEdit {
+    pub(super) line: usize,
+    offset: usize,
+    pub(super) before: usize,
+    pub(super) spaces: usize,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Output {
@@ -69,18 +72,19 @@ fn format_file(
             return Ok(2);
         }
     };
-    let Some(formatted) = format_input(&mut compilation, file) else {
+    let Some(edits) = format_input(&mut compilation, file) else {
         emit_diagnostics(&compilation, error)?;
         return Ok(1);
     };
     let text = compilation.sources.file(file).text();
     match mode {
-        Output::Stdout => output.write_all(formatted.as_bytes())?,
-        Output::Check if text != formatted => {
+        Output::Stdout => output.write_all(apply(text, &edits).as_bytes())?,
+        Output::Check if !edits.is_empty() => {
             writeln!(error, "{} needs formatting", path.display())?;
             return Ok(1);
         }
-        Output::Write if text != formatted => {
+        Output::Write if !edits.is_empty() => {
+            let formatted = apply(text, &edits);
             if let Err(problem) = crate::artifact::rewrite_source(path, text, &formatted) {
                 writeln!(error, "{}: {problem}", path.display())?;
                 return Ok(2);
@@ -91,13 +95,13 @@ fn format_file(
     Ok(0)
 }
 
-pub(super) fn format_text(text: &str) -> Option<String> {
+pub(super) fn formatting_edits(text: &str) -> Option<Vec<IndentEdit>> {
     let mut compilation = Compilation::default();
     let file = compilation.sources.add("<editor>", text.to_owned()).ok()?;
     format_input(&mut compilation, file)
 }
 
-fn format_input(compilation: &mut Compilation, file: FileId) -> Option<String> {
+fn format_input(compilation: &mut Compilation, file: FileId) -> Option<Vec<IndentEdit>> {
     let source = compilation.sources.file(file);
     let tokens = lexer::lex(
         source,
@@ -114,53 +118,20 @@ fn format_input(compilation: &mut Compilation, file: FileId) -> Option<String> {
     compilation
         .diagnostics
         .is_empty()
-        .then(|| indent(source.text(), &tokens))
+        .then(|| indentation::edits(source, &tokens, &compilation.ast))
 }
 
-fn indent(source: &str, tokens: &[Token]) -> String {
+fn apply<'a>(source: &'a str, edits: &[IndentEdit]) -> Cow<'a, str> {
+    if edits.is_empty() {
+        return Cow::Borrowed(source);
+    }
     let mut output = String::with_capacity(source.len());
     let mut copied = 0;
-    let mut line_start = 0;
-    let mut next_newline = source.find('\n');
-    let mut depth = 0usize;
-    let mut formats = 0usize;
-    for token in tokens {
-        let kind = token.kind;
-        if kind == TokenKind::Eof {
-            break;
-        }
-        let start = token.span.start as usize;
-        while let Some(newline) = next_newline.filter(|&newline| newline < start) {
-            line_start = newline + 1;
-            next_newline = source[line_start..]
-                .find('\n')
-                .map(|offset| line_start + offset);
-        }
-        if formats == 0 {
-            if kind == TokenKind::RightBrace {
-                depth = depth.saturating_sub(1);
-            }
-            if line_start >= copied
-                && source.as_bytes()[line_start..start]
-                    .iter()
-                    .all(|byte| matches!(byte, b' ' | b'\t'))
-            {
-                output.push_str(&source[copied..line_start]);
-                for _ in 0..depth {
-                    output.push_str("    ");
-                }
-                copied = start;
-            }
-            if kind == TokenKind::LeftBrace {
-                depth += 1;
-            }
-        }
-        match kind {
-            TokenKind::FormatStart => formats += 1,
-            TokenKind::FormatEnd => formats = formats.saturating_sub(1),
-            _ => {}
-        }
+    for edit in edits {
+        output.push_str(&source[copied..edit.offset]);
+        output.extend(std::iter::repeat_n(' ', edit.spaces));
+        copied = edit.offset + edit.before;
     }
     output.push_str(&source[copied..]);
-    output
+    Cow::Owned(output)
 }

@@ -5,11 +5,11 @@ standard library interfaces and objects. Choose the archive for your system.
 
 | Tested packaging environment | Archive |
 | --- | --- |
-| macOS 26 arm64 | `cavo-0.1.0-rc.1-macos-arm64.tar.gz` |
-| Ubuntu 24.04 x86_64 | `cavo-0.1.0-rc.1-linux-x86_64.tar.gz` |
-| Ubuntu 24.04 arm64 | `cavo-0.1.0-rc.1-linux-arm64.tar.gz` |
+| macOS 26 arm64 | `cavo-0.1.0-rc.2-macos-arm64.tar.gz` |
+| Ubuntu 24.04 x86_64 | `cavo-0.1.0-rc.2-linux-x86_64.tar.gz` |
+| Ubuntu 24.04 arm64 | `cavo-0.1.0-rc.2-linux-arm64.tar.gz` |
 
-Install LLVM 23.1.2 and a system linker. On macOS, install the Xcode Command
+Install LLVM 23.1.2, Python 3, and a system linker. On macOS, install the Xcode Command
 Line Tools and use the LLVM installation matching the SDK manifest. On
 Ubuntu, the native tools use the system C development files and liburing.
 
@@ -17,7 +17,7 @@ Download your archive and `SHA256SUMS` into the same directory. Substitute
 your archive name and LLVM installation path in these commands.
 
 ```sh
-archive=cavo-0.1.0-rc.1-macos-arm64.tar.gz
+archive=cavo-0.1.0-rc.2-macos-arm64.tar.gz
 awk -v name="$archive" '$2 == name' SHA256SUMS | shasum -a 256 -c -
 tar -xzf "$archive"
 export CAVO_LLVM_BIN=/absolute/path/to/llvm-23.1.2/bin

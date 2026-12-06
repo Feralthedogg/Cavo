@@ -17,7 +17,7 @@ impl SpanMap {
         self.hir_contents(&mut old).is_some() && &old == new
     }
 
-    pub(super) fn mir_body(&self, mut body: mir::Body) -> Option<mir::Body> {
+    pub(super) fn project_mir(&self, body: &mut mir::Body) -> Option<()> {
         for local in &mut body.locals {
             self.translate(&mut local.span)?;
         }
@@ -33,7 +33,7 @@ impl SpanMap {
                 }
             }
         }
-        Some(body)
+        Some(())
     }
 
     fn hir_contents(&self, function: &mut hir::Function) -> Option<()> {

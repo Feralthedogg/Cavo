@@ -35,9 +35,9 @@ impl<'a, T> Iterator for SliceIter<'a, T> {
     @effects(write_memory) @bounded
     Option<Self::Item> next(&mut self) {
         usize index = self.index;
-        if (index >= slice::len(self.values)) { return none; }
+        if (index >= slice::len(self.values)) { return None; }
         self.index = index + 1;
-        return some(&self.values[index]);
+        return Some(&self.values[index]);
     }
 }
 

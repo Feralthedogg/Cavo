@@ -22,10 +22,12 @@ impl Body<'_, '_> {
             syntax.body.span,
         );
         checker.inherit_closure_types(parent, &inherited_types, syntax.body.span);
+        checker.start_editor_body(syntax.body.span, None);
         checker.uncaptured = outer;
         checker.prepare_closure_bindings(parent, captures, syntax);
         let (body, falls) = checker.block(syntax.body);
         checker.function.body = body;
+        checker.finish_editor_body();
         if falls && !matches!(checker.function.result, TyId::VOID | TyId::ERROR) {
             checker.context.error(
                 "E-RETURN-MISSING",
@@ -69,17 +71,19 @@ impl Body<'_, '_> {
         for capture in captures {
             let ty =
                 self.closure_substitute(capture.body_ty, parent, &arguments, capture.name.span);
-            self.bind(
+            let local = self.bind(
                 capture.name,
                 ty,
                 capture.mode != ast::CaptureMode::Shared,
                 Init::Initialized,
             );
+            self.record_editor_binding(local, capture.name.span.end);
             self.uncaptured.remove(&capture.name.symbol);
         }
         for parameter in syntax.parameters {
             let ty = self.resolve_type(parameter.ty);
             let local = self.bind(parameter.name, ty, true, Init::Initialized);
+            self.record_editor_binding(local, parameter.name.span.end);
             self.function.parameters.push(local);
         }
     }

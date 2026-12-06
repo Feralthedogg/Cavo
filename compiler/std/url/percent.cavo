@@ -2,10 +2,10 @@ module std::url;
 
 @effects() @bounded
 Option<u8> hex(u8 value) {
-    if (digit(value)) { return some(value - 48); }
+    if (digit(value)) { return Some(value - 48); }
     u8 lower = value | 32;
-    if (lower >= 97 && lower <= 102) { return some(lower - 87); }
-    return none;
+    if (lower >= 97 && lower <= 102) { return Some(lower - 87); }
+    return None;
 }
 
 @effects(alloc, write_memory, free_memory, poll, cancel)
@@ -15,8 +15,8 @@ Result<void, Error> escape_into(&mut String output, &[u8] bytes, bool form) {
         u8 value = bytes[i];
         if (unreserved(value)) {
             match (std::str::from_codepoint(value as u32)) {
-                Option::Some(character) => { output.push(character)?; }, _ => {},
-            };
+                .Some(character) => { output.push(character)?; }, _ => {},
+            }
         } else if (form && value == 32) {
             output.push_str("+")?;
         } else {
@@ -27,7 +27,7 @@ Result<void, Error> escape_into(&mut String output, &[u8] bytes, bool form) {
             output.push_str(part(digits, low, low + 1))?;
         }
     }
-    return Result::Ok(());
+    return Ok(());
 }
 
 @effects(alloc, write_memory, free_memory, poll, cancel)
@@ -35,18 +35,18 @@ pub Result<String, Error> encode(&[u8] bytes) {
     auto result = String::new();
     result.reserve(slice::len(bytes))?;
     escape_into(&mut result, bytes, false)?;
-    return Result::Ok(move result);
+    return Ok(move result);
 }
 
 @effects(write_memory, poll, cancel)
 Result<u8, Error> escaped_byte(&[u8] bytes, usize index) {
-    if (slice::len(bytes) - index < 3) { return Result::Err(Error::InvalidEscape(index)); }
+    if (slice::len(bytes) - index < 3) { return Err(Error::InvalidEscape(index)); }
     return match (hex(bytes[index + 1])) {
-        Option::Some(high) => match (hex(bytes[index + 2])) {
-            Option::Some(low) => Result::Ok((high << 4) | low),
-            _ => Result::Err(Error::InvalidEscape(index)),
+        .Some(high) => match (hex(bytes[index + 2])) {
+            .Some(low) => Ok((high << 4) | low),
+            _ => Err(Error::InvalidEscape(index)),
         },
-        _ => Result::Err(Error::InvalidEscape(index)),
+        _ => Err(Error::InvalidEscape(index)),
     };
 }
 
@@ -63,10 +63,10 @@ Result<Vec<u8>, Error> decode_text(&str text, bool form) {
         } else if (form && value == 43) {
             value = 32;
         }
-        if (output.push(value).is_err()) { return Result::Err(Error::Allocation); }
+        if (output.push(value).is_err()) { return Err(Error::Allocation); }
         index += 1;
     }
-    return Result::Ok(move output);
+    return Ok(move output);
 }
 
 @effects(alloc, write_memory, free_memory, poll, cancel)
@@ -77,7 +77,7 @@ pub struct QueryPair { pub Vec<u8> name; Vec<u8> decoded; bool present; }
 impl QueryPair {
     @effects() @bounded
     pub Option<&'a [u8]> value<'a>(&'a self) {
-        return if (self.present) { some(self.decoded.as_slice()) } else { none };
+        return if (self.present) { Some(self.decoded.as_slice()) } else { None };
     }
 }
 
@@ -86,7 +86,7 @@ Result<QueryPair, Error> query_pair(&str text, usize start, usize end) {
     usize split = delimiter(std::str::as_bytes(text), start, end, 61);
     auto name = decode_text(part(text, start, split), true)?;
     auto value = if (split < end) { decode_text(part(text, split + 1, end), true)? } else { Vec::<u8>::new() };
-    return Result::Ok(QueryPair { name: move name, decoded: move value, present: split < end });
+    return Ok(QueryPair { name: move name, decoded: move value, present: split < end });
 }
 
 @effects(alloc, write_memory, free_memory, poll, cancel)
@@ -99,12 +99,12 @@ pub Result<Vec<QueryPair>, Error> parse_query(&str query) {
         usize end = delimiter(bytes, at, length, 38);
         if (end != at) {
             auto pair = query_pair(query, at, end)?;
-            if (output.push(move pair).is_err()) { return Result::Err(Error::Allocation); }
+            if (output.push(move pair).is_err()) { return Err(Error::Allocation); }
         }
         if (end == length) { break; }
         at = end + 1;
     }
-    return Result::Ok(move output);
+    return Ok(move output);
 }
 
 pub struct QueryBuilder { String text; bool has_pair; }
@@ -119,11 +119,11 @@ impl QueryBuilder {
         if (self.has_pair) { pair.push_str("&")?; }
         escape_into(&mut pair, name, true)?;
         match (value) {
-            Option::Some(bytes) => { pair.push_str("=")?; escape_into(&mut pair, bytes, true)?; }, _ => {},
-        };
+            .Some(bytes) => { pair.push_str("=")?; escape_into(&mut pair, bytes, true)?; }, _ => {},
+        }
         self.text.push_str(pair.as_str())?;
         self.has_pair = true;
-        return Result::Ok(());
+        return Ok(());
     }
 
     @effects() @bounded

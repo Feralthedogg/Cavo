@@ -10,7 +10,7 @@ impl Database {
     pub Result<Self, DbError> with_layout(usize shards, usize buckets, usize readers) {
         if (shards == 0 || shards > MAX_SHARDS || buckets == 0 || buckets > MAX_BUCKETS
             || readers == 0 || readers > MAX_READERS) {
-            return Result::Err(DbError::Invalid);
+            return Err(DbError::Invalid);
         }
         Vec<Shard> parts = Vec::<Shard>::with_capacity(shards)?;
         for (usize i = 0; i < shards; i += 1) {
@@ -36,7 +36,7 @@ impl Database {
                 pruned: atomic::Atomic::new(0u64)
             }
         };
-        return Result::Ok(Self { engine: sync::Arc::new(move engine)? });
+        return Ok(Self { engine: sync::Arc::new(move engine)? });
     }
 
     // Newest published commit stamp.
@@ -62,7 +62,7 @@ impl Database {
         u64 serial = shared.next_transaction_id();
         auto writes = StagedWrites::with_seed(serial, shared.version());
         auto claim = shared.claim()?;
-        return Result::Ok(Transaction { engine: move engine, serial, view: claim.snapshot, slot: claim.slot, isolation, writes: move writes });
+        return Ok(Transaction { engine: move engine, serial, view: claim.snapshot, slot: claim.slot, isolation, writes: move writes });
     }
 
     // Latest committed value; needs no reader slot.
@@ -86,12 +86,12 @@ impl Database {
         auto shared = self.engine.get();
         for (usize attempt = 0; attempt < RETRY_LIMIT; attempt += 1) {
             match (shared.try_write_point(key, value)) {
-                Result::Ok(version) => { return Result::Ok(version); },
-                Result::Err(DbError::Conflict { .. }) => { shared.backoff(attempt); },
-                Result::Err(error) => { return Result::Err(error); }
-            };
+                .Ok(version) => { return Ok(version); },
+                .Err(DbError::Conflict { .. }) => { shared.backoff(attempt); },
+                .Err(error) => { return Err(error); }
+            }
         }
-        return Result::Err(DbError::Conflict { version: self.version() });
+        return Err(DbError::Conflict { version: self.version() });
     }
 
     // Runs `body` in a transaction and commits it. A conflicting commit is
@@ -105,7 +105,7 @@ impl Database {
         where F: FnMut(&mut Transaction) -> Result<T, DbError> @effects(E)
     {
         auto committed = self.transact_commit::<T, F, effect(E)>(Isolation::Snapshot, move body)?;
-        return Result::Ok(move committed.value);
+        return Ok(move committed.value);
     }
 
     // Returns the commit stamp (or the snapshot stamp for an empty commit).
@@ -114,7 +114,7 @@ impl Database {
         where F: FnMut(&mut Transaction) -> Result<void, DbError> @effects(E)
     {
         auto committed = self.transact_commit::<void, F, effect(E)>(Isolation::Snapshot, move body)?;
-        return Result::Ok(committed.version);
+        return Ok(committed.version);
     }
 
     @effects(E, alloc, write_memory, free_memory, ffi, poll, park, cancel, drop(F), drop(T))
@@ -122,28 +122,28 @@ impl Database {
         where F: FnMut(&mut Transaction) -> Result<T, DbError> @effects(E)
     {
         auto shared = self.engine.get();
-        if (shared.ambient.get().is_some()) { return Result::Err(DbError::Nested); }
+        if (shared.ambient.get().is_some()) { return Err(DbError::Nested); }
         for (usize attempt = 0; attempt < RETRY_LIMIT; attempt += 1) {
             auto tx = self.begin_with(isolation)?;
             if (shared.ambient.set(tx.context()).is_err()) {
                 tx.discard();
-                return Result::Err(DbError::Capacity);
+                return Err(DbError::Capacity);
             }
             defer { shared.ambient.take(); }
             auto value = match (body(&mut tx)) {
-                Result::Ok(value) => move value,
-                Result::Err(error) => {
+                .Ok(value) => move value,
+                .Err(error) => {
                     tx.abort();
-                    return Result::Err(error);
+                    return Err(error);
                 }
             };
             match (tx.commit()) {
-                Result::Ok(version) => { return Result::Ok(Committed { version, value: move value }); },
-                Result::Err(DbError::Conflict { .. } | DbError::Serialization { .. }) => { shared.backoff(attempt); },
-                Result::Err(error) => { return Result::Err(error); }
-            };
+                .Ok(version) => { return Ok(Committed { version, value: move value }); },
+                .Err(DbError::Conflict { .. } | DbError::Serialization { .. }) => { shared.backoff(attempt); },
+                .Err(error) => { return Err(error); }
+            }
         }
-        return Result::Err(DbError::Conflict { version: self.version() });
+        return Err(DbError::Conflict { version: self.version() });
     }
 
     // Blocks until a commit at or after `version` is published.
@@ -155,7 +155,7 @@ impl Database {
     @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel, panic, async_preempt)
     Result<Vec<Row>, DbError> pinned_scan(&self, &[u8] prefix, &dyn Filter filter, usize limit,
                                           Option<time::Deadline> deadline) {
-        if (limit == 0) { return Result::Ok(Vec::<Row>::new()); }
+        if (limit == 0) { return Ok(Vec::<Row>::new()); }
         auto engine = self.engine.get();
         auto pin = engine.pin()?;
         return engine.scan_at(prefix, filter, pin.claim.snapshot, limit, deadline);
@@ -164,18 +164,18 @@ impl Database {
     @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel, panic, async_preempt)
     pub Result<Vec<Row>, DbError> scan(&self, &str prefix, usize limit) {
         Everything all = Everything {};
-        return self.pinned_scan(std::str::as_bytes(prefix), &all, limit, Option::None);
+        return self.pinned_scan(std::str::as_bytes(prefix), &all, limit, None);
     }
 
     @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel, panic, async_preempt)
     pub Result<Vec<Row>, DbError> select(&self, &str prefix, &dyn Filter filter, usize limit) {
-        return self.pinned_scan(std::str::as_bytes(prefix), filter, limit, Option::None);
+        return self.pinned_scan(std::str::as_bytes(prefix), filter, limit, None);
     }
 
     @effects(alloc, write_memory, free_memory, ffi, poll, park, cancel, panic, async_preempt)
     pub Result<Vec<Row>, DbError> scan_until(&self, &str prefix, usize limit, time::Deadline deadline) {
         Everything all = Everything {};
-        return self.pinned_scan(std::str::as_bytes(prefix), &all, limit, Option::Some(deadline));
+        return self.pinned_scan(std::str::as_bytes(prefix), &all, limit, Some(deadline));
     }
 
     // Prune versions that no open snapshot can reach.
@@ -190,7 +190,7 @@ impl Database {
     pub Result<Stats, DbError> stats(&self) {
         auto engine = self.engine.get();
         auto pin = engine.pin()?;
-        return Result::Ok(engine.stats_at(pin.claim.snapshot, 1));
+        return Ok(engine.stats_at(pin.claim.snapshot, 1));
     }
 }
 
@@ -215,7 +215,7 @@ impl Engine {
         defer(error) { self.counters.aborts.fetch_add(1, atomic::Ordering::Relaxed); }
         defer(cancel) { self.counters.aborts.fetch_add(1, atomic::Ordering::Relaxed); }
         Write[1] writes = [move entry];
-        return self.publish_writes(&mut writes, pin.claim.snapshot, Option::None);
+        return self.publish_writes(&mut writes, pin.claim.snapshot, None);
     }
 
     @effects(StorePark)
@@ -226,8 +226,8 @@ impl Engine {
         defer { auto settled = state.compare_exchange(PENDING, ABORTED, atomic::Ordering::SeqCst, atomic::Ordering::SeqCst); }
         self.stage_writes(ordered, view, &ticket, false)?;
         return match (serializable) {
-            Option::Some(snapshot) => self.publish_serializable(state, snapshot),
-            Option::None => Result::Ok(self.publish_ticket(state))
+            .Some(snapshot) => self.publish_serializable(state, snapshot),
+            .None => Ok(self.publish_ticket(state))
         };
     }
 }
@@ -268,30 +268,30 @@ impl Transaction {
     @effects(ScanFull)
     pub Result<Vec<Row>, DbError> scan(&self, &str prefix, usize limit) {
         Everything all = Everything {};
-        return self.select_at(ScanQuery { bounds: ScanBounds::Prefix(std::str::as_bytes(prefix)), after: Option::None }, &all, limit, Option::None);
+        return self.select_at(ScanQuery { bounds: ScanBounds::Prefix(std::str::as_bytes(prefix)), after: None }, &all, limit, None);
     }
 
     @effects(ScanFull)
     pub Result<Vec<Row>, DbError> select(&self, &str prefix, &dyn Filter filter, usize limit) {
-        return self.select_at(ScanQuery { bounds: ScanBounds::Prefix(std::str::as_bytes(prefix)), after: Option::None }, filter, limit, Option::None);
+        return self.select_at(ScanQuery { bounds: ScanBounds::Prefix(std::str::as_bytes(prefix)), after: None }, filter, limit, None);
     }
 
     @effects(ScanFull)
     pub Result<Vec<Row>, DbError> scan_until(&self, &str prefix, usize limit, time::Deadline deadline) {
         Everything all = Everything {};
-        return self.select_at(ScanQuery { bounds: ScanBounds::Prefix(std::str::as_bytes(prefix)), after: Option::None }, &all, limit, Option::Some(deadline));
+        return self.select_at(ScanQuery { bounds: ScanBounds::Prefix(std::str::as_bytes(prefix)), after: None }, &all, limit, Some(deadline));
     }
 
     @effects(free_memory, poll, cancel) @bounded
     pub ScanIter<'a> scan_iter<'a>(&'a self, &'a str prefix) {
-        auto position = ScanPosition { staged: 0, shard: 0, resume: Option::None, batch: Vec::new() };
-        return ScanIter { tx: self, prefix: std::str::as_bytes(prefix), position: Option::Some(move position) };
+        auto position = ScanPosition { staged: 0, shard: 0, resume: None, batch: Vec::new() };
+        return ScanIter { tx: self, prefix: std::str::as_bytes(prefix), position: Some(move position) };
     }
 
     @effects(ScanFull)
     Result<Vec<Row>, DbError> select_at(&self, ScanQuery query, &dyn Filter filter, usize limit,
                                        Option<time::Deadline> deadline) {
-        if (limit == 0) { return Result::Ok(Vec::<Row>::new()); }
+        if (limit == 0) { return Ok(Vec::<Row>::new()); }
         auto engine = self.engine.get();
         ScanView view = ScanView { snapshot: self.view, deadline };
         if (self.writes.is_empty()) { return engine.scan_query(query, filter, view, limit); }
@@ -300,33 +300,33 @@ impl Transaction {
         heapify_rows(best.as_mut_slice());
         self.offer_staged(&mut best, query, filter, limit, deadline)?;
         sort_rows(&mut best);
-        if (expired(deadline)) { return Result::Err(DbError::Timeout); }
-        return Result::Ok(move best);
+        if (expired(deadline)) { return Err(DbError::Timeout); }
+        return Ok(move best);
     }
 
     @effects(alloc, write_memory, free_memory, ffi, poll, cancel)
     Result<void, DbError> offer_staged(&self, &mut Vec<Row> best, ScanQuery query, &dyn Filter filter,
                                        usize limit, Option<time::Deadline> deadline) {
         usize cursor = 0;
-        while (true) {
+        loop {
             auto write = match (self.writes.next_entry(&mut cursor)) {
-                Option::Some(entry) => move entry,
-                Option::None => { break; }
+                .Some(entry) => move entry,
+                .None => { break; }
             };
-            if (expired(deadline)) { return Result::Err(DbError::Timeout); }
+            if (expired(deadline)) { return Err(DbError::Timeout); }
             auto key = write.key.as_slice();
             if (!matches_query(query, key) || !admits(&*best, key, limit)) { continue; }
             match (*write.value) {
-                Option::Some(ref text) => {
+                .Some(ref text) => {
                     match (text_row(copy_byte_row(key, text.as_slice(), 0)?)) {
-                        Option::Some(row) => { if (filter.accept(&row)) { offer(best, move row, limit)?; } },
-                        Option::None => {}
+                        .Some(row) => { if (filter.accept(&row)) { offer(best, move row, limit)?; } },
+                        .None => {}
                     };
                 },
-                Option::None => {}
-            };
+                .None => {}
+            }
         }
-        return Result::Ok(());
+        return Ok(());
     }
 
     // Setup failures release the slot before any writes are staged.
@@ -347,7 +347,7 @@ impl Transaction {
         defer(success) { shared.counters.commits.fetch_add(1, atomic::Ordering::Relaxed); }
         defer(error) { shared.counters.aborts.fetch_add(1, atomic::Ordering::Relaxed); }
         defer(cancel) { shared.counters.aborts.fetch_add(1, atomic::Ordering::Relaxed); }
-        if (self.writes.is_empty()) { return Result::Ok(self.view); }
+        if (self.writes.is_empty()) { return Ok(self.view); }
         auto ordered = order_writes(&mut self.writes)?;
         return shared.publish_writes(ordered.as_mut_slice(), self.view, self.serialization_snapshot());
     }
@@ -360,13 +360,13 @@ Result<Vec<Write>, DbError> order_writes(&mut StagedWrites writes) {
     auto staged = mem::replace(writes, move empty);
     auto ordered = staged.into_entries()?;
     sort_writes(&mut ordered);
-    return Result::Ok(move ordered);
+    return Ok(move ordered);
 }
 
 @effects(ReadCore)
 void sift_writes(&mut [Write] writes, usize root, usize end) {
     usize parent = root;
-    while (true) {
+    loop {
         usize child = 2 * parent + 1;
         if (child >= end) { return; }
         if (child + 1 < end && order(writes[child].key.as_slice(), writes[child + 1].key.as_slice()) < 0) {

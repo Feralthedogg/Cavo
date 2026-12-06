@@ -72,33 +72,9 @@ impl Body<'_, '_> {
     }
 
     fn constructor_owner_is_unbound(&self, path: &[ast::Name], target: TyId) -> bool {
-        let Ty::Named {
-            definition,
-            arguments,
-        } = self.type_kind(target)
-        else {
-            return false;
-        };
-        let Some(owner) = self.context.lookup(self.module, &path[..path.len() - 1]) else {
-            return false;
-        };
-        let declaration = self.context.definition(owner);
-        if declaration.ty != target || declaration.generic_parameter_kinds.is_empty() {
-            return false;
-        }
-        if *definition == owner {
-            return true;
-        }
-        // A full positional alias such as Box<T> is unbound. Fixed, repeated
-        // or reordered arguments must retain their selected substitutions.
-        arguments.len() == declaration.generic_parameter_kinds.len()
-            && arguments.iter().enumerate().all(|(position, argument)| {
-                let GenericArg::Type(ty) = argument else {
-                    return false;
-                };
-                matches!(self.type_kind(*ty), Ty::Parameter { owner: parameter_owner, index }
-                    if *parameter_owner == owner && *index as usize == position)
-            })
+        self.context
+            .lookup(self.module, &path[..path.len() - 1])
+            .is_some_and(|owner| model::type_owner_is_unbound(&self.context.program, owner, target))
     }
 
     fn associated_method_target(
@@ -550,8 +526,7 @@ impl Body<'_, '_> {
             .types
             .substitute_generics(field_ty, definition, &arguments)
             .unwrap_or(TyId::ERROR);
-        self.context
-            .field_reference(name.span, field_span, ty, false);
+        self.context.field_reference(name.span, field_span, ty);
         Some(self.add_expr(
             H::Field {
                 base: value,
@@ -608,7 +583,7 @@ impl Body<'_, '_> {
 
     fn concrete_methods(&mut self, target: TyId, name: ast::Name) -> Vec<model::MethodSelection> {
         let mut found = Vec::new();
-        for index in 0..self.context.program.implementations.len() {
+        for index in self.context.method_implementations(target) {
             let implementation = &self.context.program.implementations[index];
             let mut matcher = model::Matcher::new(&self.context.program, implementation.definition);
             let matched = match matcher.ty(implementation.target, target, 0) {
@@ -661,26 +636,16 @@ impl Body<'_, '_> {
         arguments: &[GenericArg],
         span: Span,
     ) -> Option<Vec<GenericArg>> {
-        let implementation = &self.context.program.implementations[index];
-        let owner = implementation.definition;
-        let trait_arguments = implementation.trait_ref.as_ref()?.arguments.clone();
-        let mut inferred = vec![GenericArg::Type(target)];
-        for argument in trait_arguments {
-            match self
-                .context
-                .program
-                .types
-                .substitute_arg(argument, owner, arguments)
-            {
-                Ok(argument) => inferred.push(argument),
-                Err(error) => {
-                    self.context
-                        .error("E-TRAIT-SELECTION", error.to_string(), span);
-                    return None;
-                }
+        let program = &mut self.context.program;
+        let implementation = &program.implementations[index];
+        match implementation.default_method_arguments(&mut program.types, target, arguments) {
+            Ok(inferred) => inferred,
+            Err(error) => {
+                self.context
+                    .error("E-TRAIT-SELECTION", error.to_string(), span);
+                None
             }
         }
-        Some(inferred)
     }
 
     fn declared_type_bounds(&self, target: TyId) -> Vec<model::TraitRef> {
@@ -777,6 +742,10 @@ impl Body<'_, '_> {
                 span,
             );
         }
+        self.consume_receiver(value, span)
+    }
+
+    pub(in crate::sema::body) fn consume_receiver(&mut self, value: ExprId, span: Span) -> ExprId {
         self.add_expr(
             H::Unary {
                 op: U::Move,
@@ -791,7 +760,7 @@ impl Body<'_, '_> {
         if let Some(target) = crate::owned::dynamic_element(&self.context.program, expected) {
             let reference = self.object_trait(target)?;
             let inner = crate::owned::element(&self.context.program, self.ty(value))?;
-            let properties = self.context.properties();
+            let properties = self.context.structural();
             if !crate::owned::erasable_payload(&self.context.program, &properties, inner) {
                 let span = self.expr(value).span;
                 self.context.error(

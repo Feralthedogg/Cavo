@@ -676,7 +676,7 @@ impl Context<'_> {
             }
             return;
         }
-        let properties = crate::local::properties::Properties::compute(&mut self.program);
+        let properties = crate::hir::properties::Structural::compute(&mut self.program);
         if let Err(reason) =
             transfer::check(&self.program, &properties, implementation.target, property)
         {

@@ -55,6 +55,30 @@ fn recursive_components_and_loops_cannot_establish_cleanup_boundedness() {
 }
 
 #[test]
+fn reconverging_branches_and_an_unreachable_loop_are_bounded() {
+    let (compilation, hir, mir) = lowered(
+        "i32 choose(bool first) {
+            i32 value = 0;
+            if (first) { value = 1; } else { value = 2; }
+            if (false) { loop { value += 1; } }
+            return value;
+        }",
+    );
+    let body = &mir.functions[0];
+    assert!(body.blocks.iter().any(|block| matches!(
+        block.terminator,
+        mir::Terminator::Poll {
+            reason: mir::PollReason::Loop,
+            ..
+        }
+    )));
+    let report = effects::analyze(&mir, &hir, &compilation.symbols, &[]).unwrap();
+    let summary = report.get(body.definition).unwrap();
+    assert_eq!(summary.bounded, Boundedness::Established);
+    assert!(!summary.may_abort);
+}
+
+#[test]
 fn checkpoints_have_cancellation_cleanup_and_respect_explicit_bounds() {
     let (compilation, hir, program) = lowered(
         "void spin(bool run) { while (run) {} } @nocancel void uncancellable(bool run) { while (run) {} }",

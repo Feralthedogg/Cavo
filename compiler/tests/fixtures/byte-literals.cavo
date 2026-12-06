@@ -1,0 +1,16 @@
+const &'static [u8] HEADER = b"\xff\0\\\"";
+const u8 MARKER = HEADER[0];
+
+@effects()
+&'static [u8] signature() { return HEADER; }
+
+i32 main() {
+    auto bytes = signature();
+    if (slice::len(bytes) != 4 || slice::len(b"") != 0) { return 1; }
+    if (bytes[0] != MARKER || MARKER != b'\xff' || bytes[1] != b'\0') { return 2; }
+    if (!slice::eq_bytes(bytes, b"\xff\0\\\"")) { return 3; }
+    return match (bytes[2]) {
+        b'\\' if (bytes[3] == b'"') => 42,
+        _ => 4,
+    };
+}

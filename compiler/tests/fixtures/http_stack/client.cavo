@@ -10,7 +10,7 @@ Result<http::ClientResponse, http::Error> request(
     target.push_str(route)?;
     auto headers = http::Headers::new();
     auto request = http::ClientRequest {
-        method, target: target.as_str(), headers: &headers, body: std::str::as_bytes(""),
+        method, target: target.as_str(), headers: &headers, body: b"",
     };
     return client.request_until(&request, end);
 }
@@ -18,17 +18,17 @@ Result<http::ClientResponse, http::Error> request(
 Result<bool, http::Error> exchange(&str base) {
     auto client = http::Client::new(http::ClientOptions::defaults());
     auto end = match (time::Deadline::after(time::Duration::from_nanos(8000000000))) {
-        Option::Some(value) => value, _ => { return Result::Err(http::Error::Deadline); },
+        .Some(value) => value, _ => { return Err(http::Error::Deadline); },
     };
     auto initial = request(&mut client, base, "/redirect", "GET", end)?;
-    if (initial.response.status != 204) { return Result::Ok(false); }
+    if (initial.response.status != 204) { return Ok(false); }
     client.release(move initial);
 
     auto recovered = request(&mut client, base, "/recovered", "GET", end)?;
-    if (recovered.response.status != 204) { return Result::Ok(false); }
+    if (recovered.response.status != 204) { return Ok(false); }
     client.release(move recovered);
 
-    return Result::Ok(request(&mut client, base, "/write", "POST", end).is_err());
+    return Ok(request(&mut client, base, "/write", "POST", end).is_err());
 }
 
 Result<bool, http::Error> replace_expired(&str first, &str next, &str uppercase) {
@@ -37,29 +37,29 @@ Result<bool, http::Error> replace_expired(&str first, &str next, &str uppercase)
     options.idle_ns = 1000000000;
     auto client = http::Client::new(options);
     auto end = match (time::Deadline::after(time::Duration::from_nanos(8000000000))) {
-        Option::Some(value) => value, _ => { return Result::Err(http::Error::Deadline); },
+        .Some(value) => value, _ => { return Err(http::Error::Deadline); },
     };
     auto occupied = request(&mut client, first, "/warm-slot", "GET", end)?;
     client.release(move occupied);
     auto next_response = request(&mut client, next, "/replace-slot", "GET", end)?;
     match (time::Deadline::after(time::Duration::from_nanos(1050000000))) {
-        Option::Some(wake) => { time::sleep_until(wake); }, _ => { return Result::Err(http::Error::Deadline); },
-    };
+        .Some(wake) => { time::sleep_until(wake); }, _ => { return Err(http::Error::Deadline); },
+    }
     client.release(move next_response);
     auto reused = request(&mut client, uppercase, "/reuse-slot", "GET", end)?;
-    return Result::Ok(reused.response.status == 204);
+    return Ok(reused.response.status == 204);
 }
 
 Option<String> argument(usize index) {
-    return match (env::arg(index)) { Result::Ok(value) => move value, _ => none };
+    return match (env::arg(index)) { .Ok(value) => move value, _ => None };
 }
 
 i32 main() {
-    auto host = match (argument(1)) { Option::Some(host) => move host, _ => { return 1; } };
-    if (!match (exchange(host.as_str())) { Result::Ok(true) => true, _ => false }) { return 2; }
-    auto next = match (argument(2)) { Option::Some(host) => move host, _ => { return 1; } };
-    auto uppercase = match (argument(3)) { Option::Some(host) => move host, _ => { return 1; } };
+    auto host = match (argument(1)) { .Some(host) => move host, _ => { return 1; } };
+    if (!match (exchange(host.as_str())) { .Ok(true) => true, _ => false }) { return 2; }
+    auto next = match (argument(2)) { .Some(host) => move host, _ => { return 1; } };
+    auto uppercase = match (argument(3)) { .Some(host) => move host, _ => { return 1; } };
     return if (match (replace_expired(host.as_str(), next.as_str(), uppercase.as_str())) {
-        Result::Ok(true) => true, _ => false,
+        .Ok(true) => true, _ => false,
     }) { 0 } else { 3 };
 }

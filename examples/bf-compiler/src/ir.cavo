@@ -89,7 +89,7 @@ pub u8 wrap_mul_add(u8 target, u8 base, u8 factor) {
 @effects() @bounded
 pub bool is_bf_command(u8 ch) {
     return ch == 43 || ch == 45 || ch == 62 || ch == 60
-    || ch == 46 || ch == 44 || ch == 91 || ch == 93;
+        || ch == 46 || ch == 44 || ch == 91 || ch == 93;
 }
 
 @effects() @bounded
