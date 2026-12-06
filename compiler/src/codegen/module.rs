@@ -8,6 +8,7 @@ pub(super) struct Module<'a> {
     pub has_task_locals: bool,
     pub local_glue: BTreeSet<mir::drop::GlueId>,
     pub runtime: Runtime,
+    pub managed_x86: bool,
     pub windows: bool,
     pub darwin: bool,
     pub hardware_fma: bool,
@@ -74,6 +75,7 @@ impl<'a> Module<'a> {
         let copy_iteration_elements = vector::copy_iteration_elements(program);
         let has_task_locals = crate::task_local::used(&program.mir, &program.hir)
             || (emission.executable && emission.bindings.is_some_and(|b| b.shared_task_context));
+        let architecture = triple.split('-').next();
         Ok(Self {
             has_task_locals,
             has_supervised: if emission.bindings.is_some_and(|b| b.import_reclaim) {
@@ -84,9 +86,10 @@ impl<'a> Module<'a> {
             supervised_glue: BTreeSet::new(),
             local_glue: BTreeSet::new(),
             runtime,
+            managed_x86: runtime == Runtime::Llam && architecture == Some("x86_64"),
             windows: triple.contains("windows"),
             darwin: triple.contains("-apple-"),
-            hardware_fma: matches!(triple.split('-').next(), Some("aarch64" | "arm64")),
+            hardware_fma: matches!(architecture, Some("aarch64" | "arm64")),
             io: false,
             c_abi: crate::c_abi::Interface::collect(
                 &program.hir,

@@ -145,6 +145,9 @@ impl Emitter<'_, '_> {
                     let width = vector.splat(i128::from(bits));
                     let bad = self.ir.temp(format!("icmp uge {ty} {right}, {width}"));
                     self.simd_trap_if_any(vector, &bad)?;
+                    if self.module.managed_x86 {
+                        return Ok(self.simd_shift_lanes(vector, opcode, left, right));
+                    }
                 }
                 _ => unreachable!("checked SIMD arithmetic"),
             }
@@ -156,6 +159,33 @@ impl Emitter<'_, '_> {
             return Ok(self.ir.temp(format!("zext {flags} {result} to {bytes}")));
         }
         Ok(result)
+    }
+
+    fn simd_shift_lanes(
+        &mut self,
+        vector: &VectorType,
+        opcode: &str,
+        left: &str,
+        right: &str,
+    ) -> String {
+        // LLVM can lower varying shifts to packed floating conversion on SSE2.
+        // LLAM 3.1.0 qualifies the scalar shifts on baseline x86-64.
+        let ty = vector.ir();
+        let scalar = &vector.scalar;
+        let mut result = "poison".to_owned();
+        for lane in 0..vector.lanes {
+            let left = self
+                .ir
+                .temp(format!("extractelement {ty} {left}, i32 {lane}"));
+            let right = self
+                .ir
+                .temp(format!("extractelement {ty} {right}, i32 {lane}"));
+            let value = self.ir.temp(format!("{opcode} {scalar} {left}, {right}"));
+            result = self.ir.temp(format!(
+                "insertelement {ty} {result}, {scalar} {value}, i32 {lane}"
+            ));
+        }
+        result
     }
 
     fn simd_checked_overflow(

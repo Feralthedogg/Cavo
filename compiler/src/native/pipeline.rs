@@ -281,9 +281,41 @@ fn compile_input(
     object: &Path,
     optimization: Optimization,
 ) -> Result<RuntimeSupport, Error> {
+    let compile =
+        |profile| compile_input_profile(tools, sdk, scratch, input, object, optimization, profile);
+    match compile(CodegenProfile::Default) {
+        Err(error) if rejected_x86_float_select(tools, &error) => {
+            let started = std::time::Instant::now();
+            let support = compile(CodegenProfile::X86FloatSelect)?;
+            timing(
+                "machine-qualification",
+                "float-select-reselection",
+                started.elapsed(),
+            );
+            Ok(support)
+        }
+        result => result,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodegenProfile {
+    Default,
+    X86FloatSelect,
+}
+
+fn compile_input_profile(
+    tools: &Tools,
+    sdk: Option<&sdk::Sdk>,
+    scratch: &scratch::Scratch,
+    input: &Path,
+    object: &Path,
+    optimization: Optimization,
+    profile: CodegenProfile,
+) -> Result<RuntimeSupport, Error> {
     let optimized = scratch.file("optimized.ll");
     let instrument = tools.sanitizer.uses_fibers();
-    optimize(tools, sdk, input, &optimized, optimization)?;
+    optimize(tools, sdk, input, &optimized, optimization, profile)?;
     // Default MIR roots include checked std bodies. Only surviving helper
     // calls require I/O linkage, host state or a SIGPIPE policy change.
     let support = retained_support(
@@ -299,7 +331,7 @@ fn compile_input(
     } else {
         &input
     };
-    object_file(tools, sdk, scratch, input, object, optimization)?;
+    object_file(tools, sdk, scratch, input, object, optimization, profile)?;
     Ok(support)
 }
 
@@ -691,6 +723,7 @@ fn optimize(
     input: &Path,
     output: &Path,
     optimization: Optimization,
+    profile: CodegenProfile,
 ) -> Result<(), Error> {
     let qualify = sdk.filter(|_| !tools.sanitizer.uses_fibers());
     let optimized = if qualify.is_some() {
@@ -722,6 +755,11 @@ fn optimize(
         // Report a large local in its source function. Final machine frames
         // still need checking after inlining, spills and alignment.
         args.push(format!("-inline-max-stacksize={}", super::frames::FRAME_LIMIT).into());
+    }
+    if profile == CodegenProfile::X86FloatSelect {
+        // SLP can introduce upper-lane stores that the final verifier rejects
+        // when the DAG combiner cannot combine them with neighboring stores.
+        args.push("-vectorize-slp=false".into());
     }
     tools.invoke("opt", args, false)?;
     if let Some(sdk) = qualify {
@@ -761,11 +799,20 @@ fn object_file(
     input: &Path,
     output: &Path,
     optimization: Optimization,
+    profile: CodegenProfile,
 ) -> Result<(), Error> {
     if let Some(sdk) = sdk {
         let machine = scratch.file("program.mir");
         let labelled = scratch.file("labelled.mir");
-        qualify_machine(tools, sdk, input, &machine, &labelled, optimization)?;
+        qualify_machine(
+            tools,
+            sdk,
+            input,
+            &machine,
+            &labelled,
+            optimization,
+            profile,
+        )?;
         let mut args = managed_machine_arguments(tools, &labelled, output, optimization);
         args.extend([
             "-start-after=unpack-mi-bundles".into(),
@@ -791,6 +838,7 @@ fn qualify_machine(
     machine: &Path,
     labelled: &Path,
     optimization: Optimization,
+    profile: CodegenProfile,
 ) -> Result<(), Error> {
     let mut arguments = managed_machine_arguments(tools, machine, labelled, optimization);
     arguments.extend([
@@ -802,7 +850,14 @@ fn qualify_machine(
         prepare_managed_machine(tools, sdk, input, machine, optimization, selection)?;
         tools.invoke("llc", arguments.clone(), true).map(drop)
     };
-    match qualify(&[]) {
+    // Preserve the ordered comparison and selection when LLAM rejects a
+    // combined scalar MIN/MAX instruction.
+    let selection: &[&str] = if profile == CodegenProfile::X86FloatSelect {
+        &["-combiner-disabled"]
+    } else {
+        &[]
+    };
+    match qualify(selection) {
         Err(error) if rejected_signed_post_load(tools, &error) => {
             // LLAM 3.1.0 qualifies the separate load and pointer update.
             // Skip both SelectionDAG and late AArch64 writeback formation.
@@ -822,11 +877,35 @@ fn qualify_machine(
 fn rejected_signed_post_load(tools: &Tools, error: &Error) -> bool {
     matches!(tools.target.split('-').next(), Some("aarch64" | "arm64"))
         && tools.selector != InstructionSelector::Global
-        && error.code == "E-LLVM-QUALIFICATION"
-        && error
-            .message
-            .starts_with("LLAM final-machine state is unqualified in ")
-        && error.message.ends_with(": LDRSBWpost")
+        && rejected_machine_opcode(error) == Some("LDRSBWpost")
+}
+
+fn rejected_x86_float_select(tools: &Tools, error: &Error) -> bool {
+    tools.target.starts_with("x86_64-")
+        && tools.selector != InstructionSelector::Global
+        && matches!(
+            rejected_machine_opcode(error),
+            Some(
+                "MINSDrr"
+                    | "MINSDrm"
+                    | "MINSSrr"
+                    | "MINSSrm"
+                    | "MAXSDrr"
+                    | "MAXSDrm"
+                    | "MAXSSrr"
+                    | "MAXSSrm"
+            )
+        )
+}
+
+fn rejected_machine_opcode(error: &Error) -> Option<&str> {
+    if error.code != "E-LLVM-QUALIFICATION" {
+        return None;
+    }
+    let reason = error
+        .message
+        .strip_prefix("LLAM final-machine state is unqualified in ")?;
+    reason.rsplit_once(": ").map(|(_, opcode)| opcode)
 }
 
 fn prepare_managed_machine(
