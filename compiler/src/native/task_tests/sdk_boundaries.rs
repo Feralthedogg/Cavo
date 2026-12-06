@@ -15,6 +15,34 @@ fn rejects<T>(result: Result<T, Error>, code: &str, message: &str) {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
+fn aarch64_indexed_signed_byte_load_is_qualified() {
+    let Some(image) = Image::new(Optimization::O2) else {
+        return;
+    };
+    image.run(
+        PROGRAM,
+        |mut ir| {
+            ir.push_str(
+                r#"
+define i32 @cavo_test_next_signed_byte(ptr %cursor) noinline "frame-pointer"="all" {
+entry:
+  %current = load ptr, ptr %cursor, align 8
+  %byte = load i8, ptr %current, align 1
+  %next = getelementptr i8, ptr %current, i64 1
+  store ptr %next, ptr %cursor, align 8
+  %signed = sext i8 %byte to i32
+  ret i32 %signed
+}
+"#,
+            );
+            ir
+        },
+        42,
+    );
+}
+
+#[test]
 fn sdk_manifest_and_bytes_are_both_checked() {
     let Some(image) = Image::new(Optimization::O2) else {
         return;

@@ -83,13 +83,13 @@ fn has_effect_hole(
             .checked_sub(1)
             .ok_or_else(|| error("trait effect inference exceeds its type traversal budget"))?;
         match argument {
-            GenericArg::Effect(row) => {
+            GenericArg::Effect(row)
                 if types.effect_row(row).terms.iter().any(|term| {
                     matches!(term, EffectTerm::Parameter { owner: found, index }
                         if *found == owner && known.get(*index as usize).is_some_and(Option::is_none))
-                }) {
-                    return Ok(true);
-                }
+                }) =>
+            {
+                return Ok(true);
             }
             GenericArg::Type(ty) => type_children(types.get(ty), &mut pending),
             _ => {}

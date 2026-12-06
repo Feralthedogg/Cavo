@@ -765,14 +765,7 @@ fn object_file(
     if let Some(sdk) = sdk {
         let machine = scratch.file("program.mir");
         let labelled = scratch.file("labelled.mir");
-        prepare_managed_machine(tools, sdk, input, &machine, optimization)?;
-        let mut args = managed_machine_arguments(tools, &machine, &labelled, optimization);
-        args.extend([
-            format!("-load={}", sdk.plugin().display()).into(),
-            "-run-pass=llam-managed-machine".into(),
-            "-verify-machineinstrs".into(),
-        ]);
-        tools.invoke("llc", args, true)?;
+        qualify_machine(tools, sdk, input, &machine, &labelled, optimization)?;
         let mut args = managed_machine_arguments(tools, &labelled, output, optimization);
         args.extend([
             "-start-after=unpack-mi-bundles".into(),
@@ -791,14 +784,61 @@ fn object_file(
     Ok(())
 }
 
+fn qualify_machine(
+    tools: &Tools,
+    sdk: &sdk::Sdk,
+    input: &Path,
+    machine: &Path,
+    labelled: &Path,
+    optimization: Optimization,
+) -> Result<(), Error> {
+    let mut arguments = managed_machine_arguments(tools, machine, labelled, optimization);
+    arguments.extend([
+        format!("-load={}", sdk.plugin().display()).into(),
+        "-run-pass=llam-managed-machine".into(),
+        "-verify-machineinstrs".into(),
+    ]);
+    let qualify = |selection: &[&str]| {
+        prepare_managed_machine(tools, sdk, input, machine, optimization, selection)?;
+        tools.invoke("llc", arguments.clone(), true).map(drop)
+    };
+    match qualify(&[]) {
+        Err(error) if rejected_signed_post_load(tools, &error) => {
+            // LLAM 3.1.0 qualifies the separate load and pointer update.
+            // Skip both SelectionDAG and late AArch64 writeback formation.
+            let started = std::time::Instant::now();
+            qualify(&["-combiner-disabled", "-aarch64-update-scan-limit=0"])?;
+            timing(
+                "machine-qualification",
+                "signed-load-reselection",
+                started.elapsed(),
+            );
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn rejected_signed_post_load(tools: &Tools, error: &Error) -> bool {
+    matches!(tools.target.split('-').next(), Some("aarch64" | "arm64"))
+        && tools.selector != InstructionSelector::Global
+        && error.code == "E-LLVM-QUALIFICATION"
+        && error
+            .message
+            .starts_with("LLAM final-machine state is unqualified in ")
+        && error.message.ends_with(": LDRSBWpost")
+}
+
 fn prepare_managed_machine(
     tools: &Tools,
     sdk: &sdk::Sdk,
     input: &Path,
     machine: &Path,
     optimization: Optimization,
+    selection: &[&str],
 ) -> Result<(), Error> {
     let mut args = managed_machine_arguments(tools, input, machine, optimization);
+    args.extend(selection.iter().map(OsString::from));
     args.push("-stop-after=unpack-mi-bundles".into());
     tools.invoke("llc", args, true)?;
     let text = std::fs::read_to_string(machine)
