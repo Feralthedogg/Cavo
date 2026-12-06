@@ -1,3 +1,4 @@
+#include "cavo.h"
 #include "supervised.h"
 #include <limits.h>
 #include <stddef.h>
@@ -7,8 +8,6 @@
 #else
 #include <sched.h>
 #endif
-
-extern _Noreturn void cavo_rt_abort(void);
 
 #define CLOSED (UINT64_C(1) << 63)
 #define DRAINED_BIT (UINT64_C(1) << 62)
@@ -238,9 +237,7 @@ int32_t cavo_rt_supervised_self(void *context, cavo_supervisor *c)
 
 uint64_t cavo_rt_supervised_deadline(void *context, uint64_t requested)
 {
-    uint64_t inherited = context == NULL
-        ? UINT64_MAX
-        : *(uint64_t *)((unsigned char *)context + CONTEXT_DEADLINE_OFFSET);
+    uint64_t inherited = cavo_task_deadline(context);
     uint64_t deadline = requested < inherited ? requested : inherited;
     /* In LLAM spawn options zero disables a budget, unlike wait-until(0). */
     return deadline == 0 ? 1 : deadline;

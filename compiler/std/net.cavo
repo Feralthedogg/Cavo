@@ -45,7 +45,7 @@ i32 udp_bind_raw(&[u8] ip, u16 port, u32 scope_id, &mut i64 out_handle);
 i32 udp_send_raw(i64 handle, &[u8] data, &[u8] ip, u16 port, u32 scope_id, &mut usize count);
 @intrinsic(sys_udp_recv) @effects(write_memory, ffi, park, cancel)
 i32 udp_recv_raw(i64 handle, &mut [u8] data, &mut [u8] peer, &mut usize count);
-@intrinsic(sys_read) @effects(write_memory, ffi, park, cancel)
+@intrinsic(sys_net_read) @effects(write_memory, ffi, park, cancel)
 i32 read_raw(i64 handle, &mut [u8] buffer, u64 deadline, &mut usize read_bytes);
 @intrinsic(sys_net_write) @effects(write_memory, ffi, park, cancel)
 i32 write_raw(i64 handle, &[u8] buffer, usize offset, u64 deadline, &mut usize written_bytes);

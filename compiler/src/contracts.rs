@@ -157,6 +157,7 @@ pub enum Intrinsic {
     EnvVarLen,
     EnvVarCopy,
     SysRead,
+    SysNetRead,
     SysWrite,
     SysClose,
     SysFsOpen,

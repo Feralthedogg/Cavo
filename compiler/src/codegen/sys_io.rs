@@ -1,5 +1,6 @@
 use super::{body::Emitter, *};
 use crate::contracts::Intrinsic as I;
+mod darwin;
 #[path = "std_system.rs"]
 mod std_system;
 mod udp;
@@ -45,7 +46,7 @@ impl Emitter<'_, '_> {
             I::EnvArgsLen | I::EnvArgLen | I::EnvArgCopy | I::EnvVarLen | I::EnvVarCopy => {
                 self.env_intrinsic(role, arguments, destination, &labels[0])
             }
-            I::SysRead => self.sys_read(arguments, destination, labels),
+            I::SysRead | I::SysNetRead => self.sys_read(role, arguments, destination, labels),
             I::SysWrite | I::SysNetWrite => self.sys_write(role, arguments, destination, labels),
             I::SysClose => self.sys_close(&arguments[0], destination, &labels[0]),
             I::SysFsOpen => self.sys_fs_open(arguments, destination, labels),
@@ -149,6 +150,25 @@ impl Emitter<'_, '_> {
         normal: &str,
     ) -> Result<(), Error> {
         let err = self.ir.temp("call i32 @cavo_rt_sys_errno()".into());
+        self.sys_retry_or_error(
+            &err,
+            has_deadline,
+            retry_label,
+            cancel_label,
+            destination,
+            normal,
+        )
+    }
+
+    fn sys_retry_or_error(
+        &mut self,
+        err: &str,
+        has_deadline: &str,
+        retry_label: &str,
+        cancel_label: &str,
+        destination: &mir::Place,
+        normal: &str,
+    ) -> Result<(), Error> {
         let kind = self.ir.temp(format!(
             "call i32 @cavo_rt_sys_error_kind(i32 {err}, i32 {has_deadline})"
         ));
@@ -161,7 +181,7 @@ impl Emitter<'_, '_> {
         self.ir.line("call void @llam_yield()".into());
         self.ir.line(format!("br label %{retry_label}"));
         self.ir.start(&failed);
-        self.sys_return(&err, destination, normal)
+        self.sys_return(err, destination, normal)
     }
 
     fn env_intrinsic(
@@ -230,6 +250,7 @@ impl Emitter<'_, '_> {
 
     fn sys_read(
         &mut self,
+        role: I,
         arguments: &[mir::Operand],
         destination: &mir::Place,
         labels: &[String],
@@ -252,7 +273,7 @@ impl Emitter<'_, '_> {
             return self.sys_return(&code, destination, &labels[0]);
         }
         self.sys_transfer_managed(
-            false,
+            role,
             &fd,
             &data,
             &len,
@@ -309,7 +330,7 @@ impl Emitter<'_, '_> {
             return self.sys_return(&code, destination, &labels[0]);
         }
         self.sys_transfer_managed(
-            true,
+            role,
             &fd,
             &data,
             &len,
@@ -325,7 +346,7 @@ impl Emitter<'_, '_> {
     #[allow(clippy::too_many_arguments)]
     fn sys_transfer_managed(
         &mut self,
-        is_write: bool,
+        role: I,
         fd: &str,
         data: &str,
         len: &str,
@@ -336,7 +357,7 @@ impl Emitter<'_, '_> {
         destination: &mir::Place,
         labels: &[String],
     ) -> Result<(), Error> {
-        let (plain_fn, until_fn) = self.sys_transfer_imports(is_write)?;
+        let is_write = matches!(role, I::SysWrite | I::SysNetWrite);
         let empty = self.ir.temp(format!("icmp eq i64 {len}, 0"));
         let zero_lbl = self.ir.fresh("sys_xfer_zero");
         let check_fd = self.ir.fresh("sys_xfer_fd");
@@ -361,6 +382,16 @@ impl Emitter<'_, '_> {
         let chunk = self
             .ir
             .temp(format!("select i1 {large}, i64 {SYS_CHUNK}, i64 {len}"));
+        if self.module.darwin && matches!(role, I::SysNetRead | I::SysNetWrite) {
+            return self.darwin_stream_transfer(
+                is_write,
+                [&fd, data, &chunk, deadline, out_n],
+                has_dl_i32,
+                destination,
+                labels,
+            );
+        }
+        let (plain_fn, until_fn) = self.sys_transfer_imports(is_write)?;
         let res_slot = self.ir.alloca(8, 8);
         let again = self.ir.fresh("sys_xfer_loop");
         self.ir.line(format!("br label %{again}"));

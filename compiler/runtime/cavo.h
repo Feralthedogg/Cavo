@@ -1,5 +1,6 @@
 #ifndef CAVO_RUNTIME_H
 #define CAVO_RUNTIME_H
+#include <stddef.h>
 #include <stdint.h>
 
 /* The host owns this cell until the LLAM task is joined, not merely ready.
@@ -18,6 +19,10 @@ void *cavo_rt_resize_bytes(void *pointer, uint64_t bytes);
  * All generated workers use v2; root code without local state still uses NULL.
  * Poll never parks. Status: 0 running, 2 deliver cancellation; other errors abort. */
 int32_t cavo_rt_task_poll(void *context);
+static inline uint64_t cavo_task_deadline(const void *context)
+{
+    return context == NULL ? UINT64_MAX : *(const uint64_t *)((const unsigned char *)context + 16);
+}
 int32_t cavo_rt_spawn_retry_errno(void);
 void cavo_rt_panic(const char *message, uint64_t length, const char *location);
 _Noreturn void cavo_rt_abort(void);

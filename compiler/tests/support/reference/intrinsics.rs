@@ -193,6 +193,7 @@ impl Machine<'_> {
             | I::EnvVarLen
             | I::EnvVarCopy
             | I::SysRead
+            | I::SysNetRead
             | I::SysWrite
             | I::SysNetWrite
             | I::SysClose

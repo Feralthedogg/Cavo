@@ -101,7 +101,7 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
             I::EnvVarLen => (&[0], &[1]),
             I::EnvVarCopy => (&[0], &[1, 2]),
             I::SysHashSeed => (&[], &[0, 1]),
-            I::SysRead => (&[], &[1, 3]),
+            I::SysRead | I::SysNetRead => (&[], &[1, 3]),
             I::SysWrite | I::SysNetWrite => (&[1], &[4]),
             I::SysFsOpen => (&[0], &[2]),
             I::SysFsStat => (&[0], &[1, 2]),

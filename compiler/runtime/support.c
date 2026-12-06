@@ -117,7 +117,7 @@ int32_t cavo_rt_task_poll(void *context)
     if(atomic_load_explicit(cancelled,memory_order_acquire))return 2;
     const unsigned char *bytes=context;
     const _Atomic(uint32_t) *domain=*(void *const *)(bytes+24);
-    uint64_t deadline=*(const uint64_t *)(bytes+16);
+    uint64_t deadline=cavo_task_deadline(context);
     bool expired=domain!=NULL && atomic_load_explicit(domain,memory_order_acquire)!=0;
     if(!expired && deadline!=UINT64_MAX){
 #if defined(CAVO_WITH_LLAM)

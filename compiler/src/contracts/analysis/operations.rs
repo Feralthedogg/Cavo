@@ -484,6 +484,7 @@ impl Engine<'_> {
             | Intrinsic::EnvVarLen
             | Intrinsic::EnvVarCopy
             | Intrinsic::SysRead
+            | Intrinsic::SysNetRead
             | Intrinsic::SysWrite
             | Intrinsic::SysNetWrite
             | Intrinsic::SysClose

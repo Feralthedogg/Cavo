@@ -166,6 +166,7 @@ pub(crate) fn intrinsic_shape(types: &TypeContext, ty: TyId, role: Intrinsic) ->
         | Intrinsic::EnvVarLen
         | Intrinsic::EnvVarCopy
         | Intrinsic::SysRead
+        | Intrinsic::SysNetRead
         | Intrinsic::SysWrite
         | Intrinsic::SysNetWrite
         | Intrinsic::SysClose

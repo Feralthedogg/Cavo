@@ -257,6 +257,7 @@ impl Context<'_> {
             "env_var_len" => Intrinsic::EnvVarLen,
             "env_var_copy" => Intrinsic::EnvVarCopy,
             "sys_read" => Intrinsic::SysRead,
+            "sys_net_read" => Intrinsic::SysNetRead,
             "sys_write" => Intrinsic::SysWrite,
             "sys_net_write" => Intrinsic::SysNetWrite,
             "sys_close" => Intrinsic::SysClose,

@@ -25,6 +25,9 @@
 #if defined(CAVO_WITH_LLAM)
 #include <llam/runtime.h>
 #endif
+#if defined(__APPLE__) && defined(CAVO_WITH_LLAM)
+#include <sys/event.h>
+#endif
 
 #if !defined(_WIN32)
 #include <arpa/inet.h>
@@ -319,6 +322,54 @@ int32_t cavo_rt_sys_net_write_sync(int64_t fd, const void *buf, uint64_t len, in
 {
     return write_sync(fd, buf, len, has_deadline ? deadline : UINT64_MAX, out_n, true);
 }
+
+#if defined(__APPLE__) && defined(CAVO_WITH_LLAM)
+// A kqueue descriptor becomes readable when its socket or timer is ready.
+// The managed caller can then use LLAM's indefinite kqueue watch without
+// occupying a blocking worker for the duration of a socket deadline.
+static int32_t watch_darwin_stream(int fd, bool writing, uint64_t deadline, int32_t *out_queue)
+{
+    struct kevent events[2];
+    EV_SET(&events[0], (uintptr_t)fd, writing ? EVFILT_WRITE : EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, NULL);
+    int count = 1;
+    if (deadline != UINT64_MAX) {
+        uint64_t now = llam_now_ns();
+        if (now >= deadline) return ETIMEDOUT;
+        uint64_t left = deadline - now;
+        intptr_t remaining = (intptr_t)(left > INT64_MAX ? INT64_MAX : left);
+        EV_SET(&events[1], 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS, remaining, NULL);
+        count = 2;
+    }
+    int queue = kqueue();
+    if (queue < 0) return cavo_rt_sys_errno();
+    if (fcntl(queue, F_SETFD, FD_CLOEXEC) < 0 || kevent(queue, events, count, NULL, 0, NULL) < 0) {
+        int error = cavo_rt_sys_errno();
+        (void)close(queue);
+        return error;
+    }
+    *out_queue = queue;
+    return 0;
+}
+
+int32_t cavo_rt_sys_darwin_stream_try(void *context, int32_t fd, void *buffer, uint64_t length,
+                                      int32_t writing, uint64_t deadline, uint64_t *out_n, int32_t *out_queue)
+{
+    *out_queue = -1;
+    if (deadline != UINT64_MAX && llam_now_ns() >= deadline) return ETIMEDOUT;
+    // Cavo configures SO_NOSIGPIPE on accepted and connected Darwin streams.
+    ssize_t amount = writing ? send(fd, buffer, (size_t)length, MSG_DONTWAIT)
+                             : recv(fd, buffer, (size_t)length, MSG_DONTWAIT);
+    if (amount >= 0) {
+        if ((uint64_t)amount > length) cavo_rt_abort();
+        *out_n = (uint64_t)amount;
+        return 0;
+    }
+    int error = cavo_rt_sys_errno();
+    if (error != EAGAIN && error != EWOULDBLOCK) return error;
+    uint64_t inherited = cavo_task_deadline(context);
+    return watch_darwin_stream(fd, writing != 0, inherited < deadline ? inherited : deadline, out_queue);
+}
+#endif
 
 int32_t cavo_rt_sys_close_sync(int64_t fd)
 {

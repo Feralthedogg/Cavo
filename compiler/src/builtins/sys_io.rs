@@ -18,6 +18,7 @@ pub(crate) fn intrinsic(role: I) -> bool {
             | I::EnvVarLen
             | I::EnvVarCopy
             | I::SysRead
+            | I::SysNetRead
             | I::SysWrite
             | I::SysNetWrite
             | I::SysClose
@@ -58,6 +59,7 @@ pub(crate) fn parks(role: I) -> bool {
                 | crate::std_system::SystemOp::TlsRead
                 | crate::std_system::SystemOp::TlsWrite
         ) | I::SysRead
+            | I::SysNetRead
             | I::SysWrite
             | I::SysNetWrite
             | I::SysFsOpen
@@ -140,6 +142,7 @@ pub(crate) fn effects(role: I, summary: &mut FunctionEffects) {
                 .extend([Effect::MemoryWrite, Effect::Ffi, Effect::Block]);
         }
         I::SysRead
+        | I::SysNetRead
         | I::SysWrite
         | I::SysNetWrite
         | I::SysFsOpen
@@ -172,9 +175,12 @@ pub(crate) fn shape(types: &TypeContext, ty: TyId, role: I) -> bool {
         I::EnvArgsLen | I::EnvArgLen | I::EnvArgCopy | I::EnvVarLen | I::EnvVarCopy => {
             env_shape(types, parameters, *result, role)
         }
-        I::SysRead | I::SysWrite | I::SysNetWrite | I::SysClose | I::SysIsTimeout => {
-            xfer_shape(types, parameters, *result, role)
-        }
+        I::SysRead
+        | I::SysNetRead
+        | I::SysWrite
+        | I::SysNetWrite
+        | I::SysClose
+        | I::SysIsTimeout => xfer_shape(types, parameters, *result, role),
         I::SysFsOpen | I::SysFsStat | I::SysFsRemove | I::SysFsSync => {
             fs_shape(types, parameters, *result, role)
         }
@@ -261,7 +267,7 @@ fn env_shape(types: &TypeContext, parameters: &[TyId], result: TyId, role: I) ->
 
 fn xfer_shape(types: &TypeContext, parameters: &[TyId], result: TyId, role: I) -> bool {
     match role {
-        I::SysRead => {
+        I::SysRead | I::SysNetRead => {
             parameters.len() == 4
                 && is_i32(types, result)
                 && is_i64(types, parameters[0])
