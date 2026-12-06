@@ -3,22 +3,24 @@ import std::env;
 import std::net;
 import std::time;
 
-db::TcpServerOptions bounded_options() {
+db::TcpServerOptions bounded_options(u64 timeout_ns) {
     return db::TcpServerOptions {
-        request_timeout: time::Duration::from_nanos(3000000000u64),
+        request_timeout: time::Duration::from_nanos(timeout_ns),
         max_reassembly_bytes: 4 * db::TCP_MAX_FRAME_BYTES,
     };
 }
 
 Result<void, db::TcpError> serve_directory(&str directory, &str mode) {
-    bool bounded = std::str::cmp(mode, "bounded") == 0;
+    bool overlap = std::str::cmp(mode, "overlap") == 0;
+    bool bounded = overlap || std::str::cmp(mode, "bounded") == 0;
     // The default fixture has one reader to make releasing its slot observable.
     usize readers = if (bounded) { 4 } else { 1 };
     auto store = db::PersistentDatabase::open_with_layout(directory, 2, 8, readers)?;
     if (std::str::cmp(mode, "checkpoint") == 0) { store.checkpoint()?; }
     auto bind_at = net::SocketAddr::V4([127, 0, 0, 1], 0);
     auto server = if (bounded) {
-        db::TcpServer::start_durable_with_options(store.clone(), bind_at, 4, bounded_options())?
+        u64 timeout_ns = if (overlap) { 15000000000u64 } else { 3000000000u64 };
+        db::TcpServer::start_durable_with_options(store.clone(), bind_at, 4, bounded_options(timeout_ns))?
     } else {
         db::TcpServer::start_durable(store.clone(), bind_at, 3)?
     };
@@ -39,7 +41,7 @@ Result<void, db::TcpError> serve_memory(bool bounded) {
     }
     auto bind_at = net::SocketAddr::V4([127, 0, 0, 1], 0);
     auto server = if (bounded) {
-        db::TcpServer::start_with_options(move store, bind_at, 3, bounded_options())?
+        db::TcpServer::start_with_options(move store, bind_at, 3, bounded_options(3000000000u64))?
     } else {
         db::TcpServer::start(move store, bind_at, 3)?
     };

@@ -27,6 +27,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 const PEER_PROGRESS_TIMEOUT: Duration = Duration::from_millis(1200);
 const REASSEMBLY_BYTES: usize = 4 * MAX_FRAME as usize;
+const PARTIAL_CHUNK: usize = 64 * 1024;
 const GET: u8 = 1;
 const PUT: u8 = 2;
 const DELETE: u8 = 3;
@@ -366,17 +367,22 @@ fn put_during_stalled_request(port: u16, original: &[u8], concurrent_value: &[u8
     assert_eq!(snapshot.request(ROLLBACK, &[]), (UNIT, vec![]));
 }
 
-fn timeout_fragmented_put(port: u16, log: &Path, original: &[u8], concurrent_value: &[u8]) {
+fn start_fragmented_put(port: u16, version: u64, chunk: &[u8]) -> (Peer, Instant) {
     let mut slow = Peer::connect(port);
-    slow.begin(1);
+    slow.begin(version);
     assert_eq!(slow.put(ABANDONED_KEY, &[0, 128]), (UNIT, vec![]));
 
     let started = Instant::now();
-    let chunk = vec![255; MAX_FRAME as usize];
     slow.send(PUT_STREAM, &put_lengths(DURABLE_KEY.len(), 2 * chunk.len()));
     slow.send_chunks(DURABLE_KEY);
     slow.0.write_all(&header(CHUNK, MAX_FRAME)).unwrap();
-    slow.0.write_all(&chunk[..65536]).unwrap();
+    slow.0.write_all(&chunk[..PARTIAL_CHUNK]).unwrap();
+    (slow, started)
+}
+
+fn check_overlapping_put(port: u16, original: &[u8], concurrent_value: &[u8]) {
+    let chunk = vec![255; MAX_FRAME as usize];
+    let (mut slow, _) = start_fragmented_put(port, 1, &chunk);
     // Let the first worker read the descriptor and park in the value body.
     thread::sleep(Duration::from_millis(40));
     check_reassembly_refusal(port, &chunk);
@@ -394,17 +400,25 @@ fn timeout_fragmented_put(port: u16, log: &Path, original: &[u8], concurrent_val
     ));
     put_during_stalled_request(port, original, concurrent_value);
     drop(declared);
-    assert!(
-        started.elapsed() < REQUEST_TIMEOUT,
-        "another peer waited for the stalled PUT"
-    );
+
+    // A successful response here proves the slow session was still live
+    // when the other peer acknowledged its durable commit.
+    slow.0.write_all(&chunk[PARTIAL_CHUNK..]).unwrap();
+    slow.send(CHUNK, &chunk);
+    assert_eq!(slow.receive(), (UNIT, vec![]));
+    assert_eq!(slow.request(ROLLBACK, &[]), (UNIT, vec![]));
+}
+
+fn timeout_fragmented_put(port: u16, log: &Path) {
     let committed_len = fs::metadata(log).unwrap().len();
+    let chunk = vec![255; MAX_FRAME as usize];
+    let (mut slow, started) = start_fragmented_put(port, 2, &chunk);
 
     // Finish the first chunk late, then start a second chunk. The original
     // deadline must still close the socket while that second chunk is partial.
     let resume = started + Duration::from_millis(1750);
     thread::sleep(resume.saturating_duration_since(Instant::now()));
-    slow.0.write_all(&chunk[65536..]).unwrap();
+    slow.0.write_all(&chunk[PARTIAL_CHUNK..]).unwrap();
     slow.0.write_all(&header(CHUNK, MAX_FRAME)).unwrap();
     slow.0.write_all(&[0, 128, 255]).unwrap();
     slow.expect_closed_within(Duration::from_secs(2));
@@ -414,7 +428,7 @@ fn timeout_fragmented_put(port: u16, log: &Path, original: &[u8], concurrent_val
 fn recover_after_tcp_timeout(binary: &Path, directory: &Path) {
     fs::create_dir(directory).unwrap();
     let mut command = Command::new(binary);
-    command.arg(directory).arg("bounded");
+    command.arg(directory).arg("overlap");
     let server = Server::launch(command);
     let original = &[128, 0, 255];
     let mut writer = Peer::connect(server.port);
@@ -426,12 +440,13 @@ fn recover_after_tcp_timeout(binary: &Path, directory: &Path) {
     let stalled_charge = 4 + DURABLE_KEY.len() + 2 * MAX_FRAME as usize;
     let mut concurrent = vec![128; REASSEMBLY_BYTES - stalled_charge - 4 - CONCURRENT_KEY.len()];
     concurrent[13] = 0;
-    timeout_fragmented_put(
-        server.port,
-        &directory.join("cavodb.wal"),
-        original,
-        &concurrent,
-    );
+    check_overlapping_put(server.port, original, &concurrent);
+    server.crash();
+
+    let mut command = Command::new(binary);
+    command.arg(directory).arg("bounded");
+    let server = Server::launch(command);
+    timeout_fragmented_put(server.port, &directory.join("cavodb.wal"));
 
     let mut writer = Peer::connect(server.port);
     writer.expect_get(DURABLE_KEY, original);
