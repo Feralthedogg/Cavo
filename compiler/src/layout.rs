@@ -504,8 +504,12 @@ impl<'a> Query<'a> {
         fields
             .iter()
             .map(|&ty| {
-                self.constants
+                let ty = self
+                    .constants
                     .substitute_type(ty, owner, arguments)
+                    .map_err(|error| Error::new(ty, &error.to_string()))?;
+                self.constants
+                    .normalize_projection(ty)
                     .map_err(|error| Error::new(ty, &error.to_string()))
             })
             .collect()

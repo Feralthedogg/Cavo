@@ -257,7 +257,7 @@ fn stamp_search_path(bin: &Path, input: &mut String) {
     use std::fmt::Write as _;
 
     let path = std::env::var_os("PATH");
-    if !cfg!(unix) || !TOOL_NAMES.into_iter().all(|name| native_tool(bin, name)) {
+    if cfg!(unix) && !TOOL_NAMES.into_iter().all(|name| native_tool(bin, name)) {
         let _ = writeln!(input, "PATH={path:?}");
         return;
     }

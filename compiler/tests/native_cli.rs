@@ -569,7 +569,7 @@ fn managed_build_run_and_doctor_report_real_admission() {
         "target:",
         "sysroot:",
         &format!("LLAM: {}", native::LLAM_RELEASE),
-        "public ABI: 2.7",
+        &format!("public ABI: {}", native::LLAM_PUBLIC_ABI),
         "managed compiler ABI: 1.0",
         "SDK producer: sha256:",
         "image verifier: sha256:",

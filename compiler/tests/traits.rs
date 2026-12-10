@@ -1,5 +1,40 @@
 use cavo_compiler::{Compilation, hir};
 
+#[test]
+fn endian_word_rejects_an_external_alignment_override() {
+    let mut compilation = Compilation::with_std();
+    let file = compilation
+        .sources
+        .add(
+            "wire-override.cavo",
+            r#"
+            import std::endian;
+            import std::bit;
+            @derive(Copy) struct Aligned { u64 value; }
+            impl bit::Word for Aligned {}
+            impl endian::Word for Aligned {
+                type Bytes = u64;
+                @effects() @bounded
+                u64 encode_le(Aligned value) { return value.value; }
+                @effects() @bounded
+                Aligned decode_le(&u64 value) { return Aligned { value: *value }; }
+            }
+            "#
+            .into(),
+        )
+        .unwrap();
+    compilation.parse(file);
+    assert!(compilation.check_types().is_none());
+    assert!(
+        compilation
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E-IMPL-SEALED"),
+        "{:#?}",
+        compilation.diagnostics
+    );
+}
+
 fn parse(source: &str) -> Compilation {
     let mut compilation = Compilation::default();
     let file = compilation

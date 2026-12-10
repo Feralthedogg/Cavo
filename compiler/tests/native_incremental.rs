@@ -136,7 +136,7 @@ fn missing_native(result: &Output) -> bool {
             .any(|code| String::from_utf8_lossy(&result.stderr).contains(code))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn unused_search_directories_preserve_the_native_executable() {
     let project = Project::new();

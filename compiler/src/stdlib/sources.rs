@@ -29,6 +29,7 @@ macro_rules! bundled_files {
                 ("math", "math.cavo"),
                 ("bit", "bit.cavo"),
                 ("bytes", "bytes.cavo"),
+                ("endian", "endian.cavo"),
                 ("char", "char.cavo"),
                 ("path", "path.cavo"),
                 ("rand", "rand.cavo"),

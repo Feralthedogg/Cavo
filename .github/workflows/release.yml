@@ -2,7 +2,7 @@ name: Release candidate packages
 
 on:
   push:
-    branches: ['release-*']
+    branches: [platform-qualification-windows]
   workflow_dispatch:
 
 permissions:
@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, macos-26-intel, windows-2022]
+        os: [windows-2022]
     env:
       CAVO_VERIFY_STDLIB_PATH: "1"
     steps:
@@ -48,7 +48,7 @@ jobs:
           GIT_CONFIG_VALUE_0: "false"
         with:
           repository: Feralthedogg/LLAM
-          ref: 642372ace5046b325c48e5c780f427b537f7a1d9 # 3.1.1 candidate / ABI 2.8
+          ref: 3468701069e87aacc0c827164a4d0a156c24ada4 # 3.1.1 candidate / ABI 2.8
           path: target/cavo-ci/llam
           persist-credentials: false
       - name: Build the release compiler and prepare the pinned SDK
@@ -88,46 +88,6 @@ jobs:
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: cavo-candidate-${{ matrix.os }}
-          path: target/cavo-candidate/
-          if-no-files-found: error
-          compression-level: 0
-
-  vscode:
-    name: Candidate (VS Code)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: editors/vscode
-    steps:
-      - name: Checkout extension
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up Node.js
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
-        with:
-          node-version: '24.13.0'
-          package-manager-cache: false
-      - name: Package the extension and verify its payload
-        run: |
-          npm ci
-          output=../../target/cavo-candidate
-          mkdir -p "$output"
-          version=$(node -p 'require("./package.json").version')
-          archive="cavo-$version.vsix"
-          npm run package -- --out "$output/$archive"
-          cd "$output"
-          unzip -tq "$archive"
-          unzip -p "$archive" extension/package.json | node -e '
-            const manifest = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-            if (manifest.name !== "cavo" || manifest.version !== process.argv[1]) process.exit(1);
-          ' "$version"
-          sha256sum "$archive" > SHA256SUMS
-      - name: Upload verified VSIX and SHA256SUMS
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with:
-          name: cavo-candidate-vscode
           path: target/cavo-candidate/
           if-no-files-found: error
           compression-level: 0

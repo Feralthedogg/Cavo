@@ -298,6 +298,9 @@ impl Structural {
                 fields.push(declared);
                 continue;
             };
+            let field =
+                crate::ctfe::normalize_projection(program, field, crate::ctfe::Limits::default())
+                    .unwrap_or(field);
             fields.push(field);
             let shape = self.resolve(field, program, active);
             result.references |= shape.references;

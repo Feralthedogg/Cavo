@@ -24,6 +24,7 @@ impl Context<'_> {
             self.program.implementations[slot].target = target;
             self.program.implementations[slot].trait_ref = trait_ref;
             self.validate_package_implementation(slot);
+            self.validate_sealed_implementation(slot);
             if trait_type.is_none()
                 && !matches!(self.program.types.get(target), Ty::Named { .. } | Ty::Error)
             {
@@ -33,6 +34,27 @@ impl Context<'_> {
                     item.span,
                 );
             }
+        }
+    }
+
+    fn validate_sealed_implementation(&mut self, index: usize) {
+        let implementation = &self.program.implementations[index];
+        let Some(reference) = &implementation.trait_ref else {
+            return;
+        };
+        let trait_ = self.definition(reference.definition);
+        let span = self.definition(implementation.definition).span;
+        if trait_.span.file != span.file
+            && trait_
+                .attributes
+                .iter()
+                .any(|attribute| self.symbols.get(attribute.name) == "sealed")
+        {
+            self.error(
+                "E-IMPL-SEALED",
+                "a sealed trait can only be implemented in its declaring file",
+                span,
+            );
         }
     }
 

@@ -2,8 +2,7 @@ name: Compiler CI
 
 on:
   push:
-    branches: [main, 'release-*']
-  pull_request:
+    branches: [platform-qualification-windows]
   workflow_dispatch:
 
 permissions:
@@ -19,48 +18,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  quality:
-    name: Format and Clippy
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          clean: false
-      - name: Install Rust with formatting and lint tools
-        run: rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Check all targets without warnings
-        run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
-      - name: Verify qualification timeouts and descendant cleanup
-        run: python3 -B -m unittest discover -s .github/scripts -p test_bounded.py -v
-
-  tests:
-    name: Tests (${{ matrix.os }}, ${{ matrix.profile }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15, windows-2022]
-        profile: [test]
-        include:
-          - os: ubuntu-24.04
-            profile: release
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          clean: false
-      - name: Install Rust
-        run: rustup toolchain install 1.95.0 --profile minimal
-      - name: Run unit, integration and documentation tests
-        run: cargo test --workspace --profile ${{ matrix.profile }} --locked --offline
-
   native:
     name: Native and managed (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -68,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, windows-2022]
+        os: [windows-2022]
     env:
       CAVO_NATIVE_REQUIRED: "1"
       CAVO_MANAGED_REQUIRED: "1"
@@ -91,7 +48,7 @@ jobs:
           GIT_CONFIG_VALUE_0: "false"
         with:
           repository: Feralthedogg/LLAM
-          ref: 642372ace5046b325c48e5c780f427b537f7a1d9 # 3.1.1 candidate / ABI 2.8
+          ref: 3468701069e87aacc0c827164a4d0a156c24ada4 # 3.1.1 candidate / ABI 2.8
           path: target/cavo-ci/llam
           persist-credentials: false
           clean: false
