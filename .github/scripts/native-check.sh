@@ -7,8 +7,8 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 cd -- "$root"
 export CARGO_INCREMENTAL=0 CAVO_NATIVE_REQUIRED=1 CAVO_MANAGED_REQUIRED=1
 export PYTHONDONTWRITEBYTECODE=1
-llam_revision=2d51e087986136700865d12df49ca0251623c1fc
-llam_sdk=llam-3.1.1-2d51e087
+llam_revision=6aed69b68ba159c78e7804e95ddde9092cf9953d
+llam_sdk=llam-3.1.1-6aed69b6
 
 fetch_bottle() {
     local name=$1 digest=$2 destination=$3 token
