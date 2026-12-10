@@ -21,11 +21,13 @@ jobs:
   package:
     name: Candidate (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.os == 'macos-26-intel' && 120 || 45 }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, macos-26-intel, windows-2022]
+    env:
+      CAVO_VERIFY_STDLIB_PATH: "1"
     steps:
       - name: Checkout compiler
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -39,17 +41,54 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install 1.95.0 --profile minimal
       - name: Build the release compiler and prepare the pinned SDK
+        if: runner.os != 'Windows'
         shell: bash
         run: bash .github/scripts/native-check.sh prepare-release
-      - name: Package and verify from a fresh extraction
-        shell: bash
+      - name: Checkout pinned LLAM source for UCRT64
+        if: runner.os == 'Windows'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         env:
-          CAVO_VERIFY_STDLIB_PATH: "1"
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: "false"
+        with:
+          repository: Feralthedogg/LLAM
+          ref: 9f285eb35a9dde063dd036d26e4eea7e0afd53e2 # 3.1.0 / ABI 2.7
+          path: target/cavo-ci/llam
+          persist-credentials: false
+      - name: Install the UCRT64 LLVM toolchain
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-lld
+            mingw-w64-ucrt-x86_64-llvm
+            mingw-w64-ucrt-x86_64-python
+      - name: Build the Windows release compiler and SDK
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: bash .github/scripts/native-check.sh prepare-windows-release
+      - name: Verify the tarball from a fresh extraction
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
           python3 -B .github/scripts/bounded.py --seconds 900 -- \
             python3 -B .github/scripts/package-release.py \
             --compiler target/release/cavoite --sdk "$CAVO_LLAM_SDK" --out target/cavo-candidate
-      - name: Upload verified tarball and SHA256SUMS
+      - name: Verify the Windows ZIP from a fresh extraction
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          python3 -B .github/scripts/package-release.py \
+            --compiler target/release/cavoite.exe --sdk "$CAVO_LLAM_SDK" --out target/cavo-candidate
+      - name: Upload verified archive and SHA256SUMS
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: cavo-candidate-${{ matrix.os }}

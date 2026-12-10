@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -18,6 +19,8 @@ TARGETS = {
     ("Linux", "x86_64"): "linux-x86_64",
     ("Linux", "aarch64"): "linux-arm64",
     ("Darwin", "arm64"): "macos-arm64",
+    ("Darwin", "x86_64"): "macos-x86_64",
+    ("Windows", "x86_64"): "windows-x86_64",
 }
 SDK_NOTICES = ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "third_party/magic2/LICENSE")
 LAUNCHER = """#!/bin/sh
@@ -91,10 +94,17 @@ i32 main() {
 """
 
 
-def bundle_name(compiler: Path) -> str:
-    target = TARGETS.get((platform.system(), platform.machine()))
+def host_target() -> str:
+    machine = platform.machine().lower()
+    if machine == "amd64":
+        machine = "x86_64"
+    target = TARGETS.get((platform.system(), machine))
     if target is None:
         raise ValueError("this host is outside the candidate packaging matrix")
+    return target
+
+
+def bundle_name(compiler: Path, target: str) -> str:
     version = subprocess.check_output([compiler, "--version"], text=True).strip()
     match = re.fullmatch(r"cavoite (\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?)", version)
     if match is None:
@@ -121,14 +131,23 @@ def copy_sdk(source: Path, destination: Path) -> None:
         shutil.copy2(source_file, target)
 
 
-def stage_bundle(compiler: Path, sdk: Path, bundle: Path, env: dict[str, str]) -> None:
+def stage_compiler(compiler: Path, bundle: Path, windows: bool) -> None:
+    (bundle / "bin").mkdir(parents=True)
+    if windows:
+        # cavoite locates ../sdk from the executable path on Windows.
+        shutil.copy2(compiler, bundle / "bin/cavoite.exe")
+        return
     (bundle / "libexec").mkdir(parents=True)
     shutil.copy2(compiler, bundle / "libexec/cavoite")
-    (bundle / "bin").mkdir()
     launcher = bundle / "bin/cavoite"
     launcher.write_text(LAUNCHER, encoding="utf-8")
     launcher.chmod(0o755)
-    (bundle / "INSTALL.txt").write_text(INSTALL, encoding="utf-8")
+
+
+def stage_bundle(compiler: Path, sdk: Path, bundle: Path, env: dict[str, str], windows: bool) -> None:
+    stage_compiler(compiler, bundle, windows)
+    instructions = INSTALL.replace("bin/cavoite", "bin/cavoite.exe") if windows else INSTALL
+    (bundle / "INSTALL.txt").write_text(instructions, encoding="utf-8")
     shutil.copyfile(ROOT / "LICENSE", bundle / "LICENSE")
     installed_sdk = bundle / "sdk"
     copy_sdk(sdk, installed_sdk)
@@ -160,7 +179,7 @@ def verify_source_check(launcher: Path, project: Path, env: dict[str, str]) -> N
         raise RuntimeError("the source check created a native object directory")
 
 
-def verify_install(bundle: Path, project: Path, env: dict[str, str]) -> None:
+def verify_install(bundle: Path, project: Path, env: dict[str, str], windows: bool) -> None:
     if (bundle / "LICENSE").read_bytes() != (ROOT / "LICENSE").read_bytes():
         raise RuntimeError("the extracted Cavo license does not match the source")
     for notice in SDK_NOTICES:
@@ -174,7 +193,7 @@ def verify_install(bundle: Path, project: Path, env: dict[str, str]) -> None:
         env = {**env, "PATH": os.pathsep.join((str(empty_bin), env.get("PATH", os.defpath)))}
     (project / "Cavo.toml").write_text(SMOKE_MANIFEST, encoding="utf-8")
     (project / "main.cavo").write_text(SMOKE_SOURCE, encoding="utf-8")
-    launcher = bundle / "bin/cavoite"
+    launcher = bundle / "bin" / ("cavoite.exe" if windows else "cavoite")
     verify_source_check(launcher, project, env)
     doctor = subprocess.check_output([launcher, "doctor"], cwd=project, env=env, text=True)
     print(doctor, end="", flush=True)
@@ -197,8 +216,29 @@ def verify_install(bundle: Path, project: Path, env: dict[str, str]) -> None:
             raise RuntimeError(f"the extracted compiler did not import the prebuilt {library}")
 
 
+def write_archive(bundle: Path, archive: Path, windows: bool) -> None:
+    if windows:
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as output:
+            for member in sorted(bundle.rglob("*")):
+                if member.is_file():
+                    output.write(member, member.relative_to(bundle.parent).as_posix())
+    else:
+        with tarfile.open(archive, "w:gz", compresslevel=6) as output:
+            output.add(bundle, arcname=bundle.name)
+
+
+def extract_archive(archive: Path, relocated: Path, windows: bool) -> None:
+    if windows:
+        with zipfile.ZipFile(archive) as source:
+            source.extractall(relocated)
+    else:
+        subprocess.run(["tar", "-xzf", archive, "-C", relocated], check=True)
+
+
 def package(compiler: Path, sdk: Path, destination: Path) -> Path:
-    name = bundle_name(compiler)
+    target = host_target()
+    windows = target == "windows-x86_64"
+    name = bundle_name(compiler, target)
     if destination.exists() or destination.is_symlink():
         raise ValueError(f"output already exists: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -208,20 +248,19 @@ def package(compiler: Path, sdk: Path, destination: Path) -> Path:
     with tempfile.TemporaryDirectory(prefix=".cavo-release-", dir=destination.parent) as scratch:
         work = Path(scratch)
         bundle = work / name
-        stage_bundle(compiler, sdk, bundle, env)
+        stage_bundle(compiler, sdk, bundle, env, windows)
         artifacts = work / "artifacts"
         artifacts.mkdir()
-        archive = artifacts / f"{name}.tar.gz"
-        with tarfile.open(archive, "w:gz", compresslevel=6) as output:
-            output.add(bundle, arcname=name)
+        archive = artifacts / (f"{name}.zip" if windows else f"{name}.tar.gz")
+        write_archive(bundle, archive, windows)
         sums = artifacts / "SHA256SUMS"
         sums.write_text(checksum_line(archive), encoding="ascii")
         relocated = work / "relocated install"
         relocated.mkdir()
         if checksum_line(archive) != sums.read_text(encoding="ascii"):
             raise RuntimeError("archive checksum verification failed")
-        subprocess.run(["tar", "-xzf", archive, "-C", relocated], check=True)
-        verify_install(relocated / name, work / "smoke", env)
+        extract_archive(archive, relocated, windows)
+        verify_install(relocated / name, work / "smoke", env, windows)
         artifacts.rename(destination)
     return destination / archive.name
 

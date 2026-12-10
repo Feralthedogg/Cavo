@@ -62,6 +62,34 @@ prepare_macos_llvm() (
     [[ $("$cellar/llvm/23.1.2/bin/llvm-config" --version) == 23.1.2 ]]
 )
 
+prepare_intel_macos_llvm() (
+    local work="$root/target/cavo-ci/llvm-23.1.2-intel"
+    local archive="$work/llvm-project-23.1.2.src.tar.xz"
+    if [[ ${GITHUB_ACTIONS:-} != true ]]; then
+        printf '%s\n' 'Set CAVO_LLVM_BIN to an Intel LLVM 23.1.2 build with libLLVM.' >&2
+        return 1
+    fi
+    mkdir -p -- "$work/source"
+    trap 'rm -f -- "$archive"' EXIT
+    curl --fail --location --retry 3 \
+        "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.2/${archive##*/}" \
+        --output "$archive"
+    printf '%s  %s\n' c98bbef08a2b4c2613cd50e9aa9ae7b69b1fe6c16b2c40373bc0ab6116fdf78a "$archive" | shasum -a 256 --check
+    tar -xJf "$archive" -C "$work/source" --strip-components=1 \
+        llvm-project-23.1.2.src/llvm llvm-project-23.1.2.src/clang \
+        llvm-project-23.1.2.src/cmake llvm-project-23.1.2.src/third-party
+    # The Intel plugin imports the same shared LLVM ABI as the arm64 SDK.
+    cmake -S "$work/source/llvm" -B "$work/build" -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_PROJECTS=clang \
+        -DLLVM_TARGETS_TO_BUILD=X86 -DLLVM_BUILD_LLVM_DYLIB=ON -DLLVM_LINK_LLVM_DYLIB=ON \
+        -DLLVM_INCLUDE_TESTS=OFF -DCLANG_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF \
+        -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_LIBXML2=OFF
+    cmake --build "$work/build" --parallel 4 --target \
+        clang clang-resource-headers llc opt llvm-ar llvm-config llvm-link llvm-nm llvm-objcopy llvm-objdump
+    [[ $("$work/build/bin/llvm-config" --version) == 23.1.2 ]]
+    [[ -f $work/build/lib/libLLVM.23.1.dylib ]]
+)
+
 prepare_llvm() {
     local asset digest archive prefix
     if [[ -n ${CAVO_LLVM_BIN:-} ]]; then
@@ -80,7 +108,12 @@ prepare_llvm() {
             CAVO_LLVM_BIN="$(brew --cellar)/llvm/23.1.2/bin"
             export CAVO_LLVM_BIN
             return ;;
-        *) printf '%s\n' 'This qualification script supports Linux x86_64, Linux arm64 and macOS arm64.' >&2; return 1 ;;
+        Darwin-x86_64)
+            prepare_intel_macos_llvm
+            CAVO_LLVM_BIN="$root/target/cavo-ci/llvm-23.1.2-intel/build/bin"
+            export CAVO_LLVM_BIN
+            return ;;
+        *) printf '%s\n' 'This qualification script supports Linux and macOS on x86_64 and arm64.' >&2; return 1 ;;
     esac
     prefix="$root/target/cavo-ci/llvm-23.1.2"
     if [[ ! -d $prefix ]]; then
@@ -201,7 +234,7 @@ check_pinned_llam() {
             targets+=("$scheduler" test_async_context_darwin) ;;
         Linux-aarch64)
             scheduler=test_linux_arm64_async_scheduler_real
-            targets+=("$scheduler") ;;
+            targets+=("$scheduler" test_async_context_linux_arm64) ;;
         Linux-x86_64)
             targets+=(test_async_preempt_linux_x86_64)
             x86_cpus=$(nproc)
@@ -220,9 +253,12 @@ check_pinned_llam() {
             run_llam_test "$build/$scheduler" "--$case_name"
         done
         if [[ $(uname -s) == Darwin ]]; then
+            run_llam_test "$build/test_async_context_darwin"
             for case_name in neon general resume; do
                 run_llam_test "$build/test_async_context_darwin" "--fail-$case_name"
             done
+        else
+            run_llam_test "$build/test_async_context_linux_arm64"
         fi
     elif [[ $(uname -s)-$(uname -m) == Linux-x86_64 ]]; then
         run_llam_test "$build/test_async_preempt_linux_x86_64"
@@ -324,6 +360,11 @@ check_link_optimization() {
 }
 
 prepare_windows() {
+    local profile=${1:-debug}
+    local -a cargo_args=(--workspace --locked --offline)
+    if [[ $profile == release ]]; then
+        cargo_args+=(--release)
+    fi
     local source="$root/target/cavo-ci/llam" build="$root/target/cavo-ci/llam-build"
     [[ $(git -C "$source" rev-parse HEAD) == 9f285eb35a9dde063dd036d26e4eea7e0afd53e2 ]]
     local sdk
@@ -336,9 +377,9 @@ prepare_windows() {
         -DLLAM_MANAGED_TOOLING=required -DLLAM_PREEMPT_TOOLING=off \
         -DLLAM_EXPERIMENTAL_ASYNC_PREEMPT=ON
     cmake --build "$build" --target llam_runtime llam_runtime_shared llam_managed_pass llam_managed_verify --parallel 4
-    cargo build --workspace --locked --offline
+    cargo build "${cargo_args[@]}"
     sdk=$(cygpath -am "$root/target/cavo-native-sdk/llam-3.1.0-9f285eb3")
-    target/debug/cavoite.exe sdk --llam-source "$source" --llam-build "$build" -o "$sdk"
+    "target/$profile/cavoite.exe" sdk --llam-source "$source" --llam-build "$build" -o "$sdk"
     use_sdk "$sdk"
 }
 
@@ -405,10 +446,11 @@ case "${1:-}" in
     check-sanitizers) check_sanitizers ;;
     check-link-optimization) check_link_optimization ;;
     prepare-windows) prepare_windows ;;
+    prepare-windows-release) prepare_windows release ;;
     check-windows) prepare_windows; check_windows_io; check_windows_https; check_windows_shared ;;
     check-windows-io) check_windows_io ;;
     check-windows-https) check_windows_https ;;
     check-windows-shared) check_windows_shared ;;
     smoke) smoke ;;
-    *) printf 'Usage: %s prepare|prepare-release|check-release-sdk|check|check-runtime|check-compiler|check-compiler-debug|check-compiler-release|check-arm64|check-sanitizers|check-link-optimization|prepare-windows|check-windows|check-windows-io|check-windows-https|check-windows-shared|smoke\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s prepare|prepare-release|check-release-sdk|check|check-runtime|check-compiler|check-compiler-debug|check-compiler-release|check-arm64|check-sanitizers|check-link-optimization|prepare-windows|prepare-windows-release|check-windows|check-windows-io|check-windows-https|check-windows-shared|smoke\n' "$0" >&2; exit 2 ;;
 esac
