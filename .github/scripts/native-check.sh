@@ -371,7 +371,7 @@ prepare_windows_llvm() (
     local -a archives=()
     mkdir -p -- "$root/target/cavo-ci"
     staging=$(mktemp -d "$root/target/cavo-ci/ucrt-llvm.XXXXXX")
-    trap 'for package_file in "${archives[@]}"; do rm -f -- "$package_file" "$package_file.sig"; done; rmdir -- "$staging"' EXIT
+    trap 'for package_file in "${archives[@]}"; do rm -f -- "$package_file" "$package_file.sig"; done; rm -f -- "$staging/pacman.conf"; rmdir -- "$staging"' EXIT
     # All six packages come from the same split package build.
     for package in clang clang-libs lld llvm llvm-libs llvm-tools; do
         package_file="mingw-w64-ucrt-x86_64-$package-23.1.6-1-any.pkg.tar.zst"
@@ -380,9 +380,14 @@ prepare_windows_llvm() (
             --output "$staging/$package_file"
         curl --fail --location --retry 3 "https://repo.msys2.org/mingw/ucrt64/$package_file.sig" \
             --output "$staging/$package_file.sig"
-        pacman-key --verify "$staging/$package_file.sig" "$staging/$package_file"
     done
-    pacman -U --noconfirm "${archives[@]}"
+    # Use pacman's existing trusted keyring without modifying the runner's
+    # configuration. Local archives require a signature in this transaction.
+    awk '/^LocalFileSigLevel[[:space:]]*=/ { next }
+         { print }
+         /^\[options\]$/ { print "LocalFileSigLevel = Required" }' \
+        /etc/pacman.conf > "$staging/pacman.conf"
+    pacman --config "$staging/pacman.conf" -U --noconfirm "${archives[@]}"
 )
 
 prepare_windows() {
