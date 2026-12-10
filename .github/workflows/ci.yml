@@ -2,7 +2,7 @@ name: Compiler CI
 
 on:
   push:
-    branches: [platform-qualification-windows]
+    branches: [platform-qualification-linux-x86]
   workflow_dispatch:
 
 permissions:
@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022]
+        os: [ubuntu-24.04]
     env:
       CAVO_NATIVE_REQUIRED: "1"
       CAVO_MANAGED_REQUIRED: "1"
@@ -48,7 +48,7 @@ jobs:
           GIT_CONFIG_VALUE_0: "false"
         with:
           repository: Feralthedogg/LLAM
-          ref: e54ff51f272373e6c22cf25bb8dc992d42de15fe # 3.1.1 candidate / ABI 2.8
+          ref: 2d51e087986136700865d12df49ca0251623c1fc # 3.1.1 candidate / ABI 2.8
           path: target/cavo-ci/llam
           persist-credentials: false
           clean: false
@@ -64,56 +64,16 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: bash .github/scripts/native-check.sh prepare
-      - name: Qualify the published LLAM SDK
-        if: runner.os != 'Windows'
-        shell: bash
-        run: bash .github/scripts/native-check.sh check-release-sdk
-      - name: Qualify the pinned LLAM runtime and the host runtime race
+      - name: Qualify x86 signal context, scheduler and host runtime race
         if: ${{ !cancelled() && steps.native-sdk.outcome == 'success' }}
-        shell: bash
         run: bash .github/scripts/native-check.sh check-runtime
-      - name: Run the complete debug profile with the managed runtime
+      - name: Verify affected native backend paths
         if: ${{ !cancelled() && steps.native-sdk.outcome == 'success' }}
-        shell: bash
-        run: bash .github/scripts/native-check.sh check-compiler-debug
-      - name: Run the complete release profile with the managed runtime
-        if: ${{ !cancelled() && steps.native-sdk.outcome == 'success' }}
-        shell: bash
-        run: bash .github/scripts/native-check.sh check-compiler-release
-      - name: Test Cavo under ASan and TSan on LLAM fibers
-        if: ${{ !cancelled() && steps.native-sdk.outcome == 'success' }}
-        shell: bash
-        run: bash .github/scripts/native-check.sh check-sanitizers
-      - name: Qualify full and ThinLTO and safe link folding
-        if: ${{ !cancelled() && runner.os == 'Linux' && steps.native-sdk.outcome == 'success' }}
-        shell: bash
-        run: bash .github/scripts/native-check.sh check-link-optimization
-      - name: Install the UCRT64 LLVM toolchain
-        if: runner.os == 'Windows'
-        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
-        with:
-          msystem: UCRT64
-          path-type: inherit
-          update: true
-          install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-cmake
-            mingw-w64-ucrt-x86_64-ninja
-            zstd
-      - name: Prepare Windows LLVM and the pinned LLAM SDK
-        id: windows-sdk
-        if: runner.os == 'Windows'
-        shell: msys2 {0}
-        run: bash .github/scripts/native-check.sh prepare-windows
-      - name: Build, admit and run managed PE with Windows file, socket and process I/O
-        if: ${{ !cancelled() && steps.windows-sdk.outcome == 'success' }}
-        shell: msys2 {0}
-        run: bash .github/scripts/native-check.sh check-windows-io
-      - name: Run managed HTTPS with Windows OpenSSL
-        if: ${{ !cancelled() && steps.windows-sdk.outcome == 'success' }}
-        shell: msys2 {0}
-        run: bash .github/scripts/native-check.sh check-windows-https
-      - name: Verify and execute separately sealed managed PE images
-        if: ${{ !cancelled() && steps.windows-sdk.outcome == 'success' }}
-        shell: msys2 {0}
-        run: bash .github/scripts/native-check.sh check-windows-shared
+        run: |
+          rc=0
+          cargo test --workspace --release --locked --offline --lib cancelled_adaptive_receive_releases_the_task_before_parking -- --nocapture || rc=1
+          cargo test --workspace --release --locked --offline --lib native_capture_and_restore_of_explicit_simd_state -- --nocapture || rc=1
+          cargo test --workspace --release --locked --offline --test std_foundation integer_float_conversion || rc=1
+          cargo test --workspace --release --locked --offline --test native_io integration_showcase_passes_its_self_checks || rc=1
+          cargo test --workspace --release --locked --offline --test native_cli || rc=1
+          exit "$rc"

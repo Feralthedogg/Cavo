@@ -11,9 +11,9 @@ pub(crate) use release::prepare as prepare_archive;
 
 pub const LLAM_RELEASE: &str = "3.1.1";
 pub const LLAM_PUBLIC_ABI: &str = "2.8";
-pub const LLAM_SDK_DIRECTORY: &str = "llam-3.1.1-e54ff51f";
+pub const LLAM_SDK_DIRECTORY: &str = "llam-3.1.1-2d51e087";
 pub(crate) const PUBLISHED_SDK_DIRECTORY: &str = "llam-3.1.0-9f285eb3";
-pub const LLAM_REVISION: &str = "e54ff51f272373e6c22cf25bb8dc992d42de15fe";
+pub const LLAM_REVISION: &str = "2d51e087986136700865d12df49ca0251623c1fc";
 /// Usable bytes of `LLAM_STACK_CLASS_DEFAULT` at [`LLAM_REVISION`], excluding
 /// the guard page (`llam_stack_bytes` in src/core/context/stack_sample.c).
 /// Cavo spawns every task, including the root task, with the default class.

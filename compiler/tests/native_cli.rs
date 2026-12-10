@@ -115,7 +115,7 @@ fn managed_run_exports_a_bounded_task_trace() {
         i32 work(i32 input) { return input + 1; }
         i32 main() {
             i32 result = 0;
-            for (i32 n = 0; n < 300; n += 1) {
+            for (i32 n = 0; n < 1024; n += 1) {
                 scope {
                     match (spawn work(n)) {
                         .Ok(task) => {
@@ -128,7 +128,7 @@ fn managed_run_exports_a_bounded_task_trace() {
                     }
                 }
             }
-            return result - 258;
+            return result - 982;
         }
         "#,
     )
