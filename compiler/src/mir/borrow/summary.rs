@@ -604,7 +604,7 @@ fn infer_recursive(
         }
     }
     summaries.reads = outside_reads;
-    if component.len() > 1 && crate::build_cache::trace() {
+    if (component.len() > 1 || evaluations > 16) && crate::build_cache::trace() {
         eprintln!(
             "cavo cache: MIR borrow cycle bodies={} evaluations={evaluations} liveness-hits={} template-liveness={}",
             component.len(),
@@ -780,7 +780,9 @@ impl Reporter for Collector {
         self.summary.assumptions.insert(assumption);
     }
     fn access(&mut self, access: Access) {
-        if self.summary.accesses.len() >= 4096 || access.target.path.len() >= 128 {
+        if self.summary.accesses.len() >= 4096 && !self.summary.accesses.contains(&access)
+            || access.target.path.len() >= 128
+        {
             self.summary.record_incomplete(false);
             self.summary.limited = true;
         } else {

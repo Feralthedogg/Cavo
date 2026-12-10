@@ -11,8 +11,9 @@ pub(crate) use release::prepare as prepare_archive;
 
 pub const LLAM_RELEASE: &str = "3.1.1";
 pub const LLAM_PUBLIC_ABI: &str = "2.8";
-pub const LLAM_SDK_DIRECTORY: &str = "llam-3.1.1-34687010";
-pub const LLAM_REVISION: &str = "3468701069e87aacc0c827164a4d0a156c24ada4";
+pub const LLAM_SDK_DIRECTORY: &str = "llam-3.1.1-e54ff51f";
+pub(crate) const PUBLISHED_SDK_DIRECTORY: &str = "llam-3.1.0-9f285eb3";
+pub const LLAM_REVISION: &str = "e54ff51f272373e6c22cf25bb8dc992d42de15fe";
 /// Usable bytes of `LLAM_STACK_CLASS_DEFAULT` at [`LLAM_REVISION`], excluding
 /// the guard page (`llam_stack_bytes` in src/core/context/stack_sample.c).
 /// Cavo spawns every task, including the root task, with the default class.
@@ -169,20 +170,29 @@ impl Pin {
     }
 }
 pub fn default_sdk_path(project: Option<&Path>) -> PathBuf {
-    let fallback = match project {
-        Some(root) => root.join("target/cavo-native-sdk").join(LLAM_SDK_DIRECTORY),
-        None => PathBuf::from("target/cavo-native-sdk").join(LLAM_SDK_DIRECTORY),
+    let relative = Path::new("target/cavo-native-sdk");
+    let roots = || {
+        project
+            .map(|root| root.join(relative))
+            .into_iter()
+            .chain([relative.to_owned()])
     };
-    if fallback.join("cavo-sdk.json").is_file() {
-        return fallback;
+    let find = |name: &str| {
+        roots()
+            .map(|root| root.join(name))
+            .find(|sdk| sdk.join("cavo-sdk.json").is_file())
+    };
+    if let Some(current) = find(LLAM_SDK_DIRECTORY) {
+        return current;
     }
-    if project.is_some() {
-        let cwd_sdk = PathBuf::from("target/cavo-native-sdk").join(LLAM_SDK_DIRECTORY);
-        if cwd_sdk.join("cavo-sdk.json").is_file() {
-            return cwd_sdk;
-        }
-    }
-    executable_sdk_path().unwrap_or(fallback)
+    executable_sdk_path()
+        .or_else(|| find(PUBLISHED_SDK_DIRECTORY))
+        .unwrap_or_else(|| {
+            project
+                .unwrap_or(Path::new(""))
+                .join(relative)
+                .join(LLAM_SDK_DIRECTORY)
+        })
 }
 
 fn executable_sdk_path() -> Option<PathBuf> {
