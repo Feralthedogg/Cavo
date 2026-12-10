@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     external::json::{Json, parse_rpc, quote},
-    source::{EditBuffer, FileId, SourceFile, Span},
+    source::{FileId, SourceFile, Span},
 };
 use std::{
     collections::BTreeMap,
@@ -15,6 +15,7 @@ use std::{
 mod completion;
 mod completion_kind;
 mod diagnostics;
+mod documents;
 mod editing;
 mod incremental;
 mod members;
@@ -27,12 +28,11 @@ mod workspace;
 mod workspace_symbols;
 use incremental::{Background, Completed};
 use projects::{Affected, Documents, FileChange, ProjectId, Projects};
-use workspace::{SourceSnapshot, Workspace};
+use workspace::SourceSnapshot;
 use workspace_symbols::FolderSymbols;
 
 const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 const MAX_HEADER: usize = 8192;
-const MAX_DOCUMENTS: usize = 128;
 const MAX_OPEN_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -54,7 +54,9 @@ struct Server {
 }
 
 enum Event {
-    Input(io::Result<Option<Vec<u8>>>),
+    Message(Json),
+    ParseError,
+    InputClosed(io::Result<()>),
     Checked(ProjectId, Box<Completed>),
 }
 
@@ -89,9 +91,16 @@ pub(super) fn run(
 fn read_input(events: SyncSender<Event>) {
     let mut input = io::stdin().lock();
     loop {
-        let packet = read_frame(&mut input);
-        let done = !matches!(packet, Ok(Some(_)));
-        if events.send(Event::Input(packet)).is_err() || done {
+        let event = match read_frame(&mut input) {
+            Ok(Some(body)) => std::str::from_utf8(&body)
+                .ok()
+                .and_then(|text| parse_rpc(text, MAX_MESSAGE, 32_768).ok())
+                .map_or(Event::ParseError, Event::Message),
+            Ok(None) => Event::InputClosed(Ok(())),
+            Err(error) => Event::InputClosed(Err(error)),
+        };
+        let closed = matches!(event, Event::InputClosed(_));
+        if events.send(event).is_err() || closed {
             return;
         }
     }
@@ -103,18 +112,31 @@ fn event_loop(
     events: &Receiver<Event>,
     output: &mut dyn Write,
 ) -> io::Result<u8> {
+    let mut queued = None;
     loop {
-        let next = server.projects.next_check();
-        let Some(event) = Background::receive(next.map(|(at, _)| at), events)? else {
-            let (_, project) = next.expect("elapsed project deadline");
-            server.projects.start(project, sender, &server.documents)?;
-            continue;
+        let event = if let Some(event) = queued.take() {
+            event
+        } else {
+            let next = server.projects.next_check();
+            let Some(event) = Background::receive(next.map(|(at, _)| at), events)? else {
+                let (_, project) = next.expect("elapsed project deadline");
+                server.projects.start(project, sender, &server.documents)?;
+                continue;
+            };
+            event
         };
-        let body = match event {
-            Event::Input(body) => match body? {
-                Some(body) => body,
-                None => return Ok(0),
-            },
+        match event {
+            Event::Message(request) => {
+                if server.session == Session::Ready
+                    && let Some(params) = documents::change_params(&request)
+                {
+                    queued = server.apply_document_changes(params, events, output)?;
+                } else if let Some(status) = server.message(&request, output)? {
+                    return Ok(status);
+                }
+            }
+            Event::ParseError => rpc_error(output, "null", -32700, "Parse error")?,
+            Event::InputClosed(result) => return result.map(|()| 0),
             Event::Checked(project, completed) => {
                 let affected = server.projects.finish(
                     project,
@@ -123,18 +145,7 @@ fn event_loop(
                     &server.documents,
                 );
                 server.publish_diagnostics(affected, output)?;
-                continue;
             }
-        };
-        let request = std::str::from_utf8(&body)
-            .ok()
-            .and_then(|text| parse_rpc(text, MAX_MESSAGE, 32_768).ok());
-        let Some(request) = request else {
-            rpc_error(output, "null", -32700, "Parse error")?;
-            continue;
-        };
-        if let Some(status) = server.message(&request, output)? {
-            return Ok(status);
         }
     }
 }
@@ -199,10 +210,7 @@ impl Server {
                 Ok("null".into())
             }
             (Session::Shutdown, _) | (_, "initialize") => Err((-32600, "Invalid request")),
-            (Session::Ready, method) => {
-                affected = self.projects.refresh_dirty(&self.documents);
-                self.ready_request(method, params, &mut affected)
-            }
+            (Session::Ready, method) => self.ready_request(method, params, &mut affected),
         };
         self.publish_diagnostics(affected, output)?;
         match result {
@@ -236,11 +244,14 @@ impl Server {
             "textDocument/rename" => params
                 .and_then(|params| self.rename(params, affected))
                 .ok_or((-32602, "No safe rename for that name and symbol"))?,
-            "workspace/symbol" => self.folders.search(
-                &self.projects,
-                &self.documents,
-                params.and_then(|p| text(p, "query")).unwrap_or(""),
-            ),
+            "workspace/symbol" => {
+                affected.extend(self.projects.refresh_dirty(&self.documents));
+                self.folders.search(
+                    &self.projects,
+                    &self.documents,
+                    params.and_then(|p| text(p, "query")).unwrap_or(""),
+                )
+            }
             "cavo/standardSource" => params
                 .and_then(|p| text(p, "uri"))
                 .and_then(workspace::standard_source)
@@ -264,23 +275,6 @@ impl Server {
         Ok(reply)
     }
 
-    /// Find the current source and indicate whether its workspace was reloaded.
-    fn open_workspace(&mut self, uri: &str, affected: &mut Affected) -> Option<(FileId, bool)> {
-        if self.projects.select(uri) {
-            let workspace = self.projects.workspace()?;
-            let file = workspace.file(uri)?;
-            if !self.unopened_source_changed(uri, workspace.source(file)) {
-                return Some((file, false));
-            }
-            affected.extend(self.projects.refresh(uri, false, &self.documents));
-            if self.projects.select(uri) {
-                return Some((self.projects.workspace()?.file(uri)?, true));
-            }
-        }
-        self.set_workspace(Workspace::load_live(uri, &self.documents), affected);
-        Some((self.projects.workspace()?.file(uri)?, true))
-    }
-
     fn offsets(
         &mut self,
         uri: &str,
@@ -288,7 +282,7 @@ impl Server {
         end: Position,
         affected: &mut Affected,
     ) -> Option<Span> {
-        let (file, _) = self.open_workspace(uri, affected)?;
+        let (_, file) = self.query_snapshot(uri, affected)?;
         let workspace = self.projects.workspace()?;
         let start = workspace.offset(file, at.0, at.1)?;
         let end = workspace.offset(file, end.0, end.1)?;
@@ -303,58 +297,25 @@ impl Server {
         params: &Json,
         affected: &mut Affected,
     ) -> String {
-        if method == "textDocument/definition" {
-            return self
-                .definition(uri, at, affected)
-                .unwrap_or_else(|| "null".into());
-        }
-        if method == "textDocument/prepareRename" {
-            return self
-                .snapshot_cursor(uri, at, affected)
-                .and_then(|(_, span)| self.projects.workspace()?.prepare_rename(span))
-                .unwrap_or_else(|| "null".into());
-        }
         if method == "textDocument/references" {
             return self
                 .references(uri, at, params, affected)
                 .unwrap_or_else(|| "null".into());
         }
-        let query = self.offsets(uri, at, at, affected).and_then(|span| {
-            let workspace = self.projects.workspace()?;
-            match method {
-                "textDocument/completion" => Some(workspace.completion(span)),
-                "textDocument/signatureHelp" => workspace.signature_help(span),
-                "textDocument/implementation" => workspace.implementations(span),
-                _ => workspace.hover(span),
-            }
-        });
+        let query = self
+            .snapshot_cursor(uri, at, affected)
+            .and_then(|(_, span)| {
+                let workspace = self.projects.workspace()?;
+                match method {
+                    "textDocument/definition" => workspace.definition(span),
+                    "textDocument/prepareRename" => workspace.prepare_rename(span),
+                    "textDocument/completion" => Some(workspace.completion(span)),
+                    "textDocument/signatureHelp" => workspace.signature_help(span),
+                    "textDocument/implementation" => workspace.implementations(span),
+                    _ => workspace.hover(span),
+                }
+            });
         query.unwrap_or_else(|| "null".into())
-    }
-
-    fn definition(&mut self, uri: &str, at: Position, affected: &mut Affected) -> Option<String> {
-        let (file, reloaded) = self.open_workspace(uri, affected)?;
-        let workspace = self.projects.workspace()?;
-        let offset = workspace.offset(file, at.0, at.1)?;
-        let refresh = match workspace.definition(Span::new(file, offset, offset)) {
-            Some(target)
-                if target.uri.as_ref() != uri
-                    && self.unopened_source_changed(&target.uri, target.source) =>
-            {
-                target.uri.into_owned()
-            }
-            Some(target) => return Some(target.reply()),
-            // An unopened dependency may now define a previously unresolved name.
-            None if !reloaded && workspace.package_key.is_some() => uri.to_owned(),
-            None => return None,
-        };
-        affected.extend(self.projects.refresh(&refresh, false, &self.documents));
-        let cursor = self.offsets(uri, at, at, affected)?;
-        Some(self.projects.workspace()?.definition(cursor)?.reply())
-    }
-
-    fn unopened_source_changed(&self, uri: &str, source: Option<&SourceFile>) -> bool {
-        !self.documents.contains_key(uri)
-            && source.is_some_and(|source| !workspace::disk_matches(source))
     }
 
     fn references(
@@ -400,23 +361,54 @@ impl Server {
         at: Position,
         affected: &mut Affected,
     ) -> Option<(SourceSnapshot, Span)> {
+        let (snapshot, file) = self.query_snapshot(uri, affected)?;
+        let offset = self.projects.workspace()?.offset(file, at.0, at.1)?;
+        Some((snapshot, Span::new(file, offset, offset)))
+    }
+
+    fn query_snapshot(
+        &mut self,
+        uri: &str,
+        affected: &mut Affected,
+    ) -> Option<(SourceSnapshot, FileId)> {
+        affected.extend(self.projects.refresh_dirty_for(uri, &self.documents));
         self.projects.select(uri);
+        let other_anchor = self
+            .projects
+            .workspace()
+            .is_some_and(|workspace| workspace.anchor != uri);
+        let query = self.read_selected_snapshot(uri, affected);
+        if query.is_some() || !other_anchor {
+            return query;
+        }
+        // A manifest change can remove the requested file from the old project.
+        self.projects.select(uri);
+        self.read_selected_snapshot(uri, affected)
+    }
+
+    fn read_selected_snapshot(
+        &mut self,
+        uri: &str,
+        affected: &mut Affected,
+    ) -> Option<(SourceSnapshot, FileId)> {
         let anchor = self
             .projects
             .workspace()
             .map_or(uri, |workspace| workspace.anchor.as_str());
         let snapshot = SourceSnapshot::read(anchor, &self.documents);
-        if !self
-            .projects
-            .workspace()
-            .is_some_and(|workspace| snapshot.matches(workspace, &self.documents))
-        {
-            self.set_workspace(snapshot.check(&self.documents), affected);
+        if let Some(previous) = self.projects.workspace() {
+            if snapshot.matches(previous, &self.documents) {
+                return Some((snapshot, previous.file(uri)?));
+            }
+            let paths = snapshot.changed_paths(previous);
+            affected.extend(
+                self.projects
+                    .refresh_changed_sources(&paths, &self.documents),
+            );
         }
-        let workspace = self.projects.workspace()?;
-        let file = workspace.file(uri)?;
-        let offset = workspace.offset(file, at.0, at.1)?;
-        Some((snapshot, Span::new(file, offset, offset)))
+        let (changed, workspace) = self.projects.refresh_selected(&snapshot, &self.documents);
+        affected.extend(changed);
+        Some((snapshot, workspace?.file(uri)?))
     }
 
     fn document_query(&mut self, uri: &str, method: &str, affected: &mut Affected) -> String {
@@ -427,7 +419,7 @@ impl Server {
                 .and_then(format_document)
                 .unwrap_or_else(|| "[]".into());
         }
-        let Some((file, _)) = self.open_workspace(uri, affected) else {
+        let Some((_, file)) = self.query_snapshot(uri, affected) else {
             return "null".into();
         };
         let workspace = self.projects.workspace().expect("loaded workspace");
@@ -478,11 +470,7 @@ impl Server {
             }
             return Ok(());
         }
-        let Some(document) = field(params, "textDocument") else {
-            return Ok(());
-        };
-        let Some(uri) = text(document, "uri").filter(|uri| !uri.is_empty() && uri.len() <= 4096)
-        else {
+        let Some((document, uri)) = documents::document_params(params) else {
             return Ok(());
         };
         if method == "textDocument/didClose" {
@@ -496,10 +484,14 @@ impl Server {
             }
             return Ok(());
         }
-        if method == "textDocument/didSave" {
-            return self.refresh(uri, false, output);
+        match method {
+            "textDocument/didOpen" => self.open_document(document, uri, output),
+            "textDocument/didSave" => {
+                let affected = self.projects.refresh(uri, false, &self.documents);
+                self.publish_diagnostics(affected, output)
+            }
+            _ => Ok(()),
         }
-        self.apply_document(method, params, document, uri, output)
     }
 
     fn watched_files_changed(&mut self, params: &Json) {
@@ -517,95 +509,6 @@ impl Server {
             .collect();
         self.projects.watched_files_changed(&changes);
         self.folders.files_changed(&changes);
-    }
-
-    fn apply_document(
-        &mut self,
-        method: &str,
-        params: &Json,
-        document: &Json,
-        uri: &str,
-        output: &mut dyn Write,
-    ) -> io::Result<()> {
-        let Some(version) = field(document, "version").and_then(integer) else {
-            return Ok(());
-        };
-        let source = match method {
-            "textDocument/didOpen" if !self.documents.contains_key(uri) => {
-                if self.documents.len() == MAX_DOCUMENTS {
-                    return write_frame(
-                        output,
-                        r#"{"jsonrpc":"2.0","method":"window/logMessage","params":{"type":1,"message":"cavoite has reached its open document limit"}}"#,
-                    );
-                }
-                text(document, "text").map(str::to_owned)
-            }
-            "textDocument/didChange"
-                if self
-                    .documents
-                    .get(uri)
-                    .is_some_and(|old| version > old.version) =>
-            {
-                let previous = self.documents[uri].source.as_str();
-                changed_source(params, previous, || {
-                    self.projects.analyses(uri).find_map(|(workspace, file)| {
-                        workspace
-                            .source(file)
-                            .filter(|source| source.text() == previous)
-                    })
-                })
-            }
-            _ => return Ok(()),
-        };
-        let Some(source) = source else {
-            return Ok(());
-        };
-        self.update_document(uri, source, version, output)
-    }
-
-    fn update_document(
-        &mut self,
-        uri: &str,
-        source: String,
-        version: i64,
-        output: &mut dyn Write,
-    ) -> io::Result<()> {
-        let others: usize = self
-            .documents
-            .iter()
-            .filter(|(open, _)| open.as_str() != uri)
-            .map(|(_, doc)| doc.source.len())
-            .sum();
-        if others + source.len() > MAX_OPEN_BYTES {
-            return write_frame(
-                output,
-                r#"{"jsonrpc":"2.0","method":"window/logMessage","params":{"type":1,"message":"cavoite has reached its open document byte limit"}}"#,
-            );
-        }
-        let opened = !self.documents.contains_key(uri);
-        Arc::make_mut(&mut self.documents).insert(
-            uri.into(),
-            Document {
-                source: Arc::new(source),
-                version,
-            },
-        );
-        self.folders.buffer_changed(uri);
-        if opened {
-            let affected = self.projects.open(uri, &self.documents);
-            self.publish_diagnostics(affected, output)
-        } else {
-            self.refresh(uri, true, output)
-        }
-    }
-
-    fn refresh(&mut self, uri: &str, edited: bool, output: &mut dyn Write) -> io::Result<()> {
-        let affected = self.projects.refresh(uri, edited, &self.documents);
-        self.publish_diagnostics(affected, output)
-    }
-
-    fn set_workspace(&mut self, workspace: Option<Box<Workspace>>, affected: &mut Affected) {
-        affected.extend(self.projects.replace_selected(workspace, &self.documents));
     }
 
     fn publish_diagnostics(
@@ -708,33 +611,6 @@ fn integer(value: &Json) -> Option<i64> {
         Json::OtherNumber(value) => value.parse().ok(),
         _ => None,
     }
-}
-
-fn changed_source<'a>(
-    params: &'a Json,
-    previous: &'a str,
-    indexed: impl FnOnce() -> Option<&'a SourceFile>,
-) -> Option<String> {
-    let Json::Array(changes) = field(params, "contentChanges")? else {
-        return None;
-    };
-    let mut changes = changes.iter().peekable();
-    let cached = field(changes.peek()?, "range").and_then(|_| indexed());
-    let mut source = cached.map_or_else(|| EditBuffer::new(previous), EditBuffer::indexed);
-    while let Some(change) = changes.next() {
-        let replacement = text(change, "text")?;
-        if let Some(range) = field(change, "range") {
-            let start = position(field(range, "start")?)?;
-            let end = position(field(range, "end")?)?;
-            if changes.peek().is_none() {
-                return source.replace_last(start, end, replacement, MAX_OPEN_BYTES);
-            }
-            source.replace(start, end, replacement, MAX_OPEN_BYTES)?;
-        } else {
-            source.reset(replacement);
-        }
-    }
-    Some(source.into_text())
 }
 
 fn range(file: &SourceFile, span: Span) -> String {

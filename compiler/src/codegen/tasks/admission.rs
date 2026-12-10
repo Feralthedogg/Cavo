@@ -43,24 +43,9 @@ impl Emitter<'_, '_> {
         else {
             unreachable!("spawn terminator");
         };
-        let mir::Operand::Function { definition, .. } = callee else {
-            return Err(self.error("native spawn requires a direct child function"));
-        };
-        if !self.module.local_functions.contains(definition) {
-            return Err(
-                self.error("spawning an imported function requires whole-program compilation")
-            );
-        }
         let layout = self.child_layout(*capture_type, *child_result)?;
-        let bundle = self.capture_bundle(callee, arguments, &layout)?;
-        let function = self.module.function(*definition);
-        let entry = self.child_entry(
-            &function,
-            layout.environment,
-            &layout.fields[1..],
-            layout.out,
-            *child_result,
-        )?;
+        let (bundle, callee_ty) = self.capture_bundle(callee, arguments, &layout)?;
+        let entry = self.scoped_child_entry(callee, callee_ty, &layout, *child_result)?;
         let destination = self.address(destination)?;
         self.admission_imports()?;
         let rollback = Rollback::new(&mut self.ir);
@@ -69,7 +54,7 @@ impl Emitter<'_, '_> {
             .program
             .hir
             .types
-            .callable_bound(self.module.program.hir.definitions[*definition].ty)
+            .callable_bound(callee_ty)
             .is_some_and(|e| e.execution == crate::types::ExecutionClass::ThreadBound);
         if local {
             self.scoped_local_admission(&rollback.failed)?;
@@ -84,6 +69,22 @@ impl Emitter<'_, '_> {
         self.admission_failure(&destination, &bundle, layout.capture_size)?;
         self.ir.line(format!("br label %{}", labels[0]));
         Ok(())
+    }
+
+    fn scoped_child_entry(
+        &mut self,
+        callee: &mir::Operand,
+        callee_ty: TyId,
+        layout: &ChildLayout,
+        result: TyId,
+    ) -> Result<String, Error> {
+        let (function, arguments) = if let mir::Operand::Function { definition, .. } = callee {
+            (self.module.function(*definition), &layout.fields[1..])
+        } else {
+            let dispatcher = self.child_dispatch(callee_ty, layout.fields.len() - 1)?;
+            (dispatcher, layout.fields.as_slice())
+        };
+        self.child_entry(&function, layout.environment, arguments, layout.out, result)
     }
 
     fn scoped_local_admission(&mut self, failed: &str) -> Result<(), Error> {
@@ -107,14 +108,21 @@ impl Emitter<'_, '_> {
         callee: &mir::Operand,
         arguments: &[mir::Operand],
         layout: &ChildLayout,
-    ) -> Result<String, Error> {
+    ) -> Result<(String, TyId), Error> {
+        if let mir::Operand::Function { definition, .. } = callee
+            && !self.module.local_functions.contains(definition)
+        {
+            return Err(
+                self.error("spawning an imported function requires whole-program compilation")
+            );
+        }
         if layout.fields.len() != arguments.len() + 1 {
             return Err(self.error("spawn capture bundle does not match its arguments"));
         }
         let bundle = self
             .ir
             .alloca(layout.capture_size, layout.capture_alignment);
-        let (_, callee) = self.scalar(callee)?;
+        let (callee_ty, callee) = self.scalar(callee)?;
         let slot = self.ir.offset(&bundle, layout.fields[0].offset);
         self.ir
             .line(format!("store ptr {callee}, ptr {slot}, align 1"));
@@ -122,7 +130,7 @@ impl Emitter<'_, '_> {
             let slot = self.ir.offset(&bundle, field.offset);
             self.copy_operand(&slot, argument, field.ty)?;
         }
-        Ok(bundle)
+        Ok((bundle, callee_ty))
     }
 
     pub(in crate::codegen) fn admission_imports(&mut self) -> Result<(), Error> {
@@ -272,31 +280,8 @@ impl Emitter<'_, '_> {
         resources: &Resources,
         rollback: &Rollback,
     ) -> Result<String, Error> {
-        let options = self.ir.alloca(SPAWN_OPTIONS, 8);
-        self.module.declare(
-            "llvm.memset.p0.i64",
-            "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)".into(),
-        )?;
-        self.ir.line(format!(
-            "call void @llvm.memset.p0.i64(ptr {options}, i8 0, i64 {SPAWN_OPTIONS}, i1 false)"
-        ));
-        self.ir.line(format!(
-            "store i32 {TASK_CLASS_DEFAULT}, ptr {options}, align 8"
-        ));
-        let slot = self.ir.offset(&options, 24);
-        self.ir.line(format!(
-            "store ptr {}, ptr {slot}, align 8",
-            resources.token
-        ));
-        if self.module.supervised_poll_abi() {
+        let (deadline, executor) = if self.module.supervised_poll_abi() {
             let deadline = self.inherited_deadline("-1")?;
-            let unlimited = self.ir.temp(format!("icmp eq i64 {deadline},-1"));
-            let deadline = self
-                .ir
-                .temp(format!("select i1 {unlimited},i64 0,i64 {deadline}"));
-            let slot = self.ir.offset(&options, 16);
-            self.ir
-                .line(format!("store i64 {deadline},ptr {slot},align 8"));
             self.module.runtime_import(
                 "cavo_rt_supervised_executor",
                 "declare ptr @cavo_rt_supervised_executor(ptr)",
@@ -304,10 +289,11 @@ impl Emitter<'_, '_> {
             let executor = self
                 .ir
                 .temp("call ptr @cavo_rt_supervised_executor(ptr %context)".into());
-            let slot = self.ir.offset(&options, 32);
-            self.ir
-                .line(format!("store ptr {executor},ptr {slot},align 8"));
-        }
+            (deadline, executor)
+        } else {
+            ("-1".into(), "null".into())
+        };
+        let options = self.spawn_options(&resources.token, &deadline, &executor);
         let group = self.ir.temp(format!(
             "load ptr, ptr {}, align 8",
             self.registry_slot(registry)
@@ -319,6 +305,38 @@ impl Emitter<'_, '_> {
             &options,
             &rollback.channel,
         )
+    }
+
+    pub(in crate::codegen) fn spawn_options(
+        &mut self,
+        token: &str,
+        deadline: &str,
+        executor: &str,
+    ) -> String {
+        let deadline = if deadline == "-1" {
+            "0".into()
+        } else {
+            let unlimited = self.ir.temp(format!("icmp eq i64 {deadline}, -1"));
+            self.ir
+                .temp(format!("select i1 {unlimited}, i64 0, i64 {deadline}"))
+        };
+        let options = self.ir.alloca(SPAWN_OPTIONS, 8);
+        self.ir.line(format!(
+            "store i32 {TASK_CLASS_DEFAULT}, ptr {options}, align 8"
+        ));
+        // stack_class, flags and reserved0 start at their ABI defaults.
+        for (offset, ty, value, alignment) in [
+            (4, "i32", "0", 4),
+            (8, "i64", "0", 8),
+            (16, "i64", deadline.as_str(), 8),
+            (24, "ptr", token, 8),
+            (32, "ptr", executor, 8),
+        ] {
+            let slot = self.ir.offset(&options, offset);
+            self.ir
+                .line(format!("store {ty} {value}, ptr {slot}, align {alignment}"));
+        }
+        options
     }
 
     pub(in crate::codegen) fn admission_attempts(

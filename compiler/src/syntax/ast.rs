@@ -4,6 +4,8 @@ use crate::{
     symbol::Symbol,
 };
 
+mod relocate;
+
 macro_rules! ids {
     ($($name:ident),+ $(,)?) => {$(
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -83,6 +85,7 @@ impl Ast {
 pub struct Module {
     pub file: FileId,
     pub name: Vec<Name>,
+    pub(crate) declaration: Option<Span>,
     pub imports: Vec<Import>,
     pub items: Vec<ItemId>,
 }

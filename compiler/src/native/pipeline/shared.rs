@@ -26,6 +26,7 @@ pub(super) fn build(
         ));
     }
     sdk.shared_library()?;
+    let progress = tools.progress.batch("Compiling native objects", 1);
     let input = input_ir(tools, scratch, artifact)?;
     let object = scratch.file("provider.o");
     let support = compile_input(
@@ -36,6 +37,7 @@ pub(super) fn build(
         &object,
         options.optimization,
     )?;
+    progress.completed(false);
     let image = scratch
         .path
         .join(output.file_name().expect("validated output filename"));
@@ -43,6 +45,7 @@ pub(super) fn build(
         support: &support,
         host: None,
     };
+    tools.progress.phase("Preparing link inputs");
     let mut command =
         runtime::prepare(tools, Some(sdk), scratch, &[object], &image, runtime, None)?;
     add_exports(
@@ -52,8 +55,10 @@ pub(super) fn build(
         output,
         &mut command.args,
     )?;
+    tools.progress.phase("Linking shared library");
     tools.invoke("clang", command.args, false)?;
-    seal_image(sdk, &image)?;
+    tools.progress.phase("Verifying LLAM image");
+    seal_image(tools, sdk, &image)?;
     publish(
         Linked {
             path: Some(image),

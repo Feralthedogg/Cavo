@@ -78,6 +78,20 @@ fn a_no_retention_promise_rejects_outward_reference_storage() {
 }
 
 #[test]
+fn read_only_contracts_check_accesses_without_requiring_opaque_store_regions() {
+    let declaration = r#"
+        pub struct State<T> { bool ready; T payload; }
+        @effects(reads(state), writes()) pub bool ready<T>(&mut State<T> state)
+    "#;
+    let read = "{ return state.ready; }";
+    let write = "{ state.ready = false; return false; }";
+    accepted(&format!("{declaration} {read}"));
+    rejected(&format!("{declaration} {write}"), "E-EFFECT-REFINE");
+    let effectless = declaration.replace("@effects(reads(state), writes())", "@effects()");
+    rejected(&format!("{effectless} {write}"), "E-EFFECT-REFINE");
+}
+
+#[test]
 fn standard_library_capsules_pin_the_dependency_without_copying_its_sources() {
     use cavo_compiler::modular::capsule::{self, Module, Source};
     let module = capsule::build_with_std(vec![Source {
@@ -113,6 +127,47 @@ fn standard_library_capsules_pin_the_dependency_without_copying_its_sources() {
         Module::decode(&changed)
             .unwrap_err()
             .contains("standard library identity")
+    );
+}
+
+#[test]
+fn module_capsules_keep_public_task_observation_proofs() {
+    use cavo_compiler::modular::capsule::{self, Module, Source};
+    let module = capsule::build_with_std(vec![Source {
+        name: "scoped.cavo".into(),
+        text: r#"
+            module scoped;
+            import std::task;
+            @effects(park, poll, cancel)
+            pub void wait<'s>(task::Task<'s, i32> child) { _ = child.join(); }
+        "#
+        .into(),
+    }])
+    .unwrap();
+    let mut consumer = Compilation::default();
+    Module::decode(&module.encode())
+        .unwrap()
+        .load_into(&mut consumer)
+        .unwrap();
+    let source = r#"
+        i32 child(&mut i32 n) { *n = 7; return *n; }
+        i32 main() {
+            i32 n = 0;
+            scope {
+                match (spawn child(&mut n)) {
+                    .Ok(child) => { scoped::wait(move child); n = 42; },
+                    .Err(_) => {},
+                }
+            }
+            return n - 42;
+        }
+    "#;
+    let file = consumer.sources.add("main.cavo", source.into()).unwrap();
+    consumer.parse(file);
+    assert!(
+        consumer.check_mir().is_some(),
+        "{:#?}",
+        consumer.diagnostics
     );
 }
 

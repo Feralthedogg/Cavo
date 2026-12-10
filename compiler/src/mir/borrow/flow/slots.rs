@@ -1,5 +1,6 @@
 //! Missing cells have the exact domain default; they are not unknown or proven.
 //! Each solve owns its snapshots. Edges share unchanged columns and cells.
+use super::super::retained::{Allocation, Retained};
 use std::{
     borrow::Cow,
     cell::{Cell, OnceCell},
@@ -54,8 +55,7 @@ impl Dirty {
 #[derive(Clone, Debug)]
 struct Column<T> {
     cells: BTreeMap<usize, Rc<T>>,
-    // A snapshot may share this allocation with several block inputs. Each
-    // input still pays for its own logical weight in the solver's budget.
+    // Shared block inputs can reuse the weight of this immutable column.
     dirty: Cell<Dirty>,
     weight: OnceCell<usize>,
     bounded: OnceCell<bool>,
@@ -120,6 +120,21 @@ impl<T: SlotValue> Slots<T> {
             .entries
             .weight
             .get_or_init(|| self.iter().map(T::weight).sum())
+    }
+    pub fn validated_weight(&self, slots: usize) -> usize {
+        if self.entries.bounded.get() == Some(&true) {
+            self.entries.weight.get().map_or(0, |weight| slots + weight)
+        } else {
+            0
+        }
+    }
+    pub fn update_retention(&self, slots: usize, retained: &mut Retained, keep: bool) -> usize {
+        if retained.update(Allocation::new(&self.entries, slots), keep) {
+            for value in self.entries.cells.values() {
+                retained.update(Allocation::new(value, value.weight()), keep);
+            }
+        }
+        slots + self.weight()
     }
     pub fn bounded(&self) -> bool {
         *self
@@ -198,6 +213,7 @@ impl<T: SlotValue> Slots<T> {
     pub fn merge(&mut self, other: Self) -> bool {
         assert_eq!(self.capacity, other.capacity, "borrow state arena mismatch");
         if Rc::ptr_eq(&self.entries, &other.entries)
+            || (Rc::strong_count(&self.entries) > 1 && self.entries == other.entries)
             || (other.entries.cells.is_empty() && !self.iter().any(T::has_must_facts))
         {
             let before = self.len();
@@ -246,9 +262,9 @@ impl<T: SlotValue> Slots<T> {
             }
             let matching = incoming.next_if(|(key, _)| *key == id);
             let joined = match matching {
-                // Joining a value with itself is an identity. Only identical
-                // allocations can bypass the domain's may/must join.
-                Some((_, value)) if Rc::ptr_eq(old, value.as_ref()) => None,
+                // Equal values have the same may-facts and must-facts even
+                // when they reached this block through separate allocations.
+                Some((_, value)) if *old == *value.as_ref() => None,
                 Some((_, value)) => {
                     Some(Rc::make_mut(old).merge(Rc::unwrap_or_clone(value.into_owned())))
                 }
@@ -393,6 +409,44 @@ mod tests {
     }
 
     #[test]
+    fn different_columns_share_retained_values_and_release_them_once() {
+        let original = Slots::from(vec![Value::loan(LoanId(1)), Value::loan(LoanId(2))]);
+        let mut changed = original.clone();
+        changed.set(1, Value::loan(LoanId(3)));
+        let duplicate = changed.clone();
+        let mut retained = Retained::new(0);
+
+        assert_eq!(original.update_retention(2, &mut retained, true), 6);
+        assert_eq!(changed.update_retention(2, &mut retained, true), 6);
+        assert_eq!(duplicate.update_retention(2, &mut retained, true), 6);
+        assert_eq!(retained.units, 10);
+
+        original.update_retention(2, &mut retained, false);
+        duplicate.update_retention(2, &mut retained, false);
+        assert_eq!(retained.units, 6);
+        changed.update_retention(2, &mut retained, false);
+        assert_eq!(retained.units, 0);
+    }
+
+    #[test]
+    fn equal_facts_from_independent_edges_keep_the_saved_allocations() {
+        let mut joined = Slots::from(vec![Value::loan(LoanId(1)), Value::constant(5)]);
+        let saved = joined.clone();
+        let mut incoming = Slots::from(vec![Value::loan(LoanId(1)), Value::constant(5)]);
+        assert!(!joined.merge(incoming.clone()));
+        assert!(Rc::ptr_eq(&joined.entries, &saved.entries));
+
+        incoming.set(1, Value::constant(8));
+        assert!(joined.merge(incoming));
+        assert!(Rc::ptr_eq(
+            &joined.entries.cells[&0],
+            &saved.entries.cells[&0]
+        ));
+        assert_eq!(joined[1], Value::default());
+        assert_eq!(saved[1].constant, Some(5));
+    }
+
+    #[test]
     fn absent_predecessors_share_unchanged_cells() {
         let mut origin = Slots::from(vec![Value::loan(LoanId(1)), Value::default()]);
         let snapshot = origin.clone();
@@ -470,7 +524,9 @@ mod tests {
     fn budget_facts_follow_slot_mutation_and_join() {
         let original = Slots::from(vec![Value::loan(LoanId(0))]);
         assert_eq!(original.weight(), 2);
+        assert_eq!(original.validated_weight(1), 0);
         assert!(original.bounded());
+        assert_eq!(original.validated_weight(1), 3);
 
         let mut branch = original.clone();
         branch[0]
@@ -480,6 +536,7 @@ mod tests {
             .extend((1..=ORIGIN_LIMIT as u32).map(LoanId));
         assert_eq!(branch.weight(), ORIGIN_LIMIT + 2);
         assert!(!branch.bounded());
+        assert_eq!(branch.validated_weight(1), 0);
 
         let mut joined = original.clone();
         assert!(joined.merge(branch.clone()));

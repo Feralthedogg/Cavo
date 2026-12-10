@@ -52,6 +52,7 @@ fn check_shutdown(case: Case) {
 }
 
 fn note_current_task(ir: &str) -> String {
+    let ir = guarded_add_marker(ir, 64);
     let mut output = String::with_capacity(ir.len());
     let mut sites = 0;
     for line in ir.lines() {

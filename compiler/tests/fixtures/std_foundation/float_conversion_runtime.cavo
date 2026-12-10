@@ -1,0 +1,33 @@
+import std::bytes;
+import std::io;
+import std::num;
+
+bool check_word(&mut io::Stdin input, f64 signed_double, f32 signed_single,
+                f64 unsigned_double, f32 unsigned_single) {
+    u8[8] word = [0; 8];
+    if (input.read_exact(&mut word, None).is_err()) { return false; }
+    i64 signed = bytes::from_le_bytes_i64(word);
+    u64 unsigned = bytes::from_le_bytes_u64(word);
+    return num::i64_to_f64(signed) == signed_double
+        && num::i64_to_f32(signed) == signed_single
+        && num::u64_to_f64(unsigned) == unsigned_double
+        && num::u64_to_f32(unsigned) == unsigned_single;
+}
+
+i32 main() {
+    auto input = io::stdin();
+    if (!check_word(&mut input, 0.0, 0.0, 0.0, 0.0)) { return 1; }
+    if (!check_word(&mut input, 1.0, 1.0, 1.0, 1.0)) { return 2; }
+    if (!check_word(&mut input, -1.0, -1.0, 18446744073709551616.0, 18446744073709551616.0)) { return 3; }
+    if (!check_word(&mut input, -9223372036854775808.0, -9223372036854775808.0,
+                    9223372036854775808.0, 9223372036854775808.0)) { return 4; }
+    if (!check_word(&mut input, 9007199254740992.0, 9007199254740992.0,
+                    9007199254740992.0, 9007199254740992.0)) { return 5; }
+    if (!check_word(&mut input, 9007199254740996.0, 9007199254740992.0,
+                    9007199254740996.0, 9007199254740992.0)) { return 6; }
+    if (!check_word(&mut input, 9007199791611904.0, 9007200328482816.0,
+                    9007199791611904.0, 9007200328482816.0)) { return 7; }
+    if (!check_word(&mut input, -9007199791611904.0, -9007200328482816.0,
+                    18437736873917939712.0, 18437736874454810624.0)) { return 8; }
+    return 0;
+}

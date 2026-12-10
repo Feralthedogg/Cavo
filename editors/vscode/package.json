@@ -2,9 +2,10 @@
   "name": "cavo",
   "displayName": "Cavo",
   "description": "Syntax highlighting and cavoite language support for Cavo.",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "publisher": "feralthedogg",
   "license": "MIT",
+  "icon": "cavoite.png",
   "engines": {
     "vscode": "^1.91.0"
   },
@@ -30,7 +31,11 @@
         "id": "cavo",
         "aliases": ["Cavo"],
         "extensions": [".cavo"],
-        "configuration": "./language-configuration.json"
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./cavoite.png",
+          "dark": "./cavoite.png"
+        }
       }
     ],
     "grammars": [

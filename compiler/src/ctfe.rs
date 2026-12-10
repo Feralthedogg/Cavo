@@ -7,6 +7,7 @@ mod terms;
 mod verify;
 
 pub use normalize::{check_associated_cycle, normalize_type_constants};
+pub(crate) use normalize::{normalize_effect_row, prepare_call_effects, prepare_effect_instance};
 pub(crate) use terms::TypeQueries;
 pub use terms::{check_assertions, evaluate_term};
 
@@ -115,6 +116,7 @@ pub struct Expr {
 #[derive(Clone, Debug)]
 pub enum ExprKind {
     IntegerCast(ExprId),
+    IntegerToFloat(ExprId),
     If {
         condition: ExprId,
         yes: ExprId,

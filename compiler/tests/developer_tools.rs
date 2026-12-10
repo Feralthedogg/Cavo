@@ -40,6 +40,121 @@ impl Drop for Fixture {
     }
 }
 
+#[test]
+fn schedule_cli_explores_and_replays_a_checked_spawn() {
+    let fixture = Fixture::new();
+    let source = fixture.0.join("task.cavo");
+    fs::write(
+        &source,
+        r#"
+        import std::task;
+        i32 child() { return 17; }
+        i32 main() {
+            scope {
+                match (spawn child()) {
+                    .Ok(task) => {
+                        match (task.join()) {
+                            .Ok(value) => { return value - 17; },
+                            _ => { return 1; },
+                        }
+                    },
+                    .Err(_) => { return 2; },
+                }
+            }
+            return 3;
+        }
+        "#,
+    )
+    .unwrap();
+    let invoke = |arguments: &[&str]| {
+        fixture
+            .command()
+            .arg("test")
+            .args(arguments)
+            .arg("task.cavo")
+            .output()
+            .unwrap()
+    };
+    let systematic = invoke(&[
+        "--schedule",
+        "systematic",
+        "--schedule-bound",
+        "4",
+        "--record-schedule",
+        "task.cavoschedule",
+    ]);
+    assert!(systematic.status.success(), "{systematic:?}");
+    assert!(String::from_utf8_lossy(&systematic.stdout).contains("checked 2 reference schedule"));
+    let replay = ["--schedule", "replay", "--replay", "task.cavoschedule"];
+    assert!(invoke(&replay).status.success());
+
+    let record = fixture.0.join("task.cavoschedule");
+    let original = fs::read_to_string(&record).unwrap();
+    fs::write(&record, original.replace("spawn ", "wait ")).unwrap();
+    let divergent = invoke(&replay);
+    assert_eq!(divergent.status.code(), Some(1), "{divergent:?}");
+    assert!(String::from_utf8_lossy(&divergent.stderr).contains("schedule diverged"));
+
+    fs::write(&record, original).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&source)
+        .unwrap()
+        .write_all(b"\n")
+        .unwrap();
+    let changed = invoke(&replay);
+    assert!(!changed.status.success(), "{changed:?}");
+    assert!(
+        String::from_utf8_lossy(&changed.stderr).contains("schedule input or compiler changed")
+    );
+}
+
+#[test]
+fn compile_progress_keeps_piped_output_and_diagnostics_separate() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("progress.cavo");
+    let invoke = |mode: &str| {
+        fixture
+            .command()
+            .env_remove("CAVO_CACHE_TRACE")
+            .args(["check", "--no-std", mode, "progress.cavo"])
+            .output()
+            .unwrap()
+    };
+    fs::write(&path, "i32 main() { return 0; }").unwrap();
+    let automatic = invoke("--progress=auto");
+    let forced = invoke("--progress=always");
+    assert!(automatic.status.success());
+    assert!(forced.status.success(), "{forced:?}");
+    assert_eq!(automatic.stdout, forced.stdout);
+    assert!(automatic.stderr.is_empty());
+    let lines = std::str::from_utf8(&forced.stderr).unwrap();
+    assert!(
+        lines.lines().any(|line| line == "cavo: Analyzing sources"),
+        "{lines}"
+    );
+    assert!(!lines.contains('\r') || cfg!(windows), "{lines:?}");
+
+    fs::write(&path, "i32 main() { return missing; }").unwrap();
+    let disabled = invoke("--progress=never");
+    let failed = invoke("--progress=always");
+    assert_eq!(disabled.status.code(), Some(1));
+    assert_eq!(failed.status.code(), Some(1));
+    let progress_output = std::str::from_utf8(&failed.stderr).unwrap();
+    let diagnostics: Vec<_> = progress_output
+        .lines()
+        .filter(|line| !line.starts_with("cavo: "))
+        .collect();
+    assert!(progress_output.contains("cavo: Analyzing sources"));
+    assert_eq!(
+        diagnostics,
+        std::str::from_utf8(&disabled.stderr)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>()
+    );
+}
+
 fn fixture_uri(path: &Path) -> String {
     let canonical = path.canonicalize().unwrap();
     let path = canonical.to_str().unwrap();
@@ -339,6 +454,7 @@ fn lsp_keeps_ranges_and_formatting_aligned_across_mixed_line_endings() {
             {"range":{"start":{"line":3,"character":0},"end":{"line":3,"character":0}},"text":"\n"},
             {"range":{"start":{"line":3,"character":100},"end":{"line":3,"character":100}},"text":"$"}
         ]}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"untitled:lines.cavo"}}}"#,
         r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:lines.cavo","version":3},"contentChanges":[
             {"range":{"start":{"line":3,"character":100},"end":{"line":3,"character":99}},"text":"$"}
         ]}}"#,
@@ -349,7 +465,7 @@ fn lsp_keeps_ranges_and_formatting_aligned_across_mixed_line_endings() {
         r#"{"jsonrpc":"2.0","id":3,"method":"shutdown"}"#,
         r#"{"jsonrpc":"2.0","method":"exit"}"#,
     ]);
-    assert_eq!(replies.len(), 6, "{replies:#?}");
+    assert_eq!(replies.len(), 7, "{replies:#?}");
     for (version, line) in [(1, 2), (2, 3)] {
         let diagnostic = &replies[version];
         assert!(diagnostic.contains(&format!(r#""version":{version}"#)));
@@ -361,7 +477,7 @@ fn lsp_keeps_ranges_and_formatting_aligned_across_mixed_line_endings() {
             "{diagnostic}"
         );
     }
-    assert!(replies[3].contains(r#""version":3,"diagnostics":[]"#));
+    assert!(replies[4].contains(r#""version":3,"diagnostics":[]"#));
     let formatted = response(&replies, 2);
     assert!(
         formatted.contains(r#""result":[{"range":{"start":{"line":3,"character":0},"end":{"line":3,"character":0}},"newText":"    "}]"#),
@@ -462,6 +578,107 @@ fn lsp_navigates_package_aliases_and_unsaved_dependencies() {
         renamed.contains(&app_uri) && renamed.contains(&dep_uri),
         "{renamed}"
     );
+}
+
+#[test]
+fn lsp_uses_the_same_package_and_import_resolution_for_navigation_and_completion() {
+    let fixture = Fixture::new();
+    let source = concat!(
+        "module app;\n",
+        "i32 main() { return math3d::value() + math3d::math3d::value()\n",
+        "    + math3d::nested_count() + math3d::Vector::width(); }\n",
+    );
+    let uri = matching_import_completion_project(&fixture, source);
+    let nested_uri = fixture_uri(&fixture.0.join("lib/src/math.cavo"));
+    let direct_uri = fixture_uri(&fixture.0.join("lib/src/root.cavo"));
+    let mut session = LspFixture::with_uri(&uri, source);
+    let direct = session.point(
+        "definition",
+        source,
+        "math3d::value()",
+        "math3d::va".len(),
+        "",
+    );
+    let full = session.point(
+        "definition",
+        source,
+        "math3d::math3d::value()",
+        "math3d::math3d::va".len(),
+        "",
+    );
+    let short = session.point(
+        "definition",
+        source,
+        "math3d::nested_count()",
+        "math3d::nest".len(),
+        "",
+    );
+    let member = session.point(
+        "completion",
+        source,
+        "math3d::Vector::width()",
+        "math3d::Vector::".len(),
+        "",
+    );
+    let edited = source.replace("nested_count()", "nested_co()");
+    session.change(&edited);
+    let partial = session.point(
+        "completion",
+        &edited,
+        "math3d::nested_co()",
+        "math3d::nested_co".len(),
+        "",
+    );
+    let replies = session.run();
+
+    assert!(
+        replies
+            .iter()
+            .any(|reply| reply.contains(r#""version":1,"diagnostics":[]"#)),
+        "{replies:#?}"
+    );
+    for (id, expected) in [
+        (direct, direct_uri),
+        (full, nested_uri.clone()),
+        (short, nested_uri),
+    ] {
+        let reply = response(&replies, id);
+        assert!(reply.contains(&expected), "{reply}");
+    }
+    assert_module_completion(response(&replies, member), "width", 2);
+    assert_module_completion(response(&replies, partial), "nested_count", 3);
+}
+
+fn matching_import_completion_project(fixture: &Fixture, source: &str) -> String {
+    for (name, text) in [
+        (
+            "app/Cavo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nmath3d = { path = \"../lib\" }\n",
+        ),
+        ("app/src/imports.cavo", "module app; import math3d::math3d;"),
+        ("app/src/main.cavo", source),
+        (
+            "lib/Cavo.toml",
+            "[package]\nname = \"math3d\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "lib/src/root.cavo",
+            "@effects() pub i32 value() { return 2; } i32 nested_count() { return 0; }",
+        ),
+        (
+            "lib/src/math.cavo",
+            concat!(
+                "module math3d; @effects() pub i32 value() { return 5; } ",
+                "@effects() pub i32 nested_count() { return 7; } pub struct Vector {} ",
+                "impl Vector { @effects() pub i32 width() { return 3; } }",
+            ),
+        ),
+    ] {
+        let path = fixture.0.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    fixture_uri(&fixture.0.join("app/src/main.cavo"))
 }
 
 #[test]
@@ -1377,6 +1594,75 @@ fn lsp_renames_a_field_and_keeps_shorthand_bindings_intact() {
 }
 
 #[test]
+fn lsp_rejects_field_renames_that_turn_pattern_bindings_into_constants() {
+    let global = concat!(
+        "const i32 value = 2;\n",
+        "struct Pair { i32 value; i32 tag; }\n",
+        "i32 read(Pair pair) {\n",
+        "    return match (move pair) { Pair { value, tag: 1 } => value, _ => 0 };\n",
+        "}\n",
+    );
+    let local = concat!(
+        "enum Event { Item { i32 value; i32 tag; }, Done }\n",
+        "i32 read(Event event) {\n",
+        "    const i32 value = 2;\n",
+        "    return match (move event) { .Item { value, tag: 1 } => value, _ => 0 };\n",
+        "}\n",
+    );
+    for source in [global, local] {
+        let mut session = LspFixture::new(source);
+        let field = session.point(
+            "rename",
+            source,
+            "i32 value; i32 tag",
+            4,
+            r#","newName":"count""#,
+        );
+        let binding = session.point("rename", source, "=> value", 3, r#","newName":"amount""#);
+        let replies = session.run();
+        assert!(replies[1].contains(r#""diagnostics":[]"#), "{replies:#?}");
+        let field = response(&replies, field);
+        assert!(field.contains(r#""code":-32602"#), "{field}");
+        let binding = response(&replies, binding);
+        assert!(
+            binding.contains(r#""newText":"value: amount""#),
+            "{binding}"
+        );
+        assert!(binding.contains(r#""newText":"amount""#), "{binding}");
+    }
+}
+
+#[test]
+fn lsp_preserves_both_pattern_bindings_when_renaming_a_field() {
+    let source = concat!(
+        "struct Pair { i32 value; i32 tag; }\n",
+        "i32 read(Pair pair) {\n",
+        "    return match (move pair) {\n",
+        "        Pair { value, tag: 1 } | Pair { value, tag: 2 } => value,\n",
+        "        _ => 0,\n",
+        "    };\n",
+        "}\n",
+    );
+    let mut session = LspFixture::new(source);
+    let rename = session.point(
+        "rename",
+        source,
+        "i32 value; i32 tag",
+        4,
+        r#","newName":"count""#,
+    );
+    let replies = session.run();
+    assert!(replies[1].contains(r#""diagnostics":[]"#), "{replies:#?}");
+    let edits = response(&replies, rename);
+    assert_eq!(
+        edits.matches(r#""newText":"count: value""#).count(),
+        2,
+        "{edits}"
+    );
+    assert_eq!(edits.matches(r#""newText":"count""#).count(), 1, "{edits}");
+}
+
+#[test]
 fn lsp_renames_bindings_in_record_and_variant_shorthands() {
     let source = concat!(
         "struct Store { i32 size; }\n",
@@ -1465,6 +1751,22 @@ fn lsp_renames_contextual_variants_after_a_semicolon_free_match() {
     );
     let edits = response(&replies, rename);
     assert_eq!(edits.matches(r#""newText":"Value""#).count(), 3, "{edits}");
+}
+
+#[test]
+fn lsp_resolves_and_renames_constant_patterns() {
+    let source =
+        "const u8 READY = 1;\ni32 f(u8 value) { return match (value) { READY => 42, _ => 0 }; }\n";
+    let mut session = LspFixture::new(source);
+    let definition = session.point("definition", source, "READY =>", 0, "");
+    let rename = session.point("rename", source, "READY =>", 0, r#","newName":"ACTIVE""#);
+    let replies = session.run();
+    assert!(
+        response(&replies, definition).contains(r#""start":{"line":0,"character":9}"#),
+        "{replies:#?}"
+    );
+    let edits = response(&replies, rename);
+    assert_eq!(edits.matches(r#""newText":"ACTIVE""#).count(), 2, "{edits}");
 }
 
 #[test]
@@ -1577,6 +1879,169 @@ fn lsp_provides_import_edits_symbols_semantic_tokens_and_formatting() {
     assert!(tokens.contains("1,16,5,8,0,0,6,4,7,0"), "{tokens}");
     assert!(
         response(&replies, format).contains(r#""newText":"    ""#),
+        "{replies:#?}"
+    );
+}
+
+#[test]
+fn lsp_auto_import_uses_the_real_module_terminator() {
+    let header = "module example::app /* semicolon ; and 🐈 */ ;";
+    let source = format!("{header}\r\nf64 compute(f64 x) {{ return sqr(x); }}\r\n");
+    let mut session = LspFixture::new(&source);
+    let completion = session.point("completion", &source, "sqr(x)", 3, "");
+    let fixed = source
+        .replace(header, &format!("{header}\r\nimport std::math;"))
+        .replace("sqr(x)", "math::sqrt(x)");
+    session.change(&fixed);
+    let replies = session.run();
+    let reply = response(&replies, completion);
+    let column = header.encode_utf16().count();
+    let expected = format!(
+        r#""additionalTextEdits":[{{"range":{{"start":{{"line":0,"character":{column}}},"end":{{"line":0,"character":{column}}}}},"newText":"\r\nimport std::math;"}}]"#,
+    );
+    assert!(
+        reply.contains(&expected) && reply.contains(r#""newText":"math::sqrt""#),
+        "{reply}"
+    );
+    assert!(
+        replies
+            .iter()
+            .any(|reply| reply.contains(r#""version":2,"diagnostics":[]"#)),
+        "{replies:#?}"
+    );
+}
+
+#[test]
+fn lsp_auto_import_selects_matching_exports_from_the_current_package() {
+    let fixture = Fixture::new();
+    let source = "module app;\ni32 main() { return read_meas(); }";
+    let uri = module_completion_fixture(&fixture, source);
+    fs::write(
+        fixture.0.join("app/src/metrics.cavo"),
+        concat!(
+            "module metrics; ",
+            "@effects() pub i32 read_measurement() { return 42; } ",
+            "@effects() pub i32 reset_measurements() { return 0; } ",
+            "i32 read_measurement_raw() { return 1; }",
+        ),
+    )
+    .unwrap();
+    let mut session = LspFixture::with_uri(&uri, source);
+    let completion = session.point("completion", source, "read_meas()", 9, "");
+    let replies = session.run();
+    let reply = response(&replies, completion);
+    assert!(
+        reply.contains(r#""newText":"metrics::read_measurement""#),
+        "{reply}"
+    );
+    assert!(
+        reply.contains(r#""newText":"\nimport metrics;""#),
+        "{reply}"
+    );
+    assert!(!reply.contains("read_measurement_raw"), "{reply}");
+    assert!(!reply.contains("reset_measurements"), "{reply}");
+}
+
+fn dependency_completion_fixture(fixture: &Fixture, source: &str) -> String {
+    for (path, text) in [
+        (
+            "app/Cavo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nmesh = { path = \"../geo\" }\n",
+        ),
+        ("app/src/main.cavo", source),
+        (
+            "geo/Cavo.toml",
+            "[package]\nname = \"geometry_lib\"\nversion = \"0.1.0\"\n[dependencies]\nshape = { path = \"../shape\" }\n",
+        ),
+        (
+            "geo/src/geometry.cavo",
+            concat!(
+                "module geometry; ",
+                "@effects() pub i32 normal_score() { return 42; } ",
+                "@effects() pub(package) i32 normal_score_package() { return 1; } ",
+                "i32 normal_score_private() { return 2; }",
+            ),
+        ),
+        (
+            "geo/src/root.cavo",
+            "@effects() pub i32 normal_score_root() { return 32; }",
+        ),
+        (
+            "shape/Cavo.toml",
+            "[package]\nname = \"shape\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "shape/src/detail.cavo",
+            "module detail; @effects() pub i32 normal_score_transitive() { return 3; }",
+        ),
+    ] {
+        let path = fixture.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    fixture_uri(&fixture.0.join("app/src/main.cavo"))
+}
+
+#[test]
+fn lsp_auto_import_uses_direct_dependency_aliases_and_visibility() {
+    let fixture = Fixture::new();
+    let source = "module app;\ni32 main() { return normal_sc(); }";
+    let uri = dependency_completion_fixture(&fixture, source);
+    let mut session = LspFixture::with_uri(&uri, source);
+    let completion = session.point("completion", source, "normal_sc()", 9, "");
+    session.change(
+        "module app;\nimport mesh::geometry;\ni32 main() { return geometry::normal_score(); }",
+    );
+    let replies = session.run();
+    let reply = response(&replies, completion);
+    for expected in [
+        r#""newText":"geometry::normal_score""#,
+        r#""newText":"\nimport mesh::geometry;""#,
+        r#""newText":"mesh::normal_score_root""#,
+    ] {
+        assert!(reply.contains(expected), "{reply}");
+    }
+    for hidden in [
+        "normal_score_package",
+        "normal_score_private",
+        "normal_score_transitive",
+        "geometry_lib",
+        "__cavo_pkg_",
+    ] {
+        assert!(!reply.contains(hidden), "{reply}");
+    }
+    assert!(
+        replies
+            .iter()
+            .any(|reply| reply.contains(r#""version":2,"diagnostics":[]"#)),
+        "{replies:#?}"
+    );
+}
+
+#[test]
+fn lsp_auto_import_keeps_existing_module_names_when_a_dependency_name_collides() {
+    let fixture = Fixture::new();
+    let source = "module app;\ni32 main() { return normal_sc() + geometry::other(); }";
+    let uri = dependency_completion_fixture(&fixture, source);
+    fs::write(
+        fixture.0.join("app/src/geometry.cavo"),
+        "module geometry; @effects() pub i32 other() { return 0; }",
+    )
+    .unwrap();
+    let mut session = LspFixture::with_uri(&uri, source);
+    let completion = session.point("completion", source, "normal_sc()", 9, "");
+    session.change(&source.replace("normal_sc()", "mesh::geometry::normal_score()"));
+    let replies = session.run();
+    let reply = response(&replies, completion);
+    assert!(
+        reply.contains(r#""newText":"mesh::geometry::normal_score""#),
+        "{reply}"
+    );
+    assert!(!reply.contains("additionalTextEdits"), "{reply}");
+    assert!(
+        replies
+            .iter()
+            .any(|reply| reply.contains(r#""version":2,"diagnostics":[]"#)),
         "{replies:#?}"
     );
 }

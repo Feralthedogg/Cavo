@@ -3,14 +3,16 @@ use super::*;
 impl<R: Reporter> Evaluator<'_, '_, R> {
     pub(super) fn signature_call(
         &mut self,
+        site: &summary::Callable,
         call: &Invocation<'_>,
         state: State,
     ) -> Vec<(BlockId, State)> {
-        let site = self.context.sites.signatures[self.point.block.0 as usize]
-            .as_ref()
-            .expect("checked callable site");
-        let fallback = call.arguments.iter().flat_map(Value::loans).collect();
-        let snapshot = self.snapshot_frame(&site.frame, &call.arguments, &state, fallback, false);
+        let snapshot = self.snapshot(
+            site.direct.then_some(&site.summary),
+            &site.frame,
+            &call.arguments,
+            &state,
+        );
         self.static_inputs(&site.frame, &snapshot, &state);
         self.call_accesses(&site.summary, &snapshot, &state);
         [

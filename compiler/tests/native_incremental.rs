@@ -122,11 +122,61 @@ fn trace(result: &Output, status: i32) -> String {
     log.into_owned()
 }
 
+fn diagnostic_text(log: &str) -> String {
+    log.lines()
+        .filter(|line| !line.starts_with("cavo cache:") && !line.starts_with("cavo timing:"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn missing_native(result: &Output) -> bool {
     std::env::var_os("CAVO_NATIVE_REQUIRED").is_none()
         && ["E-LLVM-TOOLS", "E-LLVM-VERSION", "E-LLAM-SDK"]
             .into_iter()
             .any(|code| String::from_utf8_lossy(&result.stderr).contains(code))
+}
+
+#[cfg(unix)]
+#[test]
+fn unused_search_directories_preserve_the_native_executable() {
+    let project = Project::new();
+    let path = std::env::var_os("PATH").expect("toolchain search path");
+    let directory = project.0.join("tool-directory");
+    let extended =
+        std::env::join_paths(std::env::split_paths(&path).chain([directory.clone()])).unwrap();
+    let build = |path: &std::ffi::OsStr| {
+        project
+            .command(
+                Path::new(env!("CARGO_BIN_EXE_cavoite")),
+                "build",
+                "--runtime=none",
+                &["--no-std", "-O2"],
+                None,
+            )
+            .env("PATH", path)
+            .output()
+            .unwrap()
+    };
+    let cold = build(&path);
+    if missing_native(&cold) {
+        return;
+    }
+    trace(&cold, 0);
+    let unchanged = trace(&build(&extended), 0);
+    assert!(unchanged.contains("executable hit"), "{unchanged}");
+
+    fs::create_dir(&directory).unwrap();
+    let empty = trace(&build(&extended), 0);
+    assert!(empty.contains("executable hit"), "{empty}");
+
+    project.put(
+        "tool-directory/clang.cfg",
+        "# an optional tool configuration\n",
+    );
+    let changed = trace(&build(&extended), 0);
+    assert!(!changed.contains("executable hit"), "{changed}");
+    let warm = trace(&build(&extended), 0);
+    assert!(warm.contains("executable hit"), "{warm}");
 }
 
 #[cfg(unix)]
@@ -237,13 +287,6 @@ fn native_tool_errors_preserve_the_last_successful_build() {
 
 #[test]
 fn warned_build_reuses_the_executable_and_replays_diagnostics() {
-    fn diagnostic_text(log: &str) -> String {
-        log.lines()
-            .filter(|line| !line.starts_with("cavo cache:") && !line.starts_with("cavo timing:"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
     let project = Project::new();
     let runtime = "--runtime=none";
     let flags = ["--no-std"];
@@ -299,6 +342,57 @@ fn warned_build_reuses_the_executable_and_replays_diagnostics() {
     assert_eq!(diagnostic_text(&hit), diagnostic_text(&revised));
     assert!(project.clean().status.success());
     assert!(!receipt.exists());
+}
+
+#[test]
+fn check_and_build_replay_large_warning_transcripts() {
+    let project = Project::new();
+    let source = format!(
+        "module app; import dep::math;\n\
+         @must_use(\"Inspect the operation status before updating application state. \
+         A caller should decide whether to retry the operation after an error.\")\n\
+         i32 observed() {{ return 0; }}\n\
+         i32 main() {{\n{}    return math::value();\n}}\n",
+        "    observed();\n".repeat(104)
+    );
+    project.put("app/src/main.cavo", &source);
+    let check = || trace(&project.call("check", "", &["--no-std"]), 0);
+    let expected = diagnostic_text(&check());
+    assert_eq!(expected.matches("warning[W-MUST-USE]").count(), 100);
+    assert!(expected.len() > 32 * 1024);
+
+    let hit = check();
+    assert!(hit.contains("whole-graph check hit"), "{hit}");
+    assert_eq!(diagnostic_text(&hit), expected);
+    let cache = project.0.join("app/target/cavo/incremental");
+    let receipt = find_cache(&cache, |name| name.ends_with(".check"));
+    let mut damaged = fs::read(&receipt).unwrap();
+    assert!(damaged.len() < 32 * 1024);
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&receipt, damaged).unwrap();
+    let recovered = check();
+    assert!(!recovered.contains("whole-graph check hit"), "{recovered}");
+    assert_eq!(diagnostic_text(&recovered), expected);
+    assert!(check().contains("whole-graph check hit"));
+
+    assert_large_build_warning_replay(&project, &expected);
+    assert!(project.clean().status.success());
+    assert!(!receipt.exists());
+}
+
+fn assert_large_build_warning_replay(project: &Project, expected: &str) {
+    let flags = ["--no-std"];
+    let runtime = "--runtime=none";
+    let cold = project.call("build", runtime, &flags);
+    if missing_native(&cold) {
+        return;
+    }
+    assert_eq!(diagnostic_text(&trace(&cold, 0)), expected);
+    for (mode, status) in [("build", 0), ("run", 7)] {
+        let log = trace(&project.call(mode, runtime, &flags), status);
+        assert!(log.contains("executable hit"), "{log}");
+        assert_eq!(diagnostic_text(&log), expected);
+    }
 }
 
 #[test]
@@ -455,7 +549,7 @@ fn build_seeds_source_check_for_the_graph_and_unchanged_dependencies() {
     let interfaces = project.0.join("app/target/cavo/incremental");
     assert!(fs::read_dir(&interfaces).unwrap().flatten().any(|entry| {
         fs::read(entry.path()).ok().is_some_and(|bytes| {
-            bytes.starts_with(b"CAVI\x01") && matches!(bytes.get(101), Some(2 | 3))
+            bytes.starts_with(b"CAVI\x01") && matches!(bytes.get(101), Some(6 | 7))
         })
     }));
     let checked = trace(&project.call("check", "", &[]), 0);
@@ -477,6 +571,72 @@ fn build_seeds_source_check_for_the_graph_and_unchanged_dependencies() {
         !invalid.contains("whole-graph check hit") && invalid.contains("error"),
         "{invalid}"
     );
+}
+
+#[test]
+fn source_check_reuses_the_graph_and_validates_changed_dependencies() {
+    let project = Project::new();
+    let check = || project.call("check", "", &["--no-std"]);
+    project.put(
+        "app/src/main.cavo",
+        "module app; import dep::math; i32 main() { return math::value(); }",
+    );
+    private_dependency(&project, 7);
+    let first = trace(&check(), 0);
+    assert!(first.contains("package app checked"), "{first}");
+    assert_graph_check_hit(&trace(&check(), 0));
+
+    private_dependency(&project, 8);
+    let changed = trace(&check(), 0);
+    assert!(changed.contains("package lib checked ("), "{changed}");
+    assert!(changed.contains("package app hit"), "{changed}");
+    assert_graph_check_hit(&trace(&check(), 0));
+
+    project.put(
+        "lib/src/lib.cavo",
+        "module math; @effects() @bounded pub bool value() { return true; }",
+    );
+    let invalid = trace(&check(), 1);
+    assert!(!invalid.contains("whole-graph check hit"), "{invalid}");
+    assert!(invalid.contains("E-TYPE-MISMATCH"), "{invalid}");
+}
+
+#[test]
+fn native_build_preserves_the_scoped_source_check() {
+    let project = Project::new();
+    let check = || project.call("check", "", &["--no-std"]);
+    let build = || project.call("build", "--runtime=none", &["--no-std"]);
+    private_dependency(&project, 7);
+    trace(&check(), 0);
+    private_dependency(&project, 8);
+    let built = build();
+    if missing_native(&built) {
+        return;
+    }
+    let built = trace(&built, 0);
+    assert!(built.contains("native package app checked"), "{built}");
+    assert_graph_check_hit(&trace(&check(), 0));
+
+    private_dependency(&project, 9);
+    let changed = trace(&check(), 0);
+    assert!(changed.contains("package lib checked ("), "{changed}");
+    assert!(changed.contains("package app hit"), "{changed}");
+    assert_graph_check_hit(&trace(&check(), 0));
+}
+
+fn private_dependency(project: &Project, value: i32) {
+    project.put(
+        "lib/src/lib.cavo",
+        &format!(
+            "module math; @effects() @bounded i32 helper() {{ return {value}; }} \
+             @effects() @bounded pub i32 value() {{ return helper(); }}"
+        ),
+    );
+}
+
+fn assert_graph_check_hit(log: &str) {
+    assert!(log.contains("whole-graph check hit"), "{log}");
+    assert!(!log.contains("cavo cache: package "), "{log}");
 }
 
 const BUNDLED_DB_APP: &str = r#"
@@ -796,14 +956,26 @@ fn verify_prebuilt_consumer(cache: &Path) {
 fn verify_prebuilt_source_checks(cache: &Path) {
     let project = Project::new();
     let app = "app/src/main.cavo";
-    project.put(app, BUNDLED_DB_APP);
-    let result = source_only_command(&project)
-        .env("CAVO_PREBUILT_STD", cache)
-        .output()
-        .unwrap();
-    let source_log = trace(&result, 0);
-    assert_source_interfaces(&source_log);
+    let check_donor = || {
+        source_only_command(&project)
+            .env("CAVO_PREBUILT_STD", cache)
+            .output()
+            .unwrap()
+    };
 
+    // A scalar entry exercises the warm package receipt on its own.
+    project.put(app, "module app; i32 main() { return 0; }");
+    assert_source_interfaces(&trace(&check_donor(), 0));
+    let warm = trace(&check_donor(), 0);
+    assert!(
+        warm.contains("whole-graph check hit") && !warm.contains("source interface imported"),
+        "{warm}"
+    );
+
+    project.put(app, BUNDLED_DB_APP);
+    let db = trace(&check_donor(), 0);
+    assert_source_interfaces(&db);
+    assert!(!db.contains("W-MIR-BORROW-COVERAGE"), "{db}");
     let sdk = project.0.join("source-sdk");
     let installed = install_source_interfaces(cache, &sdk);
     let check_installed = || {
@@ -1331,6 +1503,74 @@ fn explicit_output_uses_incremental_cache_and_stays_unowned_on_clean() {
     assert!(explicit.exists());
 }
 
+const HOST_CACHE_CHANNEL: &str = r#"
+        module math;
+        import std::channel;
+        @effects(*) pub i32 value() {
+            auto pair = match (channel::bounded::<i32>(1)) {
+                .Ok(value) => move value, .Err(_) => { return 91; },
+            };
+            if (pair.sender.send(42).is_err()) { return 92; }
+            return match (pair.receiver.recv()) { .Some(value) => value, .None => 93 };
+        }
+        "#;
+const HOST_CACHE_SPAWN: &str = r#"
+        module math;
+        i32 child() { return 42; }
+        @effects(*) pub i32 value() {
+            scope {
+                auto task = match (spawn child()) {
+                    .Ok(value) => move value, .Err(_) => { return 94; },
+                };
+                return match (task.join()) { .Ok(value) => value, .Err(_) => 95 };
+            }
+        }
+        "#;
+
+#[test]
+fn managed_host_cache_tracks_channels_and_task_admission_in_dependencies() {
+    let project = Project::new();
+    let run = |library| {
+        project.put("lib/src/lib.cavo", library);
+        project
+            .command(
+                Path::new(env!("CARGO_BIN_EXE_cavoite")),
+                "run",
+                "--runtime=llam",
+                &["-O2"],
+                None,
+            )
+            .env("CAVO_RUNTIME_STATS", "1")
+            .env_remove("CAVO_NO_INCREMENTAL")
+            .output()
+            .unwrap()
+    };
+    let first = run(HOST_CACHE_CHANNEL);
+    if missing_native(&first) {
+        return;
+    }
+    let channel_log = trace(&first, 42);
+    assert!(
+        channel_log.contains("\"active_workers\":1,"),
+        "{channel_log}"
+    );
+    let pure = trace(
+        &run("module math; @effects(*) pub i32 value() { return 42; }"),
+        42,
+    );
+    assert!(
+        pure.contains("host.c built") && pure.contains("support.c hit"),
+        "{pure}"
+    );
+    let spawn = trace(&run(HOST_CACHE_SPAWN), 42);
+    assert!(
+        spawn.contains("host.c built") && spawn.contains("support.c hit"),
+        "{spawn}"
+    );
+    let restored = trace(&run(HOST_CACHE_CHANNEL), 42);
+    assert!(restored.contains("host.c hit"), "{restored}");
+}
+
 #[test]
 fn managed_o2_split_cgu_keeps_impl_methods_cached_without_fallback() {
     let project = Project::new();
@@ -1654,6 +1894,132 @@ fn root_partition_reuses_objects_when_dynamic_targets_change() {
     );
 }
 
+fn library_partition_source(module: &str, part: u32, mask: u32) -> String {
+    use std::fmt::Write;
+
+    let mut source = format!(
+        "module {module};\n\
+         @effects() @bounded pub &'static str label_{part}() {{ return \"shared library label\"; }}\n"
+    );
+    // Both files contribute enough input IR to exercise object partitioning.
+    for helper in 0..6 {
+        writeln!(source, "i32 identity_{part}_{helper}(i32 value) {{").unwrap();
+        for literal in 1..=32 {
+            writeln!(
+                source,
+                "value = value ^ {literal}; value = value ^ {literal};"
+            )
+            .unwrap();
+        }
+        source.push_str("return value; }\n");
+    }
+    writeln!(
+        source,
+        "@effects(write_memory, poll, cancel) pub i32 part_{part}(i32 value) {{"
+    )
+    .unwrap();
+    for helper in 0..6 {
+        writeln!(source, "value = identity_{part}_{helper}(value);").unwrap();
+    }
+    writeln!(source, "return value ^ {mask}; }}").unwrap();
+    source
+}
+
+fn library_partition_project() -> Project {
+    let project = Project::new();
+    project.put(
+        "app/Cavo.toml",
+        r#"[package]
+name = "app"
+version = "0.1.0"
+[dependencies]
+dep = { path = "../lib" }
+other = { path = "../other" }
+"#,
+    );
+    project.put(
+        "other/Cavo.toml",
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\n",
+    );
+    for (package, module) in [("lib", "math"), ("other", "peer")] {
+        project.put(
+            &format!("{package}/src/lib.cavo"),
+            &library_partition_source(module, 0, 1),
+        );
+        project.put(
+            &format!("{package}/src/payload.cavo"),
+            &library_partition_source(module, 1, 0),
+        );
+    }
+    project.put(
+        "app/src/main.cavo",
+        r#"module app;
+import dep::math;
+import other::peer;
+i32 main() {
+    auto label = math::label_0();
+    if (std::str::cmp(label, "shared library label") != 0 ||
+        std::str::cmp(label, math::label_1()) != 0 ||
+        std::str::cmp(label, peer::label_0()) != 0 ||
+        std::str::cmp(label, peer::label_1()) != 0) { return 1; }
+    return math::part_0(6) + math::part_1(2) + peer::part_0(3) + peer::part_1(0);
+}
+"#,
+    );
+    project
+}
+
+#[test]
+fn library_partitions_reuse_unedited_files_and_own_shared_literals() {
+    let project = library_partition_project();
+    let run = || project.call("run", "--runtime=llam", &["-O2"]);
+    let cold = run();
+    if missing_native(&cold) {
+        return;
+    }
+    let cold = trace(&cold, 11);
+    let graph =
+        cavo_compiler::packages::resolve(&project.0.join("app/Cavo.toml"), false, true).unwrap();
+    let namespace = |name| {
+        &graph
+            .packages
+            .iter()
+            .find(|package| package.manifest.name == name)
+            .unwrap()
+            .namespace
+    };
+    for name in ["lib", "other"] {
+        let object = format!("cavo cache: object {}-body-", namespace(name));
+        assert!(
+            cold.lines()
+                .any(|line| line.starts_with(&object) && line.ends_with(" built")),
+            "{cold}"
+        );
+    }
+
+    project.put("lib/src/lib.cavo", &library_partition_source("math", 0, 2));
+    let edited = trace(&run(), 8);
+    let object = format!("cavo cache: object {}", namespace("lib"));
+    let outcomes = edited
+        .lines()
+        .filter(|line| line.starts_with(&object))
+        .filter_map(|line| line.split_whitespace().last())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        outcomes.iter().filter(|&&result| result == "built").count(),
+        1,
+        "{edited}"
+    );
+    assert!(outcomes.contains(&"hit"), "{edited}");
+    assert!(edited.contains("native package other hit"), "{edited}");
+    for log in [&cold, &edited] {
+        assert!(
+            log.contains("admission verified") && !log.contains("fallback"),
+            "{log}"
+        );
+    }
+}
+
 #[test]
 fn trait_handler_body_reuses_the_checked_image_and_rechecks_new_calls() {
     let project = Project::new();
@@ -1727,15 +2093,35 @@ fn trait_handler_body_reuses_the_checked_image_and_rechecks_new_calls() {
         helper.contains("native package app started") && !helper.contains("fallback"),
         "{helper}"
     );
+    let dispatch = source.replace("self.value < 0", "self.value > 0");
+    verify_handler_image_boundary(&project, &dispatch, run);
+}
+
+fn verify_handler_image_boundary(project: &Project, dispatch: &str, run: impl Fn() -> Output) {
+    let file = "app/src/main.cavo";
     project.put(
         file,
-        &source
-            .replace("return offset(input);", "return input.value;")
-            .replace("self.value < 0", "self.value > 0"),
+        &dispatch.replace("return offset(input);", "return input.value;"),
+    );
+    let separate = trace(&run(), 4);
+    assert!(
+        separate.contains("root function negative built")
+            && separate.contains("admission verified")
+            && !separate.contains("function scope retry"),
+        "{separate}"
+    );
+
+    project.put(
+        file,
+        &dispatch.replace(
+            "return offset(input);",
+            "auto next = Counter { value: -3 }; &dyn Read reader = &next; return reader.read();",
+        ),
     );
     let image = trace(&run(), 4);
     assert!(
-        image.contains("function scope retry") && image.contains("admission verified"),
+        image.contains("function scope retry (negative needs its owning native image)")
+            && image.contains("admission verified"),
         "{image}"
     );
 }
@@ -1783,6 +2169,62 @@ fn coverage_diagnostics(log: &str) -> Vec<&str> {
         .collect()
 }
 
+const INCOMPLETE_REFERENCE_CALL: &str = r#"
+i32 unknown_return(for<'a> fn(&'a str) -> &'a i32 read, &str text) {
+    return *read(text);
+}
+"#;
+
+#[test]
+fn split_build_preserves_source_coverage_in_root_and_dependency_checks() {
+    for file in ["app/src/main.cavo", "lib/src/lib.cavo"] {
+        let project = Project::new();
+        let source = fs::read_to_string(project.0.join(file)).unwrap();
+        project.put(file, &format!("{source}\n{INCOMPLETE_REFERENCE_CALL}"));
+        let flags = ["--no-std"];
+        let full = project
+            .command(
+                Path::new(env!("CARGO_BIN_EXE_cavoite")),
+                "check",
+                "",
+                &flags,
+                None,
+            )
+            .env("CAVO_NO_INCREMENTAL", "1")
+            .output()
+            .unwrap();
+        let cold = trace(&full, 0);
+        let expected = coverage_diagnostics(&cold);
+        assert_eq!(expected.len(), 1, "{cold}");
+
+        let build = || project.call("build", "--runtime=llam", &["--no-std", "-O2"]);
+        let built = build();
+        if missing_native(&built) {
+            return;
+        }
+        let log = trace(&built, 0);
+        assert!(log.contains("native package app checked"), "{log}");
+        assert!(!log.contains("separate native fallback"), "{log}");
+        assert_split_build_coverage(&project, &expected);
+
+        let main = "app/src/main.cavo";
+        let source = fs::read_to_string(project.0.join(main)).unwrap();
+        project.put(main, &format!("{source}\n// force a new graph receipt\n"));
+        let rebuilt = trace(&build(), 0);
+        assert!(rebuilt.contains("native package lib hit"), "{rebuilt}");
+        assert!(!rebuilt.contains("separate native fallback"), "{rebuilt}");
+        assert_split_build_coverage(&project, &expected);
+    }
+}
+
+fn assert_split_build_coverage(project: &Project, expected: &[&str]) {
+    for expect_hit in [false, true] {
+        let checked = trace(&project.call("check", "", &["--no-std"]), 0);
+        assert_eq!(coverage_diagnostics(&checked), expected, "{checked}");
+        assert_eq!(checked.contains("whole-graph check hit"), expect_hit);
+    }
+}
+
 #[test]
 fn source_check_replays_coverage_after_isolated_handler_edits() {
     let project = Project::new();
@@ -1798,8 +2240,11 @@ fn source_check_replays_coverage_after_isolated_handler_edits() {
         "app/src/store.cavo",
         include_str!("../../examples/todo-api/src/store.cavo"),
     );
-    let source = include_str!("../../examples/todo-api/main.cavo");
-    project.put("app/main.cavo", source);
+    let source = format!(
+        "{}{INCOMPLETE_REFERENCE_CALL}",
+        include_str!("../../examples/todo-api/main.cavo")
+    );
+    project.put("app/main.cavo", &source);
     let cold = trace(&source_only_check(&project), 0);
     assert!(cold.contains("check root-support"), "{cold}");
     let coverage = coverage_diagnostics(&cold);
@@ -1807,7 +2252,7 @@ fn source_check_replays_coverage_after_isolated_handler_edits() {
     assert!(
         coverage
             .iter()
-            .any(|warning| warning.contains("routes.add(\"GET\", \"/todos\"")),
+            .any(|warning| warning.contains("return *read(text);")),
         "{cold}"
     );
 
@@ -1847,16 +2292,10 @@ fn source_check_reports_coverage_gaps_in_dependencies() {
     let project = Project::new();
     project.put(
         "lib/src/lib.cavo",
-        r#"module math;
-import std::http;
-@derive(Copy) enum Endpoint { Health, List }
-@effects(*) Result<void, http::Error> configure() {
-    auto routes = http::Router::<Endpoint>::new();
-    routes.add("GET", "/health", Endpoint::Health)?;
-    return routes.add("GET", "/todos", Endpoint::List);
-}
-@effects(bounded, pure) pub i32 value() { return 7; }
-"#,
+        &format!(
+            "module math;\n@effects() @bounded pub i32 value() {{ return 7; }}\n\
+             {INCOMPLETE_REFERENCE_CALL}"
+        ),
     );
     let first = trace(&source_only_check(&project), 0);
     assert!(first.contains("package lib requires full check"), "{first}");
@@ -2071,6 +2510,63 @@ fn root_context_reuses_unrelated_bodies_and_keeps_transitive_dependencies() {
             && !inbound.contains("root function other built"),
         "{inbound}"
     );
+}
+
+#[test]
+fn private_inherent_method_edit_keeps_unrelated_handler_objects() {
+    let project = Project::new();
+    let file = "app/src/main.cavo";
+    let source = SCOPED_CHECK_APP
+        .replace(
+            "struct Counter { i32 value; }",
+            "struct Counter { i32 value; }\n\
+             impl Counter { @effects() @bounded i32 adjustment(&self) { return self.value ^ 3; } }",
+        )
+        .replace(
+            "i32 extra() { return 1; }",
+            "i32 extra(&Counter c) { return c.adjustment(); }",
+        )
+        .replace(
+            "i32 extra_total() { return extra(); }",
+            "i32 extra_total(&Counter c) { return extra(c); }",
+        )
+        .replace(
+            "return offset(c) + extra_total();",
+            "return offset(c) + extra_total(c);",
+        );
+    project.put(file, &source);
+    let run = || project.call("run", "--runtime=llam", &["-O2"]);
+    let cold = run();
+    if missing_native(&cold) {
+        return;
+    }
+    let cold = trace(&cold, 18);
+    assert!(
+        cold.contains("native body inputs response other\n"),
+        "{cold}"
+    );
+
+    project.put(file, &source.replace("self.value ^ 3", "self.value ^ 1"));
+    let edited = trace(&run(), 16);
+    assert!(
+        edited.contains("native body inputs response\n")
+            && edited.contains("root function response built")
+            && !edited.contains("timing: mono other ")
+            && edited.contains("admission verified")
+            && !edited.contains("scope retry"),
+        "{edited}"
+    );
+
+    project.put(
+        file,
+        &source.replace(
+            "i32 adjustment(&self) { return self.value ^ 3; }",
+            "bool adjustment(&self) { return true; }",
+        ),
+    );
+    let invalid = run();
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("E-TYPE-MISMATCH"));
 }
 
 #[test]

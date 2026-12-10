@@ -1,7 +1,7 @@
 use super::{Graph, Source};
 use crate::{
     diagnostic::Diagnostic,
-    source::{FileId, Offsets, SourceMap, SourceOrigin},
+    source::{FileCache, FileId, Offsets, SourceMap, SourceOrigin},
     symbol::{Interner, Symbol},
     syntax::{
         ast::{Ast, Name},
@@ -12,7 +12,15 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
+
+pub(crate) type EditorNamesCache = FileCache<ScannedNames>;
+
+pub(super) struct EditorSources<'a> {
+    pub previous: Option<&'a EditorNamesCache>,
+    pub current: &'a mut EditorNamesCache,
+}
 
 pub(crate) struct MappedSource<'a> {
     pub source: Source,
@@ -31,13 +39,13 @@ impl MappedSource<'_> {
 pub(super) fn sources<'a, Content>(
     graph: &'a Graph<Content>,
     test: Option<&'a Source>,
-    editor: bool,
+    mut editor: Option<&mut EditorSources<'_>>,
 ) -> Result<Vec<MappedSource<'a>>, String> {
     let mut output = Vec::new();
     validate(graph)?;
     for index in 0..graph.packages.len() {
         let test = test.filter(|_| index == graph.root);
-        output.extend(package_sources(graph, index, test, editor)?);
+        output.extend(package_sources(graph, index, test, editor.as_deref_mut())?);
     }
     output.sort_by(|a, b| a.source.name.cmp(&b.source.name));
     Ok(output)
@@ -57,7 +65,7 @@ pub(super) fn package_sources<'a, Content>(
     graph: &'a Graph<Content>,
     index: usize,
     test: Option<&'a Source>,
-    editor: bool,
+    editor: Option<&mut EditorSources<'_>>,
 ) -> Result<Vec<MappedSource<'a>>, String> {
     let package = &graph.packages[index];
     let inputs = PackageNames::scan(
@@ -69,6 +77,7 @@ pub(super) fn package_sources<'a, Content>(
         prefix: &package.namespace,
         symbols: &inputs.symbols,
         roots: &inputs.roots,
+        import_names: &inputs.import_names,
         aliases: package
             .dependencies
             .iter()
@@ -107,6 +116,7 @@ pub(super) fn package_sources<'a, Content>(
 struct PackageNames<'a> {
     symbols: Interner,
     roots: BTreeSet<Symbol>,
+    import_names: BTreeSet<Symbol>,
     files: Vec<InputNames<'a>>,
 }
 
@@ -119,34 +129,104 @@ impl<'a> PackageNames<'a> {
     fn scan(
         sources: impl Iterator<Item = &'a Source>,
         directory: &Path,
-        editor: bool,
+        mut editor: Option<&mut EditorSources<'_>>,
     ) -> Result<Self, String> {
         let mut names = Self {
             symbols: Interner::default(),
             roots: BTreeSet::new(),
+            import_names: BTreeSet::new(),
             files: Vec::new(),
         };
+        let recovering = editor.is_some();
         let mut diagnostics = Vec::new();
         for (index, source) in sources.enumerate() {
             if source.text.len() > u32::MAX as usize || index >= u32::MAX as usize {
                 return Err("source exceeds the 32-bit source map limit".into());
             }
+            if let Some(cached) = editor.as_deref_mut().and_then(|editor| {
+                editor.current.retain(
+                    editor.previous,
+                    &directory.join(&source.name),
+                    &source.text,
+                    ScannedNames::scan,
+                )
+            }) {
+                names.append(source, cached);
+                continue;
+            }
             // Each input is parsed independently before package names are rewritten.
             let file = FileId(0);
             diagnostics.clear();
             let tokens = lexer::lex_text(file, &source.text, &mut names.symbols, &mut diagnostics);
-            let root = read_root(file, &tokens, &mut names.symbols, &mut diagnostics, editor);
-            if !editor && !diagnostics.is_empty() {
+            let root = read_root(
+                file,
+                &tokens,
+                &mut names.symbols,
+                &mut diagnostics,
+                recovering,
+            );
+            if !recovering && !diagnostics.is_empty() {
                 return Err(render_parse_errors(directory, source, &diagnostics));
             }
             names.roots.extend(root);
             // A later syntax error takes precedence over a reserved-name error.
             names.files.push(InputNames {
                 source,
-                sites: name_sites(&tokens, &names.symbols),
+                sites: name_sites(&tokens, &names.symbols, &mut names.import_names),
             });
         }
         Ok(names)
+    }
+
+    fn append(&mut self, source: &'a Source, scanned: &ScannedNames) {
+        let mut intern = |name: Symbol| self.symbols.intern_shared(&scanned.names[name.0 as usize]);
+        self.roots.extend(scanned.root.map(&mut intern));
+        self.import_names
+            .extend(scanned.import_names.iter().copied().map(&mut intern));
+        let sites = scanned
+            .sites
+            .as_ref()
+            .map(|sites| {
+                sites
+                    .iter()
+                    .map(|site| NameSite {
+                        name: Name {
+                            symbol: intern(site.name.symbol),
+                            ..site.name
+                        },
+                        role: site.role,
+                    })
+                    .collect()
+            })
+            .map_err(|&error| error);
+        self.files.push(InputNames { source, sites });
+    }
+}
+
+/// Names and positions from the original text. Package aliases and module
+/// roots are still resolved across the current set of files before rewriting.
+pub(crate) struct ScannedNames {
+    names: Vec<Arc<str>>,
+    root: Option<Symbol>,
+    import_names: BTreeSet<Symbol>,
+    sites: Result<Vec<NameSite>, &'static str>,
+}
+
+impl ScannedNames {
+    fn scan(text: &str) -> Self {
+        let mut symbols = Interner::default();
+        let mut diagnostics = Vec::new();
+        let file = FileId(0);
+        let tokens = lexer::lex_text(file, text, &mut symbols, &mut diagnostics);
+        let root = parser::module_root(file, &tokens, &mut symbols, &mut diagnostics);
+        let mut import_names = BTreeSet::new();
+        let sites = name_sites(&tokens, &symbols, &mut import_names);
+        Self {
+            names: symbols.into_names(),
+            root,
+            import_names,
+            sites,
+        }
     }
 }
 
@@ -189,7 +269,11 @@ struct NameSite {
     role: NameRole,
 }
 
-fn name_sites(tokens: &[Token], symbols: &Interner) -> Result<Vec<NameSite>, &'static str> {
+fn name_sites(
+    tokens: &[Token],
+    symbols: &Interner,
+    import_names: &mut BTreeSet<Symbol>,
+) -> Result<Vec<NameSite>, &'static str> {
     let mut sites = Vec::new();
     let mut declaration = None;
     for (index, token) in tokens.iter().enumerate() {
@@ -201,6 +285,7 @@ fn name_sites(tokens: &[Token], symbols: &Interner) -> Result<Vec<NameSite>, &'s
             }
             T::Keyword(Keyword::Import) => {
                 declaration = Some(NameRole::Import);
+                import_names.extend(import_name(&tokens[index + 1..]));
                 continue;
             }
             T::Semicolon => {
@@ -234,10 +319,22 @@ fn name_sites(tokens: &[Token], symbols: &Interner) -> Result<Vec<NameSite>, &'s
     Ok(sites)
 }
 
+fn import_name(tokens: &[Token]) -> Option<Symbol> {
+    let last = tokens
+        .iter()
+        .take_while(|token| matches!(token.kind, T::Ident(_) | T::ColonColon))
+        .last()?;
+    match last.kind {
+        T::Ident(name) => Some(name),
+        _ => None,
+    }
+}
+
 struct Namespace<'a> {
     prefix: &'a str,
     symbols: &'a Interner,
     roots: &'a BTreeSet<Symbol>,
+    import_names: &'a BTreeSet<Symbol>,
     aliases: BTreeMap<&'a str, &'a str>,
 }
 
@@ -261,7 +358,16 @@ impl Namespace<'_> {
         if site.role != NameRole::Module
             && let Some(&alias) = self.aliases.get(name)
         {
-            return Some(alias.to_owned());
+            return Some(
+                if site.role == NameRole::Qualified && self.import_names.contains(&site.name.symbol)
+                {
+                    // Both spellings survive in checked package headers. Semantic
+                    // lookup determines whether this module has a matching import.
+                    format!("{alias}__{name}")
+                } else {
+                    alias.to_owned()
+                },
+            );
         }
         let local = match site.role {
             NameRole::Module => true,
@@ -270,6 +376,18 @@ impl Namespace<'_> {
         };
         local.then(|| format!("{}::{name}", self.prefix))
     }
+}
+
+pub(crate) fn package_qualifier(name: &str) -> Option<(&str, &str)> {
+    let suffix = name.strip_prefix("__cavo_pkg_")?;
+    let (identity, import) = suffix.split_once("__")?;
+    if identity.len() != 24
+        || !identity.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || !super::is_identifier(import)
+    {
+        return None;
+    }
+    Some((&name[..name.len() - import.len() - 2], import))
 }
 
 #[cfg(test)]
@@ -288,14 +406,20 @@ mod tests {
                 text: "module ignored::; i32 main() { return 0; }".into(),
             },
         ];
-        let editor = PackageNames::scan(sources.iter(), Path::new("package"), true).unwrap();
+        let mut cache = EditorNamesCache::default();
+        let mut inputs = EditorSources {
+            previous: None,
+            current: &mut cache,
+        };
+        let editor =
+            PackageNames::scan(sources.iter(), Path::new("package"), Some(&mut inputs)).unwrap();
         let roots: Vec<_> = editor
             .roots
             .iter()
             .map(|&root| editor.symbols.get(root))
             .collect();
         assert_eq!(roots, ["app"]);
-        let Err(error) = PackageNames::scan(sources.iter(), Path::new("package"), false) else {
+        let Err(error) = PackageNames::scan(sources.iter(), Path::new("package"), None) else {
             panic!("strict package parsing accepted a broken module header");
         };
         assert!(error.contains("error[E-PARSE-"), "{error}");

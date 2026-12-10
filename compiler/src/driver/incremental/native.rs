@@ -44,10 +44,13 @@ pub(in crate::driver) struct Build<'a> {
     pub toolchain: Digest,
     pub previous_link: Option<Digest>,
     pub no_std: bool,
+    pub progress: &'a crate::progress::Progress,
+    pub package_progress: crate::progress::IndexedBatch<'a>,
 }
 
 impl Build<'_> {
     pub fn execute(&self) -> BuildResult<Option<Digest>> {
+        self.progress.phase("Planning package build");
         let session = self
             .compiler
             .package_session(self.objects, self.toolchain, self.output)?;
@@ -58,6 +61,7 @@ impl Build<'_> {
             .and_then(|syntax| syntax.plan(BodyScope::EntryAndHandlers));
         let request = stdlib::Demand::read(self);
         if request.core {
+            self.progress.phase("Preparing standard library");
             let syntax = syntax.filter(|_| plan.as_ref().is_some_and(Plan::has_bodies));
             let core = self.standard(&session, Library::Core, None)?;
             match self.link_with_standard(
@@ -134,6 +138,7 @@ impl Build<'_> {
         let (units, standard) = self.packages(session, bundled, plan, demand, core)?;
         timing("packages", "wall", started.elapsed());
         let mut inputs = LinkInputs::from_packages(units, self.graph.root);
+        self.progress.phase("Specializing functions and generics");
         let separated = plan.filter(|p| p.has_bodies());
         let started = Instant::now();
         if let Some(plan) = separated {
@@ -164,6 +169,10 @@ impl Build<'_> {
             inputs.objects.extend(plan.object(session)?);
         }
         let link = session.link(inputs.objects, self.previous_link)?;
+        if !inputs.source_check_clean {
+            return Ok(link);
+        }
+        super::frontend::record_native_check(self.interfaces, self.graph, self.no_std);
         if let Some(plan) = separated {
             let deps = dependencies(self.graph, &self.graph.packages[self.graph.root]);
             super::frontend::functions::seed_native(
@@ -191,6 +200,7 @@ struct LinkInputs {
     shared_reclaim: bool,
     entry_callees: entry::Catalog,
     helpers: BTreeSet<u16>,
+    source_check_clean: bool,
 }
 
 impl LinkInputs {
@@ -205,8 +215,10 @@ impl LinkInputs {
             shared_reclaim: root.shared_reclaim,
             entry_callees: std::mem::take(&mut root.entry_callees),
             helpers: std::mem::take(&mut root.helpers),
+            source_check_clean: true,
         };
         for unit in packages {
+            inputs.source_check_clean &= unit.source_check_clean;
             inputs.standard_imports |= unit.objects.standard_imports;
             inputs.interfaces.push(unit.view);
             inputs.objects.push(unit.objects.core);
@@ -241,6 +253,7 @@ impl LinkInputs {
             .map(|id| (id, &self.interfaces[id]))
             .collect();
         for unit in functions::build(build, session, plan, input, &deps, &self.helpers)? {
+            self.source_check_clean &= unit.source_check_clean;
             self.standard_imports |= unit.standard;
             self.instances.extend(unit.instances);
             self.objects.push(unit.object);

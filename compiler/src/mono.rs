@@ -140,7 +140,26 @@ pub fn instantiate(
     context: Context<'_>,
     options: Options,
 ) -> Result<Program, Error> {
-    instantiate_linked(source, roots, context, options, &BTreeSet::new())
+    instantiate_with_liveness(
+        source,
+        roots,
+        context,
+        options,
+        None,
+        mir::ReportLifetime::Detached,
+    )
+}
+
+pub(crate) fn instantiate_with_liveness(
+    source: &hir::Program,
+    roots: &[InstanceKey],
+    context: Context<'_>,
+    options: Options,
+    liveness: Option<&mir::LivenessSeed>,
+    lifetime: mir::ReportLifetime,
+) -> Result<Program, Error> {
+    prepare_concrete(source, roots, &context, options, &BTreeSet::new(), None)?
+        .into_program(context, lifetime, liveness)
 }
 
 #[derive(Clone, Copy)]
@@ -151,27 +170,6 @@ pub(crate) enum ImageInstance {
 
 pub(crate) type InstanceProvider<'a> =
     dyn Fn(&hir::Program, &InstanceKey) -> Option<ImageInstance> + 'a;
-
-pub(crate) fn instantiate_linked(
-    source: &hir::Program,
-    roots: &[InstanceKey],
-    context: Context<'_>,
-    options: Options,
-    linked: &BTreeSet<hir::DefId>,
-) -> Result<Program, Error> {
-    instantiate_with_provider(source, roots, context, options, linked, None)
-}
-
-pub(crate) fn instantiate_with_provider(
-    source: &hir::Program,
-    roots: &[InstanceKey],
-    context: Context<'_>,
-    options: Options,
-    linked: &BTreeSet<hir::DefId>,
-    provider: Option<&InstanceProvider<'_>>,
-) -> Result<Program, Error> {
-    prepare_concrete(source, roots, &context, options, linked, provider)?.into_program(context)
-}
 
 /// The concrete HIR, MIR, and layouts used by both source checks and emission.
 pub(crate) struct Concrete {
@@ -203,13 +201,33 @@ pub(crate) fn prepare_concrete(
         ));
     }
     let mut builder = Builder::new(source, options, linked, provider);
-    let roots = roots
-        .iter()
-        .cloned()
-        .map(|key| builder.enqueue(key))
-        .collect::<Result<_, _>>()?;
-    builder.expand()?;
+    let roots = builder.expand_roots(roots)?;
     lower_concrete(builder, roots, context)
+}
+
+pub(crate) struct BorrowInstances {
+    pub mir: mir::Program,
+    pub report: mir::borrow::Report,
+    pub roots: Vec<hir::DefId>,
+}
+
+/// Analyze the exact instances of the selected source roots.
+pub(crate) fn analyze_borrow_roots(
+    source: &hir::Program,
+    roots: &[InstanceKey],
+    external: &[SummaryReport],
+) -> Option<BorrowInstances> {
+    let linked = BTreeSet::new();
+    let mut builder = Builder::new(source, Options::default(), &linked, None);
+    let roots = builder.expand_roots(roots).ok()?;
+    let hir = &mut builder.program;
+    let mir = lower_specialized_mir(hir).ok()?;
+    let report = mir::borrow::analyze_validated(&mir, hir, external);
+    let roots = roots
+        .into_iter()
+        .map(|id| builder.instances[id.0 as usize].definition)
+        .collect();
+    Some(BorrowInstances { mir, report, roots })
 }
 
 fn lower_concrete(
@@ -224,18 +242,7 @@ fn lower_concrete(
         options,
         ..
     } = builder;
-    let span = fallback(&hir);
-    hir.validate()
-        .map_err(|error| problem(span, "E-MONO-VERIFY", error.to_string()))?;
-    let mir =
-        mir::lower(&mut hir).map_err(|error| problem(error.span, "E-MONO-LOWER", error.message))?;
-    mir.validate(&mut hir).map_err(|error| {
-        if let Some(diagnostic) = error.user_diagnostic(span) {
-            problem(diagnostic.primary, diagnostic.code, diagnostic.message)
-        } else {
-            problem(span, "E-MONO-VERIFY", error.to_string())
-        }
-    })?;
+    let mir = lower_specialized_mir(&mut hir)?;
     let layouts = concrete_layouts(&mir, &mut hir, options.target, context)?;
     Ok(Concrete {
         hir,
@@ -245,6 +252,22 @@ fn lower_concrete(
         drop_instances,
         layouts,
     })
+}
+
+fn lower_specialized_mir(hir: &mut hir::Program) -> Result<mir::Program, Error> {
+    let span = fallback(hir);
+    hir.validate()
+        .map_err(|error| problem(span, "E-MONO-VERIFY", error.to_string()))?;
+    let mir =
+        mir::lower(hir).map_err(|error| problem(error.span, "E-MONO-LOWER", error.message))?;
+    mir.validate(hir).map_err(|error| {
+        if let Some(diagnostic) = error.user_diagnostic(span) {
+            problem(diagnostic.primary, diagnostic.code, diagnostic.message)
+        } else {
+            problem(span, "E-MONO-VERIFY", error.to_string())
+        }
+    })?;
+    Ok(mir)
 }
 
 fn concrete_layouts(
@@ -273,14 +296,24 @@ fn concrete_layouts(
 }
 
 impl Concrete {
-    fn into_program(mut self, context: Context<'_>) -> Result<Program, Error> {
+    pub(crate) fn into_program(
+        mut self,
+        context: Context<'_>,
+        lifetime: mir::ReportLifetime,
+        liveness: Option<&mir::LivenessSeed>,
+    ) -> Result<Program, Error> {
         let span = fallback(&self.hir);
+        let borrow_check = liveness.map_or(mir::BorrowCheck::Shared, |seed| {
+            mir::BorrowCheck::Handoff(mir::LivenessHandoff::Reuse(seed))
+        });
         let analysis = mir::analyze(
             &self.mir,
             &mut self.hir,
             context.symbols,
             context.external,
             context.sources,
+            lifetime,
+            borrow_check,
         )
         .map_err(|error| analysis_error(span, error))?;
         require_concrete_analysis(&analysis, span)?;
@@ -499,8 +532,7 @@ impl<'a> Builder<'a> {
         }
         // This is the owned output snapshot. Every instantiated body subsequently
         // moves into it once; fixed-point iterations do not clone source graphs.
-        let mut program = source.clone();
-        program.functions.clear();
+        let program = source.clone_with_bodies(Vec::new());
         Self {
             source,
             linked,
@@ -751,6 +783,16 @@ impl<'a> Builder<'a> {
             .register_declaration_callable(destination, declaration, signature);
         Ok(declaration)
     }
+    fn expand_roots(&mut self, roots: &[InstanceKey]) -> Result<Vec<InstanceId>, Error> {
+        let roots = roots
+            .iter()
+            .cloned()
+            .map(|key| self.enqueue(key))
+            .collect::<Result<_, _>>()?;
+        self.expand()?;
+        Ok(roots)
+    }
+
     fn expand(&mut self) -> Result<(), Error> {
         let mut index = 0;
         while index < self.instances.len() {
@@ -779,35 +821,44 @@ impl<'a> Builder<'a> {
 
 impl Program {
     pub fn dump(&self, symbols: &Interner) -> String {
-        let mut output = String::from("cavoite monomorphized HIR/MIR / no native code generated\n");
+        let mut output = String::new();
+        self.write_dump(symbols, &mut output)
+            .expect("writing to a String is infallible");
+        output
+    }
+
+    pub(crate) fn write_dump(&self, symbols: &Interner, output: &mut impl Write) -> fmt::Result {
+        writeln!(
+            output,
+            "cavoite monomorphized HIR/MIR / no native code generated"
+        )?;
         for (index, instance) in self.instances.iter().enumerate() {
-            let _ = writeln!(
+            writeln!(
                 output,
                 "  instance i{index}: source #{} {:?} -> definition #{}",
                 instance.key.definition.0, instance.key.arguments, instance.definition.0
-            );
+            )?;
         }
         for layout in &self.layouts.entries {
             let ty = self
                 .hir
                 .types
                 .display(layout.ty, symbols, &self.hir.definitions);
-            let _ = writeln!(
+            writeln!(
                 output,
                 "  layout {ty}: size={} align={} {:?}",
                 layout.size, layout.alignment, layout.kind
-            );
+            )?;
         }
         for drop in &self.drop_instances {
-            let _ = writeln!(
+            writeln!(
                 output,
                 "  user Drop ty{} -> instance i{}",
                 drop.ty.0, drop.instance.0
-            );
+            )?;
         }
-        output.push_str(&self.mir.dump(&self.hir, symbols));
-        output.push_str(&self.analysis.dump());
-        output
+        self.mir.write_dump(&self.hir, symbols, output)?;
+        self.analysis.write_dump(output)
     }
 }
 

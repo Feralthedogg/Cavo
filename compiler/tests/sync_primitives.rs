@@ -208,10 +208,18 @@ fn a_live_guard_still_prohibits_an_ordinary_parking_call() {
 }
 
 #[test]
-fn reference_payload_locking_reaches_an_explicit_analysis_gap() {
-    let mut c = compilation(
+fn reference_bearing_shared_payloads_require_alias_coverage() {
+    for source in [
         "i32 main(){i32 value=1;return match(std::sync::Mutex::new(&value)){Result::Ok(m)=>{auto g=m.lock();**g.get()-1},Result::Err(_)=>1};}",
-    );
+        "i32 main(){i32 value=1;return match(std::sync::RwLock::new(&value)){Result::Ok(m)=>{auto g=m.read();**g.get()-1},Result::Err(_)=>1};}",
+        "i32 main(){i32 value=1;match(std::channel::bounded::<&i32>(1)){Result::Ok(q)=>{_=q.sender.send(&value);},Result::Err(_)=>{}};return 0;}",
+    ] {
+        rejects_unmodeled_shared_payload(source);
+    }
+}
+
+fn rejects_unmodeled_shared_payload(source: &str) {
+    let mut c = compilation(source);
     let program = c.check_executable();
     assert!(program.is_some(), "{}", diagnostics(&c));
     assert!(
@@ -221,10 +229,11 @@ fn reference_payload_locking_reaches_an_explicit_analysis_gap() {
             .borrows
             .functions
             .iter()
-            .any(|f| f
-                .gaps
-                .iter()
-                .any(|g| g.kind == cavo_compiler::mir::borrow::GapKind::CallReferenceEffects))
+            .any(|f| f.gaps.iter().any(|g| matches!(
+                g.kind,
+                cavo_compiler::mir::borrow::GapKind::CallReferenceEffects
+                    | cavo_compiler::mir::borrow::GapKind::UnknownOrigin
+            )))
     );
     let Some(options) = options(Runtime::Llam, Optimization::O2) else {
         return;
@@ -239,7 +248,7 @@ fn reference_payload_locking_reaches_an_explicit_analysis_gap() {
         &image.0.join("program"),
     )
     .err()
-    .expect("origin-bearing mutex access must not be qualified");
+    .expect("origin-bearing shared storage requires a heap alias proof");
     assert_eq!(e.code, "E-CODEGEN-COVERAGE", "{e:?}");
 }
 

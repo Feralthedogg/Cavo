@@ -66,6 +66,7 @@ fn managed_local_destructor_can_take_another_slot_without_double_cleanup() {
 }
 
 fn count_root_drop(ir: String) -> String {
+    let ir = guarded_add_marker(&ir, 32);
     let needle = "call i64 @cavo_rt_atomic_rmw32(";
     assert_eq!(ir.matches(needle).count(), 1);
     let mut out = ir

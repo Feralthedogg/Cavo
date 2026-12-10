@@ -1,11 +1,13 @@
 use super::*;
 use std::collections::VecDeque;
 
+mod initialization;
 mod obligations;
 mod paths;
 mod sites;
 mod slots;
 mod transfer;
+use initialization::{Init, Initializations};
 pub(super) use obligations::check_generic_drops;
 use paths::Paths;
 use sites::{Site, Sites};
@@ -13,18 +15,11 @@ use slots::Slots;
 
 const CAPTURE_DEPTH_LIMIT: usize = 64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Init {
-    No,
-    Yes,
-    Maybe,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct State {
     registries: Slots<Registry>,
     live: Slots<bool>,
-    init: Slots<Init>,
+    init: Initializations,
     obligation_live: Slots<bool>,
     moves: Slots<Option<MoveCause>>,
     captures: Slots<Option<usize>>,
@@ -91,7 +86,7 @@ impl State {
         Self {
             registries: Slots::new(Registry::Closed),
             live: Slots::new(false),
-            init: Slots::new(Init::No),
+            init: Initializations::new(),
             obligation_live: Slots::new(false),
             moves: Slots::new(None),
             captures: Slots::new(None),
@@ -113,10 +108,7 @@ impl State {
         )?;
         let mut changed = false;
         changed |= self.registries.merge(other.registries, Registry::join);
-        changed |= self.init.merge(
-            other.init,
-            |old, new| if old == new { new } else { Init::Maybe },
-        );
+        changed |= self.init.merge(other.init);
         changed |= self
             .obligation_live
             .merge(other.obligation_live, |old, new| old || new);
@@ -167,8 +159,8 @@ impl State {
             + self.obligation_live.len()
             + self.exposed_tags.len()
             + self.variants.len()
+            + self.init.units()
             + 2 * (self.registries.len()
-                + self.init.len()
                 + self.moves.len()
                 + self.captures.len()
                 + self.predicates.len()
@@ -685,24 +677,6 @@ impl Flow<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn absent_initialization_is_no_and_does_not_erase_a_missing_path() {
-        let mut left = Slots::new(Init::No);
-        let mut right = Slots::new(Init::No);
-        right.set(7, Init::Yes);
-        assert!(left.merge(right, |a, b| if a == b { a } else { Init::Maybe }));
-        assert_eq!(left[7], Init::Maybe);
-        assert_eq!(left[8], Init::No);
-        assert!(!left.merge(Slots::new(Init::No), |a, b| if a == b {
-            a
-        } else {
-            Init::Maybe
-        }));
-        left.set(7, Init::No);
-        left.canonicalize();
-        assert_eq!(left.len(), 0);
-    }
 
     #[test]
     fn sparse_move_witnesses_keep_definite_and_possible_paths_distinct() {

@@ -28,7 +28,10 @@ use crate::{codegen, mono, source::Span, symbol::Interner};
 pub use sdk::prepare as prepare_sdk;
 pub(crate) use sdk::prepare_archive as prepare_sdk_archive;
 pub(crate) use sdk::prepare_with_sanitizers as prepare_sdk_with_sanitizers;
-pub use sdk::{LLAM_PUBLIC_ABI, LLAM_RELEASE, LLAM_REVISION, LLAM_SDK_DIRECTORY, LLVM_VERSION};
+pub use sdk::{
+    LLAM_PUBLIC_ABI, LLAM_RELEASE, LLAM_REVISION, LLAM_SDK_DIRECTORY, LLVM_VERSION,
+    default_sdk_path,
+};
 use std::{
     collections::BTreeSet,
     fmt,
@@ -271,6 +274,11 @@ impl Compiler {
         self
     }
 
+    pub(crate) fn with_progress(mut self, progress: &crate::progress::Progress) -> Self {
+        self.tools.progress = progress.clone();
+        self
+    }
+
     pub(crate) fn with_managed_libraries(mut self, libraries: &[PathBuf]) -> Result<Self, Error> {
         self.tools.managed_libraries = managed_libraries::paths(&self.tools.target, libraries)?;
         Ok(self)
@@ -285,6 +293,16 @@ impl Compiler {
             .ok_or_else(|| failure("E-MANAGED-LIBRARY", "a managed SDK is required"))?;
         managed_libraries::loader_path(&self.tools.managed_libraries, &sdk.shared_library()?)
             .map(Some)
+    }
+
+    pub(crate) fn require_task_trace(&self) -> Result<(), Error> {
+        if self.sdk()?.is_some_and(|sdk| sdk.pin == sdk::Pin::Current) {
+            return Ok(());
+        }
+        Err(failure(
+            "E-RUNTIME-TRACE",
+            "task tracing requires the LLAM 3.1.1 SDK",
+        ))
     }
 
     pub(crate) fn with_link_optimization(
@@ -337,14 +355,13 @@ impl Compiler {
 
     pub(crate) fn emit_package_unit(
         &self,
-        program: &mut mono::Program,
+        program: &mut codegen::PackageProgram,
         symbols: &Interner,
         executable: bool,
         bindings: &codegen::UnitBindings,
     ) -> Result<codegen::Artifact, Error> {
         self.require_runtime(program)?;
-        let artifact = codegen::emit_unit(
-            program,
+        let artifact = program.emit(
             symbols,
             &self.tools.target,
             self.options.runtime,
@@ -352,24 +369,29 @@ impl Compiler {
             bindings,
         )?;
         if self.options.runtime == Runtime::Llam {
-            managed_frames(program, symbols)?;
+            let evidence = program
+                .independent_frames(symbols)
+                .map_err(|message| failure("E-CODEGEN-FRAME", message))?;
+            require_managed_frames(program, &evidence)?;
         }
         Ok(artifact)
     }
 
-    pub(crate) fn partition_root(
+    pub(crate) fn partition_package(
         &self,
         artifact: &codegen::Artifact,
         program: &mono::Program,
         symbols: &Interner,
         namespace: &str,
+        role: codegen::partitions::package::Role<'_>,
     ) -> Option<Vec<codegen::partitions::Unit>> {
-        codegen::partitions::root::split(
+        codegen::partitions::package::split(
             artifact,
             program,
             symbols,
             namespace,
             self.options.runtime == Runtime::Llam,
+            role,
         )
     }
     pub fn llvm_ir(
@@ -377,6 +399,7 @@ impl Compiler {
         program: &mut mono::Program,
         symbols: &Interner,
     ) -> Result<String, Error> {
+        self.tools.progress.phase("Generating LLVM IR");
         let artifact =
             codegen::emit_with_runtime(program, symbols, &self.tools.target, self.options.runtime)?;
         pipeline::llvm_ir(&self.tools, artifact)
@@ -400,6 +423,7 @@ impl Compiler {
         output: &Path,
         package: Option<PackageBuild<'_>>,
     ) -> Result<(Build, Option<crate::external::Digest>), Error> {
+        self.tools.progress.phase("Generating LLVM IR");
         self.require_runtime(program)?;
         let managed_artifacts = if self.tools.managed_libraries.is_empty() {
             Vec::new()
@@ -514,6 +538,7 @@ impl Compiler {
         let scratch = scratch::Scratch::new(directory)?;
         let executable = scratch.file(if cfg!(windows) { "test.exe" } else { "test" });
         self.build(program, symbols, OutputKind::Executable, &executable)?;
+        self.tools.progress.clear();
         std::process::Command::new(executable)
             .status()
             .map_err(|problem| failure("E-NATIVE-RUN", problem.to_string()))
@@ -535,6 +560,13 @@ fn managed_frames(program: &mut mono::Program, symbols: &Interner) -> Result<(),
         &program.analysis.contracts,
     )
     .map_err(|message| failure("E-CODEGEN-FRAME", message))?;
+    require_managed_frames(program, &evidence)
+}
+
+fn require_managed_frames(
+    program: &mono::Program,
+    evidence: &crate::tasks::FrameEvidence,
+) -> Result<(), Error> {
     if let Some(body) = program
         .mir
         .functions

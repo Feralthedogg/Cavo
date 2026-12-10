@@ -5,6 +5,7 @@ use super::*;
 #[derive(Default)]
 pub(crate) struct ArgumentLists(Vec<ArgumentList>);
 
+#[derive(Clone)]
 pub(crate) struct ArgumentList {
     pub callee: ExprId,
     pub expression: Span,
@@ -17,6 +18,15 @@ pub(crate) struct ArgumentList {
 }
 
 impl ArgumentLists {
+    pub(crate) fn relocated(&self, file: FileId, first: ExprId) -> Self {
+        let mut lists = self.0.clone();
+        for list in &mut lists {
+            list.callee.0 += first.0;
+            list.expression.file = file;
+        }
+        Self(lists)
+    }
+
     pub(crate) fn at(&self, offset: u32) -> Option<&ArgumentList> {
         let mut index = self
             .0

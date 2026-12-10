@@ -261,8 +261,8 @@ mod tests {
             memory: vec![value(Some(admission), 2)].into(),
             captures: super::super::slots::Slots::new(0),
             loans: super::super::slots::Slots::new(0),
-            live: Rc::default(),
-            writes: BTreeMap::new(),
+            live: Default::default(),
+            writes: Default::default(),
             distinct_indices: BTreeSet::new(),
         };
         state.forget_admission(admission.site);

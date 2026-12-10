@@ -1,7 +1,7 @@
 use super::{
     BTreeMap, Document, Event, FileId, SourceFile, Span,
     projects::{Documents, ProjectId},
-    workspace::{SourceSnapshot, Workspace},
+    workspace::{PackageInputCache, SourceSnapshot, Workspace},
 };
 use crate::{
     compilation::Cancelled,
@@ -29,7 +29,7 @@ const ANALYSIS_DELAY: Duration = Duration::from_millis(450);
 #[derive(Default)]
 pub(super) struct Background {
     generation: u64,
-    deadline: Option<Instant>,
+    pending: Option<PendingCheck>,
     last_revision: Option<Instant>,
     running: Option<Running>,
     cache: Option<Stored>,
@@ -40,6 +40,12 @@ enum Check {
     None,
     Debounced,
     CachedBody,
+}
+
+#[derive(Clone, Copy)]
+enum PendingCheck {
+    Workspace(Instant),
+    Watched { deadline: Instant, can_lead: bool },
 }
 
 struct Stored {
@@ -58,11 +64,18 @@ pub(super) struct Completed {
     elapsed: Duration,
 }
 
+pub(super) enum Finished {
+    Ready(Option<Box<Workspace>>),
+    InputsChanged,
+    Superseded,
+}
+
 impl Completed {
     fn check(
         generation: u64,
         anchor: String,
         documents: Arc<Documents>,
+        input_cache: Option<&PackageInputCache>,
         mut cache: Option<Box<Cache>>,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Self {
@@ -70,8 +83,13 @@ impl Completed {
         if std::env::var_os("CAVO_LSP_TRACE").is_some() {
             eprintln!("cavo-lsp idle-start revision={generation}");
         }
-        let workspace =
-            Workspace::load_background(&anchor, &documents, &mut cache, cancel.as_deref());
+        let workspace = Workspace::load_background(
+            &anchor,
+            &documents,
+            input_cache,
+            &mut cache,
+            cancel.as_deref(),
+        );
         Self {
             generation,
             workspace,
@@ -82,7 +100,7 @@ impl Completed {
 }
 
 impl Background {
-    pub fn workspace_changed(&mut self, workspace: Option<&Workspace>) {
+    pub fn workspace_changed(&mut self, workspace: Option<&Workspace>, resolves_watch: bool) {
         let check = match workspace {
             Some(workspace) if workspace.needs_idle_check() => {
                 if workspace.reused.is_some()
@@ -98,11 +116,16 @@ impl Background {
             }
             _ => Check::None,
         };
-        self.schedule(check, Instant::now());
+        self.schedule(check, resolves_watch, Instant::now());
     }
 
-    pub fn files_changed(&mut self) {
-        self.schedule(Check::Debounced, Instant::now());
+    pub fn files_changed(&mut self, now: Instant) {
+        let pending = PendingCheck::Watched {
+            deadline: now + ANALYSIS_DELAY,
+            can_lead: self.can_start_leading(now),
+        };
+        self.last_revision = Some(now);
+        self.set_pending(Some(pending), now);
     }
 
     pub fn cancel_incremental(&self) {
@@ -111,25 +134,46 @@ impl Background {
         }
     }
 
-    fn schedule(&mut self, check: Check, now: Instant) {
-        self.cancel_incremental();
-        // A settled workspace or a quiet period permits a leading check.
-        // Revisions arriving during work wait for the trailing edge.
-        let quiet = self
-            .last_revision
-            .replace(now)
-            .is_none_or(|previous| now.duration_since(previous) >= ANALYSIS_DELAY);
-        let immediate = check == Check::CachedBody
-            && quiet
-            && self.deadline.is_none()
-            && self.running.is_none();
-        self.generation = self.generation.wrapping_add(1);
-        self.deadline = match check {
-            Check::None => None,
-            _ if immediate => Some(now),
-            _ => Some(now + ANALYSIS_DELAY),
+    fn schedule(&mut self, check: Check, resolves_watch: bool, now: Instant) {
+        // Reading the notified files completes the pending revision. Keep its
+        // deadline, or start a cached check when the notification was isolated.
+        let watched = match self.pending {
+            Some(PendingCheck::Watched { deadline, can_lead }) if resolves_watch => Some(
+                if can_lead && check == Check::CachedBody && self.running.is_none() {
+                    now
+                } else {
+                    deadline
+                },
+            ),
+            _ => None,
         };
-        if self.deadline.is_some() && std::env::var_os("CAVO_LSP_TRACE").is_some() {
+        let deadline = match check {
+            Check::None => None,
+            Check::CachedBody if self.can_start_leading(now) => Some(now),
+            _ => Some(watched.unwrap_or(now + ANALYSIS_DELAY)),
+        };
+        if watched.is_none() {
+            self.last_revision = Some(now);
+        }
+        self.set_pending(deadline.map(PendingCheck::Workspace), now);
+    }
+
+    fn can_start_leading(&self, now: Instant) -> bool {
+        self.pending.is_none()
+            && self.running.is_none()
+            && self
+                .last_revision
+                .is_none_or(|previous| now.duration_since(previous) >= ANALYSIS_DELAY)
+    }
+
+    fn set_pending(&mut self, pending: Option<PendingCheck>, now: Instant) {
+        self.cancel_incremental();
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = pending;
+        if let Some(deadline) = self.deadline()
+            && std::env::var_os("CAVO_LSP_TRACE").is_some()
+        {
+            let immediate = deadline <= now;
             eprintln!(
                 "cavo-lsp idle-schedule revision={} immediate={immediate}",
                 self.generation
@@ -138,11 +182,14 @@ impl Background {
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.deadline
+        self.pending.map(|check| match check {
+            PendingCheck::Workspace(at) => at,
+            PendingCheck::Watched { deadline, .. } => deadline,
+        })
     }
 
     pub(super) fn check_pending(&self) -> bool {
-        self.deadline.is_some() || self.running.is_some()
+        self.pending.is_some() || self.running.is_some()
     }
 
     pub fn receive(
@@ -166,10 +213,11 @@ impl Background {
         workspace: &Workspace,
         documents: &Arc<Documents>,
     ) -> io::Result<()> {
-        self.deadline = None;
+        self.pending = None;
         let anchor = workspace.anchor.clone();
         let generation = self.generation;
         let documents = Arc::clone(documents);
+        let input_cache = Arc::clone(&workspace.input_cache);
         let events = events.clone();
         let cache = self
             .cache
@@ -184,33 +232,57 @@ impl Background {
         std::thread::Builder::new()
             .name("cavo-lsp-check".into())
             .spawn(move || {
-                let checked = Completed::check(generation, anchor, documents, cache, cancel);
+                let checked = Completed::check(
+                    generation,
+                    anchor,
+                    documents,
+                    Some(&input_cache),
+                    cache,
+                    cancel,
+                );
                 let _ = events.send(Event::Checked(project, Box::new(checked)));
             })?;
         self.running = Some(running);
         Ok(())
     }
 
-    pub fn finish(&mut self, completed: Completed, ready: bool) -> Option<Option<Box<Workspace>>> {
+    pub fn finish(
+        &mut self,
+        completed: Completed,
+        ready: bool,
+        verify_inputs: impl FnOnce(Option<&Workspace>) -> bool,
+    ) -> Finished {
         self.running = None;
         // A superseded computation can still seed the next check. Each reuse
         // proves its inputs again. Its diagnostics and navigation stay private.
         self.cache = completed.cache;
         let current = ready && completed.generation == self.generation;
         let cancelled = completed.workspace.is_err();
-        let workspace = completed.workspace.ok().filter(|_| current);
-        let published = workspace.as_ref().is_some_and(Option::is_some);
+        let validate_start = Instant::now();
+        let finished = match completed.workspace {
+            Ok(workspace) if current => {
+                if verify_inputs(workspace.as_deref()) {
+                    Finished::Ready(workspace)
+                } else {
+                    Finished::InputsChanged
+                }
+            }
+            _ => Finished::Superseded,
+        };
+        let published = matches!(&finished, Finished::Ready(Some(_)));
         if published {
             self.last_revision = None;
         }
         if std::env::var_os("CAVO_LSP_TRACE").is_some() {
+            let inputs_changed = matches!(&finished, Finished::InputsChanged);
             eprintln!(
-                "cavo-lsp idle-finish revision={} published={published} cancelled={cancelled} elapsed_ms={:.2}",
+                "cavo-lsp idle-finish revision={} published={published} cancelled={cancelled} inputs_changed={inputs_changed} elapsed_ms={:.2} validation_ms={:.2}",
                 completed.generation,
                 completed.elapsed.as_secs_f64() * 1_000.0,
+                validate_start.elapsed().as_secs_f64() * 1_000.0,
             );
         }
-        workspace
+        finished
     }
 }
 
@@ -233,35 +305,77 @@ impl Workspace {
         documents: &BTreeMap<String, Document>,
         previous: Option<Box<Self>>,
     ) -> Option<Box<Self>> {
-        let baseline = previous.and_then(|mut previous| {
-            previous
-                .reused
-                .take()
-                .map(|reuse| reuse.baseline)
-                .or_else(|| {
-                    previous
-                        .compilation
-                        .diagnostics
-                        .is_empty()
-                        .then_some(previous)
-                })
-        });
-        let mut current = snapshot.inputs(documents)?;
-        let scope = baseline
+        let input_cache = previous
             .as_ref()
-            .and_then(|baseline| BodyEdits::detect(baseline, &current));
-        if scope.as_ref().is_some_and(|edits| edits.roots.is_empty()) {
-            return baseline;
+            .map(|workspace| Arc::clone(&workspace.input_cache));
+        let mut current = snapshot.inputs(documents, input_cache.as_deref())?;
+        let Some((baseline, verified, edits)) =
+            previous.and_then(|previous| Self::preview_baseline(previous, &current))
+        else {
+            current.check(None, false);
+            return Some(current);
+        };
+        if edits.roots.is_empty() {
+            return Some(baseline);
         }
-        current.check(scope.as_ref().map(|edits| &edits.roots), false);
-        if let (Some(baseline), Some(edits)) = (baseline, scope) {
-            current.reused = Some(Reuse {
-                baseline,
-                edits: edits.files,
-            });
-            current.retain_warnings();
-        }
+        current.check(Some(&edits.roots), false);
+        current.last_verified = verified;
+        current.reused = Some(Reuse {
+            baseline,
+            edits: edits.files,
+        });
+        current.retain_warnings();
         Some(current)
+    }
+
+    fn preview_baseline(
+        mut previous: Box<Self>,
+        current: &Self,
+    ) -> Option<(Box<Self>, Option<Box<Self>>, BodyEdits)> {
+        let verified = previous.last_verified.take();
+        let latest = if previous.can_preview_edit() {
+            previous
+        } else {
+            previous.reused.take()?.baseline
+        };
+        let edited = BodyEdits::detect(&latest, current);
+        // The last verified snapshot can be closer to an undo or a repair.
+        if let Some(saved) = verified
+            .as_ref()
+            .and_then(|old| BodyEdits::detect(old, current))
+            && edited
+                .as_ref()
+                .is_none_or(|edit| saved.roots.len() < edit.roots.len())
+        {
+            return Some((verified?, None, saved));
+        }
+        Some((latest, verified, edited?))
+    }
+
+    pub(super) fn carry_edit_baselines(&mut self, previous: &mut Self) {
+        if self.checked() || (previous.reused.is_none() && previous.last_verified.is_none()) {
+            return;
+        }
+        // A background check can reread a closed source that changed on disk.
+        // A span projection belongs to the exact inputs of the previous view.
+        let same_inputs = self.package_key == previous.package_key
+            && self.source_files().len() == previous.source_files().len()
+            && self.source_files().zip(previous.source_files()).all(
+                |((file, uri), (old_file, old_uri))| {
+                    uri == old_uri && self.same_source(file, previous, old_file)
+                },
+            );
+        if !same_inputs {
+            return;
+        }
+        self.last_verified = previous.last_verified.take();
+        if !self.status.has_complete_types() {
+            self.reused = previous.reused.take();
+        } else if let Some(reuse) = previous.reused.take()
+            && reuse.baseline.checked()
+        {
+            self.last_verified = Some(reuse.baseline);
+        }
     }
 
     fn retain_warnings(&mut self) {
@@ -375,24 +489,85 @@ mod tests {
     fn unfinished_edit_bursts_delay_followup_checks() {
         let mut background = Background::default();
         let first = Instant::now();
-        background.schedule(Check::Debounced, first);
-        assert_eq!(background.deadline, Some(first + ANALYSIS_DELAY));
+        background.schedule(Check::Debounced, false, first);
+        assert_eq!(background.deadline(), Some(first + ANALYSIS_DELAY));
 
-        background.deadline = None;
+        background.pending = None;
         let isolated = first + ANALYSIS_DELAY;
-        background.schedule(Check::CachedBody, isolated);
-        assert_eq!(background.deadline, Some(isolated));
+        background.schedule(Check::CachedBody, false, isolated);
+        assert_eq!(background.deadline(), Some(isolated));
 
-        background.deadline = None;
+        background.pending = None;
         let next = isolated + Duration::from_millis(1);
-        background.schedule(Check::CachedBody, next);
-        assert_eq!(background.deadline, Some(next + ANALYSIS_DELAY));
+        background.schedule(Check::CachedBody, false, next);
+        assert_eq!(background.deadline(), Some(next + ANALYSIS_DELAY));
 
-        background.deadline = None;
+        background.pending = None;
         background.running = Some(Running { cancel: None });
         let later = next + ANALYSIS_DELAY;
-        background.schedule(Check::CachedBody, later);
-        assert_eq!(background.deadline, Some(later + ANALYSIS_DELAY));
+        background.schedule(Check::CachedBody, false, later);
+        assert_eq!(background.deadline(), Some(later + ANALYSIS_DELAY));
+    }
+
+    #[test]
+    fn an_isolated_watch_can_start_after_confirming_a_cached_body() {
+        let notification = Instant::now();
+        let checked = notification + Duration::from_millis(20);
+        for (check, confirms_disk, deadline) in [
+            (Check::CachedBody, true, Some(checked)),
+            (Check::Debounced, true, Some(notification + ANALYSIS_DELAY)),
+            (Check::CachedBody, false, Some(checked + ANALYSIS_DELAY)),
+            (Check::None, true, None),
+        ] {
+            let mut background = Background::default();
+            background.files_changed(notification);
+            assert_eq!(background.deadline(), Some(notification + ANALYSIS_DELAY));
+            background.schedule(check, confirms_disk, checked);
+            assert_eq!(background.deadline(), deadline);
+        }
+    }
+
+    #[test]
+    fn a_watch_burst_uses_the_deadline_of_its_latest_notification() {
+        let mut background = Background::default();
+        let first = Instant::now();
+        let next = first + Duration::from_millis(10);
+        background.files_changed(first);
+        background.files_changed(next);
+        background.schedule(Check::CachedBody, true, next + Duration::from_millis(30));
+        assert_eq!(background.deadline(), Some(next + ANALYSIS_DELAY));
+    }
+
+    #[test]
+    fn a_watch_during_an_active_check_supersedes_its_diagnostics() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut background = Background {
+            running: Some(Running {
+                cancel: Some(Arc::clone(&cancel)),
+            }),
+            ..Background::default()
+        };
+        let obsolete = Completed {
+            generation: background.generation,
+            workspace: Ok(None),
+            cache: None,
+            elapsed: Duration::ZERO,
+        };
+        let notification = Instant::now();
+        background.files_changed(notification);
+        assert!(cancel.load(Ordering::Relaxed));
+        background.schedule(
+            Check::CachedBody,
+            true,
+            notification + Duration::from_millis(20),
+        );
+        assert!(matches!(
+            background.finish(obsolete, true, |_| panic!(
+                "superseded inputs do not need a read"
+            )),
+            Finished::Superseded
+        ));
+        assert_eq!(background.deadline(), Some(notification + ANALYSIS_DELAY));
     }
 
     #[test]
@@ -407,15 +582,54 @@ mod tests {
         )]));
         let mut background = Background::default();
         let first = Instant::now();
-        background.schedule(Check::CachedBody, first);
-        background.deadline = None;
+        background.schedule(Check::CachedBody, false, first);
+        background.pending = None;
         background.running = Some(Running { cancel: None });
-        let checked = Completed::check(background.generation, uri.into(), documents, None, None);
-        assert!(background.finish(checked, true).is_some());
+        let checked = Completed::check(
+            background.generation,
+            uri.into(),
+            documents,
+            None,
+            None,
+            None,
+        );
+        assert!(matches!(
+            background.finish(checked, true, |_| true),
+            Finished::Ready(Some(_))
+        ));
 
         let next = first + Duration::from_millis(1);
-        background.schedule(Check::CachedBody, next);
-        assert_eq!(background.deadline, Some(next));
+        background.schedule(Check::CachedBody, false, next);
+        assert_eq!(background.deadline(), Some(next));
+    }
+
+    #[test]
+    fn recovered_navigation_uses_only_matching_source_inputs() {
+        let uri = "untitled:recovered.cavo";
+        let documents = |source: &str| {
+            BTreeMap::from([(
+                uri.to_owned(),
+                Document {
+                    source: Arc::new(source.into()),
+                    version: 1,
+                },
+            )])
+        };
+        let original = Workspace::load(uri, &documents("i32 f() { return 1; }")).unwrap();
+        let source = "i32 f() { return missing(); }";
+        let edited = documents(source);
+        let snapshot = SourceSnapshot::read(uri, &edited);
+        let mut preview = Workspace::update(&snapshot, &edited, Some(original)).unwrap();
+        assert!(preview.reused.is_some());
+
+        let other = documents(&format!("// Disk edit\n{source}"));
+        let mut recovered = Workspace::load(uri, &other).unwrap();
+        recovered.carry_edit_baselines(&mut preview);
+        assert!(recovered.reused.is_none());
+
+        let mut recovered = Workspace::load(uri, &edited).unwrap();
+        recovered.carry_edit_baselines(&mut preview);
+        assert!(recovered.reused.is_some());
     }
 
     #[test]
@@ -428,8 +642,8 @@ mod tests {
                 version: 1,
             },
         )]));
-        let seeded = Completed::check(1, uri.into(), documents.clone(), None, None);
-        assert!(seeded.workspace.unwrap().unwrap().checked);
+        let seeded = Completed::check(1, uri.into(), documents.clone(), None, None, None);
+        assert!(seeded.workspace.unwrap().unwrap().checked());
         let cache = seeded.cache.unwrap().cache;
         let original = std::ptr::from_ref(cache.as_ref());
 
@@ -442,10 +656,15 @@ mod tests {
             ..Background::default()
         };
         let latest = Instant::now();
-        background.schedule(Check::Debounced, latest);
-        let stopped = Completed::check(2, uri.into(), documents, Some(cache), Some(cancel));
+        background.schedule(Check::Debounced, false, latest);
+        let stopped = Completed::check(2, uri.into(), documents, None, Some(cache), Some(cancel));
         assert!(stopped.workspace.is_err());
-        assert!(background.finish(stopped, true).is_none());
+        assert!(matches!(
+            background.finish(stopped, true, |_| panic!(
+                "cancelled inputs do not need a read"
+            )),
+            Finished::Superseded
+        ));
         assert_eq!(background.last_revision, Some(latest));
         assert_eq!(
             std::ptr::from_ref(background.cache.unwrap().cache.as_ref()),
@@ -485,7 +704,7 @@ mod tests {
             &live[unrelated].source,
             &snapshot[unrelated].source
         ));
-        let old = Completed::check(1, uri.into(), snapshot, None, None);
+        let old = Completed::check(1, uri.into(), snapshot, None, None, None);
         let old = old.workspace.unwrap().unwrap();
         assert!(
             old.compilation
@@ -494,7 +713,7 @@ mod tests {
                 .any(|diagnostic| diagnostic.code == "E-TYPE-MISMATCH")
         );
 
-        let latest = Completed::check(2, uri.into(), live, None, None);
-        assert!(latest.workspace.unwrap().unwrap().checked);
+        let latest = Completed::check(2, uri.into(), live, None, None, None);
+        assert!(latest.workspace.unwrap().unwrap().checked());
     }
 }

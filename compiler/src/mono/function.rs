@@ -60,13 +60,18 @@ impl Builder<'_> {
     ) -> Result<(), Error> {
         if let Some(mut contract) = self.source.modular.functions.get(&source).cloned() {
             if let Some(row) = contract.row {
+                let row = self
+                    .program
+                    .types
+                    .substitute_effect_row(row, source, arguments)
+                    .map_err(|error| problem(contract.span, "E-MONO-TYPE", error.to_string()))?;
                 contract.row = Some(
-                    self.program
-                        .types
-                        .substitute_effect_row(row, source, arguments)
-                        .map_err(|error| {
-                            problem(contract.span, "E-MONO-TYPE", error.to_string())
-                        })?,
+                    crate::ctfe::normalize_effect_row(
+                        &mut self.program,
+                        row,
+                        self.options.constants,
+                    )
+                    .map_err(|error| problem(contract.span, "E-MONO-TYPE", error.to_string()))?,
                 );
             }
             self.program.modular.functions.insert(destination, contract);

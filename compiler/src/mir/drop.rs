@@ -270,7 +270,18 @@ impl Program {
     /// Canonical correspondence is intentionally strict until optimizing passes
     /// have their own flag-preservation certificates. A changed core is rechecked.
     pub fn validate(&self, core: &super::Program, hir: &mut hir::Program) -> Result<(), Error> {
-        let expected = elaborate(core, hir)?;
+        core.validate(hir)
+            .map_err(|error| Error::new(error.to_string()))?;
+        self.validate_checked(core, hir)
+    }
+
+    /// The caller has just verified the same core and HIR.
+    pub(crate) fn validate_checked(
+        &self,
+        core: &super::Program,
+        hir: &mut hir::Program,
+    ) -> Result<(), Error> {
+        let expected = elaborate_validated(core, hir)?;
         if *self != expected {
             return Err(Error::new(
                 "drop elaboration differs from its verified core MIR".into(),

@@ -3,7 +3,7 @@
 use super::*;
 use crate::mir::{LocalKind, Place, Rvalue, StatementKind};
 
-pub(super) struct Witnesses {
+pub(in crate::mir) struct Witnesses {
     values: Vec<BTreeSet<u32>>,
     functions: Vec<BTreeSet<hir::DefId>>,
     addresses: Vec<Option<usize>>,
@@ -29,8 +29,11 @@ impl Witnesses {
                     result.assignment(destination, value, &mut copies);
                 }
             }
-            if let Terminator::Call { destination, .. } | Terminator::DynCall { destination, .. } =
-                &block.terminator
+            if let Terminator::Call { destination, .. }
+            | Terminator::DynCall { destination, .. }
+            | Terminator::Spawn { destination, .. }
+            | Terminator::IteratorNext { destination, .. }
+            | Terminator::Checked { destination, .. } = &block.terminator
             {
                 result.unknown[destination.local.0 as usize] = true;
             }
@@ -197,7 +200,7 @@ pub(super) fn scan_indirect(
     witnesses: &Witnesses,
     targets: &Targets<'_>,
     summary: &mut FunctionEffects,
-    dependencies: &mut BTreeSet<usize>,
+    dependencies: &mut BTreeSet<EffectCall>,
 ) -> Result<(), InvariantError> {
     let Some(functions) = witnesses.function_targets(callee) else {
         callable_effects(callee, body, targets.hir, summary);

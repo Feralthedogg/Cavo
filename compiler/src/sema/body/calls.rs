@@ -1,5 +1,27 @@
 use super::*;
 use crate::types::{GenericArg, GenericParamKind};
+use std::borrow::Cow;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CallBoundary {
+    Ordinary,
+    ScopedChild,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CallSite {
+    pub span: Span,
+    pub boundary: CallBoundary,
+}
+
+impl CallSite {
+    fn ordinary(span: Span) -> Self {
+        Self {
+            span,
+            boundary: CallBoundary::Ordinary,
+        }
+    }
+}
 
 /// The receiver/environment is already evaluated exactly once. Generic seeds
 /// are the inherited impl/trait/closure prefix, before method-local arguments.
@@ -19,8 +41,24 @@ struct Invocation {
     fixed: Vec<bool>,
     effects: generics::EffectInference,
     expected_result: Option<(TyId, TyId)>,
+    result_hints: Option<Vec<Option<GenericArg>>>,
     arguments: Vec<ExprId>,
     span: Span,
+}
+
+impl Invocation {
+    fn argument_hints(&self) -> Cow<'_, [Option<GenericArg>]> {
+        let Some(hints) = &self.result_hints else {
+            return Cow::Borrowed(&self.inferred);
+        };
+        Cow::Owned(
+            self.inferred
+                .iter()
+                .zip(hints)
+                .map(|(&argument, &hint)| argument.or(hint))
+                .collect(),
+        )
+    }
 }
 
 impl Body<'_, '_> {
@@ -33,7 +71,7 @@ impl Body<'_, '_> {
     ) -> Option<Vec<GenericArg>> {
         let ty = self.context.definition(definition).ty;
         let callee = self.add_expr(H::Definition(definition), ty, span);
-        let mut call = self.invocation(callee, span)?;
+        let mut call = self.invocation(callee, CallSite::ordinary(span))?;
         self.seed_call(&mut call, seeds, explicit, None);
         let arguments = call.inferred.into_iter().collect::<Option<Vec<_>>>();
         if arguments.is_none() {
@@ -158,7 +196,7 @@ impl Body<'_, '_> {
             return self.add_expr(H::Error, TyId::ERROR, span);
         };
         let callee = self.add_expr(H::Definition(definition), ty, span);
-        let Some(mut call) = self.invocation(callee, span) else {
+        let Some(mut call) = self.invocation(callee, CallSite::ordinary(span)) else {
             return self.add_expr(H::Error, TyId::ERROR, span);
         };
         self.seed_call(&mut call, &[], &[], expected.map(ExpectedType::exact));
@@ -185,15 +223,16 @@ impl Body<'_, '_> {
         explicit: &[ast::GenericArg],
         arguments: &[ast::ExprId],
         expected: Option<ExpectedType>,
-        span: Span,
+        site: CallSite,
     ) -> ExprId {
+        let span = site.span;
         if self.in_contract
             && matches!(&self.context.ast.expr(callee).kind, A::Path(path)
             if path.len() == 1 && self.context.symbols.get(path[0].symbol) == "old")
         {
             return self.old_call(explicit, arguments, span);
         }
-        if let Some(value) = self.method_call(callee, explicit, arguments, expected, span) {
+        if let Some(value) = self.method_call(callee, explicit, arguments, expected, site) {
             return value;
         }
         if let Some(value) = self.associated_call(callee, explicit, arguments, expected, span) {
@@ -213,7 +252,7 @@ impl Body<'_, '_> {
                 generic_arguments: Vec::new(),
                 prelude: Vec::new(),
             });
-        self.call_resolved(target, explicit, arguments, expected, span)
+        self.call_resolved_at(target, explicit, arguments, expected, site)
     }
 
     fn old_call(
@@ -247,7 +286,25 @@ impl Body<'_, '_> {
         expected: Option<ExpectedType>,
         span: Span,
     ) -> ExprId {
-        let Some(mut call) = self.invocation(target.callee, span) else {
+        self.call_resolved_at(
+            target,
+            explicit,
+            arguments,
+            expected,
+            CallSite::ordinary(span),
+        )
+    }
+
+    pub(super) fn call_resolved_at(
+        &mut self,
+        target: ResolvedCall,
+        explicit: &[ast::GenericArg],
+        arguments: &[ast::ExprId],
+        expected: Option<ExpectedType>,
+        site: CallSite,
+    ) -> ExprId {
+        let span = site.span;
+        let Some(mut call) = self.invocation(target.callee, site) else {
             return self.error_call(arguments, span);
         };
         if let Some(owner) = call.owner
@@ -367,7 +424,7 @@ impl Body<'_, '_> {
                 argument,
                 hint.map(|ty| ExpectedType::Value {
                     ty,
-                    argument_of: call.owner,
+                    argument: Some(CallArgument { owner: call.owner }),
                 }),
             );
             self.infer_argument(&mut call, argument);
@@ -398,7 +455,8 @@ impl Body<'_, '_> {
         self.add_expr(H::Error, TyId::ERROR, span)
     }
 
-    fn invocation(&mut self, callee: ExprId, span: Span) -> Option<Invocation> {
+    fn invocation(&mut self, callee: ExprId, site: CallSite) -> Option<Invocation> {
+        let span = site.span;
         let direct = self.direct_callee(callee).map(|(_, definition)| definition);
         let signature = if let Some(owner) = direct {
             let ty = self.context.definition(owner).ty;
@@ -433,7 +491,10 @@ impl Body<'_, '_> {
             }
             return None;
         };
-        if direct.is_none() && effects.execution != crate::types::ExecutionClass::Managed {
+        if direct.is_none()
+            && effects.execution != crate::types::ExecutionClass::Managed
+            && !self.local_child_call(callee, site.boundary)
+        {
             report(self.context.diagnostics, Diagnostic::error(
                 "E-CALLABLE-CLASS", "this callable requires its declared native or foreign execution boundary", span)
                 .primary_label("an ordinary indirect call cannot erase this execution requirement")
@@ -456,9 +517,19 @@ impl Body<'_, '_> {
             fixed: vec![false; count],
             effects: generics::EffectInference::default(),
             expected_result: None,
+            result_hints: None,
             arguments: Vec::new(),
             span,
         })
+    }
+
+    fn local_child_call(&self, callee: ExprId, boundary: CallBoundary) -> bool {
+        boundary == CallBoundary::ScopedChild
+            && crate::tasks::TransferMode::for_spawn(
+                &self.context.program,
+                self.definition,
+                self.ty(callee),
+            ) == crate::tasks::TransferMode::Local
     }
 
     fn direct_callee(&self, mut callee: ExprId) -> Option<(ExprId, DefId)> {
@@ -523,7 +594,18 @@ impl Body<'_, '_> {
             call.inferred[index] = Some(value);
             call.fixed[index] = true;
         }
-        let inference = match expected {
+        self.seed_result_hints(call, owner, &kinds, expected);
+        self.explicit_call_arguments(call, &kinds, prefix.len(), explicit);
+    }
+
+    fn seed_result_hints(
+        &mut self,
+        call: &mut Invocation,
+        owner: DefId,
+        kinds: &[GenericParamKind],
+        expected: Option<ExpectedType>,
+    ) {
+        call.expected_result = match expected {
             Some(ExpectedType::Value { ty, .. }) => Some((call.result, ty)),
             // The propagated error may use From. It does not constrain the
             // operand's generics to the enclosing function's error type.
@@ -533,21 +615,32 @@ impl Body<'_, '_> {
             }
             None => None,
         };
-        call.expected_result = inference;
-        if let Some((result, expected)) = inference {
+        if let Some((result, expected)) = call.expected_result {
             // Delay return-position covariant effect seeding until after argument
             // inference so a wider caller expectation cannot override argument LUB.
             let mut defer_effects = call.fixed.clone();
-            for (slot, &kind) in defer_effects.iter_mut().zip(&kinds) {
+            for (slot, &kind) in defer_effects.iter_mut().zip(kinds) {
                 if kind == GenericParamKind::Effect {
                     *slot = true;
                 }
             }
+            // The actual callable determines its output, including captured
+            // lifetimes. Use the expected type to guide arguments while that
+            // callable is still being inferred.
+            if self
+                .context
+                .program
+                .modular
+                .callable_owners
+                .contains_key(&owner)
+            {
+                call.result_hints = Some(call.inferred.clone());
+            }
+            let inferred = call.result_hints.as_mut().unwrap_or(&mut call.inferred);
             let mut slots =
-                generics::GenericSlots::new(&mut call.inferred, &defer_effects, &mut call.effects);
+                generics::GenericSlots::new(inferred, &defer_effects, &mut call.effects);
             self.infer_generic_with(result, expected, owner, &mut slots, -1, call.span);
         }
-        self.explicit_call_arguments(call, &kinds, prefix.len(), explicit);
     }
 
     fn explicit_call_arguments(
@@ -593,7 +686,8 @@ impl Body<'_, '_> {
         if self.mentions_unfixed_effect(formal, owner, &call.fixed) {
             return None;
         }
-        let arguments: Option<Vec<_>> = call.inferred.iter().copied().collect();
+        let hints = call.argument_hints();
+        let arguments: Option<Vec<_>> = hints.iter().copied().collect();
         if let Some(arguments) = arguments {
             return Some(self.substitute_call_type(formal, owner, &arguments, call.span));
         }
@@ -603,15 +697,16 @@ impl Body<'_, '_> {
             .context
             .program
             .types
-            .substitute_available_generics(formal, owner, &call.inferred)
+            .substitute_available_generics(formal, owner, &hints)
             .ok()?;
         Some(self.normalize_call_type(ty, call.span))
     }
 
-    fn infer_argument(&mut self, call: &mut Invocation, argument: ExprId) {
+    fn infer_argument(&mut self, call: &mut Invocation, mut argument: ExprId) {
         if let (Some(&formal), Some(owner)) =
             (call.parameters.get(call.arguments.len()), call.owner)
         {
+            argument = self.shared_argument_reborrow(argument, formal);
             let mut slots =
                 generics::GenericSlots::new(&mut call.inferred, &call.fixed, &mut call.effects);
             self.infer_generic_with(formal, self.ty(argument), owner, &mut slots, 1, call.span);
@@ -621,11 +716,7 @@ impl Body<'_, '_> {
 
     fn finish_call(&mut self, mut call: Invocation) -> ExprId {
         let Some(generics) = self.finalize_call_generics(&mut call) else {
-            self.context.error(
-                "E-TYPE-INFER",
-                "could not infer every generic argument",
-                call.span,
-            );
+            self.report_missing_call_arguments(&call);
             self.invalidate_failed_callee(call.callee);
             return self.add_expr(H::Error, TyId::ERROR, call.span);
         };
@@ -645,7 +736,8 @@ impl Body<'_, '_> {
         });
         self.call_value_type(result, call.span);
         if let Some(owner) = call.owner {
-            self.check_call_owner_contracts(owner, &generics, call.span);
+            self.context
+                .check_generic_bounds(owner, &generics, call.span);
         }
         self.add_expr(
             H::Call {
@@ -663,7 +755,17 @@ impl Body<'_, '_> {
         if let Some(owner) = call.owner {
             let mut slots =
                 generics::GenericSlots::new(&mut call.inferred, &call.fixed, &mut call.effects);
-            self.infer_callable_arguments(owner, &mut slots, call.span);
+            self.infer_callable_arguments(
+                owner,
+                &mut slots,
+                call.result_hints.as_deref().unwrap_or_default(),
+                call.span,
+            );
+            if let Some(hints) = call.result_hints.take() {
+                for (argument, hint) in slots.inferred.iter_mut().zip(hints) {
+                    *argument = argument.or(hint);
+                }
+            }
             if let Err(problem) =
                 hir::traits::infer_trait_effects(&mut self.context.program, owner, slots.inferred)
             {
@@ -676,29 +778,63 @@ impl Body<'_, '_> {
                 self.infer_generic_with(result, expected, owner, &mut slots, -1, call.span);
             }
         }
-        std::mem::take(&mut call.inferred)
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
+        call.inferred.iter().copied().collect()
     }
 
-    fn check_call_owner_contracts(&mut self, owner: DefId, generics: &[GenericArg], span: Span) {
-        if let Some(row) = self
-            .context
-            .program
-            .modular
-            .functions
-            .get(&owner)
-            .and_then(|c| c.row)
-            && let Err(error) = self
-                .context
-                .program
-                .types
-                .substitute_effect_row(row, owner, generics)
-        {
-            self.context
-                .error("E-EFFECT-INFER", error.to_string(), span);
+    fn report_missing_call_arguments(&mut self, call: &Invocation) {
+        let mut diagnostic = Diagnostic::error(
+            "E-TYPE-INFER",
+            "could not infer every generic argument",
+            call.span,
+        );
+        if let Some(owner) = call.owner {
+            let parameters = self.context.program.types.generic_parameters(owner);
+            let mut has_effect = false;
+            let mut missing = Vec::new();
+            for (&(name, kind), value) in parameters.iter().zip(&call.inferred) {
+                if value.is_some() {
+                    continue;
+                }
+                let label = match kind {
+                    GenericParamKind::Lifetime => "lifetime",
+                    GenericParamKind::Type => "type",
+                    GenericParamKind::Const => "const",
+                    GenericParamKind::Effect => "effect",
+                };
+                has_effect |= kind == GenericParamKind::Effect;
+                missing.push(format!("{label} `{}`", self.context.symbols.get(name)));
+            }
+            if !missing.is_empty() {
+                diagnostic =
+                    diagnostic.note(format!("unresolved arguments are {}", missing.join(", ")));
+                diagnostic = diagnostic.help(if has_effect {
+                    "specify the missing effect with `effect(...)` in the explicit `::<...>` prefix, including preceding arguments"
+                } else {
+                    "supply the missing arguments in the explicit `::<...>` prefix or provide more type information"
+                });
+            }
         }
-        self.context.check_generic_bounds(owner, generics, span);
+        report(self.context.diagnostics, diagnostic);
+    }
+
+    pub(super) fn prepare_call_effects(
+        &mut self,
+        mut callee: ExprId,
+        arguments: &[GenericArg],
+        span: Span,
+    ) {
+        if arguments.is_empty() {
+            return;
+        }
+        while let H::Group(inner) = self.expr(callee).kind {
+            callee = inner;
+        }
+        if let H::Definition(owner) = self.expr(callee).kind
+            && let Err(error) =
+                crate::ctfe::prepare_call_effects(&mut self.context.program, owner, arguments)
+        {
+            self.context.error(error.code, error.message, span);
+        }
     }
 
     pub(super) fn coerce_call_argument(
@@ -707,6 +843,7 @@ impl Body<'_, '_> {
         expected: TyId,
         owner: Option<DefId>,
     ) -> ExprId {
+        let value = self.shared_argument_reborrow(value, expected);
         let actual = self.ty(value);
         if !self.const_offset_argument(owner, actual, expected) {
             return self.coerce(value, expected);
@@ -717,6 +854,49 @@ impl Body<'_, '_> {
         );
         report(self.context.diagnostics, diagnostic);
         self.add_expr(H::Error, TyId::ERROR, span)
+    }
+
+    fn shared_argument_reborrow(&mut self, value: ExprId, formal: TyId) -> ExprId {
+        let Ty::Reference {
+            mutable: true,
+            inner,
+            ..
+        } = *self.type_kind(self.ty(value))
+        else {
+            return value;
+        };
+        if !matches!(self.type_kind(formal), Ty::Reference { mutable: false, .. })
+            || !self.is_place(value)
+        {
+            return value;
+        }
+        self.shared_reborrow(value, inner)
+    }
+
+    pub(super) fn shared_reborrow(&mut self, value: ExprId, inner: TyId) -> ExprId {
+        let span = self.expr(value).span;
+        let place = self.add_expr(
+            H::Unary {
+                op: U::Dereference,
+                operand: value,
+            },
+            inner,
+            span,
+        );
+        let region = self.context.program.types.fresh_region();
+        let ty = self.context.program.types.intern(Ty::Reference {
+            region,
+            mutable: false,
+            inner,
+        });
+        self.add_expr(
+            H::Unary {
+                op: U::Borrow,
+                operand: place,
+            },
+            ty,
+            span,
+        )
     }
 
     fn const_offset_argument(&self, owner: Option<DefId>, actual: TyId, expected: TyId) -> bool {
@@ -789,13 +969,16 @@ impl Body<'_, '_> {
         }
     }
 
-    fn normalize_call_type(&mut self, ty: TyId, span: Span) -> TyId {
+    pub(super) fn normalize_call_type(&mut self, ty: TyId, span: Span) -> TyId {
         match crate::ctfe::normalize_type_constants(
             &mut self.context.program,
             ty,
             crate::ctfe::Limits::default(),
         ) {
-            Ok(ty) => ty,
+            Ok(ty) => {
+                self.context.prepare_drop_effects();
+                ty
+            }
             Err(error) => {
                 self.context.error(error.code, error.message, span);
                 TyId::ERROR

@@ -1,5 +1,5 @@
 use super::*;
-use cavo_compiler::contracts::Intrinsic as I;
+use crate::contracts::Intrinsic as I;
 
 impl Machine<'_> {
     pub(super) fn intrinsic(
@@ -478,11 +478,7 @@ impl Machine<'_> {
             let ValueKind::Task(task) = self.read(&address)?.kind else {
                 return Err(Error::Undefined("invalid task handle"));
             };
-            if self.tasks.get(task).is_none() {
-                return Err(Error::Undefined("invalid task record"));
-            }
-            // This deterministic schedule completes children before their
-            // parent resumes; a later cancellation cannot change that result.
+            self.request_task_cancel(task)?;
         } else {
             let ValueKind::Task(task) = value.kind else {
                 return Err(Error::Undefined("invalid task handle"));
@@ -534,6 +530,7 @@ impl Machine<'_> {
     pub(super) fn spawn_branch(
         &mut self,
         exit: &mir::Terminator,
+        site: CallSite,
         frame: &mut Frame<'_>,
     ) -> Result<usize> {
         let mir::Terminator::Spawn {
@@ -556,16 +553,7 @@ impl Machine<'_> {
             .iter()
             .map(|argument| self.operand(argument, frame))
             .collect::<Result<_>>()?;
-        let index = self.tasks.len();
-        self.tasks.push(Task {
-            outcome: None,
-            observed: false,
-        });
-        let outcome = self.invoke(definition, arguments)?;
-        if outcome == Outcome::Aborted {
-            return Err(Error::Trap("child aborted"));
-        }
-        self.tasks[index].outcome = Some(outcome);
+        let index = self.admit_child(site, definition, arguments)?;
         frame
             .registries
             .get_mut(registry)
@@ -607,55 +595,6 @@ impl Machine<'_> {
             Outcome::Aborted => return Ok(Outcome::Aborted),
         };
         Ok(Outcome::Returned(value))
-    }
-
-    pub(super) fn observe_task(&mut self, task: usize, keep: bool) -> Result<Option<Outcome>> {
-        let record = self
-            .tasks
-            .get_mut(task)
-            .ok_or(Error::Undefined("invalid task observation"))?;
-        if record.observed {
-            return Err(Error::Undefined("task observation used twice"));
-        }
-        record.observed = true;
-        let outcome = record
-            .outcome
-            .take()
-            .ok_or(Error::Undefined("task has not completed"))?;
-        if keep {
-            return Ok(Some(outcome));
-        }
-        if let Outcome::Returned(value) = outcome {
-            self.drop_value(value)?;
-        }
-        Ok(None)
-    }
-
-    pub(super) fn release_observation(&mut self, task: usize) -> Result<()> {
-        let record = self
-            .tasks
-            .get_mut(task)
-            .ok_or(Error::Undefined("invalid task observation"))?;
-        if record.observed {
-            return Err(Error::Undefined("task observation used twice"));
-        }
-        // Releasing a handle never takes the registry's result or its lifetime
-        // responsibility. Drain and explicit ignore/join own result disposal.
-        record.observed = true;
-        Ok(())
-    }
-
-    pub(super) fn drain(&mut self, registry: mir::LocalId, frame: &mut Frame<'_>) -> Result<bool> {
-        let tasks = frame
-            .registries
-            .remove(&registry)
-            .ok_or(Error::Undefined("registry drained twice"))?;
-        for task in tasks {
-            if let Some(Outcome::Returned(value)) = self.tasks[task].outcome.take() {
-                self.drop_value(value)?;
-            }
-        }
-        Ok(true)
     }
 
     pub(super) fn variant(&self, ty: TyId, name: &str, values: Vec<Value>) -> Result<Value> {

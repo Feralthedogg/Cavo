@@ -1,6 +1,9 @@
 //! Faults are injected into a test artifact before the normal LLVM/managed
 //! pipeline. Production code has no failure switches or replacement runtime.
 use super::*;
+#[cfg(all(unix, target_arch = "aarch64"))]
+#[path = "task_tests/aarch64.rs"]
+mod aarch64;
 #[path = "task_tests/channel.rs"]
 mod channel;
 #[path = "task_tests/collections.rs"]
@@ -152,6 +155,33 @@ impl Image {
 }
 
 const OWNER: &str = "struct Note<'a> { &'a mut i32 count; } impl<'a> Drop for Note<'a> { void drop(&mut self) { *self.count += 1; } }";
+
+#[test]
+fn failed_scoped_spawn_recovers_the_function_value_and_its_capture() {
+    let source = include_str!("../../tests/fixtures/scoped-callable.cavo");
+    for optimization in [Optimization::O0, Optimization::O2] {
+        let Some(image) = Image::new(optimization) else {
+            return;
+        };
+        image.run(source, |ir| fail_call(ir, "cavo_rt_allocate"), 81);
+    }
+}
+
+#[test]
+fn scoped_worker_can_return_the_same_lease_after_join_or_failed_admission() {
+    let source = include_str!("../../tests/fixtures/scoped-worker-lease.cavo");
+    for optimization in [Optimization::O0, Optimization::O2] {
+        let Some(image) = Image::new(optimization) else {
+            return;
+        };
+        image.run(source, |ir| ir, 0);
+        image.run(
+            source,
+            |ir| admission_fault(ir, AdmissionFault::Permanent),
+            81,
+        );
+    }
+}
 
 #[test]
 fn owned_allocation_failure_returns_the_original_value_without_leaking() {
@@ -712,8 +742,8 @@ fn require_started_loop(ir: String) -> String {
 /// allocations remain real. The normal exit is changed to 94 if any ownership
 /// count is nonzero, including double destruction (negative count). Counts go
 /// through the runtime's atomic helper, so tasks that acquire and release
-/// concurrently never lose an update; inline `atomicrmw` would introduce the
-/// LL/SC reservation state the pinned machine profile rejects.
+/// concurrently never lose an update. The guard also works on baseline ARM64
+/// CPUs where LLAM cannot admit an inline LL/SC sequence.
 fn track_resources(ir: String) -> String {
     let mut output = String::new();
     for (line_id, line) in ir.lines().enumerate() {
@@ -794,6 +824,54 @@ fn foreign_fast(ir: &mut String, names: &[&str]) {
             "\n@__cavo_test_foreign_fast = private unnamed_addr constant [18 x i8] c\"llam-foreign-fast\\00\"\n",
         );
     }
+}
+
+/// Exposes a fixture's single sequentially consistent fetch-add as a guarded
+/// call, so its observation hook also works with inline atomic codegen.
+fn guarded_add_marker(ir: &str, bits: u32) -> String {
+    let helper = format!("cavo_rt_atomic_rmw{bits}");
+    let guarded = format!(" = call i64 @{helper}(");
+    let operand = format!(", i{bits} ");
+    let mut output = String::with_capacity(ir.len());
+    let mut markers = 0;
+    for line in ir.lines() {
+        let marker = line
+            .split_once(" = atomicrmw add ptr ")
+            .and_then(|(lhs, args)| args.split_once(&operand).map(|(ptr, rhs)| (lhs, ptr, rhs)))
+            .and_then(|(lhs, ptr, rhs)| {
+                rhs.split_once(" seq_cst, align ")
+                    .map(|(value, _)| (lhs, ptr, value))
+            });
+        let Some((lhs, ptr, value)) = marker else {
+            writeln!(output, "{line}").unwrap();
+            continue;
+        };
+        let (target, value) = if bits == 64 {
+            (lhs.trim(), value)
+        } else {
+            writeln!(output, "  %marker_value = zext i{bits} {value} to i64").unwrap();
+            ("%marker_old", "%marker_value")
+        };
+        writeln!(
+            output,
+            "  {target}{guarded}ptr {ptr}, i64 {value}, i64 0, i32 1, i32 4, i32 0, ptr null)"
+        )
+        .unwrap();
+        if bits != 64 {
+            writeln!(output, "{lhs} = trunc i64 {target} to i{bits}").unwrap();
+        }
+        markers += 1;
+    }
+    assert_eq!(markers + ir.matches(&guarded).count(), 1);
+    if markers == 1 && !ir.contains(&format!("declare i64 @{helper}(")) {
+        writeln!(
+            output,
+            "\ndeclare i64 @{helper}(ptr, i64, i64, i32, i32, i32, ptr)"
+        )
+        .unwrap();
+        foreign_fast(&mut output, &[&helper]);
+    }
+    output
 }
 
 fn resource_call(line: &str) -> Option<(usize, bool)> {

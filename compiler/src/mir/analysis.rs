@@ -10,7 +10,7 @@ use crate::{
     symbol::Interner,
     tasks,
 };
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::fmt::{self, Write};
 
 #[derive(Debug)]
@@ -31,9 +31,10 @@ pub(crate) struct AnalysisError {
     pub span: Option<Span>,
 }
 
-pub(crate) enum BorrowCheck {
+pub(crate) enum BorrowCheck<'a> {
     Shared,
     Separate,
+    Handoff(super::LivenessHandoff<'a>),
 }
 
 pub(crate) enum ReportLifetime {
@@ -63,7 +64,6 @@ impl BoundAnalysis<'_> {
 
     pub(crate) fn coverage_warnings(&self, bundled: &BTreeSet<FileId>) -> Vec<Diagnostic> {
         coverage_warnings(
-            self.mir,
             self.hir,
             &self.analysis.borrows,
             &self.analysis.effects,
@@ -121,17 +121,11 @@ pub(crate) fn analyze(
     symbols: &Interner,
     external: &[SummaryReport],
     sources: &crate::source::SourceMap,
+    lifetime: ReportLifetime,
+    borrow_check: BorrowCheck<'_>,
 ) -> Result<Analysis, AnalysisError> {
-    analyze_bound(
-        mir,
-        hir,
-        symbols,
-        external,
-        sources,
-        BorrowCheck::Shared,
-        ReportLifetime::Detached,
-    )
-    .map(BoundAnalysis::into_analysis)
+    analyze_bound(mir, hir, symbols, external, sources, borrow_check, lifetime)
+        .map(BoundAnalysis::into_analysis)
 }
 
 pub(crate) fn analyze_for_frames<'a>(
@@ -158,7 +152,7 @@ pub(crate) fn analyze_bound<'a>(
     symbols: &Interner,
     external: &[SummaryReport],
     sources: &crate::source::SourceMap,
-    borrow_check: BorrowCheck,
+    borrow_check: BorrowCheck<'_>,
     lifetime: ReportLifetime,
 ) -> Result<BoundAnalysis<'a>, AnalysisError> {
     let drops = drop::elaborate_validated(mir, hir).map_err(drop_error)?;
@@ -167,6 +161,7 @@ pub(crate) fn analyze_bound<'a>(
     let borrows = match borrow_check {
         BorrowCheck::Shared => borrow::analyze_validated(mir, hir, external),
         BorrowCheck::Separate => borrow::analyze_memoized(mir, hir, external, None),
+        BorrowCheck::Handoff(handoff) => borrow::analyze_with_handoff(mir, hir, external, handoff),
     };
     let analysis = finish(
         mir,
@@ -218,9 +213,19 @@ fn finish(
     let Checks {
         drops,
         effects,
-        borrows,
+        mut borrows,
     } = checks;
-    check_borrow_budget(&borrows, hir, symbols)?;
+    refine_borrow_diagnostics(
+        &mut borrows,
+        mir,
+        hir,
+        &crate::mono::Context {
+            symbols,
+            sources,
+            external,
+        },
+        None,
+    )?;
     let modular = crate::modular::analyze(mir, hir, &borrows, &effects);
     let contracts =
         crate::contracts::analyze(mir, hir, symbols, sources, external).map_err(contract_error)?;
@@ -244,23 +249,25 @@ fn finish(
     })
 }
 
-pub(super) fn check_borrow_budget(
-    borrows: &borrow::Report,
+pub(super) fn refine_borrow_diagnostics(
+    borrows: &mut borrow::Report,
+    mir: &Program,
     hir: &hir::Program,
-    symbols: &Interner,
+    context: &crate::mono::Context<'_>,
+    references: Option<&super::references::ProgramReferences>,
 ) -> Result<(), AnalysisError> {
-    if let Some(diagnostic) = borrows.limit_diagnostic(hir, symbols) {
+    if let Some(diagnostic) = borrows.limit_diagnostic(hir, context.symbols) {
         return Err(AnalysisError {
             code: diagnostic.code,
             message: diagnostic.message,
             span: Some(diagnostic.primary),
         });
     }
+    borrows.refine_diagnostics(mir, hir, context, references);
     Ok(())
 }
 
 pub(crate) fn coverage_warnings(
-    mir: &Program,
     hir: &hir::Program,
     borrows: &borrow::Report,
     effects: &effects::Report,
@@ -276,21 +283,20 @@ pub(crate) fn coverage_warnings(
         .then_some(definition.span)
     };
     let mut warnings = Vec::new();
-    let mut bodies = None;
     for function in &borrows.functions {
-        if user_body(function.definition).is_none() || function.gaps.is_empty() {
+        if user_body(function.definition).is_none()
+            || function.gaps.is_empty()
+            || borrows.has_specialized_diagnostics(function.definition)
+        {
             continue;
         }
-        let body = bodies
-            .get_or_insert_with(|| {
-                mir.functions
-                    .iter()
-                    .map(|body| (body.definition, body))
-                    .collect::<HashMap<_, _>>()
-            })
-            .get(&function.definition)
-            .copied();
-        if let Some(gap) = coverage_gap(&function.gaps, body) {
+        if let Some(gap) = function.gaps.iter().find(|gap| {
+            !gap.deferred_to_specialization
+                && !matches!(
+                    gap.kind,
+                    borrow::GapKind::ResourceLimit | borrow::GapKind::RawPointer
+                )
+        }) {
             report(
                 &mut warnings,
                 Diagnostic::warning("W-MIR-BORROW-COVERAGE", gap.kind.message(), gap.span),
@@ -313,38 +319,6 @@ pub(crate) fn coverage_warnings(
     }
     warnings.sort_by_key(|warning| (warning.primary.file, warning.primary.start, warning.code));
     warnings
-}
-
-fn coverage_gap<'a>(
-    gaps: &'a [borrow::Gap],
-    body: Option<&super::Body>,
-) -> Option<&'a borrow::Gap> {
-    let mut deferred = None;
-    gaps.iter().find(|gap| match gap.kind {
-        borrow::GapKind::ResourceLimit | borrow::GapKind::RawPointer => false,
-        borrow::GapKind::CallReferenceEffects => !deferred
-            .get_or_insert_with(|| deferred_calls(body))
-            .contains(&gap.span),
-        _ => true,
-    })
-}
-
-fn deferred_calls(body: Option<&super::Body>) -> HashSet<Span> {
-    use super::Terminator;
-    use crate::types::GenericArg;
-    // Reference summaries of generic or dynamic calls can be completed
-    // during native specialization. Keep these template gaps in MIR dumps.
-    body.into_iter()
-        .flat_map(|body| &body.blocks)
-        .filter(|block| match &block.terminator {
-            Terminator::DynCall { .. } => true,
-            Terminator::Call { type_arguments, .. } => type_arguments
-                .iter()
-                .any(|argument| !matches!(argument, GenericArg::Lifetime(_))),
-            _ => false,
-        })
-        .map(|block| block.span)
-        .collect()
 }
 
 pub(super) fn contract_error(error: crate::contracts::AnalysisError) -> AnalysisError {

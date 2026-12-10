@@ -18,10 +18,13 @@ use crate::{
 use standard_dependencies::{Dependency, StandardDependencies};
 use std::{collections::BTreeSet, path::PathBuf, time::Instant};
 
+const SOURCE_CHECKED: u8 = 1 << 3;
+
 pub(super) struct Unit {
     pub object: PackageObject,
     pub instances: BTreeSet<Request>,
     pub standard: u8,
+    pub source_check_clean: bool,
 }
 
 struct Slot<'a> {
@@ -34,15 +37,16 @@ struct Slot<'a> {
 impl Slot<'_> {
     fn read(&self, session: &PackageSession<'_>) -> Option<Unit> {
         let record = Action::read(&self.path, self.key)?;
-        let (&standard, data) = record.data.split_first()?;
-        if standard & !Library::ALL_FLAGS != 0 {
+        let (&flags, data) = record.data.split_first()?;
+        if flags & !(Library::ALL_FLAGS | SOURCE_CHECKED) != 0 {
             return None;
         }
         let instances = self.dependencies(data)?;
         Some(Unit {
             object: session.object(&self.name, record.object)?,
             instances: generics::decode(instances)?,
-            standard,
+            standard: flags & Library::ALL_FLAGS,
+            source_check_clean: flags & SOURCE_CHECKED != 0,
         })
     }
 
@@ -68,7 +72,7 @@ impl Slot<'_> {
             return;
         };
         let mut data = Vec::with_capacity(3 + 34 * dependencies.len() + instances.len());
-        data.push(unit.standard);
+        data.push(unit.standard | (u8::from(unit.source_check_clean) * SOURCE_CHECKED));
         data.extend_from_slice(&count.to_le_bytes());
         for (index, digest) in dependencies {
             data.extend_from_slice(&index.to_le_bytes());

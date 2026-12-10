@@ -29,4 +29,4 @@ npm ci
 npm run package
 ```
 
-The resulting `cavo-0.2.2.vsix` can be installed from the Extensions view or with `code --install-extension cavo-0.2.2.vsix`.
+The resulting `cavo-0.2.3.vsix` can be installed from the Extensions view or with `code --install-extension cavo-0.2.3.vsix`.

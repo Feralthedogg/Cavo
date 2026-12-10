@@ -104,6 +104,67 @@ fn sdk() -> Option<PathBuf> {
 }
 
 #[test]
+fn managed_run_exports_a_bounded_task_trace() {
+    if llvm().is_none() || sdk().is_none() {
+        return;
+    }
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.0.join("app.cavo"),
+        r#"
+        i32 work(i32 input) { return input + 1; }
+        i32 main() {
+            i32 result = 0;
+            for (i32 n = 0; n < 300; n += 1) {
+                scope {
+                    match (spawn work(n)) {
+                        .Ok(task) => {
+                            match (task.join()) {
+                                .Ok(value) => { result = value; },
+                                _ => { return 1; },
+                            }
+                        },
+                        .Err(_) => { return 2; },
+                    }
+                }
+            }
+            return result - 258;
+        }
+        "#,
+    )
+    .unwrap();
+    let trace = "작업.cavotrace";
+    let arguments = ["run", "-O2", "--trace", trace, "app.cavo"];
+    let plain = fixture.run(&["run", "-O2", "app.cavo"]);
+    assert_eq!(plain.status.code(), Some(42), "{plain:?}");
+    let traced = fixture.run(&arguments);
+    assert_eq!(traced.status.code(), Some(42), "{traced:?}");
+    assert_eq!(traced.stdout, plain.stdout);
+    assert_eq!(traced.stderr, plain.stderr);
+
+    let summary = fixture.run(&["trace", trace]);
+    assert!(summary.status.success(), "{summary:?}");
+    let summary = String::from_utf8(summary.stdout).unwrap();
+    assert!(summary.contains("image sha256:") && summary.contains("  state "));
+    let path = fixture.0.join(trace);
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("\"to\":\"DEAD\""));
+    assert!(
+        saved
+            .lines()
+            .any(|line| line.contains("\"dropped\":") && !line.ends_with("\"dropped\":0}"))
+    );
+    assert_eq!(fixture.run(&arguments).status.code(), Some(125));
+    assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+
+    let (truncated, _) = saved.trim_end().rsplit_once('\n').unwrap();
+    fs::write(path, format!("{truncated}\n")).unwrap();
+    let broken = fixture.run(&["trace", trace]);
+    assert_eq!(broken.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&broken.stderr).contains("E-TRACE-INPUT"));
+}
+
+#[test]
 fn managed_native_build_qualifies_alternate_instruction_selectors() {
     if llvm().is_none() || sdk().is_none() {
         return;

@@ -21,7 +21,7 @@ pub(super) struct Publisher {
 }
 
 enum Published {
-    Open,
+    Open { nonempty_version: Option<i64> },
     Closed(String),
 }
 
@@ -39,11 +39,7 @@ impl Publisher {
                 continue;
             };
             self.pending.remove(&uri);
-            if !projects.waiting_for(&uri) {
-                let diagnostics = collect(projects.analyses(&uri));
-                publish(output, &uri, Some(document.version), &diagnostics)?;
-                self.published.insert(uri, Published::Open);
-            }
+            self.publish_open(uri, document.version, projects, output)?;
         }
         if self.pending.is_empty() {
             return Ok(());
@@ -55,6 +51,36 @@ impl Publisher {
         Ok(())
     }
 
+    fn publish_open(
+        &mut self,
+        uri: String,
+        version: i64,
+        projects: &Projects,
+        output: &mut dyn Write,
+    ) -> io::Result<()> {
+        if projects.waiting_for(&uri) {
+            return Ok(());
+        }
+        // A preview can omit MIR findings for an untouched buffer. Keep its
+        // last report until the pending check can replace it.
+        let same_version = matches!(
+            self.published.get(&uri),
+            Some(Published::Open { nonempty_version: Some(previous) }) if *previous == version
+        );
+        if same_version && projects.waiting_for_idle(&uri) {
+            return Ok(());
+        }
+        let diagnostics = collect(projects.analyses(&uri));
+        publish(output, &uri, Some(version), &diagnostics)?;
+        self.published.insert(
+            uri,
+            Published::Open {
+                nonempty_version: (!diagnostics.is_empty()).then_some(version),
+            },
+        );
+        Ok(())
+    }
+
     pub fn close(
         &mut self,
         uri: &str,
@@ -62,7 +88,12 @@ impl Publisher {
         output: &mut dyn Write,
     ) -> io::Result<()> {
         self.pending.remove(uri);
-        self.published.insert(uri.to_owned(), Published::Open);
+        self.published.insert(
+            uri.to_owned(),
+            Published::Open {
+                nonempty_version: None,
+            },
+        );
         self.publish_closed(uri.to_owned(), projects, projects.open_workspaces(), output)
     }
 
@@ -77,7 +108,8 @@ impl Publisher {
         // still replaces the open buffer's diagnostics with its disk view.
         let previous = self.published.get(&uri);
         if projects.waiting_for(&uri)
-            || (!matches!(previous, Some(Published::Open)) && projects.waiting_for_idle(&uri))
+            || (!matches!(previous, Some(Published::Open { .. }))
+                && projects.waiting_for_idle(&uri))
         {
             self.pending.insert(uri);
             return Ok(());

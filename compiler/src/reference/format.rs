@@ -1,7 +1,7 @@
 //! Independent host-formatting oracle. It uses Rust's numeric formatter rather
 //! than the runtime's decimal multiplication and rounding-interval search.
 use super::*;
-use cavo_compiler::syntax::format::{Alignment, Kind, Sign, Spec, ValueClass};
+use crate::syntax::format::{Alignment, Kind, Sign, Spec, ValueClass};
 
 struct Core {
     bytes: Vec<u8>,

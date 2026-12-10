@@ -114,6 +114,37 @@ fn generic_bound_calls_preserve_the_declared_trait_witness() {
 }
 
 #[test]
+fn transfer_bounds_instantiate_record_and_enum_payload_fields() {
+    const DECLARATIONS: &str = r#"
+        @lang(send) trait Send {}
+        @lang(sync) trait Sync {}
+        @lang(task_transfer) trait TaskTransfer {}
+        @lang(suspend_safe) trait SuspendSafe {}
+        struct Entry<T> { T value; }
+        enum Positional<T> { Empty, Item(Entry<T>) }
+        enum Named<T> { Empty, Item { Entry<T> entry; } }
+        void transfer<T: Send + Sync + TaskTransfer + SuspendSafe>(T value) {}
+    "#;
+    for aggregate in ["Entry", "Positional", "Named"] {
+        typed(&format!(
+            "{DECLARATIONS} void use_entry({aggregate}<i32> item) {{ transfer(move item); }}"
+        ));
+        let mut compilation = parse(&format!(
+            "{DECLARATIONS} void use_entry({aggregate}<ptr<i32>> item) {{ transfer(move item); }}"
+        ));
+        assert!(compilation.check_types().is_none(), "accepted {aggregate}");
+        assert!(
+            compilation
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "E-TRAIT-BOUND"),
+            "{aggregate}: {:#?}",
+            compilation.diagnostics
+        );
+    }
+}
+
+#[test]
 fn missing_wrong_and_overlapping_implementations_are_rejected() {
     for source in [
         "trait Read { i32 read(&self); } struct Cell {} impl Read for Cell {}",

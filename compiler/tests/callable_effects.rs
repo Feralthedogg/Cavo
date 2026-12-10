@@ -223,6 +223,204 @@ fn typed_drop_descriptors_are_not_permission_for_unrelated_effects() {
 }
 
 #[test]
+fn callable_drop_descriptors_normalize_associated_types() {
+    accepted(
+        r#"
+        trait Shape { type Value; }
+        struct Key {}
+        impl Shape for Key { type Value = i32; }
+        type Callback<T: Shape> = fn() -> i32 @effects(drop(Shape::Value<T>)) @bounded;
+
+        @effects() @bounded i32 answer() { return 42; }
+        i32 main() {
+            Callback<Key> callback = answer;
+            fn() -> i32 @effects() @bounded pure = callback;
+            return pure();
+        }
+        "#,
+    );
+    rejected(
+        r#"
+        @lang(drop) trait Drop { void drop(&mut self); }
+        struct Resource { i32 value; }
+        impl Drop for Resource {
+            @effects(write_memory) @bounded void drop(&mut self) { self.value = 1; }
+        }
+        trait Shape { type Value; }
+        struct Key {}
+        impl Shape for Key { type Value = Resource; }
+        type Callback<T: Shape> = fn() -> i32 @effects(drop(Shape::Value<T>)) @bounded;
+        void takes_pure(Callback<Key> callback) {
+            fn() -> i32 @effects() @bounded pure = callback;
+        }
+        "#,
+        "E-EFFECT-CONVERSION",
+    );
+}
+
+#[test]
+fn callable_drop_descriptors_evaluate_concrete_const_arguments() {
+    let prelude = r#"
+        const usize twice(usize n) { return n * 2; }
+        struct Resource { i32 value; }
+        type Callback<const usize N> = fn() -> i32 @effects(drop(Resource[twice(N)])) @bounded;
+    "#;
+    accepted(&format!(
+        r#"{prelude}
+        type Expected = fn() -> i32 @effects(drop(Resource[4])) @bounded;
+        @effects() @bounded i32 answer() {{ return 42; }}
+        i32 main() {{
+            Callback<2> callback = answer;
+            Expected fixed = callback;
+            return fixed();
+        }}
+        "#,
+    ));
+    let overflow = format!("{prelude} void bad(Callback<18446744073709551615> callback) {{}}");
+    rejected(&overflow, "E-CONST-EVAL");
+    rejected(
+        &overflow.replace("drop(Resource[", "drop(i32["),
+        "E-CONST-EVAL",
+    );
+}
+
+#[test]
+fn declared_concrete_drop_rows_refine_callable_types_in_both_directions() {
+    accepted(
+        r#"
+        @lang(drop) trait Drop { void drop(&mut self); }
+        struct Resource { i32 value; }
+        impl Drop for Resource {
+            @effects(write_memory) @bounded void drop(&mut self) { self.value = 1; }
+        }
+        trait Shape { type Value; }
+        struct Key {}
+        impl Shape for Key { type Value = Resource; }
+        const usize twice(usize n) { return n * 2; }
+        type Callback<T: Shape, const usize N> =
+            fn() -> void @effects(drop(Shape::Value<T>[twice(N)])) @bounded;
+        void convert(fn() -> void @effects(write_memory) @bounded action) {
+            Callback<Key, 2> inferred = action;
+            fn() -> void @effects(write_memory) @bounded fixed = inferred;
+        }
+        @effects(E) @bounded
+        void apply<T: Shape, const usize N, effect E>(fn() -> void @effects(E) @bounded action)
+            where E: effect(drop(Shape::Value<T>[twice(N)])) {
+            action();
+        }
+        void call(fn() -> void @effects(write_memory) @bounded action) {
+            apply::<Key, 3, effect(write_memory)>(action);
+        }
+        "#,
+    );
+    rejected(
+        r#"
+        @lang(drop) trait Drop { void drop(&mut self); }
+        struct Resource { i32 value; }
+        impl Drop for Resource { void drop(&mut self) { self.value = 1; } }
+        void convert(fn() -> void @effects(ffi) @bounded action) {
+            fn() -> void @effects(drop(Resource)) @bounded unproven = action;
+        }
+        "#,
+        "E-EFFECT-CONVERSION",
+    );
+}
+
+#[test]
+fn inherited_drop_effects_only_supply_an_upper_bound() {
+    let owner = r#"
+        struct Resource { i32 value; }
+        impl Drop for Resource { void drop(&mut self) { self.value = 1; } }
+    "#;
+    for (body, expected) in [
+        (
+            r#"void convert(fn() -> void @effects(ffi) @bounded action) {
+                fn() -> void @effects(drop(Resource)) @bounded unproven = action;
+            }"#,
+            "E-EFFECT-CONVERSION",
+        ),
+        (
+            r#"@effects(drop(Resource)) @bounded
+            void bad(fn() -> void @effects(ffi) @bounded action) { action(); }"#,
+            "E-EFFECT-REFINE",
+        ),
+    ] {
+        let mut c = Compilation::with_std();
+        let file = c
+            .sources
+            .add("inherited-drop.cavo", format!("{owner}\n{body}"))
+            .unwrap();
+        c.parse(file);
+        assert!(c.check_mir().is_none());
+        assert!(
+            c.diagnostics.iter().any(|d| d.code == expected),
+            "{:#?}",
+            c.diagnostics
+        );
+    }
+}
+
+#[test]
+fn array_drop_rows_keep_the_element_effect_even_at_zero_length() {
+    let source = r#"
+        @lang(drop) trait Drop { void drop(&mut self); }
+        struct Resource { i32 value; }
+        impl Drop for Resource {
+            @effects(write_memory) @bounded void drop(&mut self) { self.value = 1; }
+        }
+        type Element<T> = fn() -> void @effects(drop(T)) @bounded;
+        type Array<T, const usize N> = fn() -> void @effects(drop(T[N])) @bounded;
+        @effects(drop(T[N])) @bounded void dispose<T, const usize N>(T[N] values) {}
+        Array<T, N> forward<T, const usize N>(Element<T> action) { return action; }
+        void verify(Element<Resource> action) {
+            auto zero = forward::<Resource, 0>(action);
+            Element<Resource> preserved = zero;
+        }
+    "#;
+    accepted(source);
+    rejected(
+        &source.replace(
+            "Element<Resource> preserved",
+            "fn() -> void @effects() @bounded preserved",
+        ),
+        "E-EFFECT-CONVERSION",
+    );
+}
+
+#[test]
+fn callable_drop_descriptors_report_recursive_associated_types() {
+    rejected(
+        r#"
+        trait Maker { type Hook; }
+        struct Key {}
+        impl Maker for Key {
+            type Hook = fn() -> i32 @effects(drop(Maker::Hook<Key>)) @bounded;
+        }
+        "#,
+        "E-ASSOCIATED-TYPE",
+    );
+}
+
+#[test]
+fn instantiated_drop_rows_are_used_for_calls_and_specialized_function_values() {
+    accepted(
+        r#"
+        trait Shape { type Value; }
+        struct Key {}
+        impl Shape for Key { type Value = i32; }
+        @effects(drop(Shape::Value<T>)) @bounded
+        i32 answer<T: Shape>(&T source) { return 42; }
+
+        @effects() @bounded i32 direct() { return answer(&Key {}); }
+        i32 main() {
+            fn(&Key) -> i32 @effects() @bounded callback = answer::<Key>;
+            return direct() + callback(&Key {}) - 42;
+        }
+        "#,
+    );
+}
+
+#[test]
 fn effect_value_aliases_substitute_and_canonicalize_argument_rows() {
     accepted(
         "struct G<effect E> {} type A<effect E> = for<'a> fn(G<effect(E)>) -> void; type Outer = for<'b> fn(A<effect(drop(&'b i32))>) -> void; type Expected = for<'b> fn(for<'a> fn(G<effect(drop(&'b i32))>) -> void) -> void; Expected identity(Outer value) { return value; }",
@@ -365,6 +563,19 @@ fn closure_suffix_rows_check_the_hidden_entry_and_adapters() {
     );
     rejected(
         "void f() { auto op = []() -> void @effects() @bounded { while (true) {} }; op(); }",
+        "E-EFFECT-REFINE",
+    );
+}
+
+#[test]
+fn closure_adapters_keep_symbolic_rows_and_their_own_fixed_effects() {
+    accepted(
+        "i32 f<effect E>() { auto op = []() -> i32 @effects(E) @bounded { return 42; }; return op(); }
+         i32 main() { return f::<effect(panic)>() - 42; }",
+    );
+    rejected(
+        "@effects(panic) @bounded i32 callee() { return 42; }
+         @effects(panic) @bounded i32 caller() { return callee(); }",
         "E-EFFECT-REFINE",
     );
 }

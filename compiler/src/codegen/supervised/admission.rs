@@ -23,7 +23,7 @@ impl Emitter<'_, '_> {
             .line(format!("store ptr {job},ptr {bundle},align 1"));
         let slot = self.ir.offset(&bundle, layout.fields[1].offset);
         self.copy_operand(&slot, &args[2], input)?;
-        let dispatcher = self.supervised_dispatch(job_ty)?;
+        let dispatcher = self.child_dispatch(job_ty, 1)?;
         let entry = self.child_entry(
             &dispatcher,
             layout.environment,
@@ -109,31 +109,6 @@ impl Emitter<'_, '_> {
             alignment: 8.max(a.alignment).max(t.alignment),
         })
     }
-    fn supervised_dispatch(&mut self, job_ty: TyId) -> Result<String, Error> {
-        let name = format!("@__cavo_supervised_{}", self.module.children);
-        let targets = self.function_targets(job_ty)?;
-        let mut ir = ir::Writer::new();
-        let callee = ir.temp("load ptr,ptr %job,align 1".into());
-        for definition in targets {
-            let function = self.module.function(definition);
-            let matches = ir.temp(format!("icmp eq ptr {callee},{function}"));
-            let yes = ir.fresh("call");
-            let next = ir.fresh("next");
-            ir.line(format!("br i1 {matches},label %{yes},label %{next}"));
-            ir.start(&yes);
-            let status = ir.temp(format!(
-                "call i32 {function}(ptr %context,ptr %out,ptr %input)"
-            ));
-            ir.line(format!("ret i32 {status}"));
-            ir.start(&next);
-        }
-        self.module.abort(&mut ir)?;
-        writeln!(self.module.output,
-            "define internal i32 {name}(ptr %context,ptr %out,ptr %job,ptr %input) #0 {{\nentry:\n{}{}}}\n",
-            ir.allocations,ir.text,
-        ).unwrap();
-        Ok(name)
-    }
     fn supervised_lease(&mut self, c: &str, lease: &str, failed: &str) -> Result<(), Error> {
         self.module.runtime_import(
             "cavo_rt_supervised_enter",
@@ -190,34 +165,11 @@ impl Emitter<'_, '_> {
         let domain_slot = self.ir.offset(&r.record, CANCELLED + 24);
         self.ir
             .line(format!("store ptr {domain},ptr {domain_slot},align 8"));
-        let options = self.ir.alloca(SPAWN_OPTIONS, 8);
-        self.module.declare(
-            "llvm.memset.p0.i64",
-            "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)".into(),
-        )?;
-        self.ir.line(format!(
-            "call void @llvm.memset.p0.i64(ptr {options},i8 0,i64 {SPAWN_OPTIONS},i1 false)"
-        ));
-        self.ir.line(format!(
-            "store i32 {TASK_CLASS_DEFAULT},ptr {options},align 8"
-        ));
-        let unlimited = self.ir.temp(format!("icmp eq i64 {deadline},-1"));
-        let disabled = self
-            .ir
-            .temp(format!("select i1 {unlimited},i64 0,i64 {deadline}"));
-        let slot = self.ir.offset(&options, 16);
-        self.ir
-            .line(format!("store i64 {disabled},ptr {slot},align 8"));
-        let slot = self.ir.offset(&options, 24);
-        self.ir
-            .line(format!("store ptr {},ptr {slot},align 8", r.token));
         let executor_slot = self.ir.offset(c, SUPERVISOR_EXECUTOR);
         let executor = self
             .ir
             .temp(format!("load ptr,ptr {executor_slot},align 8"));
-        let slot = self.ir.offset(&options, 32);
-        self.ir
-            .line(format!("store ptr {executor},ptr {slot},align 8"));
+        let options = self.spawn_options(&r.token, deadline, &executor);
         let group = self.supervisor_group(c);
         let task = self.admission_attempts(&group, entry, &r.record, &options, failed)?;
         let slot = self.ir.offset(&r.record, TASK);

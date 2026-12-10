@@ -165,17 +165,7 @@ impl Context<'_> {
             })
         };
         if !effects.bounded {
-            let extra = [
-                crate::mir::effects::Effect::Poll,
-                crate::mir::effects::Effect::Cancel,
-            ];
-            if let Some(row) = effects.row {
-                let mut row = self.program.types.effect_row(row).clone();
-                row.fixed.extend(extra);
-                effects.row = Some(self.program.types.intern_effect_row(row));
-            } else {
-                effects.upper.extend(extra);
-            }
+            effects.include_checkpoint(&mut self.program.types);
         }
         let mut contract = crate::modular::Contract::conservative(span);
         contract.affinity = effects.execution == crate::types::ExecutionClass::ThreadBound;

@@ -8,6 +8,8 @@ use std::{
 
 mod edit;
 pub(crate) use edit::EditBuffer;
+mod file_cache;
+pub(crate) use file_cache::FileCache;
 pub(crate) mod changes;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

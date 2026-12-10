@@ -64,6 +64,25 @@ fn compile(graph: &packages::Graph) -> Compilation {
 }
 
 #[test]
+fn package_sources_enforce_the_byte_limit_without_truncation() {
+    let project = Project::new();
+    project.setup("pub");
+    let path = "lib/src/lib.cavo";
+    let mut text = "é".repeat(512 * 1024);
+    project.put(path, &text);
+    let graph = packages::resolve(&project.manifest(), false, true).unwrap();
+    assert_eq!(graph.packages[0].sources[0].text, text);
+
+    text.push('\n');
+    project.put(path, &text);
+    let error = packages::resolve(&project.manifest(), false, true).unwrap_err();
+    assert!(
+        error.ends_with("lib.cavo exceeds its byte limit"),
+        "{error}"
+    );
+}
+
+#[test]
 fn path_packages_have_stable_namespaces_and_content_pinned_locks() {
     let project = Project::new();
     project.setup("pub");
@@ -97,6 +116,121 @@ fn path_packages_have_stable_namespaces_and_content_pinned_locks() {
 }
 
 #[test]
+fn editing_a_public_task_adapter_invalidates_the_callers_join_proof() {
+    let project = Project::new();
+    project.setup("pub");
+    let adapter = r#"
+        module math;
+        import std::task;
+        @effects(park, poll, cancel)
+        pub void wait<'scope>(task::Task<'scope, i32> child) { _ = child.join(); }
+    "#;
+    project.put("lib/src/lib.cavo", adapter);
+    project.put(
+        "app/src/main.cavo",
+        r#"
+        module app;
+        import library::math;
+        i32 child(&mut i32 n) { *n = 7; return *n; }
+        i32 main() {
+            i32 n = 0;
+            scope {
+                match (spawn child(&mut n)) {
+                    .Ok(child) => { math::wait(move child); n = 42; },
+                    .Err(_) => {},
+                }
+            }
+            return n - 42;
+        }
+        "#,
+    );
+    let check = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_cavoite"))
+            .args(["check", "--offline", "--manifest-path"])
+            .arg(project.manifest())
+            .output()
+            .unwrap()
+    };
+    for _ in 0..2 {
+        let output = check();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    project.put(
+        "lib/src/lib.cavo",
+        &adapter.replace("_ = child.join();", "child.ignore_result();"),
+    );
+    let output = check();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("E-BORROW-CONFLICT"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn dependency_checks_public_field_stores_with_distinct_lifetimes() {
+    let project = Project::new();
+    project.setup("pub");
+    let library = r#"
+        module math;
+        pub struct Pair<'a, 'b> { pub &'a i32 long_r; pub &'b i32 short_r; }
+        @effects(write_memory) @bounded
+        pub void retarget<'a, 'b>(&mut Pair<'a, 'b> pair) BOUND {
+            pair.long_r = pair.short_r;
+        }
+    "#;
+    project.put(
+        "app/src/main.cavo",
+        r#"
+        module app;
+        import library::math;
+        i32 main() {
+            i32 old = 1;
+            i32 next = 2;
+            auto pair = math::Pair { long_r: &old, short_r: &next };
+            math::retarget(&mut pair);
+            return *pair.long_r - 2;
+        }
+        "#,
+    );
+    let check = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_cavoite"))
+            .args([
+                "check",
+                "--offline",
+                "--deny-local-assume",
+                "--manifest-path",
+            ])
+            .arg(project.manifest())
+            .output()
+            .unwrap()
+    };
+    project.put(
+        "lib/src/lib.cavo",
+        &library.replace("BOUND", "where 'b: 'a"),
+    );
+    for _ in 0..2 {
+        let output = check();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    project.put("lib/src/lib.cavo", &library.replace("BOUND", ""));
+    let output = check();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("E-REGION-RETURN"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn package_visibility_does_not_leak_through_dependency_aliases() {
     for visibility in ["", "pub(package)"] {
         let project = Project::new();
@@ -112,6 +246,166 @@ fn package_visibility_does_not_leak_through_dependency_aliases() {
             compilation.diagnostics
         );
     }
+}
+
+#[test]
+fn nested_import_aliases_report_the_namespace_separator() {
+    let project = Project::new();
+    project.setup("pub");
+    for suffix in ["extra", "extra::nested::branch::leaf"] {
+        project.put(
+            "lib/src/extra.cavo",
+            &format!("module math::{suffix}; @effects() pub i32 answer() {{ return 42; }}"),
+        );
+        let source = format!(
+            "module app; import library::math; i32 main() {{ return math::{suffix}.answer(); }}"
+        );
+        project.put("app/src/main.cavo", &source);
+        let graph = packages::resolve(&project.manifest(), false, true).unwrap();
+        let compilation = compile(&graph);
+        let [diagnostic] = compilation.diagnostics.as_slice() else {
+            panic!("{:#?}", compilation.diagnostics);
+        };
+        assert_eq!(diagnostic.code, "E-NAME-SEPARATOR");
+        let rendered = diagnostic.render(&compilation.sources);
+        assert!(
+            rendered.contains(&format!("write `math::{suffix}::answer`")),
+            "{rendered}"
+        );
+
+        project.put("app/src/main.cavo", &source.replace(".answer", "::answer"));
+        let graph = packages::resolve(&project.manifest(), false, true).unwrap();
+        let fixed = compile(&graph);
+        assert!(fixed.diagnostics.is_empty(), "{:#?}", fixed.diagnostics);
+    }
+}
+
+#[test]
+fn matching_dependency_and_import_names_survive_cached_generic_interfaces() {
+    let project = matching_import_project("math3d");
+    let command = |mode| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_cavoite"));
+        command
+            .args([mode, "--offline", "--no-std", "--manifest-path"])
+            .arg(project.manifest())
+            .env("CAVO_CACHE_TRACE", "1")
+            .env_remove("CAVO_NO_INCREMENTAL");
+        command
+    };
+    let first = command("check").output().unwrap();
+    let log = String::from_utf8(first.stderr).unwrap();
+    assert!(
+        first.status.success() && log.contains("bridge checked"),
+        "{log}"
+    );
+    let cached = command("check").output().unwrap();
+    let log = String::from_utf8(cached.stderr).unwrap();
+    assert!(
+        cached.status.success() && log.contains("whole-graph check hit"),
+        "{log}"
+    );
+    project.put(
+        "app/src/main.cavo",
+        "module app; import wrapped::api; i32 main() { return api::score::<42>() + 0; }",
+    );
+    let edited = command("check").output().unwrap();
+    let log = String::from_utf8(edited.stderr).unwrap();
+    assert!(
+        edited.status.success() && log.contains("bridge hit (") && log.contains("app checked"),
+        "{log}"
+    );
+    let whole = command("check")
+        .env("CAVO_NO_INCREMENTAL", "1")
+        .output()
+        .unwrap();
+    assert!(
+        whole.status.success(),
+        "{}",
+        String::from_utf8_lossy(&whole.stderr)
+    );
+
+    let native = command("run")
+        .args(["--runtime=none", "-O2"])
+        .output()
+        .unwrap();
+    let log = String::from_utf8(native.stderr).unwrap();
+    if std::env::var_os("CAVO_NATIVE_REQUIRED").is_some()
+        || !["E-LLVM-TOOLS", "E-LLVM-VERSION"]
+            .iter()
+            .any(|code| log.contains(code))
+    {
+        assert_eq!(native.status.code(), Some(42), "{log}");
+    }
+}
+
+#[test]
+fn a_matching_dependency_alias_still_requires_an_explicit_import_in_scope() {
+    let project = matching_import_project("mem");
+    // The ordinary bundled alias for std::mem does not claim the package name.
+    project.put(
+        "bridge/src/isolated.cavo",
+        "module isolated; usize test() { return mem::size_of::<u8>(); }",
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cavoite"))
+        .args(["check", "--offline", "--manifest-path"])
+        .arg(project.manifest())
+        .output()
+        .unwrap();
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{log}");
+    assert!(log.contains("unknown name 'mem::size_of'"), "{log}");
+    assert!(!log.contains("__cavo_pkg_"), "{log}");
+}
+
+fn matching_import_project(name: &str) -> Project {
+    let project = Project::new();
+    project.put("app/Cavo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nwrapped = { path = \"../bridge\" }\n");
+    project.put(
+        "app/src/main.cavo",
+        "module app; import wrapped::api; i32 main() { return api::score::<42>(); }",
+    );
+    project.put("bridge/Cavo.toml", &format!("[package]\nname = \"bridge\"\nversion = \"0.1.0\"\n[dependencies]\n{name} = {{ path = \"../lib\" }}\n"));
+    project.put(
+        "bridge/src/imports.cavo",
+        &format!("module api; import {name}::{name};"),
+    );
+    project.put(
+        "bridge/src/lib.cavo",
+        &format!(
+            r#"
+        module api;
+        @effects({name}::Quiet) @bounded pub i32 score<const usize N>() {{
+            if ({name}::value() == 2 && {name}::{name}::value() == 5
+                && {name}::nested() == 7 && {name}::Vector::width() == 3 && N == 42) {{
+                return 42;
+            }}
+            return 1;
+        }}
+    "#
+        ),
+    );
+    project.put(
+        "lib/Cavo.toml",
+        &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+    );
+    project.put(
+        "lib/src/root.cavo",
+        "@effects() @bounded pub i32 value() { return 2; } i32 nested() { return 1; }",
+    );
+    project.put(
+        "lib/src/lib.cavo",
+        &format!(
+            r#"
+        module {name};
+        pub effect Quiet = effect();
+        @effects() @bounded pub i32 value() {{ return 5; }}
+        @effects() @bounded pub i32 nested() {{ return 7; }}
+        pub struct Vector {{}}
+        impl Vector {{ @effects() @bounded pub i32 width() {{ return 3; }} }}
+    "#
+        ),
+    );
+    project
 }
 
 #[test]
@@ -385,10 +679,7 @@ fn compact_package_headers_cut_off_private_builds_and_recover_corruption() {
         "{first}"
     );
     let (success, warm) = check();
-    assert!(
-        success && warm.contains("library hit") && warm.contains("app hit"),
-        "{warm}"
-    );
+    assert!(success && warm.contains("whole-graph check hit"), "{warm}");
     project.put("lib/src/lib.cavo", &library("return 13;", "i32"));
     let (success, private) = check();
     assert!(
@@ -403,11 +694,23 @@ fn compact_package_headers_cut_off_private_builds_and_recover_corruption() {
     let bytes = std::fs::read(&cached).unwrap();
     assert_eq!(&bytes[..5], b"CAVI\x01");
     std::fs::write(&cached, &bytes[..bytes.len() / 2]).unwrap();
+    let (success, exact) = check();
+    assert!(
+        success && exact.contains("whole-graph check hit"),
+        "{exact}"
+    );
+
+    // A root edit requires the library interface at its existing source key.
+    project.put(
+        "app/src/main.cavo",
+        "module app; import library::math; i32 main() { return math::value() + 1; }",
+    );
     let (success, recovered) = check();
     assert!(
-        success && recovered.contains("library checked") && recovered.contains("app hit"),
+        success && recovered.contains("library checked") && recovered.contains("app checked"),
         "{recovered}"
     );
+    assert_eq!(std::fs::read(&cached).unwrap(), bytes);
     project.put("lib/src/lib.cavo", &library("return true;", "i32"));
     assert!(!check().0);
     project.put("lib/src/lib.cavo", &library("return 7;", "i64"));

@@ -12,7 +12,7 @@ impl State {
     ) -> Result<summary::Outcome, CaptureError> {
         let returned = &self.values[context.body.return_local.0 as usize];
         let mut roots = returned.loans();
-        for location in self.writes.keys() {
+        for (location, _) in self.writes.iter() {
             if let Some(value) = location.stored(self) {
                 roots.extend(value.loans());
             }
@@ -29,7 +29,7 @@ impl State {
         }
         let returned = capture.value(returned)?;
         let mut writes = Vec::with_capacity(self.writes.len());
-        for (location, definite) in &self.writes {
+        for (location, definite) in self.writes.iter() {
             let Root::External(input) = location.root else {
                 return Err(CaptureError::Unrepresentable);
             };
@@ -119,7 +119,11 @@ impl Capture<'_> {
         }
         Ok(summary::Value {
             empty_sequences: value.empty_sequences.clone(),
-            parameters: value.parameters.clone(),
+            parameters: value
+                .parameters
+                .iter()
+                .map(|(path, origins)| (path.clone(), origins.iter().cloned().collect()))
+                .collect(),
             fields,
             functions: value.functions.clone(),
             vtables: value.vtables.clone(),

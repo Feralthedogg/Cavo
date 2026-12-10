@@ -62,8 +62,11 @@ i32 guarded(&sync::Mutex<i32> gate) {
 fn lsp_definition_refreshes_an_unopened_dependency_without_a_file_event() {
     let fixture = Fixture::new();
     let main = "module app; import dep::math;\ni32 main() { return math::value(); }";
-    let library = "module math;\n @effects(pure, bounded) pub i32 value() { return 7; }\n";
-    let (main_uri, dependency) = dependency_project(&fixture, main, library);
+    let library = format!(
+        "module math; /* {} */\n @effects(pure, bounded) pub i32 value() {{ return 7; }}\n",
+        "x".repeat(9_000)
+    );
+    let (main_uri, dependency) = dependency_project(&fixture, main, &library);
     let dependency_uri = fixture_uri(&dependency);
     let mut editor = Editor::new(&fixture);
     editor.open(&main_uri, main);
@@ -84,7 +87,7 @@ fn lsp_definition_refreshes_an_unopened_dependency_without_a_file_event() {
         }
     };
     query(&mut editor, 2, 1);
-    // Replace one byte. A length check alone cannot detect the line move.
+    // Replace one byte beyond the first read buffer without changing the file size.
     fs::write(&dependency, library.replacen("\n @", "\n\n@", 1)).unwrap();
     query(&mut editor, 3, 2);
     editor.open(&dependency_uri, &format!("\n\n{library}"));
@@ -112,6 +115,173 @@ fn lsp_definition_finds_a_newly_resolved_dependency_symbol_without_a_file_event(
     editor.open(&dependency_uri, library);
     let unresolved = editor.point(4, "definition", &uri, (1, 27), "");
     assert!(unresolved.contains(r#""result":null"#), "{unresolved}");
+}
+
+#[test]
+fn lsp_definition_follows_a_dependency_path_edit_without_a_file_event() {
+    let fixture = Fixture::new();
+    let main = "module app; import dep::math;\ni32 main() { return math::value(); }";
+    let library = "module math;\n@effects(pure, bounded) pub i32 value() { return 7; }\n";
+    let (uri, original) = dependency_project(&fixture, main, library);
+    write_fixture(
+        &fixture,
+        "alt/Cavo.toml",
+        "[package]\nname = \"alt\"\nversion = \"0.1.0\"\n",
+    );
+    let alternate = write_fixture(&fixture, "alt/src/math.cavo", library);
+    let manifest = fixture.0.join("app/Cavo.toml");
+
+    let mut editor = Editor::new(&fixture);
+    editor.open(&uri, main);
+    assert_eq!(editor.diagnostics(1), "[]");
+    let first = editor.point(2, "definition", &uri, (1, 26), "");
+    assert_reference_line(&first, &fixture_uri(&original), 1);
+
+    let changed = fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("../lib", "../alt");
+    rewrite_preserving_mtime(&manifest, &changed);
+    let next = editor.point(3, "definition", &uri, (1, 26), "");
+    assert_reference_line(&next, &fixture_uri(&alternate), 1);
+}
+
+#[test]
+fn lsp_definition_tracks_rebinding_in_a_third_source() {
+    let fixture = Fixture::new();
+    let main = "module app; import dep::math;\ni32 main() { auto value = math::Value { n: 1 }; return value.read(); }\n";
+    let alias = "module math; import alpha; pub type Value = alpha::Value;\n";
+    let (uri, other, selection) = shared_dependency_project(&fixture, main, alias);
+    // The caller only exists in the editor buffer.
+    fs::write(fixture.0.join("app/src/main.cavo"), "").unwrap();
+    for (module, result, value) in [("alpha", "i32", "self.n"), ("bravo", "bool", "true")] {
+        write_fixture(
+            &fixture,
+            &format!("lib/src/{module}.cavo"),
+            &format!(
+                "module {module}; pub struct Value {{ pub i32 n; }}\nimpl Value {{ @effects() @bounded pub {result} read(&self) {{ return {value}; }} }}\n"
+            ),
+        );
+    }
+    let column = main.lines().nth(1).unwrap().rfind("read").unwrap();
+    let mut editor = Editor::new(&fixture);
+    for caller in [&uri, &other] {
+        editor.open(caller, main);
+        assert_eq!(editor.diagnostics_for(caller, 1), "[]");
+    }
+    let first = editor.point(2, "definition", &uri, (1, column), "");
+    assert_reference_line(
+        &first,
+        &fixture_uri(&fixture.0.join("lib/src/alpha.cavo")),
+        1,
+    );
+
+    rewrite_preserving_mtime(&selection, &alias.replace("alpha", "bravo"));
+    editor.send(&format!(r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":1,"character":{column}}}}}}}"#));
+    for caller in [&uri, &other] {
+        assert!(
+            editor
+                .diagnostics_for(caller, 1)
+                .contains("E-TYPE-MISMATCH")
+        );
+    }
+    let next = editor.response(3);
+    assert_reference_line(
+        &next,
+        &fixture_uri(&fixture.0.join("lib/src/bravo.cavo")),
+        1,
+    );
+}
+
+fn rewrite_preserving_mtime(path: &std::path::Path, source: &str) {
+    let before = fs::metadata(path).unwrap();
+    assert_eq!(before.len(), source.len() as u64);
+    fs::write(path, source).unwrap();
+    let modified = before.modified().unwrap();
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), modified);
+}
+
+#[test]
+fn lsp_completion_uses_the_latest_type_from_a_closed_dependency() {
+    let fixture = Fixture::new();
+    let main = "module app; import dep::math;\ni32 main() { auto item = math::make(); return item.older; }\n";
+    let library = "module math;\npub struct Value { pub i32 older; }\npub Value make() { return Value { older: 7 }; }\n";
+    let (uri, dependency) = dependency_project(&fixture, main, library);
+    let position = (1, main.lines().nth(1).unwrap().find("older").unwrap());
+    let mut editor = Editor::new(&fixture);
+    editor.open(&uri, main);
+    assert_eq!(editor.diagnostics(1), "[]");
+    let before = editor.point(2, "completion", &uri, position, "");
+    assert!(before.contains(r#""label":"older""#), "{before}");
+
+    rewrite_preserving_mtime(&dependency, &library.replace("older", "newer"));
+    let after = editor.point(3, "completion", &uri, position, "");
+    assert!(after.contains(r#""label":"newer""#), "{after}");
+    assert!(!after.contains(r#""label":"older""#), "{after}");
+
+    editor.open(&fixture_uri(&dependency), library);
+    let overlay = editor.point(4, "completion", &uri, position, "");
+    assert!(overlay.contains(r#""label":"older""#), "{overlay}");
+    assert!(!overlay.contains(r#""label":"newer""#), "{overlay}");
+}
+
+#[test]
+fn lsp_signature_help_follows_dependency_rebinding_in_the_manifest() {
+    let fixture = Fixture::new();
+    let main = "module app; import dep::math;\ni32 main() { return math::value(7); }\n";
+    let library = "module math;\npub i32 value(i32 width) { return width; }\n";
+    let (uri, _) = dependency_project(&fixture, main, library);
+    write_fixture(
+        &fixture,
+        "alt/Cavo.toml",
+        "[package]\nname = \"alt\"\nversion = \"0.1.0\"\n",
+    );
+    write_fixture(
+        &fixture,
+        "alt/src/math.cavo",
+        &library.replace("width", "count"),
+    );
+    let manifest = fixture.0.join("app/Cavo.toml");
+    let position = (1, main.lines().nth(1).unwrap().find("(7").unwrap() + 1);
+    let mut editor = Editor::new(&fixture);
+    editor.open(&uri, main);
+    assert_eq!(editor.diagnostics(1), "[]");
+    let before = editor.point(2, "signatureHelp", &uri, position, "");
+    assert!(before.contains("i32 value(i32 width)"), "{before}");
+
+    let replacement = fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("../lib", "../alt");
+    rewrite_preserving_mtime(&manifest, &replacement);
+    let after = editor.point(3, "signatureHelp", &uri, position, "");
+    assert!(after.contains("i32 value(i32 count)"), "{after}");
+}
+
+#[test]
+fn lsp_queries_a_closed_source_after_its_dependency_is_removed() {
+    let fixture = Fixture::new();
+    let main = "module app; import dep::math;\ni32 main() { return math::value(7); }\n";
+    let library = "module math;\npub i32 value(i32 width) { return width; }\ni32 example() { return value(6); }\n";
+    let (uri, dependency) = dependency_project(&fixture, main, library);
+    let dependency_uri = fixture_uri(&dependency);
+    let position = (2, library.lines().nth(2).unwrap().find("(6").unwrap() + 1);
+    let mut editor = Editor::new(&fixture);
+    editor.open(&uri, main);
+    assert_eq!(editor.diagnostics(1), "[]");
+    let before = editor.point(2, "signatureHelp", &dependency_uri, position, "");
+    assert!(before.contains("i32 value(i32 width)"), "{before}");
+
+    let manifest = fixture.0.join("app/Cavo.toml");
+    let contents = fs::read_to_string(&manifest).unwrap();
+    let (package, _) = contents.split_once("[dependencies]").unwrap();
+    fs::write(&manifest, package).unwrap();
+    let after = editor.point(3, "signatureHelp", &dependency_uri, position, "");
+    assert!(after.contains("i32 value(i32 width)"), "{after}");
 }
 
 #[test]
@@ -212,6 +382,93 @@ fn lsp_watched_dependency_republishes_open_buffer_diagnostics() {
     editor.save(&uri);
     let changed = editor.diagnostics(1);
     assert!(changed.contains("E-NAME-MODULE"), "{changed}");
+}
+
+#[test]
+fn lsp_document_requests_refresh_only_related_dirty_projects() {
+    let fixture = Fixture::new();
+    let main = "module app; import dep::math;\ni32 main() { return math::value(); }";
+    let library = "module math;\n@effects() pub i32 value() { return 7; }\n";
+    let (app, dependency) = dependency_project(&fixture, main, library);
+    let dependency_uri = fixture_uri(&dependency);
+    write_fixture(
+        &fixture,
+        "worker/Cavo.toml",
+        "[package]\nname = \"worker\"\nversion = \"0.1.0\"\n",
+    );
+    let worker_text = "module worker;\ni32 main() { return 42; }";
+    let worker = fixture_uri(&write_fixture(
+        &fixture,
+        "worker/src/main.cavo",
+        worker_text,
+    ));
+    let mut editor = Editor::new(&fixture);
+    editor.open(&app, main);
+    assert_eq!(editor.diagnostics_for(&app, 1), "[]");
+    editor.open(&worker, worker_text);
+    assert_eq!(editor.diagnostics_for(&worker, 1), "[]");
+
+    fs::write(
+        &dependency,
+        library.replace("pub i32 value", "pub u32 value"),
+    )
+    .unwrap();
+    editor.watched(&dependency_uri);
+    editor.send(&format!(r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{{"textDocument":{{"uri":"{worker}"}},"position":{{"line":1,"character":5}}}}}}"#));
+    let hover = editor.reply();
+    assert!(
+        hover.contains(r#""id":2,"result""#) && hover.contains("fn() -> i32"),
+        "{hover}"
+    );
+    assert!(editor.diagnostics_for(&app, 1).contains("E-TYPE-MISMATCH"));
+
+    fs::write(&dependency, format!("\n{library}")).unwrap();
+    editor.watched(&dependency_uri);
+    editor.send(&format!(r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{app}"}},"position":{{"line":1,"character":26}}}}}}"#));
+    assert_eq!(editor.diagnostics_for(&app, 1), "[]");
+    let definition = editor.response(3);
+    assert!(
+        definition.contains(&dependency_uri) && definition.contains(r#""start":{"line":2"#),
+        "{definition}"
+    );
+}
+
+#[test]
+fn lsp_reuses_file_syntax_and_invalidates_changed_module_rewrites() {
+    let fixture = Fixture::new();
+    write_fixture(
+        &fixture,
+        "Cavo.toml",
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+    );
+    let main = "module sample;\ni32 main() { return helpers::value(); }\n";
+    let library = "module helpers;\n@effects() pub i32 value() { return 7; }\n";
+    let main_uri = fixture_uri(&write_fixture(&fixture, "src/main.cavo", main));
+    let helper = write_fixture(&fixture, "src/helpers.cavo", library);
+    let helper_uri = fixture_uri(&helper);
+    let mut editor = Editor::new(&fixture);
+    editor.open(&main_uri, main);
+    assert_eq!(editor.diagnostics_for(&main_uri, 1), "[]");
+
+    fs::write(&helper, library.replace("return 7", "return 8")).unwrap();
+    editor.watched(&helper_uri);
+    assert_eq!(editor.diagnostics_for(&main_uri, 1), "[]");
+    editor.trace("source-cache files=2", "names_reused=1 syntax_reused=1");
+
+    fs::write(&helper, library.replace("module helpers", "module renamed")).unwrap();
+    editor.watched(&helper_uri);
+    let diagnostics = editor.diagnostics_for(&main_uri, 1);
+    assert!(
+        diagnostics.contains("E-NAME-UNKNOWN") && diagnostics.contains("helpers::value"),
+        "{diagnostics}"
+    );
+    editor.trace("source-cache files=2", "names_reused=1 syntax_reused=0");
+
+    fs::write(&helper, library).unwrap();
+    editor.watched(&helper_uri);
+    assert_eq!(editor.diagnostics_for(&main_uri, 1), "[]");
+    let definition = editor.point(2, "definition", &main_uri, (1, 30), "");
+    assert!(definition.contains(&helper_uri), "{definition}");
 }
 
 #[test]
@@ -701,6 +958,72 @@ fn lsp_renames_shared_declaration_in_fresh_and_open_callers() {
 }
 
 #[test]
+fn lsp_renames_named_variant_fields_in_open_and_closed_sources() {
+    let fixture = Fixture::new();
+    let library = "module math;\npub enum Event<T> { Item { T value; }, Other { T value; } }\n";
+    let prefix = "    math::Event<i32> event = math::Event::Item { ";
+    let main = format!(
+        "module app; import dep::math;\ni32 main() {{\n    i32 value = 7;\n{prefix}value }};\n    return match (event) {{ .Item {{ value }} => value, .Other {{ value }} => value }};\n}}\n"
+    );
+    let (app, library_path) = dependency_project(&fixture, &main, library);
+    let library_uri = fixture_uri(&library_path);
+    let closed = fixture_uri(&write_fixture(
+        &fixture,
+        "app/src/consumer.cavo",
+        "module consumer; import dep::math;\ni32 read(math::Event<i32> event) { return match (event) { .Item { value: n } => n, .Other { .. } => 0 }; }\n",
+    ));
+    let mut editor = Editor::new(&fixture);
+    editor.open(&library_uri, library);
+    assert_eq!(editor.diagnostics_for(&library_uri, 1), "[]");
+    editor.edit(
+        &library_uri,
+        2,
+        &format!("// shifted declaration\n{library}"),
+    );
+    assert_eq!(editor.diagnostics_for(&library_uri, 2), "[]");
+    editor.open(&app, &main);
+    assert_eq!(editor.diagnostics_for(&app, 1), "[]");
+
+    let site = (3, prefix.len());
+    let definition = editor.point(2, "definition", &app, site, "");
+    assert!(definition.contains(&library_uri), "{definition}");
+    assert!(
+        definition.contains(r#""line":2,"character":29"#),
+        "{definition}"
+    );
+    let hover = editor.point(3, "hover", &app, site, "");
+    assert!(hover.contains(r#""value":"i32""#), "{hover}");
+    let refs = editor.point(
+        4,
+        "references",
+        &app,
+        site,
+        r#","context":{"includeDeclaration":false}"#,
+    );
+    assert_eq!(refs.matches(&app).count(), 2, "{refs}");
+    assert_eq!(refs.matches(&closed).count(), 1, "{refs}");
+    assert!(!refs.contains(&library_uri), "{refs}");
+
+    let change = editor.point(5, "rename", &library_uri, (2, 29), r#","newName":"count""#);
+    assert_eq!(
+        change.matches(r#""newText":"count: value""#).count(),
+        2,
+        "{change}"
+    );
+    assert_eq!(
+        change.matches(r#""newText":"count""#).count(),
+        2,
+        "{change}"
+    );
+    for (uri, version) in [(app, "1"), (library_uri, "2"), (closed, "null")] {
+        assert!(
+            change.contains(&format!(r#""uri":"{uri}","version":{version}"#)),
+            "{change}"
+        );
+    }
+}
+
+#[test]
 fn lsp_references_refresh_closed_declarations_and_callers() {
     let fixture = Fixture::new();
     let main = "module app; import dep::math;\ni32 main() { return math::value(); }\n";
@@ -724,6 +1047,11 @@ fn lsp_references_refresh_closed_declarations_and_callers() {
     let initial = references(&mut editor, 2);
     assert!(initial.contains(&other), "{initial}");
     assert_reference_line(&initial, &dependency_uri, 1);
+    let repeated = references(&mut editor, 3);
+    assert_eq!(
+        repeated.split_once("\"result\":").unwrap().1,
+        initial.split_once("\"result\":").unwrap().1
+    );
 
     // The same byte count must not keep the old declaration line.
     fs::write(&dependency, library.replacen("\n @", "\n\n@", 1)).unwrap();
@@ -732,14 +1060,14 @@ fn lsp_references_refresh_closed_declarations_and_callers() {
         .replace("main()", "late()");
     let late = write_fixture(&fixture, "other/src/late.cavo", &caller);
     let late_uri = fixture_uri(&late);
-    let refreshed = references(&mut editor, 3);
+    let refreshed = references(&mut editor, 4);
     assert_reference_line(&refreshed, &dependency_uri, 2);
     assert_reference_line(&refreshed, &late_uri, 1);
     assert!(refreshed.contains(&other), "{refreshed}");
 
     editor.open(&dependency_uri, &format!("\n\n\n{library}"));
     fs::remove_file(&late).unwrap();
-    let refreshed = references(&mut editor, 4);
+    let refreshed = references(&mut editor, 5);
     assert_reference_line(&refreshed, &dependency_uri, 4);
     assert!(!refreshed.contains(&late_uri), "{refreshed}");
 }
@@ -890,6 +1218,8 @@ fn lsp_save_keeps_mir_diagnostics_and_the_next_body_preview() {
     let updated = SOURCE.replace("{ return 4; }", "{ return 5; }");
     editor.edit(&uri, 3, &updated);
     assert_eq!(editor.diagnostics(3), "[]");
+    let inputs = editor.stderr.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert!(inputs.starts_with("cavo-lsp source-cache "), "{inputs}");
     let preview = editor.stderr.recv_timeout(Duration::from_secs(20)).unwrap();
     assert!(preview.contains("cavo-lsp body "), "{preview}");
     assert_eq!(count(&preview, "project_bodies="), 1, "{preview}");
@@ -1294,6 +1624,41 @@ fn lsp_idle_matches_full_borrow_and_effect_diagnostics_after_edits() {
 }
 
 #[test]
+fn lsp_idle_reports_specialized_borrow_conflicts_after_a_generic_retry() {
+    let (_exclusive, fixture, uri) = project();
+    let worker = include_str!("../fixtures/scoped-worker-lease.cavo").replace(
+        ".Err(failed) => (move failed.capture)(),",
+        ".Err(failed) => retry(move failed.capture),",
+    );
+    let source = format!(
+        "{worker}\nT retry<T, F>(F capture) where F: FnOnce() -> T {{ return capture(); }}\n"
+    );
+    let overlap = source.replace(
+        ".Err(lease) => lease.finish()",
+        ".Err(lease) => { value = 0; lease.finish() }",
+    );
+    let mut editor = Editor::new(&fixture);
+    editor.open(&uri, &source);
+    assert_eq!(editor.diagnostics(1), "[]");
+    assert_eq!(editor.diagnostics(1), "[]");
+    editor.trace("idle-finish", "published=true");
+
+    editor.edit(&uri, 2, &overlap);
+    assert_eq!(editor.diagnostics(2), "[]");
+    let errors = editor.diagnostics(2);
+    assert_eq!(
+        errors.matches(r#""code":"E-BORROW-CONFLICT""#).count(),
+        2,
+        "{errors}"
+    );
+    assert_eq!(errors.matches(r#""code":"#).count(), 2, "{errors}");
+    assert_eq!(errors, cold_diagnostics(&fixture, &uri, &overlap));
+
+    editor.edit(&uri, 3, &source);
+    assert_eq!(editor.diagnostics(3), "[]");
+}
+
+#[test]
 fn lsp_reuses_mir_while_adding_resizing_and_removing_a_local_array() {
     let (_exclusive, fixture, uri) = project();
     let source = format!("import std::http;\n{SOURCE}");
@@ -1334,6 +1699,7 @@ fn assert_single_relowering(editor: &mut Editor) {
     assert!(trace.contains("setup=rebuilt"), "{trace}");
     assert_eq!(count(&trace, "lowered="), 1, "{trace}");
     assert_eq!(count(&trace, "validated="), 1, "{trace}");
+    assert_eq!(count(&trace, "reference_scans="), 1, "{trace}");
     let drops = editor.trace("drop-elaborate", "rebuilt=");
     assert_eq!(count(&drops, "rebuilt="), 1, "{drops}");
     let cache = editor.trace("mir-cache", "state=");
@@ -1378,6 +1744,53 @@ fn lsp_checks_two_edited_bodies_and_their_mir_dependents() {
     assert_eq!(count(&lowering, "lowered="), 2, "{lowering}");
     let cache = editor.trace("mir-cache", "state=");
     assert!(cache.contains("state=hit"), "{cache}");
+}
+
+#[test]
+fn lsp_previews_a_peer_body_without_clearing_a_live_mir_error() {
+    let (_exclusive, fixture, uri) = project();
+    let source = "i32 main() { i32 x = 1; auto reference = &x; x = 2; return *reference; }";
+    let peer = "module peer; i32 value() { return 1; }";
+    let peer_uri = fixture_uri(&write_fixture(&fixture, "module_0.cavo", peer));
+    let mut editor = Editor::new(&fixture);
+    editor.open(&uri, source);
+    editor.open(&peer_uri, peer);
+    assert_eq!(editor.diagnostics_for(&uri, 1), "[]");
+    assert_eq!(editor.diagnostics_for(&uri, 1), "[]");
+    assert_eq!(editor.diagnostics_for(&peer_uri, 1), "[]");
+    let error = editor.diagnostics_for(&uri, 1);
+    assert!(error.contains("E-BORROW-CONFLICT"), "{error}");
+    assert_eq!(editor.diagnostics_for(&peer_uri, 1), "[]");
+    editor.trace("idle-finish", "published=true");
+
+    editor.edit(&peer_uri, 2, &peer.replace("return 1;", "return 7;"));
+    assert_eq!(editor.diagnostics_for(&peer_uri, 2), "[]");
+    let fast = editor.trace("cavo-lsp body ", "mir=false");
+    assert_eq!(count(&fast, "project_bodies="), 1, "{fast}");
+    editor.trace("idle-schedule", "immediate=true");
+    assert_eq!(editor.diagnostics_for(&uri, 1), error);
+    assert_eq!(editor.diagnostics_for(&peer_uri, 2), "[]");
+    let lowering = editor.trace("mir-lower-validate", "lowered=");
+    assert_eq!(count(&lowering, "lowered="), 1, "{lowering}");
+}
+
+#[test]
+fn lsp_checks_repairs_synchronously_in_small_workspaces_with_mir_errors() {
+    let fixture = Fixture::new();
+    let source = "i32 main() { i32 x = 1; auto reference = &x; x = 2; return *reference; }";
+    let uri = fixture_uri(&write_fixture(&fixture, "main.cavo", source));
+    let mut editor = Editor::new(&fixture);
+    editor.open(&uri, source);
+    assert!(
+        editor
+            .diagnostics_for(&uri, 1)
+            .contains("E-BORROW-CONFLICT")
+    );
+    editor.trace("cavo-lsp workspace ", "mir=false");
+
+    editor.edit(&uri, 2, &source.replace("x = 2; ", ""));
+    assert_eq!(editor.diagnostics_for(&uri, 2), "[]");
+    editor.trace("cavo-lsp workspace ", "mir=true");
 }
 
 #[test]
@@ -1450,7 +1863,7 @@ fn borrow_budget_source(loans: usize) -> String {
 #[test]
 fn unfinished_borrow_analysis_fails_check_and_lsp_without_a_success_receipt() {
     let (_exclusive, fixture, uri) = project();
-    let limited = borrow_budget_source(300);
+    let limited = borrow_budget_source(700);
     let accepted = borrow_budget_source(4);
     fs::write(fixture.0.join("main.cavo"), &limited).unwrap();
     let run = fixture
@@ -1491,7 +1904,7 @@ fn unfinished_borrow_analysis_fails_check_and_lsp_without_a_success_receipt() {
         "{diagnostics}"
     );
     assert_eq!(diagnostics, cold_diagnostics(&fixture, &uri, &limited));
-    editor.edit(&uri, 3, &borrow_budget_source(5));
+    editor.edit(&uri, 3, &borrow_budget_source(550));
     assert_eq!(editor.diagnostics(3), "[]");
     assert_eq!(editor.diagnostics(3), "[]");
 }
@@ -1521,6 +1934,68 @@ i32 read() { i32 value = 1; return native(&value); }
         .send(r#"{"jsonrpc":"2.0","id":2,"method":"workspace/symbol","params":{"query":"read"}}"#);
     let reply = editor.reply();
     assert!(reply.contains(r#""id":2,"result""#), "{reply}");
+}
+
+#[test]
+fn lsp_rechecks_only_the_changed_body_in_a_closed_source() {
+    let (_exclusive, fixture, uri) = project();
+    let main =
+        "module worker;\n@pure u64 effect_caller() { return leaf(); }\ni32 main() { return 0; }\n";
+    let library = concat!(
+        "module worker;\nimport std::time;\n",
+        "u64 quiet() { return 0; }\n",
+        "u64 clock() { return time::Instant::now().as_nanos(); }\n",
+        "u64 plain() { return 1; }\n",
+        "u64 leaf() { return quiet(); }\n",
+    );
+    let dependency = write_fixture(&fixture, "module_0.cavo", library);
+    let dependency_uri = fixture_uri(&dependency);
+    let position = (5, library.lines().nth(5).unwrap().find("quiet").unwrap());
+    let mut editor = Editor::new(&fixture);
+    editor.open(&uri, main);
+    assert_eq!(editor.diagnostics(1), "[]");
+    assert_eq!(editor.diagnostics(1), "[]");
+    editor.trace("idle-finish", "published=true");
+
+    rewrite_preserving_mtime(
+        &dependency,
+        &library.replace("return quiet()", "return clock()"),
+    );
+    assert_disk_body_definition(&mut editor, 2, &dependency_uri, position, 3);
+    let diagnostics = editor.diagnostics(1);
+    assert!(diagnostics.contains("E-EFFECT-REFINE"), "{diagnostics}");
+    assert_eq!(diagnostics, cold_diagnostics(&fixture, &uri, main));
+    editor.trace("idle-finish", "published=true");
+
+    rewrite_preserving_mtime(
+        &dependency,
+        &library.replace("return quiet()", "return plain()"),
+    );
+    editor.watched(&dependency_uri);
+    assert_disk_body_definition(&mut editor, 3, &dependency_uri, position, 4);
+    let scheduled = editor.trace("idle-schedule", "revision=");
+    assert!(scheduled.contains("immediate=true"), "{scheduled}");
+    assert_eq!(editor.diagnostics(1), "[]");
+    editor.trace("idle-finish", "published=true");
+    editor.send(
+        r#"{"jsonrpc":"2.0","id":4,"method":"workspace/symbol","params":{"query":"effect_caller"}}"#,
+    );
+    let reply = editor.reply();
+    assert!(reply.contains(r#""id":4,"result""#), "{reply}");
+}
+
+fn assert_disk_body_definition(
+    editor: &mut Editor,
+    id: u8,
+    uri: &str,
+    position: (usize, usize),
+    line: u32,
+) {
+    let definition = editor.point(id, "definition", uri, position, "");
+    assert_reference_line(&definition, uri, line);
+    let trace = editor.trace("project_bodies=", "elapsed_ms=");
+    assert!(trace.contains("cavo-lsp body "), "{trace}");
+    assert_eq!(count(&trace, "project_bodies="), 1, "{trace}");
 }
 
 #[test]
@@ -1558,6 +2033,59 @@ i32 main() { i32 value = 1; return native(&value); }
     editor.edit(&uri, 2, &accepted);
     assert_eq!(editor.diagnostics(2), "[]");
     assert_eq!(editor.diagnostics(2), "[]");
+}
+
+#[test]
+fn cli_and_idle_editor_preserve_deferred_and_ordinary_call_coverage() {
+    let (_exclusive, fixture, uri) = project();
+    let source = r#"
+struct View<'a, 'b> { &'a mut &'b i32 pointer; }
+@effects(*) pub void consume_view<T>(T view) {}
+extern "C" { @effects(*) i32 foreign(&i32 value); }
+i32 inspect() {
+    i32 value = 7;
+    auto slot = &value;
+    auto view = View { pointer: &mut slot };
+    consume_view(move view);
+    return *slot;
+}
+i32 middle() { return inspect(); }
+i32 main() { return middle(); }
+"#;
+    fs::write(fixture.0.join("main.cavo"), source).unwrap();
+    let cli = fixture
+        .command()
+        .args([
+            "check",
+            "--no-std",
+            "--offline",
+            "--manifest-path",
+            "Cavo.toml",
+        ])
+        .env("CAVO_NO_INCREMENTAL", "1")
+        .output()
+        .unwrap();
+    assert!(cli.status.success() && cli.stderr.is_empty(), "{cli:?}");
+
+    let mut editor = Editor::new(&fixture);
+    editor.open(&uri, source);
+    assert_eq!(editor.diagnostics(1), "[]");
+    assert_eq!(editor.diagnostics(1), "[]");
+
+    let changed = source.replace("return *slot;", "return foreign(slot);");
+    editor.edit(&uri, 2, &changed);
+    assert_eq!(editor.diagnostics(2), "[]");
+    let warnings = editor.diagnostics(2);
+    assert_eq!(
+        warnings.matches("W-MIR-BORROW-COVERAGE").count(),
+        3,
+        "{warnings}"
+    );
+    assert_eq!(warnings, cold_diagnostics(&fixture, &uri, &changed));
+
+    editor.edit(&uri, 3, source);
+    assert_eq!(editor.diagnostics(3), "[]");
+    assert_eq!(editor.diagnostics(3), "[]");
 }
 
 fn check_revision(
@@ -1617,6 +2145,84 @@ fn lsp_idle_rechecks_callers_after_a_stored_callback_changes() {
     // Undo can immediately publish the earlier checked snapshot.
     editor.edit(&uri, 3, source);
     assert_eq!(editor.diagnostics(3), initial);
+}
+
+#[test]
+fn lsp_idle_rechecks_a_recursive_group_when_an_outside_summary_changes() {
+    let (_exclusive, fixture, uri) = project();
+    let source = r#"
+        &'a i32 select_value<'a>(&'a i32 first, &'a i32 second) { return first; }
+        &'a i32 start<'a>(&'a i32 first, &'a i32 second, bool done) {
+            return choose(first, second, done);
+        }
+        &'a i32 choose<'a>(&'a i32 first, &'a i32 second, bool done) {
+            if (done) { return select_value(first, second); }
+            return start(first, second, true);
+        }
+        i32 entry() {
+            i32 first = 1;
+            i32 second = 2;
+            auto view = start(&first, &second, false);
+            second = 3;
+            return *view;
+        }
+    "#;
+    let mut editor = Editor::new(&fixture);
+    editor.open(&uri, source);
+    assert_eq!(editor.diagnostics(1), "[]");
+    assert_eq!(editor.diagnostics(1), "[]");
+    editor.trace("idle-finish", "published=true");
+
+    let changed = source.replace("return first;", "return second;");
+    let diagnostics = check_revision(&fixture, &mut editor, &uri, 2, &changed);
+    assert!(diagnostics.contains("E-BORROW-CONFLICT"), "{diagnostics}");
+    editor.edit(&uri, 3, source);
+    assert_eq!(editor.diagnostics(3), "[]");
+}
+
+#[test]
+fn lsp_refreshes_call_references_when_a_vtable_changes() {
+    let (_exclusive, fixture, uri) = project();
+    let source = r#"
+        trait Sample { @effects() i32 read(&self); }
+        struct Left { i32 value; }
+        struct Right { i32 value; }
+        impl Sample for Left { @effects() i32 read(&self) { return self.value; } }
+        impl Sample for Right { @effects() i32 read(&self) { return self.value; } }
+        i32 invoke(&dyn Sample value) { return value.read(); }
+        i32 select_value(&Left left, &Right right) { return invoke(left); }
+        i32 main() {
+            Left left = Left { value: 20 };
+            Right right = Right { value: 21 };
+            return select_value(&left, &right);
+        }
+    "#;
+    let mut editor = Editor::new(&fixture);
+    editor.open(&uri, source);
+    assert_eq!(editor.diagnostics(1), "[]");
+    assert_eq!(editor.diagnostics(1), "[]");
+    editor.trace("idle-finish", "published=true");
+
+    let right = source.replace("invoke(left)", "invoke(right)");
+    let literal = right.replace("value: 21", "value: 22");
+    for (version, source) in [(2, &right), (3, &literal)] {
+        editor.edit(&uri, version, source);
+        assert_eq!(editor.diagnostics(version), "[]");
+        assert_eq!(
+            editor.diagnostics(version),
+            cold_diagnostics(&fixture, &uri, source)
+        );
+        let lowering = editor.trace("mir-lower-validate", "reference_scans=");
+        let scans = count(&lowering, "reference_scans=");
+        let cache = editor.trace("mir-cache", "bodies=");
+        if version == 2 {
+            assert!(scans > 1, "{lowering}");
+            assert_eq!(scans, count(&cache, "bodies="), "{cache}");
+        } else {
+            assert_eq!(scans, 1, "{lowering}");
+        }
+        editor.trace("idle-finish", "published=true");
+    }
 }
 
 #[test]
@@ -1793,11 +2399,13 @@ void leaf() { i32 local = 1; }
     editor.trace("idle-finish", "published=true");
 
     let owns_marker = original.replace("i32 local = 1;", "Marker local = Marker { value: 1 };");
-    let (diagnostic, _) = recheck(&fixture, &mut editor, &uri, 2, &owns_marker, 2);
+    // Bounded Drop preserves the caller's checkpoint decisions. Its effect
+    // summary still needs to be revisited against the edited callee.
+    let (diagnostic, _) = recheck(&fixture, &mut editor, &uri, 2, &owns_marker, 1);
     assert!(diagnostic.contains("E-EFFECT-BOUND"), "{diagnostic}");
     let restored = original.replace("i32 local = 1;", "i32 local = 3;");
     assert_eq!(
-        recheck(&fixture, &mut editor, &uri, 3, &restored, 2).0,
+        recheck(&fixture, &mut editor, &uri, 3, &restored, 1).0,
         "[]"
     );
 }

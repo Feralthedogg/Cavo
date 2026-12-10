@@ -154,6 +154,24 @@ impl Context<'_> {
         }
     }
 
+    pub(super) fn const_float_conversion(&self, definition: DefId) -> Option<(bool, u16)> {
+        use crate::std_scalar::ScalarOp;
+        let declaration = self.definition(definition);
+        if !self.bundled.contains(&declaration.span.file) {
+            return None;
+        }
+        // A signature can evaluate a constant before intrinsic registration.
+        // The role fixes both types, and registration still checks the declaration.
+        let attribute = declaration
+            .attributes
+            .iter()
+            .find(|attribute| self.symbols.get(attribute.name) == "intrinsic")?;
+        match ScalarOp::parse(role_name(attribute, self.symbols)?)? {
+            ScalarOp::IntToFloat { signed, bits } => Some((signed, bits)),
+            _ => None,
+        }
+    }
+
     fn register_intrinsic(&mut self, definition: DefId, name: &str, span: Span, bundled: bool) {
         let role = match name {
             "simd_add" => Intrinsic::Simd(crate::simd::Operation::Add),

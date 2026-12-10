@@ -56,7 +56,8 @@ impl Signatures {
         calls.sort_unstable();
         for (definition, arguments) in calls {
             let ty = instantiate(hir, definition, arguments)?;
-            prepare_call_row(hir, definition, arguments)?;
+            crate::ctfe::prepare_call_effects(hir, definition, arguments)
+                .map_err(|error| InvariantError::new(error.to_string()))?;
             result
                 .direct
                 .entry(definition)
@@ -172,30 +173,6 @@ fn instantiate(
         crate::ctfe::normalize_type_constants(hir, signature, crate::ctfe::Limits::default())
             .map_err(|error| InvariantError::new(error.to_string()))?;
     Ok(hir.types.callable(signature).unwrap_or(signature))
-}
-
-fn prepare_call_row(
-    hir: &mut hir::Program,
-    definition: hir::DefId,
-    arguments: &[GenericArg],
-) -> Result<(), InvariantError> {
-    if let Some(row) = hir
-        .modular
-        .functions
-        .get(&definition)
-        .and_then(|contract| contract.row)
-        && hir
-            .types
-            .effect_row_instance(row, definition, arguments)
-            .is_none()
-    {
-        // Bind the exact arguments on a direct MIR call. Dynamic signature
-        // validation uses fresh regions and must not cache its temporary keys.
-        hir.types
-            .substitute_effect_row(row, definition, arguments)
-            .map_err(|error| InvariantError::new(error.to_string()))?;
-    }
-    Ok(())
 }
 
 impl Verifier<'_> {

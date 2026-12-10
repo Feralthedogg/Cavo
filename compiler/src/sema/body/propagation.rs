@@ -160,8 +160,7 @@ impl Body<'_, '_> {
             || self
                 .context
                 .module_lookup
-                .aliases(self.module)
-                .contains_key(&name.symbol)
+                .has_alias(self.module, name.symbol)
         {
             return None;
         }
@@ -486,22 +485,6 @@ impl Body<'_, '_> {
             );
             return self.add_expr(H::Error, TyId::ERROR, span);
         };
-        if let Some(row) = self
-            .context
-            .program
-            .modular
-            .functions
-            .get(&selection.definition)
-            .and_then(|contract| contract.row)
-            && let Err(error) = self.context.program.types.substitute_effect_row(
-                row,
-                selection.definition,
-                &selection.type_arguments,
-            )
-        {
-            self.context
-                .error("E-EFFECT-INFER", error.to_string(), span);
-        }
         let callee = self.add_expr(H::Definition(selection.definition), ty, span);
         self.add_expr(
             H::Call {

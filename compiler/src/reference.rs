@@ -1,32 +1,25 @@
-//! A bounded execution oracle for tests. Its results never approve source or
-//! become compiler evidence. Keep memory/validity rules independent of LLVM.
-#[path = "reference/arithmetic.rs"]
+//! A bounded MIR execution oracle for deterministic tests.
 mod arithmetic;
-#[path = "reference/cleanup.rs"]
 mod cleanup;
-#[path = "reference/control.rs"]
 mod control;
-#[path = "reference/execute.rs"]
 mod execute;
-#[path = "reference/format.rs"]
 mod format;
-#[path = "reference/intrinsics.rs"]
 mod intrinsics;
-#[path = "reference/memory.rs"]
 mod memory;
-#[path = "reference/scalar.rs"]
 mod scalar;
-#[path = "reference/simd.rs"]
+mod schedule;
 mod simd;
-#[path = "reference/value.rs"]
 mod value;
 
-use cavo_compiler::{
+use crate::{
     hir, layout, mir, mono,
     symbol::Interner,
     types::{Ty, TyId},
 };
 pub use memory::{Memory, Pointer};
+pub(crate) use schedule::MAX_CHOICES;
+use schedule::{CallSite, Scheduler, Task};
+pub use schedule::{Schedule, ScheduleChoice, ScheduleStep};
 use std::collections::{HashMap, HashSet};
 pub use value::{Metadata, Value, ValueKind};
 
@@ -58,6 +51,7 @@ pub enum Stimulus {
     Return(Value),
     Panic,
     Cancel,
+    Park,
 }
 
 #[derive(Clone, Copy)]
@@ -99,11 +93,6 @@ struct Address {
     variant: Option<hir::DefId>,
 }
 
-struct Task {
-    outcome: Option<Outcome>,
-    observed: bool,
-}
-
 pub struct Machine<'a> {
     program: &'a mono::Program,
     symbols: &'a Interner,
@@ -115,6 +104,7 @@ pub struct Machine<'a> {
     depth: usize,
     copies: Vec<bool>,
     tasks: Vec<Task>,
+    scheduler: Option<Scheduler>,
     strings: HashMap<Vec<u8>, Pointer>,
     unions: HashMap<(usize, u64, hir::DefId), u32>,
 }
@@ -142,6 +132,7 @@ impl<'a> Machine<'a> {
             depth: 0,
             copies,
             tasks: Vec::new(),
+            scheduler: None,
             strings: HashMap::new(),
             unions: HashMap::new(),
         }

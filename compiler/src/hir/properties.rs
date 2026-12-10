@@ -1,9 +1,21 @@
 //! Structural storage facts and the separately declared permission to copy.
-//! Transfer-trait selection uses Structural directly, so Copy impl bounds may
-//! depend on Send/Sync without recursively asking for Copy properties again.
+//! Transfer-trait selection substitutes only the storage fields it visits, so
+//! Copy impl bounds may depend on Send/Sync without computing Copy properties.
 mod structural;
-use crate::{hir, types::TyId};
+use crate::{
+    hir::{self, DefId},
+    types::{GenericArg, TyId, TypeContext},
+};
 pub(crate) use structural::Structural;
+
+pub(crate) fn substitute_field(
+    types: &mut TypeContext,
+    field: TyId,
+    owner: DefId,
+    arguments: &[GenericArg],
+) -> Option<TyId> {
+    (types.nesting(field) <= 128).then(|| types.substitute(field, owner, arguments))
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Property {
@@ -12,6 +24,7 @@ pub(crate) struct Property {
     pub may_drop: bool,
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct Properties {
     structural: Structural,
     copies: CopyPermissions,
@@ -41,6 +54,7 @@ impl Properties {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct CopyPermissions(Vec<bool>);
 
 impl CopyPermissions {

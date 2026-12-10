@@ -1,6 +1,8 @@
 use super::*;
 mod locals;
+mod reuse;
 pub(crate) use locals::Live;
+pub(crate) use reuse::{LivenessHandoff, LivenessRecorder, LivenessSeed};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Use {
@@ -10,6 +12,7 @@ pub(crate) enum Use {
 pub(crate) struct Liveness {
     pub before: Vec<Vec<Live>>,
     pub(super) postorder: Vec<usize>,
+    pub(super) weight: usize,
 }
 
 impl Liveness {
@@ -17,8 +20,12 @@ impl Liveness {
         let mut budget = WORK_LIMIT;
         let (queue, postorder) = postorder(body);
         let inputs = solve(body, properties, queue, &mut budget)?;
-        let before = snapshots(body, properties, &inputs, &mut budget)?;
-        Some(Self { before, postorder })
+        let (before, weight) = snapshots(body, properties, &inputs, &mut budget)?;
+        Some(Self {
+            before,
+            postorder,
+            weight,
+        })
     }
 }
 
@@ -46,7 +53,7 @@ fn solve(
             statement_before(&statement.kind, &mut live);
         }
         if live != inputs[index] {
-            retained = retained - inputs[index].len() + live.len();
+            retained = retained - inputs[index].units() + live.units();
             if retained > STATE_LIMIT {
                 return None;
             }
@@ -62,15 +69,15 @@ fn snapshots(
     properties: &Structural,
     inputs: &[Live],
     budget: &mut usize,
-) -> Option<Vec<Vec<Live>>> {
-    // Charge all logical entries per point, including input maps during
-    // replay. Sharing a map does not relax the state or work limit.
-    let mut retained = inputs.iter().map(|input| input.len() + 1).sum::<usize>();
+) -> Option<(Vec<Vec<Live>>, usize)> {
+    // Charge all point slots and the live maps they retain. Consecutive
+    // points can reuse one map. Traversal work still counts every entry.
+    let mut retained = inputs.iter().map(|input| input.units() + 1).sum::<usize>();
     let mut before = Vec::with_capacity(body.blocks.len());
     for (index, block) in body.blocks.iter().enumerate() {
         *budget = budget.checked_sub(block.statements.len() + 1)?;
         let mut live = terminator(body, index, inputs, properties);
-        retained = retained.checked_add(block.statements.len() + 1 + live.len())?;
+        retained = retained.checked_add(block.statements.len() + 1 + live.units())?;
         if retained > STATE_LIMIT {
             return None;
         }
@@ -79,7 +86,7 @@ fn snapshots(
         for (index, statement) in block.statements.iter().enumerate().rev() {
             *budget = budget.checked_sub(live.len() + 1)?;
             statement_before(&statement.kind, &mut live);
-            retained = retained.checked_add(live.len())?;
+            retained = retained.checked_add(live.added_storage(&points[index + 1]))?;
             if retained > STATE_LIMIT {
                 return None;
             }
@@ -87,7 +94,7 @@ fn snapshots(
         }
         before.push(points);
     }
-    Some(before)
+    Some((before, retained))
 }
 
 fn postorder(body: &Body) -> (VecDeque<usize>, Vec<usize>) {
@@ -145,18 +152,34 @@ fn terminator(body: &Body, index: usize, inputs: &[Live], properties: &Structura
     let mut live = Live::default();
     for successor in exit.successors() {
         let mut edge = inputs[successor.0 as usize].clone();
-        kill_result(exit, successor, &mut edge);
+        if let Some(local) = killed_on_edge(exit, successor) {
+            edge.remove(local.0 as usize);
+        }
         live.merge(edge);
     }
+    terminator_uses(
+        exit,
+        body.return_local,
+        drop_reads(exit, body, properties),
+        &mut live,
+    );
+    live
+}
+
+fn drop_reads(exit: &Terminator, body: &Body, properties: &Structural) -> bool {
+    matches!(exit, Terminator::Drop { place, .. } if properties.get(body.local(place.local).ty).may_drop)
+}
+
+fn terminator_uses(exit: &Terminator, return_local: LocalId, drop_reads: bool, live: &mut Live) {
     match exit {
-        Terminator::Switch { condition, .. } => operand_uses(condition, &mut live),
+        Terminator::Switch { condition, .. } => operand_uses(condition, live),
         Terminator::IteratorNext {
             iterator,
             destination,
             ..
         } => {
             live.include(iterator.0 as usize, Use::Access);
-            address_uses(destination, &mut live);
+            address_uses(destination, live);
         }
         Terminator::Call {
             callee,
@@ -176,28 +199,32 @@ fn terminator(body: &Body, index: usize, inputs: &[Live], properties: &Structura
             destination,
             ..
         } => {
-            call_uses(callee, arguments, destination, &mut live);
+            call_uses(callee, arguments, destination, live);
         }
         Terminator::Checked {
             value, destination, ..
         } => {
-            rvalue_uses(value, &mut live);
-            address_uses(destination, &mut live);
+            rvalue_uses(value, live);
+            address_uses(destination, live);
         }
         Terminator::Bounds { base, index, .. } => {
-            address_uses(base, &mut live);
+            address_uses(base, live);
             live.include(index.0 as usize, Use::Access);
         }
-        Terminator::Drop { place, .. } => drop_uses(place, body, properties, &mut live),
+        Terminator::Drop { place, .. } => {
+            address_uses(place, live);
+            if drop_reads {
+                live.include(place.local.0 as usize, Use::Drop);
+            }
+        }
         Terminator::Return => {
-            live.include(body.return_local.0 as usize, Use::Access);
+            live.include(return_local.0 as usize, Use::Access);
         }
         Terminator::TaskDrain { registry, .. } => {
             live.include(registry.0 as usize, Use::Access);
         }
         _ => {}
     }
-    live
 }
 
 fn call_uses(callee: &Operand, arguments: &[Operand], destination: &Place, live: &mut Live) {
@@ -208,14 +235,7 @@ fn call_uses(callee: &Operand, arguments: &[Operand], destination: &Place, live:
     address_uses(destination, live);
 }
 
-fn drop_uses(place: &Place, body: &Body, properties: &Structural, live: &mut Live) {
-    address_uses(place, live);
-    if properties.get(body.local(place.local).ty).may_drop {
-        live.include(place.local.0 as usize, Use::Drop);
-    }
-}
-
-fn kill_result(exit: &Terminator, successor: BlockId, live: &mut Live) {
+fn killed_on_edge(exit: &Terminator, successor: BlockId) -> Option<LocalId> {
     match exit {
         Terminator::IteratorNext {
             destination,
@@ -241,45 +261,57 @@ fn kill_result(exit: &Terminator, successor: BlockId, live: &mut Live) {
             destination,
             normal,
             ..
-        } if *normal == successor => kill(destination, live),
-        _ => {}
+        } if *normal == successor => assigned_local(destination),
+        _ => None,
     }
 }
 
-fn kill(place: &Place, live: &mut Live) {
-    if place.projection.is_empty() {
-        live.remove(&(place.local.0 as usize));
-    }
+fn assigned_local(place: &Place) -> Option<LocalId> {
+    place.projection.is_empty().then_some(place.local)
 }
 
 fn statement_before(statement: &StatementKind, live: &mut Live) {
+    if let Some(local) = killed_by_statement(statement) {
+        live.remove(local.0 as usize);
+    }
+    statement_uses(statement, live);
+}
+
+fn killed_by_statement(statement: &StatementKind) -> Option<LocalId> {
+    match statement {
+        StatementKind::RegistryStart(local)
+        | StatementKind::StorageLive(local)
+        | StatementKind::StorageDead(local)
+        | StatementKind::Argument(local)
+        | StatementKind::IteratorStart {
+            iterator: local, ..
+        } => Some(*local),
+        StatementKind::Assign { destination, .. } => assigned_local(destination),
+        _ => None,
+    }
+}
+
+fn statement_uses(statement: &StatementKind, live: &mut Live) {
     match statement {
         StatementKind::EndDeferCapture(local) => {
             live.include(local.0 as usize, Use::Access);
-        }
-        StatementKind::RegistryStart(local) => {
-            live.remove(&(local.0 as usize));
         }
         StatementKind::Contract(contract) => {
             for argument in &contract.atom.arguments {
                 operand_uses(argument, live);
             }
         }
-        StatementKind::StorageLive(local)
-        | StatementKind::StorageDead(local)
-        | StatementKind::Argument(local) => {
-            live.remove(&(local.0 as usize));
-        }
-        StatementKind::IteratorStart { iterator, value } => {
-            live.remove(&(iterator.0 as usize));
-            operand_uses(value, live);
-        }
+        StatementKind::IteratorStart { value, .. } => operand_uses(value, live),
         StatementKind::Assign { destination, value } => {
-            kill(destination, live);
             address_uses(destination, live);
             rvalue_uses(value, live);
         }
-        StatementKind::EnterScope(_) | StatementKind::ExitScope(_) => {}
+        StatementKind::StorageLive(_)
+        | StatementKind::StorageDead(_)
+        | StatementKind::Argument(_)
+        | StatementKind::RegistryStart(_)
+        | StatementKind::EnterScope(_)
+        | StatementKind::ExitScope(_) => {}
     }
 }
 

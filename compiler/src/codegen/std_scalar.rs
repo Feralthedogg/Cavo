@@ -1,6 +1,9 @@
 use super::{body::Emitter, *};
 use crate::std_scalar::{Arithmetic, FloatOp, Overflow, ScalarOp};
 
+mod integer_float;
+mod rounding;
+
 impl Emitter<'_, '_> {
     pub(super) fn std_scalar(
         &mut self,
@@ -24,6 +27,9 @@ impl Emitter<'_, '_> {
             ScalarOp::EmptySlots => return self.empty_slots(destination, normal),
             ScalarOp::Integer(op, policy) => {
                 return self.integer_policy(op, policy, arguments, destination, normal);
+            }
+            ScalarOp::IntToFloat { signed, bits } => {
+                self.integer_to_float(signed, bits, &arguments[0])?
             }
             ScalarOp::Float(op) => self.math(op, arguments)?,
             ScalarOp::ParseFloat => self.parse_float(arguments)?,
@@ -227,12 +233,19 @@ impl Emitter<'_, '_> {
         if op.classifies() {
             return Ok(self.classify_float(op, &ty, &value));
         }
+        // LLVM expands rounding to libm on baseline x86_64, and the pinned
+        // managed producer does not qualify the rounding intrinsics.
+        if op.rounds()
+            && (self.module.runtime == Runtime::Llam || !self.module.aarch64_scalar_float)
+        {
+            return Ok(rounding::emit(&mut self.ir, op, bits, &ty, &value));
+        }
         // Arm64 has scalar fused multiply-add in its baseline ISA. On other
         // targets use the typed libm boundary so legalization cannot introduce
         // an unqualified late library call.
         let llvm = op
             .llvm()
-            .filter(|_| op != FloatOp::Fma || self.module.hardware_fma);
+            .filter(|_| op != FloatOp::Fma || self.module.aarch64_scalar_float);
         let (name, intrinsic) = match llvm {
             Some(stem) => (format!("llvm.{stem}.f{bits}"), true),
             None => (format!("cavo_rt_std_math_{}_f{bits}", op.name()), false),

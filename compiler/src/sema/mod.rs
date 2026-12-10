@@ -120,8 +120,9 @@ pub(crate) struct ModuleProviders<'a> {
 
 mod module_lookup;
 mod navigation;
-pub(crate) use module_lookup::{ModuleLookup, path_member_owner, visible_from};
-pub(crate) use navigation::{FieldReference, LocalReference, Navigation};
+use module_lookup::ImportBinding;
+pub(crate) use module_lookup::{ModuleLookup, QualifiedModules, path_member_owner, visible_from};
+pub(crate) use navigation::{FieldShorthand, LocalReference, Navigation};
 
 pub(crate) fn check_with_modules(
     ast: &Ast,
@@ -133,7 +134,7 @@ pub(crate) fn check_with_modules(
     capture_interface_effects: bool,
 ) -> Result<hir::Program, Cancelled> {
     Cancelled::checkpoint(providers.cancel)?;
-    let mut context = Context::new(ast, sources, symbols, diagnostics, providers.verified);
+    let mut context = Context::new(ast, sources, symbols, diagnostics, &providers);
     if let Some(types) = providers.editor_types {
         context.program.types = types;
     }
@@ -148,6 +149,8 @@ pub(crate) fn check_with_modules(
     if !context.resolve_declarations(providers.bundled, derives) {
         return Ok(context.finish());
     }
+    // Body checks can now depend on the complete Drop declarations.
+    context.drop_effect_cursor = Some(0);
     Cancelled::checkpoint(providers.cancel)?;
     context.index_method_receivers();
     if let Some(bodies) = providers.editor_bodies {
@@ -171,6 +174,7 @@ pub(crate) fn check_with_modules(
 
 struct Context<'a> {
     navigation: Option<&'a mut Navigation>,
+    bundled: &'a BTreeSet<crate::source::FileId>,
     verified_modules: &'a std::collections::BTreeMap<
         crate::source::FileId,
         crate::modular::capsule::VerifiedImport,
@@ -201,6 +205,7 @@ struct Context<'a> {
     debug_plan: Option<DefId>,
     partial_eq: Option<DefId>,
     structural_cache: Option<Rc<Structural>>,
+    drop_effect_cursor: Option<usize>,
     copy_cache: HashMap<TyId, bool>,
 }
 
@@ -216,14 +221,12 @@ impl<'a> Context<'a> {
         sources: &'a SourceMap,
         symbols: &'a Interner,
         diagnostics: &'a mut Vec<Diagnostic>,
-        verified_modules: &'a std::collections::BTreeMap<
-            crate::source::FileId,
-            crate::modular::capsule::VerifiedImport,
-        >,
+        providers: &ModuleProviders<'a>,
     ) -> Self {
         Self {
             navigation: None,
-            verified_modules,
+            bundled: providers.bundled,
+            verified_modules: providers.verified,
             ast,
             sources,
             symbols,
@@ -290,6 +293,7 @@ impl<'a> Context<'a> {
             debug_plan: None,
             partial_eq: None,
             structural_cache: None,
+            drop_effect_cursor: None,
             copy_cache: HashMap::new(),
         }
     }
@@ -520,7 +524,13 @@ impl Context<'_> {
                 if let Some(&target) = self.module_lookup.paths.get(&path) {
                     if let Some(last) = path.last()
                         && self.module_lookup.imports[id.0 as usize]
-                            .insert(*last, target)
+                            .insert(
+                                *last,
+                                ImportBinding {
+                                    module: target,
+                                    explicit: true,
+                                },
+                            )
                             .is_some()
                     {
                         self.error("E-NAME-DUPLICATE", "duplicate import alias", import.span);
@@ -558,7 +568,10 @@ impl Context<'_> {
             .collect();
         for imports in &mut self.module_lookup.imports {
             for &(name, module) in &aliases {
-                imports.entry(name).or_insert(module);
+                imports.entry(name).or_insert(ImportBinding {
+                    module,
+                    explicit: false,
+                });
             }
         }
     }
@@ -880,6 +893,17 @@ impl Context<'_> {
                                 parameters: &parameters,
                             },
                         );
+                        if let (Some(navigation), Some(named)) =
+                            (&mut self.navigation, &variant.named_fields)
+                        {
+                            navigation.declare_variant_fields(
+                                child,
+                                named
+                                    .iter()
+                                    .zip(&fields)
+                                    .map(|(field, &ty)| (field.name.span, ty)),
+                            );
+                        }
                         let ty = if fields.is_empty() && variant.named_fields.is_none() {
                             result
                         } else {
@@ -991,7 +1015,8 @@ impl Context<'_> {
         self.type_depth += 1;
         let ty = self.resolve_type_inner(id, module, owner, parameters, bindings);
         self.type_depth -= 1;
-        self.program
+        let ty = self
+            .program
             .types
             .close_callable_elision(ty)
             .unwrap_or_else(|| {
@@ -1001,7 +1026,11 @@ impl Context<'_> {
                     self.ast.ty(id).span,
                 );
                 TyId::ERROR
-            })
+            });
+        if self.type_depth == 0 {
+            self.prepare_drop_effects();
+        }
+        ty
     }
     fn resolve_type_inner(
         &mut self,
@@ -1304,17 +1333,15 @@ impl Context<'_> {
 
     fn field_reference(&mut self, span: Span, definition: Span, ty: TyId) {
         if let Some(navigation) = &mut self.navigation {
-            navigation
-                .fields
-                .insert(span, FieldReference { definition, ty });
+            navigation.reference_field(span, definition, ty);
         }
     }
 
-    fn field_shorthand(&mut self, label: Span, value: Span) {
+    fn field_shorthand(&mut self, label: Span, value: Span, kind: FieldShorthand) {
         if label == value
             && let Some(navigation) = &mut self.navigation
         {
-            navigation.shorthands.insert(label);
+            navigation.shorthands.insert(label, kind);
         }
     }
 
@@ -1328,8 +1355,8 @@ impl Context<'_> {
                 .definition(module, path[0].symbol)
                 .or_else(|| self.prelude_name(path[0].symbol));
         }
-        if let Some(target) = self.qualified_module(module, &path[..path.len() - 1]) {
-            return self.module_lookup.definition(target, path.last()?.symbol);
+        if let Some(definition) = self.qualified_member(module, path) {
+            return definition;
         }
         let parent = self.lookup(module, &path[..path.len() - 1])?;
         let parent = path_member_owner(&self.program, parent);
@@ -1338,9 +1365,28 @@ impl Context<'_> {
             .copied()
             .or_else(|| self.lookup_associated(parent, path.last().expect("nonempty path").symbol))
     }
-    fn qualified_module(&self, module: ModuleId, path: &[Name]) -> Option<ModuleId> {
-        let keys: Vec<_> = path.iter().map(|name| name.symbol).collect();
-        self.module_lookup.qualified(&self.program, module, &keys)
+    fn qualified_member(&self, module: ModuleId, path: &[Name]) -> Option<Option<DefId>> {
+        let (name, qualifier) = path.split_last()?;
+        let targets = self.qualified_module(module, qualifier)?;
+        Some(
+            self.module_lookup
+                .member(&self.program, self.symbols, module, targets, name.symbol),
+        )
+    }
+    fn qualified_module(&self, module: ModuleId, path: &[Name]) -> Option<QualifiedModules> {
+        let mut short = [Symbol(0); 4];
+        let long;
+        let keys: &[Symbol] = if let Some(slots) = short.get_mut(..path.len()) {
+            for (slot, name) in slots.iter_mut().zip(path) {
+                *slot = name.symbol;
+            }
+            slots
+        } else {
+            long = path.iter().map(|name| name.symbol).collect::<Vec<_>>();
+            &long
+        };
+        self.module_lookup
+            .qualified(&self.program, self.symbols, module, keys)
     }
     fn prelude_name(&self, name: Symbol) -> Option<DefId> {
         let module = self.module_lookup.prelude(self.symbols)?;
@@ -1353,30 +1399,25 @@ impl Context<'_> {
         })?;
         (self.definition(definition).visibility == Visibility::Public).then_some(definition)
     }
-    fn is_namespace(&mut self, module: ModuleId, path: &[Name]) -> bool {
-        let symbols: Vec<_> = path.iter().map(|name| name.symbol).collect();
-        self.module_lookup.paths.contains_key(&symbols)
-            || (path.len() == 1
-                && (self
-                    .module_lookup
-                    .aliases(module)
-                    .contains_key(&path[0].symbol)
-                    || self.symbols.get(path[0].symbol) == "ptr"
-                    || self
-                        .program
-                        .types
-                        .builtin(self.symbols.get(path[0].symbol))
-                        .is_some()))
-            || self.lookup(module, path).is_some_and(|definition| {
-                matches!(
-                    self.definition(definition).kind,
-                    D::Record | D::Union | D::Enum | D::TypeAlias | D::Trait
-                )
+    fn is_namespace(&self, module: ModuleId, path: &[Name]) -> bool {
+        if let Some(definition) = self.lookup(module, path) {
+            return matches!(
+                self.definition(definition).kind,
+                D::Record | D::Union | D::Enum | D::TypeAlias | D::Trait
+            );
+        }
+        self.qualified_module(module, path).is_some()
+            || matches!(path, [name] if {
+                let name = self.symbols.get(name.symbol);
+                name == "ptr" || crate::types::builtin_kind(name).is_some()
             })
     }
     fn path_name(&self, path: &[Name]) -> String {
         path.iter()
-            .map(|name| self.symbols.get(name.symbol))
+            .map(|name| {
+                let part = self.symbols.get(name.symbol);
+                crate::packages::package_qualifier(part).map_or(part, |(_, import)| import)
+            })
             .collect::<Vec<_>>()
             .join("::")
     }

@@ -7,6 +7,8 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 cd -- "$root"
 export CARGO_INCREMENTAL=0 CAVO_NATIVE_REQUIRED=1 CAVO_MANAGED_REQUIRED=1
 export PYTHONDONTWRITEBYTECODE=1
+llam_revision=642372ace5046b325c48e5c780f427b537f7a1d9
+llam_sdk=llam-3.1.1-642372ac
 
 fetch_bottle() {
     local name=$1 digest=$2 destination=$3 token
@@ -139,8 +141,13 @@ prepare_llvm() {
 }
 
 prepare_sdk() {
+    local profile=${1:-debug}
+    local -a cargo_args=(--workspace --locked --offline)
+    if [[ $profile == release ]]; then
+        cargo_args+=(--release)
+    fi
     local source="$root/target/cavo-ci/llam" build="$root/target/cavo-ci/llam-build"
-    [[ $(git -C "$source" rev-parse HEAD) == 9f285eb35a9dde063dd036d26e4eea7e0afd53e2 ]]
+    [[ $(git -C "$source" rev-parse HEAD) == "$llam_revision" ]]
     cmake -S "$source" -B "$build" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_C_COMPILER="$CAVO_LLVM_BIN/clang" \
@@ -150,9 +157,12 @@ prepare_sdk() {
         -DLLAM_MANAGED_TOOLING=required -DLLAM_PREEMPT_TOOLING=off \
         -DLLAM_EXPERIMENTAL_ASYNC_PREEMPT=ON
     cmake --build "$build" --target llam_runtime llam_runtime_shared llam_managed_pass llam_managed_verify --parallel 4
-    cargo build --workspace --locked --offline
-    local sdk="$root/target/cavo-native-sdk/llam-3.1.0-9f285eb3"
-    target/debug/cavoite sdk --llam-source "$source" --llam-build "$build" -o "$sdk" --prebuild-std
+    cargo build "${cargo_args[@]}"
+    local sdk="$root/target/cavo-native-sdk/$llam_sdk"
+    "target/$profile/cavoite" sdk --llam-source "$source" --llam-build "$build" -o "$sdk"
+    if [[ $profile == debug ]]; then
+        target/debug/cavoite sdk --prebuild-std -o "$sdk"
+    fi
     use_sdk "$sdk"
 }
 
@@ -184,10 +194,7 @@ prepare_published_sdk() (
 
 prepare_release() {
     prepare_llvm
-    local sdk="$root/target/cavo-ci/llam-release-sdk"
-    cargo build --release --workspace --locked --offline
-    prepare_published_sdk target/release/cavoite "$sdk"
-    use_sdk "$sdk"
+    prepare_sdk release
 }
 
 check_release_sdk() {
@@ -201,7 +208,7 @@ check_release_sdk() {
 
 smoke() {
     : "${CAVO_LLVM_BIN:?Set CAVO_LLVM_BIN to the LLVM 23.1.2 bin directory}"
-    : "${CAVO_LLAM_SDK:?Set CAVO_LLAM_SDK to the prepared LLAM 3.1.0 SDK}"
+    : "${CAVO_LLAM_SDK:?Set CAVO_LLAM_SDK to a prepared LLAM SDK}"
     target/debug/cavoite doctor
     local status=0
     target/debug/cavoite run examples/native/basic.cavo || status=$?
@@ -371,7 +378,7 @@ prepare_windows_llvm() (
     local -a archives=()
     mkdir -p -- "$root/target/cavo-ci"
     staging=$(mktemp -d "$root/target/cavo-ci/ucrt-llvm.XXXXXX")
-    trap 'for package_file in "${archives[@]}"; do rm -f -- "$package_file" "$package_file.sig"; done; rmdir -- "$staging"' EXIT
+    trap 'for package_file in "${archives[@]}"; do rm -f -- "$package_file" "$package_file.sig"; done; rm -f -- "$staging/pacman.conf"; rmdir -- "$staging"' EXIT
     # All six packages come from the same split package build.
     for package in clang clang-libs lld llvm llvm-libs llvm-tools; do
         package_file="mingw-w64-ucrt-x86_64-$package-23.1.6-1-any.pkg.tar.zst"
@@ -380,9 +387,14 @@ prepare_windows_llvm() (
             --output "$staging/$package_file"
         curl --fail --location --retry 3 "https://repo.msys2.org/mingw/ucrt64/$package_file.sig" \
             --output "$staging/$package_file.sig"
-        pacman-key --verify "$staging/$package_file.sig" "$staging/$package_file"
     done
-    pacman -U --noconfirm "${archives[@]}"
+    # Use pacman's existing trusted keyring without modifying the runner's
+    # configuration. Local archives require a signature in this transaction.
+    awk '/^LocalFileSigLevel[[:space:]]*=/ { next }
+         { print }
+         /^\[options\]$/ { print "LocalFileSigLevel = Required" }' \
+        /etc/pacman.conf > "$staging/pacman.conf"
+    pacman --config "$staging/pacman.conf" -U --noconfirm "${archives[@]}"
 )
 
 prepare_windows() {
@@ -392,7 +404,7 @@ prepare_windows() {
         cargo_args+=(--release)
     fi
     local source="$root/target/cavo-ci/llam" build="$root/target/cavo-ci/llam-build"
-    [[ $(git -C "$source" rev-parse HEAD) == 9f285eb35a9dde063dd036d26e4eea7e0afd53e2 ]]
+    [[ $(git -C "$source" rev-parse HEAD) == "$llam_revision" ]]
     local sdk
     prepare_windows_llvm
     CAVO_LLVM_BIN=$(cygpath -am /ucrt64/bin)
@@ -405,7 +417,7 @@ prepare_windows() {
         -DLLAM_EXPERIMENTAL_ASYNC_PREEMPT=ON
     cmake --build "$build" --target llam_runtime llam_runtime_shared llam_managed_pass llam_managed_verify --parallel 4
     cargo build "${cargo_args[@]}"
-    sdk=$(cygpath -am "$root/target/cavo-native-sdk/llam-3.1.0-9f285eb3")
+    sdk=$(cygpath -am "$root/target/cavo-native-sdk/$llam_sdk")
     "target/$profile/cavoite.exe" sdk --llam-source "$source" --llam-build "$build" -o "$sdk"
     use_sdk "$sdk"
 }

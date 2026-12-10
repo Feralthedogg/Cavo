@@ -148,7 +148,7 @@ impl Machine<'_> {
             .layouts
             .get(address.ty)
             .ok_or(Error::Unsupported("read of unsized storage"))?;
-        if cavo_compiler::tasks::task_arguments(&program.hir, address.ty).is_some() {
+        if crate::tasks::task_arguments(&program.hir, address.ty).is_some() {
             return Ok(Value {
                 ty: address.ty,
                 kind: ValueKind::Task(self.memory.task(&address.pointer)?),
@@ -374,7 +374,7 @@ impl Machine<'_> {
                 .reinitialize(&address.pointer, *definition, layout.size == 0);
         }
         if let ValueKind::Task(task) = value.kind {
-            if cavo_compiler::tasks::task_arguments(&program.hir, address.ty).is_none() {
+            if crate::tasks::task_arguments(&program.hir, address.ty).is_none() {
                 return Err(Error::Undefined("task handle stored as an unrelated type"));
             }
             return self.memory.write_task(&address.pointer, task);

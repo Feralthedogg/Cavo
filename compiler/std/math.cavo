@@ -37,16 +37,16 @@ pub f64 tan(f64 x);
 @intrinsic(math_atan2) @effects(ffi) @bounded
 pub f64 atan2(f64 x, f64 y);
 
-@intrinsic(math_floor) @effects(ffi) @bounded
+@intrinsic(math_floor) @effects() @bounded
 pub f64 floor(f64 x);
 
-@intrinsic(math_ceil) @effects(ffi) @bounded
+@intrinsic(math_ceil) @effects() @bounded
 pub f64 ceil(f64 x);
 
-@intrinsic(math_round) @effects(ffi) @bounded
+@intrinsic(math_round) @effects() @bounded
 pub f64 round(f64 x);
 
-@intrinsic(math_trunc) @effects(ffi) @bounded
+@intrinsic(math_trunc) @effects() @bounded
 pub f64 trunc(f64 x);
 
 @intrinsic(math_abs) @effects() @bounded
@@ -91,16 +91,16 @@ pub f32 tan_f32(f32 x);
 @intrinsic(math_atan2) @effects(ffi) @bounded
 pub f32 atan2_f32(f32 x, f32 y);
 
-@intrinsic(math_floor) @effects(ffi) @bounded
+@intrinsic(math_floor) @effects() @bounded
 pub f32 floor_f32(f32 x);
 
-@intrinsic(math_ceil) @effects(ffi) @bounded
+@intrinsic(math_ceil) @effects() @bounded
 pub f32 ceil_f32(f32 x);
 
-@intrinsic(math_round) @effects(ffi) @bounded
+@intrinsic(math_round) @effects() @bounded
 pub f32 round_f32(f32 x);
 
-@intrinsic(math_trunc) @effects(ffi) @bounded
+@intrinsic(math_trunc) @effects() @bounded
 pub f32 trunc_f32(f32 x);
 
 @intrinsic(math_abs) @effects() @bounded

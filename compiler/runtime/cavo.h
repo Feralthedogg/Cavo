@@ -24,6 +24,7 @@ static inline uint64_t cavo_task_deadline(const void *context)
     return context == NULL ? UINT64_MAX : *(const uint64_t *)((const unsigned char *)context + 16);
 }
 int32_t cavo_rt_spawn_retry_errno(void);
+void cavo_rt_channel_set_processors(uint32_t processors);
 void cavo_rt_panic(const char *message, uint64_t length, const char *location);
 _Noreturn void cavo_rt_abort(void);
 

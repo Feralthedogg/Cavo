@@ -1,18 +1,18 @@
 use super::*;
 
-pub(super) fn loan_ids<'a>(
+pub(super) fn loans<'a>(
     value: &'a Value,
     ty: TyId,
     context: &'a Context<'_>,
-) -> impl Iterator<Item = LoanId> + 'a {
+) -> impl Iterator<Item = (LoanId, LoanAvailability)> + 'a {
     value
         .fields
         .iter()
         .filter(move |(path, _)| value.unknown || value.opaque || observes(ty, path, context))
-        .flat_map(|(_, loans)| loans.iter().copied())
+        .flat_map(move |(path, loans)| value.field_loans(path, loans))
 }
 
-fn observes(mut ty: TyId, mut path: &[Key], context: &Context<'_>) -> bool {
+pub(super) fn observes(mut ty: TyId, mut path: &[Key], context: &Context<'_>) -> bool {
     loop {
         if !context.properties.get(ty).may_drop {
             return false;
@@ -40,7 +40,11 @@ fn observes(mut ty: TyId, mut path: &[Key], context: &Context<'_>) -> bool {
     }
 }
 
-fn project<'a>(ty: TyId, path: &'a [Key], context: &Context<'_>) -> Option<(TyId, &'a [Key])> {
+pub(super) fn project<'a>(
+    ty: TyId,
+    path: &'a [Key],
+    context: &Context<'_>,
+) -> Option<(TyId, &'a [Key])> {
     let (step, rest) = path.split_first()?;
     let (child, rest) = match step {
         Key::Owned => (crate::shared::logical_element(context.hir, ty)?, rest),

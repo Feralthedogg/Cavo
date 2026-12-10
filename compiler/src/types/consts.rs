@@ -1,4 +1,6 @@
-use super::{DefId, GenericArg, GenericParamKind, Region, Symbol, Ty, TyId, TypeContext};
+use super::{
+    DefId, GenericArg, GenericParamKind, Region, RewriteMemo, Symbol, Ty, TyId, TypeContext,
+};
 use crate::syntax::ast::{BinaryOp, UnaryOp};
 use std::{collections::HashMap, fmt};
 
@@ -729,7 +731,7 @@ struct Instantiation<'a> {
     types: &'a mut TypeContext,
     owner: DefId,
     arguments: Arguments<'a>,
-    types_memo: HashMap<(TyId, u16), TyId>,
+    types_memo: RewriteMemo<(TyId, u16), TyId>,
     const_memo: HashMap<(ConstId, u16), ConstId>,
     remaining: usize,
     binders: u16,
@@ -740,7 +742,7 @@ impl<'a> Instantiation<'a> {
             types,
             owner,
             arguments,
-            types_memo: HashMap::new(),
+            types_memo: RewriteMemo::default(),
             const_memo: HashMap::new(),
             remaining: LIMIT,
             binders: 0,
@@ -811,19 +813,7 @@ impl<'a> Instantiation<'a> {
                 return Err(ConstError::Limit);
             }
         }
-        let id_result = self.types.intern_effect_row(result);
-        if self.binders == 0
-            && let Arguments::Complete(arguments) = self.arguments
-        {
-            let key = (id, self.owner, arguments.to_vec());
-            let instances = &mut self.types.effect_rows.instances;
-            // Verification replays these substitutions after contracts are
-            // sealed. Reinserting the same entry can still grow the table.
-            if instances.get(&key) != Some(&id_result) {
-                instances.insert(key, id_result);
-            }
-        }
-        Ok(id_result)
+        Ok(self.types.intern_effect_row(result))
     }
 
     fn region(&self, region: Region) -> Result<Region, ConstError> {
@@ -852,7 +842,7 @@ impl<'a> Instantiation<'a> {
     }
     fn ty(&mut self, ty: TyId, depth: usize) -> Result<TyId, ConstError> {
         charge(&mut self.remaining, depth)?;
-        if let Some(&value) = self.types_memo.get(&(ty, self.binders)) {
+        if let Some(value) = self.types_memo.get((ty, self.binders)) {
             return Ok(value);
         }
         let value = self
@@ -875,7 +865,7 @@ impl<'a> Instantiation<'a> {
                 .ok_or(ConstError::Limit);
         }
         let value = self.type_children(value, depth + 1)?;
-        let result = self.types.intern(value);
+        let result = self.types.intern_rewrite(ty, value);
         self.types_memo.insert((ty, self.binders), result);
         Ok(result)
     }

@@ -8,7 +8,7 @@ use super::super::{
 use super::{Build, Bundled, PackageInput, entry, stdlib, trace_package};
 use crate::{
     Compilation,
-    codegen::{Artifact, UnitBindings, partitions},
+    codegen::{Artifact, PackageProgram, UnitBindings, partitions},
     driver::incremental::{generics, timing},
     hir::{self, properties::Structural},
     modular::capsule::{CheckedInterface, InterfaceCheck, NativeView, PackageProof},
@@ -40,6 +40,7 @@ struct BodySelection {
 }
 
 pub(super) struct CheckedUnit {
+    source_check_clean: bool,
     standard_imports: u8,
     shared_reclaim: bool,
     entry_callees: entry::Catalog,
@@ -68,7 +69,7 @@ impl Build<'_> {
             |compilation, files| checked_view(compilation, files, input, executable),
         )?;
         trace_package(name, "checked");
-        let source = CheckedSource {
+        let mut source = CheckedSource {
             compilation,
             files,
             hir,
@@ -139,9 +140,14 @@ impl CheckedSource {
         helpers
     }
 
-    fn specialize(&self, selection: &BodySelection, name: &str) -> Result<mono::Program, String> {
+    fn specialize(
+        &mut self,
+        selection: &BodySelection,
+        name: &str,
+    ) -> Result<PackageProgram, String> {
         let started = Instant::now();
-        let program = mono::instantiate_linked(
+        let liveness = self.proof.liveness.take();
+        let program = PackageProgram::specialize(
             &self.hir,
             &selection.roots,
             mono::Context {
@@ -149,8 +155,9 @@ impl CheckedSource {
                 sources: &self.compilation.sources,
                 external: &[],
             },
-            mono::Options::default(),
             &selection.linkable,
+            None,
+            liveness.as_ref(),
         )
         .map_err(|error| source_error(&self.compilation, error.span, &error))?;
         timing("mono", name, started.elapsed());
@@ -163,7 +170,7 @@ impl CheckedSource {
         package: &Package,
         input: PackageInput<'_>,
         selection: &BodySelection,
-        mut program: mono::Program,
+        mut program: PackageProgram,
     ) -> Result<CheckedUnit, String> {
         let (mut bindings, helpers) = self.bind(&program, selection, input.database.is_some())?;
         let mut instances = generics::requests(
@@ -192,7 +199,7 @@ impl CheckedSource {
                 .retain(|request| artifact.llvm_ir.contains(&format!("@{}", request.symbol())));
         }
         timing("ir", &package.manifest.name, started.elapsed());
-        let partitions = self.partition(compiler, package, &artifact, &program);
+        let partitions = self.partition(compiler, package, &artifact, &program, &bindings);
         let standard_imports = stdlib::required(
             &self.compilation,
             &program.hir,
@@ -203,6 +210,7 @@ impl CheckedSource {
             self.refine_interface(&mut program)?;
         }
         Ok(CheckedUnit {
+            source_check_clean: self.proof.source_check_clean,
             entry_callees,
             shared_reclaim: entry.is_some() && crate::supervised::has_cleanup(&program),
             helpers,
@@ -279,23 +287,29 @@ impl CheckedSource {
         package: &Package,
         artifact: &Artifact,
         program: &mono::Program,
+        bindings: &UnitBindings,
     ) -> Option<Vec<partitions::Unit>> {
         let started = Instant::now();
-        let partitions = if self.executable {
-            compiler.partition_root(
-                artifact,
-                program,
-                &self.compilation.symbols,
-                &package.namespace,
-            )
+        let role = if self.executable {
+            partitions::package::Role::Executable
         } else {
-            None
+            partitions::package::Role::Library {
+                sources: &self.compilation.sources,
+                exports: &bindings.exports,
+            }
         };
+        let partitions = compiler.partition_package(
+            artifact,
+            program,
+            &self.compilation.symbols,
+            &package.namespace,
+            role,
+        );
         timing("partitions", &package.manifest.name, started.elapsed());
         partitions
     }
 
-    fn refine_interface(&mut self, program: &mut mono::Program) -> Result<(), String> {
+    fn refine_interface(&mut self, program: &mut PackageProgram) -> Result<(), String> {
         // A template using generic containers can need a concrete ownership proof.
         let mut concrete = crate::stdlib::exports::concrete_proofs(program);
         let template = &self
@@ -312,9 +326,9 @@ impl CheckedSource {
                 concrete.remove(&summary.definition);
             }
         }
-        let shape = Structural::compute(&mut program.hir);
+        let shape = program.structural_properties();
         concrete.retain(|&id| {
-            !self.proof.image.contains(&id) && closed_receiver(&self.hir, &shape, id)
+            !self.proof.image.contains(&id) && closed_signature(&self.hir, &shape, id)
         });
         crate::stdlib::exports::keep_address_targets(&self.hir, &mut concrete);
         if !concrete.is_empty() {
@@ -327,9 +341,10 @@ impl CheckedSource {
     }
 }
 
-// A single exclusive receiver and an owned result expose no return loan or
-// cross-argument store. Other callers need the template body for analysis.
-fn closed_receiver(hir: &hir::Program, shape: &Structural, id: hir::DefId) -> bool {
+// Keep the concrete proof local when there is no returned reference and at
+// most one exclusive destination. Shared inputs and by-value arguments must
+// have storage without origins, so they cannot receive an outward store.
+fn closed_signature(hir: &hir::Program, shape: &Structural, id: hir::DefId) -> bool {
     let definition = &hir.definitions[id];
     if !definition.generic_parameter_kinds.is_empty() {
         return false;
@@ -343,18 +358,19 @@ fn closed_receiver(hir: &hir::Program, shape: &Structural, id: hir::DefId) -> bo
     else {
         return false;
     };
-    let [receiver] = parameters.as_slice() else {
+    if shape.get(*result).references {
         return false;
-    };
-    let Ty::Reference {
-        mutable: true,
-        inner,
-        ..
-    } = hir.types.get(*receiver)
-    else {
-        return false;
-    };
-    !shape.get(*inner).references && !shape.get(*result).references
+    }
+    let mut has_exclusive = false;
+    parameters.iter().all(|&ty| match hir.types.get(ty) {
+        Ty::Reference {
+            mutable: true,
+            inner,
+            ..
+        } => !std::mem::replace(&mut has_exclusive, true) && !shape.get(*inner).references,
+        Ty::Reference { inner, .. } => !shape.carries_origins(*inner),
+        _ => !shape.carries_origins(ty),
+    })
 }
 
 impl CheckedUnit {
@@ -367,6 +383,7 @@ impl CheckedUnit {
         Ok(PackageUnit {
             view: self.view,
             instances: self.instances,
+            source_check_clean: self.source_check_clean,
             objects: PackageObjects {
                 standard_imports: self.standard_imports,
                 shared_reclaim: self.shared_reclaim,
@@ -411,12 +428,12 @@ fn partition_objects(
             core = Some(object);
             continue;
         }
-        let slot = (0..partitions::root::SLOTS as u8)
-            .find(|&slot| unit.name == partitions::root::name(namespace, slot.into()))
-            .ok_or("invalid root body object identifier")?;
+        let slot = (0..partitions::package::SLOTS as u8)
+            .find(|&slot| unit.name == partitions::package::name(namespace, slot.into()))
+            .ok_or("invalid package body object identifier")?;
         bodies.push((slot, object));
     }
-    Ok((core.ok_or("root object was not emitted")?, bodies))
+    Ok((core.ok_or("base package object was not emitted")?, bodies))
 }
 
 fn checked_view(

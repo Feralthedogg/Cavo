@@ -1,5 +1,6 @@
 //! Concrete calls that the executable image can supply to later entry bodies.
 use super::{PackageInput, UnitBindings, identity};
+use crate::codegen::PackageProgram;
 use crate::{
     Compilation, external::Digest, hir, mir, mono, source::Span, symbol::Interner,
     syntax::ast::ItemKind,
@@ -137,7 +138,7 @@ fn link_name((def, args): Callee) -> String {
 
 pub(super) fn exports(
     c: &Compilation,
-    program: &mut mono::Program,
+    program: &mut PackageProgram,
     entry: hir::DefId,
     input: PackageInput<'_>,
     bindings: &mut UnitBindings,
@@ -160,13 +161,7 @@ pub(super) fn exports(
         })
         .map(|s| s.definition)
         .collect();
-    let Ok(frames) = crate::tasks::independent_frames(
-        &program.mir,
-        &mut program.hir,
-        &c.symbols,
-        &program.analysis.effects.functions,
-        &program.analysis.contracts,
-    ) else {
+    let Ok(frames) = program.independent_frames(&c.symbols) else {
         return Catalog::default();
     };
     if !frames.assumptions.is_empty() {
@@ -179,10 +174,7 @@ pub(super) fn exports(
         .filter(|id| !bindings.exports.contains_key(id) && !bindings.imports.contains_key(id))
         .collect();
     let candidates = callees(program, entry, &destructors, bindings);
-    let known_drops = program
-        .analysis
-        .borrows
-        .checked_image_destructors(&mut program.hir, &destructors);
+    let known_drops = program.checked_image_destructors(&destructors);
     let mut catalog = Catalog::default();
     for instance in &program.instances {
         let id = instance.definition;

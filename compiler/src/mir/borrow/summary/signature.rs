@@ -1,7 +1,7 @@
 use super::*;
 use crate::types::{Region, TyId};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Storage {
     Parameter { parameter: u32, path: Vec<Step> },
     Pointee { input: u32, path: Vec<Step> },
@@ -15,6 +15,7 @@ pub(crate) struct Input {
     pub ty: TyId,
     pub region: Region,
     pub mutable: bool,
+    pub shared_payload: bool,
 }
 
 struct Position {
@@ -22,6 +23,7 @@ struct Position {
     path: Vec<Step>,
     storage: Storage,
     parent: Option<Region>,
+    shared_payload: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -40,16 +42,63 @@ pub(crate) enum RequirementKind {
     TaskScope,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::mir::borrow) enum ShapeCoverage {
+    Complete,
+    GenericValue,
+    Unknown,
+}
+
+impl ShapeCoverage {
+    fn unexpanded(ty: &Ty, path: &[Step]) -> Self {
+        // A by-value type parameter can be forwarded by its input projection.
+        // Its actual loans and required regions are checked after specialization.
+        if matches!(ty, Ty::Parameter { .. }) && !path.contains(&Step::Deref) {
+            Self::GenericValue
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Requirements {
+    pub paths: Vec<Requirement>,
+    pub(in crate::mir::borrow) coverage: ShapeCoverage,
+}
+
+impl Requirements {
+    pub(in crate::mir::borrow) fn is_complete(&self) -> bool {
+        self.coverage == ShapeCoverage::Complete
+    }
+
+    fn retain_declaration_regions(&mut self, declaration: &Self) -> bool {
+        if self.paths.len() != declaration.paths.len() {
+            return false;
+        }
+        for (slot, original) in self.paths.iter_mut().zip(&declaration.paths) {
+            if slot.path != original.path
+                || slot.kind != original.kind
+                || slot.mutable != original.mutable
+                || slot.invariant != original.invariant
+            {
+                return false;
+            }
+            slot.region = original.region;
+        }
+        true
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Frame {
     pub inputs: Vec<Input>,
-    pub result: Vec<Requirement>,
-    pub result_complete: bool,
-    pub origin_cells: bool,
-    pub stores: Vec<Vec<Requirement>>,
+    pub(in crate::mir::borrow) input_coverage: ShapeCoverage,
+    pub result: Requirements,
+    pub shared_reference_storage: bool,
+    pub stores: Vec<Requirements>,
     pub relations: Vec<(Region, Region)>,
     pub preconditions: Vec<(Region, Region)>,
-    pub complete: bool,
 }
 impl Frame {
     pub fn declaration(
@@ -69,13 +118,15 @@ impl Frame {
         else {
             return Self {
                 inputs: Vec::new(),
-                result: Vec::new(),
-                result_complete: false,
-                origin_cells: false,
+                input_coverage: ShapeCoverage::Unknown,
+                result: Requirements {
+                    paths: Vec::new(),
+                    coverage: ShapeCoverage::Unknown,
+                },
+                shared_reference_storage: false,
                 stores: Vec::new(),
                 relations: Vec::new(),
                 preconditions: Vec::new(),
-                complete: false,
             };
         };
         let mut frame = Self::signature(parameters, *result, hir, properties);
@@ -92,15 +143,14 @@ impl Frame {
     ) -> Self {
         let mut frame = Self {
             inputs: Vec::new(),
-            result: Vec::new(),
-            result_complete: true,
-            origin_cells: parameters
+            input_coverage: ShapeCoverage::Complete,
+            result: Self::requirements(result, hir, properties),
+            shared_reference_storage: parameters
                 .iter()
-                .any(|&t| contains_origin_cell(t, hir, properties)),
+                .any(|&t| shared_reference_storage(t, hir, properties).is_some()),
             stores: Vec::new(),
             relations: Vec::new(),
             preconditions: Vec::new(),
-            complete: true,
         };
         for (index, &ty) in parameters.iter().enumerate() {
             let position = Position {
@@ -111,22 +161,59 @@ impl Frame {
                     path: Vec::new(),
                 },
                 parent: None,
+                shared_payload: false,
             };
             frame.collect(ty, position, hir, properties);
         }
-        (frame.result, frame.result_complete) = Self::requirements(result, hir, properties);
-        frame.complete &= frame.result_complete;
-        let inputs: Vec<_> = frame.inputs.iter().map(|input| input.ty).collect();
-        frame.stores = inputs
-            .into_iter()
-            .map(|ty| {
-                let (requirements, complete) = Self::requirements(ty, hir, properties);
-                frame.complete &= complete;
-                requirements
-            })
+        frame.stores = frame
+            .inputs
+            .iter()
+            .map(|input| Self::requirements(input.ty, hir, properties))
             .collect();
         frame
     }
+
+    // Opaque consumers need a complete frame. A checked body can establish
+    // coverage using the reads, writes and exits it performs.
+    pub fn is_complete(&self) -> bool {
+        self.input_coverage == ShapeCoverage::Complete
+            && self.result.is_complete()
+            && self.stores.iter().all(Requirements::is_complete)
+    }
+
+    pub fn covers_contract(&self, contract: &crate::modular::Contract) -> bool {
+        self.input_coverage == ShapeCoverage::Complete
+            && self.result.is_complete()
+            && (contract.memory_read_only() || self.stores.iter().all(Requirements::is_complete))
+    }
+
+    pub(super) fn retain_declaration_regions(&mut self, declaration: &Self) -> bool {
+        if self.inputs.len() != declaration.inputs.len()
+            || !self.result.retain_declaration_regions(&declaration.result)
+        {
+            return false;
+        }
+        for (input, original) in self.inputs.iter_mut().zip(&declaration.inputs) {
+            if input.parameter != original.parameter
+                || input.path != original.path
+                || input.storage != original.storage
+                || input.mutable != original.mutable
+                || input.shared_payload != original.shared_payload
+            {
+                return false;
+            }
+            input.region = original.region;
+        }
+        for (store, original) in self.stores.iter_mut().zip(&declaration.stores) {
+            if !store.retain_declaration_regions(original) {
+                return false;
+            }
+        }
+        self.relations.clone_from(&declaration.relations);
+        self.preconditions.clone_from(&declaration.preconditions);
+        true
+    }
+
     fn collect(
         &mut self,
         ty: TyId,
@@ -135,7 +222,7 @@ impl Frame {
         properties: &Structural,
     ) {
         if position.path.len() >= 64 || self.inputs.len() >= 128 {
-            self.complete = false;
+            self.input_coverage = ShapeCoverage::Unknown;
             return;
         }
         if let Some(arguments) = crate::tasks::task_arguments(hir, ty) {
@@ -157,9 +244,12 @@ impl Frame {
             return;
         }
         let Some(fields) = children(ty, hir, properties) else {
-            self.complete = false;
+            self.input_coverage = self
+                .input_coverage
+                .max(ShapeCoverage::unexpanded(hir.types.get(ty), &position.path));
             return;
         };
+        let shared_payload = position.shared_payload || shared_payload(ty, hir).is_some();
         for (suffix, field) in fields {
             let mut path = position.path.clone();
             path.extend(&suffix);
@@ -172,6 +262,7 @@ impl Frame {
                 path,
                 storage,
                 parent: position.parent,
+                shared_payload,
             };
             self.collect(field, child, hir, properties);
         }
@@ -202,6 +293,7 @@ impl Frame {
             ty,
             region: *region,
             mutable: *mutable,
+            shared_payload: position.shared_payload,
         });
         let mut path = position.path;
         path.push(Step::Deref);
@@ -213,6 +305,7 @@ impl Frame {
                 path: Vec::new(),
             },
             parent: Some(*region),
+            shared_payload: position.shared_payload,
         };
         self.collect(*inner, child, hir, properties);
     }
@@ -236,6 +329,7 @@ impl Frame {
             ty,
             region: scope,
             mutable: false,
+            shared_payload: false,
         });
         let mut path = position.path;
         path.push(Step::TaskResult);
@@ -246,23 +340,20 @@ impl Frame {
                 path,
                 storage: position.storage.project(Step::TaskResult),
                 parent: Some(scope),
+                shared_payload: false,
             },
             hir,
             properties,
         );
     }
 
-    fn requirements(
-        ty: TyId,
-        hir: &hir::Program,
-        properties: &Structural,
-    ) -> (Vec<Requirement>, bool) {
+    fn requirements(ty: TyId, hir: &hir::Program, properties: &Structural) -> Requirements {
         let mut result = Vec::new();
-        let mut complete = true;
+        let mut coverage = ShapeCoverage::Complete;
         let mut pending = vec![(ty, Vec::new(), false)];
         while let Some((ty, path, invariant)) = pending.pop() {
             if path.len() >= 64 || result.len() >= 128 {
-                complete = false;
+                coverage = ShapeCoverage::Unknown;
                 break;
             }
             if let Some((region, value)) = crate::tasks::task_arguments(hir, ty) {
@@ -304,20 +395,24 @@ impl Frame {
                 }
                 _ if properties.get(ty).references => {
                     if let Some(fields) = children(ty, hir, properties) {
-                        let invariant = invariant || crate::cell::element(hir, ty).is_some();
+                        let invariant = invariant || shared_payload(ty, hir).is_some();
                         for (suffix, field) in fields {
                             let mut path = path.clone();
                             path.extend(suffix);
                             pending.push((field, path, invariant));
                         }
                     } else {
-                        complete = false;
+                        coverage =
+                            coverage.max(ShapeCoverage::unexpanded(hir.types.get(ty), &path));
                     }
                 }
                 _ => {}
             }
         }
-        (result, complete)
+        Requirements {
+            paths: result,
+            coverage,
+        }
     }
     pub fn outlives(&self, input: u32, region: Region) -> bool {
         let Some(input) = self.inputs.get(input as usize) else {
@@ -416,25 +511,41 @@ pub(in crate::mir::borrow) fn children(
     }
 }
 
-/// An opaque callable's shared Cell argument is writable through its sealed
-/// operation even when the ordinary reference permission is read-only.
-/// Cycles/budget exhaustion conservatively require an explicit analysis gap.
-pub(in crate::mir::borrow) fn contains_origin_cell(
+fn shared_payload(ty: TyId, hir: &hir::Program) -> Option<TyId> {
+    crate::cell::element(hir, ty)
+        .or_else(|| crate::locks::element(hir, ty))
+        .or_else(|| match crate::channel::endpoint(hir, ty) {
+            Some((false, payload)) => Some(payload),
+            _ => None,
+        })
+}
+
+pub(in crate::mir::borrow) enum SharedReferenceStorage {
+    Cell,
+    Opaque,
+}
+
+/// Shared borrow permission alone cannot rule out writes to these payloads.
+pub(in crate::mir::borrow) fn shared_reference_storage(
     ty: TyId,
     hir: &hir::Program,
     properties: &Structural,
-) -> bool {
+) -> Option<SharedReferenceStorage> {
     let mut pending = vec![ty];
     let mut seen = BTreeSet::new();
+    let mut storage = None;
     while let Some(ty) = pending.pop() {
         if !seen.insert(ty) {
             continue;
         }
         if seen.len() > 256 {
-            return true;
+            return Some(SharedReferenceStorage::Opaque);
         }
-        if crate::cell::element(hir, ty).is_some_and(|t| properties.carries_origins(t)) {
-            return true;
+        if shared_payload(ty, hir).is_some_and(|t| properties.carries_origins(t)) {
+            if crate::cell::element(hir, ty).is_none() {
+                return Some(SharedReferenceStorage::Opaque);
+            }
+            storage = Some(SharedReferenceStorage::Cell);
         }
         if let Ty::Reference { inner, .. } = hir.types.get(ty) {
             pending.push(*inner);
@@ -444,5 +555,5 @@ pub(in crate::mir::borrow) fn contains_origin_cell(
             pending.extend(children.into_iter().map(|(_, t)| t));
         }
     }
-    false
+    storage
 }

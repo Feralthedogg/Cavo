@@ -10,6 +10,7 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
             registry,
             callee,
             arguments,
+            parameter_types,
             destination,
             normal,
             panic,
@@ -24,14 +25,10 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
             spawn: self.point.block,
         };
         state.forget_admission(site);
-        let mut retained = self.consume(callee, &mut state);
-        let mut captures = retained.clone();
-        let mut values = Vec::new();
-        for (index, argument) in arguments.iter().enumerate() {
-            let value = self.consume(argument, &mut state);
-            captures.insert(&[Key::Field(index as u32 + 1)], value.clone());
-            values.push(value.clone());
-            retained.merge(value);
+        let mut captures = self.consume(callee, &mut state);
+        let values = self.consume_arguments(arguments, parameter_types, &mut state);
+        for (index, value) in values.iter().cloned().enumerate() {
+            captures.insert(&[Key::Field(index as u32 + 1)], value);
         }
         let result = self.spawned_result(terminator, &values, &mut state);
         let scope_loan = self.context.sites.spawn_regions[self.point.block.0 as usize]
@@ -53,7 +50,7 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
             TaskCount::AtMostOne
         };
         state.task_slots.insert(site, many);
-        state.values[registry.0 as usize].insert(&[Key::Field(site.spawn.0)], retained.clone());
+        state.values[registry.0 as usize].insert(&[Key::Field(site.spawn.0)], captures.clone());
         let failed = state.clone();
         let mut handle = Value::loan(scope_loan);
         handle.insert(&[Key::TaskResult], result);
@@ -84,7 +81,16 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
             };
             self.check(&target, access, state);
         }
-        self.invalidate_captures(&value, state);
+        let sites: Vec<_> = state
+            .task_slots
+            .keys()
+            .copied()
+            .filter(|site| site.registry == registry)
+            .collect();
+        for site in sites {
+            let captures = value.project(&[Key::Field(site.spawn.0)]);
+            self.complete_task_writes(site, &captures, state);
+        }
         state.values.set(registry.0 as usize, Value::default());
         state.task_slots.retain(|site, _| site.registry != registry);
     }
@@ -153,7 +159,7 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
             if state.task_slots.get(&site) == Some(&TaskCount::AtMostOne) {
                 let captures =
                     state.values[site.registry.0 as usize].project(&[Key::Field(site.spawn.0)]);
-                self.invalidate_captures(&captures, state);
+                self.complete_task_writes(site, &captures, state);
                 state.values[site.registry.0 as usize].clear(&[Key::Field(site.spawn.0)]);
                 let carries_task = |value: &Value| value.task_fields.contains_key(&site);
                 for value in state

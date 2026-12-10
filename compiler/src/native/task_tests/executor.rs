@@ -35,9 +35,7 @@ fn real_native_thread_is_shared_by_parent_and_local_child_across_park() {
 }
 
 fn affinity_probe(mut artifact: codegen::Artifact) -> codegen::Artifact {
-    assert!(artifact.llvm_ir.contains("call i64 @cavo_rt_atomic_rmw64("));
-    artifact.llvm_ir = artifact
-        .llvm_ir
+    artifact.llvm_ir = guarded_add_marker(&artifact.llvm_ir, 64)
         .replace("cavo_rt_atomic_rmw64", "cavo_rt_test_thread_id");
     // Test-only observation at the existing guarded scalar boundary. Production
     // has no thread-ID primitive and no new native trust summary.

@@ -8,10 +8,11 @@ pub(super) mod memo;
 mod source;
 
 pub(crate) use contracts::validate_contract_calls;
+pub(super) use dispatch::Witnesses;
 
-pub(crate) use source::validate_defers;
 pub use source::{CleanupCandidates, CleanupError, cleanup_candidates, validate_cleanup_body};
 pub(super) use source::{cleanup_candidates_validated, defer_errors};
+pub(crate) use source::{drop_effect_row, prepare_drop_descriptors, validate_defers};
 
 use super::drop::{self, Glue, GlueId, editor::EffectInputs};
 use super::{Body, ExitKind, InvariantError, Operand, Program, Terminator};
@@ -117,6 +118,19 @@ impl FunctionEffects {
 
     fn include(&mut self, other: &Self) {
         self.effects.include(&other.effects);
+        self.include_qualification(other);
+    }
+
+    fn include_call(&mut self, other: &Self, call: EffectCall) {
+        if let Some(row) = call.opaque_drop {
+            self.effects.include_row(row, &other.effects);
+            self.include_qualification(other);
+        } else {
+            self.include(other);
+        }
+    }
+
+    fn include_qualification(&mut self, other: &Self) {
         self.unknown.extend(&other.unknown);
         self.assumptions.extend(&other.assumptions);
         self.bounded = self.bounded.max(other.bounded);
@@ -124,9 +138,23 @@ impl FunctionEffects {
     }
 
     pub fn cleanup_safe(&self) -> bool {
-        self.bounded == Boundedness::Established
-            && self.unknown.is_empty()
-            && self.effects.is_disjoint(&cleanup_forbidden())
+        self.unknown.is_empty()
+            && cleanup_safe_bound(self.bounded == Boundedness::Established, &self.effects)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct EffectCall {
+    target: usize,
+    opaque_drop: Option<crate::types::EffectRowId>,
+}
+
+impl EffectCall {
+    fn function(target: usize) -> Self {
+        Self {
+            target,
+            opaque_drop: None,
+        }
     }
 }
 
@@ -292,7 +320,7 @@ pub(super) fn analyze_inner(
     })
 }
 
-fn effect_graph(direct: &[memo::Direct]) -> (Vec<Vec<usize>>, Vec<FunctionEffects>) {
+fn effect_graph(direct: &[memo::Direct]) -> (Vec<Vec<EffectCall>>, Vec<FunctionEffects>) {
     let mut summaries: Vec<_> = direct.iter().map(|local| local.effects.clone()).collect();
     let calls = direct.iter().map(|local| local.calls.clone()).collect();
     mark_recursive_bodies(direct, &mut summaries);
@@ -337,7 +365,7 @@ fn scan_direct(body: &Body, targets: &Targets<'_>) -> Result<memo::Direct, Invar
     if let Some(cleanup) = targets.cleanup {
         scan_cleanup(body, cleanup, targets, &mut effects, &mut calls)?;
     }
-    let mut recursion = calls.clone();
+    let mut recursion: BTreeSet<_> = calls.iter().map(|call| call.target).collect();
     recursion.extend(
         dispatch::recursion_targets(body, targets.hir)
             .into_iter()
@@ -421,7 +449,7 @@ fn scan_body(
     body: &Body,
     targets: &Targets<'_>,
     has_cleanup: bool,
-) -> Result<(FunctionEffects, BTreeSet<usize>), InvariantError> {
+) -> Result<(FunctionEffects, BTreeSet<EffectCall>), InvariantError> {
     let (visits, cyclic) = visit_cfg(body)?;
     let mut summary = FunctionEffects::empty(body.definition);
     let mut dependencies = BTreeSet::new();
@@ -485,7 +513,7 @@ fn scan_invocation(
     witnesses: &dispatch::Witnesses,
     targets: &Targets<'_>,
     summary: &mut FunctionEffects,
-    dependencies: &mut BTreeSet<usize>,
+    dependencies: &mut BTreeSet<EffectCall>,
 ) -> Result<(), InvariantError> {
     match terminator {
         Terminator::Call {
@@ -541,7 +569,7 @@ fn scan_cleanup(
     cleanup: Cleanup<'_>,
     targets: &Targets<'_>,
     summary: &mut FunctionEffects,
-    dependencies: &mut BTreeSet<usize>,
+    dependencies: &mut BTreeSet<EffectCall>,
 ) -> Result<(), InvariantError> {
     // Canonical drop elaboration emits bodies in MIR function order.
     let mut pending = targets
@@ -569,7 +597,7 @@ fn scan_glue_worklist(
     glues: &[Glue],
     targets: &Targets<'_>,
     summary: &mut FunctionEffects,
-    dependencies: &mut BTreeSet<usize>,
+    dependencies: &mut BTreeSet<EffectCall>,
 ) -> Result<(), InvariantError> {
     let mut seen = HashSet::new();
     while let Some(id) = pending.pop() {
@@ -582,20 +610,20 @@ fn scan_glue_worklist(
         let glue = glues
             .get(id.0 as usize)
             .ok_or_else(|| error("invalid effect glue ID"))?;
-        scan_cleanup_glue(&glue.kind, &mut pending, targets, summary, dependencies)?;
+        scan_cleanup_glue(glue, &mut pending, targets, summary, dependencies)?;
     }
     Ok(())
 }
 
 fn scan_cleanup_glue(
-    kind: &super::drop::GlueKind,
+    glue: &Glue,
     pending: &mut Vec<super::drop::GlueId>,
     targets: &Targets<'_>,
     summary: &mut FunctionEffects,
-    dependencies: &mut BTreeSet<usize>,
+    dependencies: &mut BTreeSet<EffectCall>,
 ) -> Result<(), InvariantError> {
     use super::drop::GlueKind as G;
-    match kind {
+    match &glue.kind {
         G::Trivial => {}
         G::Channel { element, .. } => {
             summary
@@ -648,12 +676,22 @@ fn scan_cleanup_glue(
         G::User {
             destructor, fields, ..
         } => {
-            scan_destructor(destructor.definition, targets, summary, dependencies)?;
+            scan_destructor(
+                glue.ty,
+                destructor.definition,
+                targets,
+                summary,
+                dependencies,
+            )?;
             pending.push(*fields);
         }
-        G::Destructor { destructor, .. } => {
-            scan_destructor(destructor.definition, targets, summary, dependencies)?
-        }
+        G::Destructor { destructor, .. } => scan_destructor(
+            glue.ty,
+            destructor.definition,
+            targets,
+            summary,
+            dependencies,
+        )?,
         G::Parameter { owner, index } => {
             // A type parameter can run any valid user Drop, whose language
             // contract is bounded, nosuspend/nocancel/nopanic/noalloc. Concrete
@@ -686,17 +724,31 @@ fn scan_cleanup_glue(
 }
 
 fn scan_destructor(
+    ty: TyId,
     definition: hir::DefId,
     targets: &Targets<'_>,
     summary: &mut FunctionEffects,
-    dependencies: &mut BTreeSet<usize>,
+    dependencies: &mut BTreeSet<EffectCall>,
 ) -> Result<(), InvariantError> {
     // Drop's fixed declaration bound is a caller promise, not a termination
     // proof of its implementation. Keep actual cleanup edges in the SCC graph
     // even when ordinary effect dispatch can use the published upper bound.
-    if let Some(index) = targets.bodies.get(definition.0 as usize).copied().flatten() {
-        dependencies.insert(index);
+    let body = targets.bodies.get(definition.0 as usize).copied().flatten();
+    if let Some(contract) = targets.declared.get(&definition)
+        && contract.inherited_effects
+        && let Some(row) = targets.hir.types.drop_type_row(ty)
+    {
+        summary.effects.include_row(row, &contract.upper);
+        if !contract.bounded {
+            summary.bounded = summary.bounded.max(Boundedness::Unknown);
+        }
+        dependencies.extend(body.map(|target| EffectCall {
+            target,
+            opaque_drop: Some(row),
+        }));
+        return Ok(());
     }
+    dependencies.extend(body.map(EffectCall::function));
     scan_call(
         &Operand::Function {
             definition,
@@ -761,7 +813,7 @@ fn scan_call(
     callee: &Operand,
     targets: &Targets<'_>,
     summary: &mut FunctionEffects,
-    dependencies: &mut BTreeSet<usize>,
+    dependencies: &mut BTreeSet<EffectCall>,
 ) -> Result<(), InvariantError> {
     scan_instantiated_call(callee, &[], targets, summary, dependencies)
 }
@@ -771,7 +823,7 @@ fn scan_instantiated_call(
     arguments: &[crate::types::GenericArg],
     targets: &Targets<'_>,
     summary: &mut FunctionEffects,
-    dependencies: &mut BTreeSet<usize>,
+    dependencies: &mut BTreeSet<EffectCall>,
 ) -> Result<(), InvariantError> {
     let Operand::Function { definition, .. } = callee else {
         summary.unknown.insert(Unknown::IndirectCall);
@@ -812,7 +864,7 @@ fn scan_instantiated_call(
         .get(index)
         .ok_or_else(|| error("effect call has an invalid definition ID"))?;
     if let Some(target) = target {
-        dependencies.insert(*target);
+        dependencies.insert(EffectCall::function(*target));
     } else {
         if targets.foreign[index] {
             summary.effects.insert(Effect::Ffi);
@@ -843,7 +895,7 @@ fn scan_vector_drop(
     arguments: &[crate::types::GenericArg],
     targets: &Targets<'_>,
     summary: &mut FunctionEffects,
-    dependencies: &mut BTreeSet<usize>,
+    dependencies: &mut BTreeSet<EffectCall>,
 ) -> Result<(), InvariantError> {
     let Some(element) = crate::vector::call_element(targets.hir, definition, arguments) else {
         summary.effects.insert(Effect::Ffi);
@@ -1096,7 +1148,7 @@ fn scan_dynamic(
     hir: &hir::Program,
     targets: &Targets<'_>,
     summary: &mut FunctionEffects,
-    dependencies: &mut BTreeSet<usize>,
+    dependencies: &mut BTreeSet<EffectCall>,
 ) -> Result<(), InvariantError> {
     if targets.declared.contains_key(&method) {
         let callee = Operand::Function {
@@ -1153,20 +1205,24 @@ fn complete_external_effects(report: &SummaryReport) -> bool {
         .all(Option::is_some)
 }
 
-pub(super) fn propagate(
-    edges: &[Vec<usize>],
+fn propagate(
+    edges: &[Vec<EffectCall>],
     summaries: &mut [FunctionEffects],
 ) -> Result<(), InvariantError> {
     propagate_cached(edges, summaries, None)
 }
 
 fn propagate_cached(
-    edges: &[Vec<usize>],
+    edges: &[Vec<EffectCall>],
     summaries: &mut [FunctionEffects],
     cached: Option<(&[FunctionEffects], &[bool])>,
 ) -> Result<(), InvariantError> {
     let mut retained_assumptions = 0usize;
-    for component in graph::components(edges) {
+    let targets: Vec<Vec<_>> = edges
+        .iter()
+        .map(|calls| calls.iter().map(|call| call.target).collect())
+        .collect();
+    for component in graph::components(&targets) {
         let mut combined = cached
             .filter(|(_, dirty)| component.iter().all(|&id| !dirty[id]))
             .map_or_else(
@@ -1193,20 +1249,24 @@ fn propagate_cached(
 
 fn combine_component(
     component: &[usize],
-    edges: &[Vec<usize>],
+    edges: &[Vec<EffectCall>],
     summaries: &[FunctionEffects],
 ) -> FunctionEffects {
     let mut result = FunctionEffects::empty(summaries[component[0]].definition);
     let members: HashSet<_> = component.iter().copied().collect();
     for &node in component {
         result.include(&summaries[node]);
-        for &callee in &edges[node] {
-            if !members.contains(&callee) {
-                result.include(&summaries[callee]);
+        for &call in &edges[node] {
+            if !members.contains(&call.target) {
+                result.include_call(&summaries[call.target], call);
             }
         }
     }
-    if component.len() > 1 || edges[component[0]].contains(&component[0]) {
+    if component.len() > 1
+        || edges[component[0]]
+            .iter()
+            .any(|call| call.target == component[0])
+    {
         result.bounded = Boundedness::MayDiverge;
     }
     result
@@ -1485,17 +1545,21 @@ pub(crate) fn all_effects() -> BTreeSet<Effect> {
     Effect::ALL.into_iter().collect()
 }
 
-fn cleanup_forbidden() -> BTreeSet<Effect> {
-    BTreeSet::from([
-        Effect::Poll,
-        Effect::AsyncPreempt,
-        Effect::Park,
-        Effect::Cancel,
-        Effect::Panic,
-        Effect::Allocate,
-        Effect::Block,
-        Effect::Thread,
-    ])
+pub(crate) fn cleanup_safe_bound(bounded: bool, upper: &BTreeSet<Effect>) -> bool {
+    use Effect::*;
+    bounded
+        && [
+            Poll,
+            AsyncPreempt,
+            Park,
+            Cancel,
+            Panic,
+            Allocate,
+            Block,
+            Thread,
+        ]
+        .iter()
+        .all(|effect| !upper.contains(effect))
 }
 
 fn violation(definition: hir::DefId, span: Span, message: String) -> EffectViolation {

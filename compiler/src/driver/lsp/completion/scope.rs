@@ -2,7 +2,7 @@ use super::{BTreeMap, CompletionName, Workspace};
 use crate::driver::lsp::members::{Methods, Receiver};
 use crate::{
     hir::{DefId, DefinitionKind, ModuleId, Program},
-    sema::{ModuleLookup, path_member_owner, visible_from},
+    sema::{ModuleLookup, QualifiedModules, path_member_owner, visible_from},
     source::{FileId, Span},
     symbol::{Interner, Symbol},
     syntax::ast::Visibility,
@@ -10,7 +10,7 @@ use crate::{
 
 #[derive(Clone, Copy)]
 enum Target {
-    Module(ModuleId),
+    Module(QualifiedModules),
     Type(DefId),
     Shadowed,
 }
@@ -40,7 +40,7 @@ impl<'a> PathScope<'a> {
             lookup: &navigation.module_lookup,
             symbols: &workspace.compilation.symbols,
             requester,
-            target: Some(Target::Module(requester)),
+            target: Some(Target::Module(QualifiedModules::single(requester))),
         };
         if !qualifier.is_empty() {
             // Package roots and dependency aliases have already been rewritten
@@ -57,7 +57,10 @@ impl<'a> PathScope<'a> {
             .split("::")
             .map(|part| self.symbols.lookup(part))
             .collect::<Option<Vec<_>>>()?;
-        if let Some(module) = self.lookup.qualified(self.program, self.requester, &parts) {
+        if let Some(module) =
+            self.lookup
+                .qualified(self.program, self.symbols, self.requester, &parts)
+        {
             return Some(Target::Module(module));
         }
         if self.local_shadows(*parts.first()?, span) {
@@ -88,10 +91,11 @@ impl<'a> PathScope<'a> {
                 (self.program.definitions[id].visibility == Visibility::Public).then_some(id)
             })?
         } else {
-            let module = self
-                .lookup
-                .qualified(self.program, self.requester, qualifier)?;
-            self.lookup.definition(module, name)?
+            let module =
+                self.lookup
+                    .qualified(self.program, self.symbols, self.requester, qualifier)?;
+            self.lookup
+                .member(self.program, self.symbols, self.requester, module, name)?
         };
         let def = &self.program.definitions[id];
         (matches!(
@@ -111,7 +115,7 @@ impl<'a> PathScope<'a> {
             _ => BTreeMap::new(),
         };
         if bare {
-            for &alias in self.lookup.aliases(self.requester).keys() {
+            for alias in self.lookup.aliases(self.requester) {
                 let name = self.symbols.get(alias);
                 if name.starts_with(prefix) {
                     names.entry(name).or_insert(CompletionName::Item(9));
@@ -121,15 +125,29 @@ impl<'a> PathScope<'a> {
         names
     }
 
-    fn module_names(&self, module: ModuleId, prefix: &str) -> BTreeMap<&'a str, CompletionName> {
-        self.program.modules[module]
-            .definitions
-            .iter()
+    fn module_names(
+        &self,
+        modules: QualifiedModules,
+        prefix: &str,
+    ) -> BTreeMap<&'a str, CompletionName> {
+        std::iter::once(modules.primary)
+            .chain(modules.fallback)
+            .flat_map(|module| &self.program.modules[module].definitions)
             .filter_map(|&id| {
                 let def = &self.program.definitions[id];
                 let name = self.symbols.get(def.name);
-                (name.starts_with(prefix) && self.visible(def.visibility, def.module))
-                    .then(|| (name, CompletionName::Item(item_kind(def.kind))))
+                if !name.starts_with(prefix) || !self.visible(def.visibility, def.module) {
+                    return None;
+                }
+                let matches = modules.fallback.is_none()
+                    || self.lookup.member(
+                        self.program,
+                        self.symbols,
+                        self.requester,
+                        modules,
+                        def.name,
+                    ) == Some(id);
+                matches.then(|| (name, CompletionName::Item(item_kind(def.kind))))
             })
             .collect()
     }
@@ -181,10 +199,10 @@ impl<'a> PathScope<'a> {
         self.target.is_some()
     }
 
-    pub(super) fn has_alias(&self, name: &str) -> bool {
-        self.symbols
-            .lookup(name)
-            .is_some_and(|symbol| self.lookup.aliases(self.requester).contains_key(&symbol))
+    pub(super) fn has_qualifier(&self, name: &str) -> bool {
+        self.symbols.lookup(name).is_some_and(|symbol| {
+            self.lookup.has_alias(self.requester, symbol) || self.type_owner(&[symbol]).is_some()
+        })
     }
 }
 

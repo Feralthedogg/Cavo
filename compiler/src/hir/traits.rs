@@ -35,6 +35,10 @@ pub fn is_copy(program: &mut super::Program, ty: TyId) -> bool {
     select::copy(program, ty)
 }
 
+pub(crate) fn assumes_copy(program: &mut super::Program, ty: TyId) -> bool {
+    select::assumes_copy(program, ty)
+}
+
 pub fn has_drop(program: &super::Program, ty: TyId) -> bool {
     crate::channel::element(program, ty).is_some()
         || crate::locks::storage(program, ty)

@@ -4,13 +4,14 @@ use super::{
     machine_arguments, objects, output_path, publish,
 };
 use crate::{
-    build_cache::timing,
+    build_cache::{timing, workers},
     codegen,
     external::Digest,
     native::{Compiler, Error, Optimization, failure, scratch},
 };
 use std::{
     path::{Path, PathBuf},
+    sync::{Condvar, Mutex},
     time::Instant,
 };
 
@@ -20,6 +21,42 @@ pub(crate) struct PackageSession<'a> {
     cache: objects::Objects<'a>,
     output: PathBuf,
     scratch: scratch::Scratch,
+    object_workers: ObjectWorkers,
+}
+
+// Packages can build in parallel and each package can submit several LLVM
+// units. Share one limit at the cache-miss boundary for the whole session.
+struct ObjectWorkers {
+    available: Mutex<usize>,
+    ready: Condvar,
+}
+
+impl ObjectWorkers {
+    fn new() -> Self {
+        Self {
+            available: Mutex::new(workers(usize::MAX)),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> ObjectPermit<'_> {
+        let available = self.available.lock().unwrap();
+        let mut available = self
+            .ready
+            .wait_while(available, |count| *count == 0)
+            .unwrap();
+        *available -= 1;
+        ObjectPermit(self)
+    }
+}
+
+struct ObjectPermit<'a>(&'a ObjectWorkers);
+
+impl Drop for ObjectPermit<'_> {
+    fn drop(&mut self) {
+        *self.0.available.lock().unwrap() += 1;
+        self.0.ready.notify_one();
+    }
 }
 
 impl<'a> PackageSession<'a> {
@@ -61,6 +98,7 @@ impl<'a> PackageSession<'a> {
             cache,
             output,
             scratch,
+            object_workers: ObjectWorkers::new(),
         })
     }
 
@@ -119,6 +157,7 @@ impl<'a> PackageSession<'a> {
         let object =
             self.cache
                 .cached(objects::Unit { name, input: ir }, &self.scratch, |path| {
+                    let _permit = self.object_workers.acquire();
                     let unit = scratch::Scratch::new(&self.scratch.path)?;
                     let mut support = compile_ir(
                         &self.compiler.tools,
@@ -142,6 +181,7 @@ impl<'a> PackageSession<'a> {
         let object =
             self.cache
                 .cached(objects::Unit { name, input: ir }, &self.scratch, |path| {
+                    let _permit = self.object_workers.acquire();
                     let scratch = scratch::Scratch::new(&self.scratch.path)?;
                     let input = scratch.write("data.ll", ir)?;
                     let tools = &self.compiler.tools;

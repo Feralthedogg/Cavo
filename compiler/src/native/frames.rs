@@ -178,7 +178,8 @@ fn frames(text: &str) -> Vec<Frame> {
 }
 
 fn record(frame: &mut Frame, entry: &str) {
-    if field(entry, "type") != Some("default") {
+    // The compact LLVM MIR printer omits the default object type.
+    if !matches!(field(entry, "type"), None | Some("default")) {
         return;
     }
     let (Some(name), Some(size)) = (
@@ -261,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn spill_slots_and_unnamed_objects_do_not_identify_a_local() {
+    fn compact_named_objects_are_read_and_spills_are_ignored() {
         let mut frame = Frame {
             symbol: "f".into(),
             bytes: 0,
@@ -281,6 +282,11 @@ mod tests {
             "- { id: 3, name: 'l1', type: default, offset: -24, size: 16 }",
         );
         assert_eq!(frame.object, Some(("l1".into(), 16)));
+        record(
+            &mut frame,
+            "- { id: 4, name: l13.sroa.0, offset: -8192, size: 8192, alignment: 16 }",
+        );
+        assert_eq!(frame.object, Some(("l13.sroa.0".into(), 8192)));
         assert_eq!(field("- { a: 'x, y', b: 2 }", "b"), Some("2"));
         assert_eq!(field("- { a: 1 }", "missing"), None);
     }

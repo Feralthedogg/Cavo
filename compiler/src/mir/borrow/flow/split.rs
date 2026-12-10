@@ -43,12 +43,12 @@ impl Location {
         Some(self.root_value(state)?.project(&self.storage_path()))
     }
 
-    pub(super) fn stored_loan_ids<'a>(
+    pub(super) fn stored_loans<'a>(
         &'a self,
         state: &'a State,
-    ) -> impl Iterator<Item = LoanId> + 'a {
+    ) -> impl Iterator<Item = (LoanId, LoanAvailability)> + 'a {
         self.root_value(state)
-            .map(|value| value.projected_loan_ids(self.storage_path()))
+            .map(|value| value.projected_loans(self.storage_path()))
             .into_iter()
             .flatten()
     }
@@ -63,13 +63,16 @@ impl Location {
 }
 
 impl Value {
-    fn projected_loan_ids<'a>(&'a self, path: Cow<'a, [Key]>) -> impl Iterator<Item = LoanId> + 'a {
+    fn projected_loans<'a>(
+        &'a self,
+        path: Cow<'a, [Key]>,
+    ) -> impl Iterator<Item = (LoanId, LoanAvailability)> + 'a {
         // As with project(), an unknown aggregate may hold any of its loans
         // in the selected field. The caller only needs these IDs.
         self.fields
             .iter()
             .filter(move |(field, _)| self.unknown || strip_matching_prefix(field, &path).is_some())
-            .flat_map(|(_, loans)| loans.iter().copied())
+            .flat_map(move |(field, loans)| self.field_loans(field, loans))
     }
 }
 
@@ -164,9 +167,31 @@ mod tests {
             value.unknown = unknown;
             for path in &paths {
                 let expected = value.project(path).loans();
-                let found = value.projected_loan_ids(path.clone()).collect::<Loans>();
+                let found = value
+                    .projected_loans(path.clone())
+                    .map(|(loan, _)| loan)
+                    .collect::<Loans>();
                 assert_eq!(found, expected, "{path:?}, unknown={unknown}");
             }
         }
+    }
+
+    #[test]
+    fn storage_projection_keeps_task_results_pending() {
+        let handle = [Key::Field(0)];
+        let result = [Key::Field(0), Key::TaskResult];
+        let mut value = Value::default();
+        value.insert(&result, Value::loan(LoanId(1)));
+        assert!(
+            value
+                .projected_loans(Cow::Borrowed(&handle))
+                .eq([(LoanId(1), LoanAvailability::PendingJoin)])
+        );
+        let joined = value.project(&result);
+        assert!(
+            joined
+                .projected_loans(Cow::Borrowed(&[]))
+                .eq([(LoanId(1), LoanAvailability::Accessible)])
+        );
     }
 }

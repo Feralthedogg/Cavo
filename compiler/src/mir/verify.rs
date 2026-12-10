@@ -8,7 +8,7 @@ use crate::{hir::properties::Properties, types::Ty};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 const LIMIT: usize = 200_000;
@@ -131,20 +131,29 @@ pub(super) struct Validated {
 struct CachedSetup {
     types: crate::types::TypeContext,
     inputs: VerificationInputs,
+    // None inside the initialized cell means the recomputed facts matched
+    // the verification facts, so both can use the same allocation.
+    analysis_properties: OnceLock<Option<Properties>>,
 }
 
 struct VerificationInputs {
     properties: Properties,
+    stable_properties: bool,
     callables: Vec<Option<TyId>>,
     signatures: calls::Signatures,
 }
 
 impl VerificationInputs {
     fn prepare(mir: &Program, program: &mut hir::Program) -> Result<Self, InvariantError> {
+        let callables = callable_types(program)?;
+        let signatures = calls::Signatures::prepare(mir, program)?;
+        let before = program.types.interning_state();
+        let properties = Properties::compute(program);
         Ok(Self {
-            callables: callable_types(program)?,
-            signatures: calls::Signatures::prepare(mir, program)?,
-            properties: Properties::compute(program),
+            callables,
+            signatures,
+            properties,
+            stable_properties: before == program.types.interning_state(),
         })
     }
 }
@@ -156,6 +165,40 @@ impl Validated {
 
     pub(super) fn properties(&self) -> &Properties {
         &self.setup.inputs.properties
+    }
+
+    /// Use with the HIR just verified here. Later passes may intern types,
+    /// but retain its declarations. Replay only computations that left the
+    /// type graph intact and whose entire type environment still matches.
+    pub(super) fn reusable_properties(&self, program: &hir::Program) -> Option<&Properties> {
+        if self.types() != &program.types {
+            return None;
+        }
+        if self.setup.inputs.stable_properties {
+            return Some(self.properties());
+        }
+        self.setup
+            .analysis_properties
+            .get()
+            .map(|properties| properties.as_ref().unwrap_or_else(|| self.properties()))
+    }
+
+    /// Compute on the current HIR after a reuse miss. Return the owned result
+    /// when the computation extended the arena or started from different types.
+    pub(super) fn compute_analysis_properties(
+        &self,
+        program: &mut hir::Program,
+    ) -> Option<Properties> {
+        let verified = self.types() == &program.types;
+        let before = program.types.interning_state();
+        let properties = Properties::compute(program);
+        if !verified || before != program.types.interning_state() || self.types() != &program.types
+        {
+            return Some(properties);
+        }
+        let distinct = (properties != *self.properties()).then_some(properties);
+        self.setup.analysis_properties.get_or_init(|| distinct);
+        None
     }
 
     pub(super) fn matches_calls(&self, mir: &Program) -> bool {
@@ -234,6 +277,7 @@ impl Program {
             Arc::new(CachedSetup {
                 types: program.types.editor_snapshot(),
                 inputs,
+                analysis_properties: OnceLock::new(),
             })
         };
         let saved = previous.and_then(|old| PreviousBodies::for_setup(old, &setup));
@@ -1097,4 +1141,40 @@ fn require(condition: bool, message: &str) -> Result<(), InvariantError> {
 }
 fn fail<T>(message: &str) -> Result<T, InvariantError> {
     Err(InvariantError::new(message.into()))
+}
+
+#[cfg(test)]
+mod editor_properties_tests {
+    use super::*;
+
+    #[test]
+    fn verified_properties_are_shared_only_with_the_current_type_arena() {
+        let mut compilation = crate::Compilation::default();
+        let file = compilation
+            .sources
+            .add("main.cavo", "i32 main() { return 42; }".into())
+            .unwrap();
+        compilation.parse(file);
+        let mut hir = compilation.check_types().unwrap();
+        let mir = super::super::lower(&mut hir).unwrap();
+        let (mut verified, _) = mir.validate_editor(&mut hir, None, false).unwrap();
+        assert!(verified.reusable_properties(&hir).is_some());
+
+        // Exercise a setup whose initial property computation extended the
+        // type arena. The editor must verify reuse from the final state.
+        Arc::get_mut(&mut verified.setup)
+            .unwrap()
+            .inputs
+            .stable_properties = false;
+        assert!(verified.reusable_properties(&hir).is_none());
+        assert!(verified.compute_analysis_properties(&mut hir).is_none());
+        assert!(verified.reusable_properties(&hir).is_some());
+
+        hir.types.intern(Ty::Array {
+            inner: TyId::BOOL,
+            length: 317,
+        });
+        assert!(verified.reusable_properties(&hir).is_none());
+        assert!(verified.compute_analysis_properties(&mut hir).is_some());
+    }
 }

@@ -3,11 +3,65 @@ use super::{Error, Limits, evaluate_term};
 use crate::{
     hir,
     source::{FileId, Span},
-    types::{GenericArg, Ty, TyId},
+    types::{CallableEffects, EffectRowId, EffectTerm, GenericArg, RewriteMemo, Ty, TyId},
 };
 use std::collections::{HashMap, HashSet};
 
 const RECURSIVE_ASSOCIATED: &str = "associated type definition is recursive";
+
+pub(crate) fn prepare_call_effects(
+    program: &mut hir::Program,
+    owner: hir::DefId,
+    arguments: &[GenericArg],
+) -> Result<(), Error> {
+    let Some(template) = program
+        .modular
+        .functions
+        .get(&owner)
+        .and_then(|item| item.row)
+    else {
+        return Ok(());
+    };
+    prepare_effect_instance(program, template, owner, arguments)
+}
+
+pub(crate) fn prepare_effect_instance(
+    program: &mut hir::Program,
+    template: EffectRowId,
+    owner: hir::DefId,
+    arguments: &[GenericArg],
+) -> Result<(), Error> {
+    if program
+        .types
+        .effect_row_instance(template, owner, arguments)
+        .is_some()
+    {
+        return Ok(());
+    }
+    let row = program
+        .types
+        .substitute_effect_row(template, owner, arguments)
+        .map_err(|error| {
+            Error::new(
+                "E-EFFECT-INFER",
+                error.to_string(),
+                program.definitions[owner].span,
+            )
+        })?;
+    let row = normalize_effect_row(program, row, Limits::default())?;
+    program
+        .types
+        .record_effect_row_instance(template, owner, arguments, row);
+    Ok(())
+}
+
+pub(crate) fn normalize_effect_row(
+    program: &mut hir::Program,
+    row: EffectRowId,
+    limits: Limits,
+) -> Result<EffectRowId, Error> {
+    Normalize::new(program, limits, HashSet::new())?.effect_argument(row, 0)
+}
 
 pub fn normalize_type_constants(
     program: &mut hir::Program,
@@ -42,27 +96,7 @@ fn normalize_with_active(
     limits: Limits,
     active_associated: HashSet<(hir::DefId, Vec<GenericArg>)>,
 ) -> Result<TyId, Error> {
-    let span = program
-        .definitions
-        .first()
-        .map_or(Span::new(FileId(0), 0, 0), |definition| definition.span);
-    if limits.pointer_bits != 64 {
-        return Err(Error::new(
-            "E-CONST-CONTEXT",
-            "type-level constant terms require the selected 64-bit target",
-            span,
-        ));
-    }
-    Normalize {
-        program,
-        limits,
-        span,
-        remaining: 4096,
-        memo: HashMap::new(),
-        constants: HashMap::new(),
-        active_associated,
-    }
-    .ty(ty, 0)
+    Normalize::new(program, limits, active_associated)?.ty(ty, 0)
 }
 
 struct Normalize<'a> {
@@ -70,13 +104,40 @@ struct Normalize<'a> {
     limits: Limits,
     span: Span,
     remaining: usize,
-    memo: HashMap<TyId, TyId>,
+    memo: RewriteMemo<TyId, TyId>,
     constants: HashMap<crate::types::ConstId, crate::types::ConstId>,
     active_associated: HashSet<(hir::DefId, Vec<GenericArg>)>,
 }
-impl Normalize<'_> {
+impl<'a> Normalize<'a> {
+    fn new(
+        program: &'a mut hir::Program,
+        limits: Limits,
+        active_associated: HashSet<(hir::DefId, Vec<GenericArg>)>,
+    ) -> Result<Self, Error> {
+        let span = program
+            .definitions
+            .first()
+            .map_or(Span::new(FileId(0), 0, 0), |definition| definition.span);
+        if limits.pointer_bits != 64 {
+            return Err(Error::new(
+                "E-CONST-CONTEXT",
+                "type-level constant terms require the selected 64-bit target",
+                span,
+            ));
+        }
+        Ok(Self {
+            program,
+            limits,
+            span,
+            remaining: 4096,
+            memo: RewriteMemo::default(),
+            constants: HashMap::new(),
+            active_associated,
+        })
+    }
+
     fn ty(&mut self, ty: TyId, depth: usize) -> Result<TyId, Error> {
-        if let Some(&value) = self.memo.get(&ty) {
+        if let Some(value) = self.memo.get(ty) {
             return Ok(value);
         }
         if depth >= 128 || self.remaining == 0 {
@@ -101,7 +162,7 @@ impl Normalize<'_> {
                 )
             })?;
         let kind = self.children(kind, depth + 1)?;
-        let value = self.program.types.intern(kind);
+        let value = self.program.types.intern_rewrite(ty, kind);
         self.memo.insert(ty, value);
         Ok(value)
     }
@@ -152,15 +213,31 @@ impl Normalize<'_> {
                 parameters,
                 result,
                 effects,
-            } => Ty::Function {
-                effects,
-                parameters: parameters
-                    .into_iter()
-                    .map(|ty| self.ty(ty, depth))
-                    .collect::<Result<_, _>>()?,
-                result: self.ty(result, depth)?,
-            },
+            } => self.function_type(parameters, result, effects, depth)?,
             other => other,
+        })
+    }
+
+    fn function_type(
+        &mut self,
+        parameters: Vec<TyId>,
+        result: TyId,
+        mut effects: CallableEffects,
+        depth: usize,
+    ) -> Result<Ty, Error> {
+        let parameters = parameters
+            .into_iter()
+            .map(|ty| self.ty(ty, depth))
+            .collect::<Result<_, _>>()?;
+        let result = self.ty(result, depth)?;
+        effects.row = effects
+            .row
+            .map(|row| self.effect_argument(row, depth))
+            .transpose()?;
+        Ok(Ty::Function {
+            parameters,
+            result,
+            effects,
         })
     }
 
@@ -215,18 +292,20 @@ impl Normalize<'_> {
             })
             .collect()
     }
-    fn effect_argument(
-        &mut self,
-        id: crate::types::EffectRowId,
-        depth: usize,
-    ) -> Result<crate::types::EffectRowId, Error> {
-        let mut row = self.program.types.effect_row(id).clone();
+    fn effect_argument(&mut self, id: EffectRowId, depth: usize) -> Result<EffectRowId, Error> {
+        let row = self.program.types.effect_row(id);
+        if !row
+            .terms
+            .iter()
+            .any(|term| matches!(term, EffectTerm::Drop(_)))
+        {
+            return Ok(id);
+        }
+        let mut row = row.clone();
         let mut terms = std::collections::BTreeSet::new();
         for term in row.terms {
             terms.insert(match term {
-                crate::types::EffectTerm::Drop(ty) => {
-                    crate::types::EffectTerm::Drop(self.ty(ty, depth)?)
-                }
+                EffectTerm::Drop(ty) => EffectTerm::Drop(self.ty(ty, depth)?),
                 other => other,
             });
         }

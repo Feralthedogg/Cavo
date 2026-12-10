@@ -4,7 +4,7 @@ use super::{
     quote, range,
     workspace::{SourceSnapshot, Workspace, disk_matches},
 };
-use crate::{hir::DefinitionKind as D, syntax::token::Keyword, types};
+use crate::{hir::DefinitionKind as D, sema::FieldShorthand, syntax::token::Keyword, types};
 use std::{
     collections::{BTreeSet, btree_map::Entry},
     ops::Range,
@@ -31,6 +31,7 @@ struct Edit {
     span: Range<u32>,
     text: String,
     name_offset: usize,
+    binding_offset: Option<usize>,
 }
 
 struct FileEdits<'a> {
@@ -49,6 +50,7 @@ struct RenamePlan<'a> {
 struct RewrittenFile {
     text: String,
     references: Vec<Range<u32>>,
+    pattern_bindings: Vec<Range<u32>>,
 }
 
 struct RenameScope<'a> {
@@ -125,7 +127,7 @@ fn capture_scopes<'a>(
             let analysis = if snapshot.matches(workspace, documents) {
                 Analysis::Cached(workspace)
             } else {
-                Analysis::Fresh(snapshot.check(documents)?)
+                Analysis::Fresh(snapshot.check(documents, Some(&workspace.input_cache))?)
             };
             scopes.push(RenameScope { snapshot, analysis });
         } else {
@@ -156,18 +158,14 @@ impl Workspace {
         let definition = target.definition?;
         let (uri, source, declaration) = self.project(view, definition)?;
         let name = source.slice(declaration);
-        let field = program
-            .records
-            .iter()
-            .any(|r| r.fields.iter().any(|f| f.span == definition));
-        if !identifier(name) || !(field || renameable(program, target.id, definition)) {
+        if !identifier(name) || !(target.is_field || renameable(program, target.id, definition)) {
             return None;
         }
         let (_, selected, selection) = self.project(view, target.reference)?;
         if selected.slice(selection) != name {
             return None;
         }
-        let kind = if field {
+        let kind = if target.is_field {
             RenameKind::Field
         } else if target.id.is_none() {
             RenameKind::Local
@@ -216,29 +214,36 @@ impl Workspace {
     }
 
     fn rename_edits(&self, target: &Rename<'_>, name: &str) -> Option<BTreeMap<FileId, Vec<Edit>>> {
-        let shorthands: BTreeSet<_> = self
+        let shorthands: BTreeMap<_, _> = self
             .views()
             .filter_map(|view| Some((view, &view.compilation.navigation.as_ref()?.shorthands)))
             .flat_map(|(view, spans)| {
-                spans.iter().filter_map(move |&span| {
+                spans.iter().filter_map(move |(&span, &kind)| {
                     let (uri, _, span) = self.project(view, span)?;
-                    Some((self.file(uri)?, span.start, span.end))
+                    Some(((self.file(uri)?, span.start, span.end), kind))
                 })
             })
             .collect();
         let mut edits = BTreeMap::<FileId, Vec<Edit>>::new();
         for (file, start, end) in self.reference_sites(target.uri, target.declaration, true)? {
-            let (text, name_offset) = if !shorthands.contains(&(file, start, end)) {
-                (name.to_owned(), 0)
-            } else if target.kind == RenameKind::Field {
-                (format!("{name}: {}", target.name), 0)
-            } else {
-                (format!("{}: {name}", target.name), target.name.len() + 2)
+            let (text, name_offset, binding_offset) = match shorthands.get(&(file, start, end)) {
+                Some(kind) if target.kind == RenameKind::Field => (
+                    format!("{name}: {}", target.name),
+                    0,
+                    (*kind == FieldShorthand::Pattern).then_some(name.len() + 2),
+                ),
+                Some(_) => (
+                    format!("{}: {name}", target.name),
+                    target.name.len() + 2,
+                    None,
+                ),
+                None => (name.to_owned(), 0, None),
             };
             edits.entry(file).or_default().push(Edit {
                 span: start..end,
                 text,
                 name_offset,
+                binding_offset,
             });
         }
         Some(edits)
@@ -249,8 +254,8 @@ impl<'a> RenamePlan<'a> {
     fn new(files: Edits<'a>, name: &'a str) -> Option<Self> {
         let mut revisions = BTreeMap::new();
         for (uri, file) in &files {
-            let (text, references) = replace(file.source.text(), file.sites.values(), name.len())?;
-            revisions.insert(uri.clone(), RewrittenFile { text, references });
+            let rewritten = replace(file.source.text(), file.sites.values(), name.len())?;
+            revisions.insert(uri.clone(), rewritten);
         }
         Some(Self {
             files,
@@ -294,7 +299,39 @@ impl<'a> RenamePlan<'a> {
             return None;
         }
         let actual = current.reference_sites(renamed.uri, renamed.declaration, true)?;
-        (actual == self.expected_sites(&current)).then_some(())
+        if actual != self.expected_sites(&current) {
+            return None;
+        }
+        self.verify_pattern_bindings(&current)
+    }
+
+    fn verify_pattern_bindings(&self, workspace: &Workspace) -> Option<()> {
+        // An expanded shorthand must still declare a binding. Looking up the
+        // token's name alone also succeeds when it now denotes a constant.
+        let mut required = BTreeSet::new();
+        for (uri, revision) in &self.revisions {
+            let Some(file) = workspace.file(uri) else {
+                continue;
+            };
+            for span in &revision.pattern_bindings {
+                required.insert(workspace.mapped_span(file, span.start, span.end)?);
+            }
+        }
+        if required.is_empty() {
+            return Some(());
+        }
+        for local in workspace
+            .program
+            .as_ref()?
+            .functions
+            .iter()
+            .flat_map(|function| &function.locals)
+        {
+            if required.remove(&local.span) && required.is_empty() {
+                return Some(());
+            }
+        }
+        None
     }
 
     fn preview_sources(&self, original: &Workspace) -> Option<BTreeMap<String, String>> {
@@ -391,18 +428,27 @@ fn replace<'a>(
     source: &str,
     sites: impl ExactSizeIterator<Item = &'a Edit>,
     name_len: usize,
-) -> Option<(String, Vec<Range<u32>>)> {
+) -> Option<RewrittenFile> {
     let mut output = String::with_capacity(source.len());
     let mut positions = Vec::with_capacity(sites.len());
+    let mut pattern_bindings = Vec::new();
     let mut from = 0;
     for edit in sites {
         let span = &edit.span;
         output.push_str(source.get(from..span.start as usize)?);
         let start = u32::try_from(output.len() + edit.name_offset).ok()?;
+        if let Some(offset) = edit.binding_offset {
+            let start = u32::try_from(output.len() + offset).ok()?;
+            pattern_bindings.push(start..start.checked_add(span.end - span.start)?);
+        }
         output.push_str(&edit.text);
         positions.push(start..start.checked_add(name_len as u32)?);
         from = span.end as usize;
     }
     output.push_str(source.get(from..)?);
-    Some((output, positions))
+    Some(RewrittenFile {
+        text: output,
+        references: positions,
+        pattern_bindings,
+    })
 }

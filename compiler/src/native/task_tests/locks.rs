@@ -48,7 +48,7 @@ fn mutex_probes_acquire_or_fall_back_to_the_parking_lock() {
 }
 
 #[test]
-fn cancellation_after_a_busy_mutex_probe_does_not_create_a_guard() {
+fn cancellation_during_a_mutex_probe_yield_does_not_create_a_guard() {
     let source = r#"
         import std::sync;
         import std::task;
@@ -79,30 +79,51 @@ fn cancellation_after_a_busy_mutex_probe_does_not_create_a_guard() {
         let Some(image) = Image::new(optimization) else {
             return;
         };
-        image.run(source, cancel_busy_probe, 42);
+        image.run(source, cancel_probe_after_yield, 42);
     }
 }
 
-fn cancel_busy_probe(ir: String) -> String {
-    let call = "call i32 @llam_mutex_trylock(";
+fn cancel_probe_after_yield(ir: String) -> String {
+    let probe = "call i32 @llam_mutex_trylock(";
+    let pause = "call void @llam_yield()\n  br label %wait_probe_check";
     assert_eq!(
-        ir.matches(call).count(),
+        ir.matches(probe).count(),
         2,
         "one child probe and one root probe"
     );
-    let mut output = ir.replace(call, "call i32 @__cavo_test_mutex_probe(ptr %context, ");
+    assert_eq!(ir.matches(pause).count(), 2, "only replace probe yields");
+    let mut output = ir
+        .replace(probe, "call i32 @__cavo_test_mutex_probe(ptr %context, ")
+        .replace(
+            pause,
+            "call void @__cavo_test_mutex_yield(ptr %context)\n  br label %wait_probe_check",
+        );
     output.push_str(
         r#"
 define internal i32 @__cavo_test_mutex_probe(ptr %context, ptr %mutex) #0 {
 entry:
   %root = icmp eq ptr %context, null
-  br i1 %root, label %try, label %cancel
-cancel:
-  store atomic i32 1, ptr %context release, align 4
+  br i1 %root, label %try, label %check
+check:
+  %cancelled = load atomic i32, ptr %context acquire, align 4
+  %pending = icmp eq i32 %cancelled, 0
+  br i1 %pending, label %busy, label %try
+busy:
   ret i32 -1
 try:
   %result = call i32 @llam_mutex_trylock(ptr %mutex)
   ret i32 %result
+}
+define internal void @__cavo_test_mutex_yield(ptr %context) #0 {
+entry:
+  call void @llam_yield()
+  %child = icmp ne ptr %context, null
+  br i1 %child, label %cancel, label %done
+cancel:
+  store atomic i32 1, ptr %context release, align 4
+  br label %done
+done:
+  ret void
 }
 "#,
     );

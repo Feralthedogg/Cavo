@@ -469,6 +469,9 @@ impl Compiler<'_, '_> {
             .context
             .resolve(self.module, path)
             .ok_or_else(|| Error::new("E-CONST-CONTEXT", "unknown const function", span))?;
+        if let Some((signed, bits)) = self.context.const_float_conversion(definition) {
+            return self.integer_to_float(signed, bits, generics, arguments, span);
+        }
         let ty = self.context.const_function_type(definition)?;
         let Ty::Function {
             parameters, result, ..
@@ -505,6 +508,39 @@ impl Compiler<'_, '_> {
             span,
         ))
     }
+
+    fn integer_to_float(
+        &mut self,
+        signed: bool,
+        bits: u16,
+        generics: &[ast::GenericArg],
+        arguments: &[ast::ExprId],
+        span: Span,
+    ) -> Result<ExprId, Error> {
+        let [argument] = arguments else {
+            return Err(Error::new(
+                "E-CONST-CONTEXT",
+                "constant call has the wrong argument count",
+                span,
+            ));
+        };
+        if !generics.is_empty() {
+            return Err(Error::new(
+                "E-CONST-CONTEXT",
+                "numeric conversion has no generic arguments",
+                span,
+            ));
+        }
+        let input = self
+            .context
+            .program
+            .types
+            .intern(Ty::Integer { signed, bits: 64 });
+        let output = self.context.program.types.intern(Ty::Float { bits });
+        let value = self.expression(*argument, Some(input))?;
+        Ok(self.add(ExprKind::IntegerToFloat(value), output, span))
+    }
+
     fn require_direct_callee(&self, path: &[Name], span: Span) -> Result<(), Error> {
         if path.first().is_some_and(|name| {
             self.local(name.symbol).is_some()

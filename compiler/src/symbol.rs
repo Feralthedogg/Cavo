@@ -41,6 +41,18 @@ impl Interner {
         self.indices.get(name).copied()
     }
 
+    pub(crate) fn reserve_capture_lifetimes(&mut self) {
+        if self.lookup("$capture0").is_none() {
+            for index in 0..64 {
+                self.intern(&format!("$capture{index}"));
+            }
+        }
+    }
+
+    pub(crate) fn capture_lifetime(&self, index: usize) -> Option<Symbol> {
+        self.lookup(&format!("$capture{index}"))
+    }
+
     pub fn entries(&self) -> impl Iterator<Item = (Symbol, &str)> {
         self.values
             .iter()

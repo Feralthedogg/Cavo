@@ -159,8 +159,8 @@ impl Body<'_, '_> {
             ast::Visibility::Private,
             None,
         );
-        self.inherit_closure_generics(environment, span);
-        self.inherit_closure_generics(function, span);
+        self.inherit_closure_generics(environment, []);
+        self.inherit_closure_generics(function, []);
         let template = self.environment_type(environment, environment);
         self.context.program.definitions[environment].ty = template;
         let signature = self.context.program.types.intern(Ty::Function {
@@ -209,19 +209,28 @@ impl Body<'_, '_> {
         })
     }
 
-    pub(super) fn inherit_closure_generics(&mut self, owner: DefId, _span: Span) {
+    pub(super) fn inherit_closure_generics(
+        &mut self,
+        owner: DefId,
+        extra_lifetimes: impl IntoIterator<Item = Symbol>,
+    ) {
         let parent = self.context.definition(self.definition);
-        let parameters = self
+        let mut parameters = self
             .context
             .program
             .types
             .generic_parameters(self.definition)
             .to_vec();
-        let (kinds, lifetimes, bounds) = (
+        let (mut kinds, mut lifetimes, bounds) = (
             parent.generic_parameter_kinds.clone(),
             parent.lifetime_parameters.clone(),
             parent.bounds.clone(),
         );
+        for name in extra_lifetimes {
+            parameters.push((name, GenericParamKind::Lifetime));
+            kinds.push(GenericParamKind::Lifetime);
+            lifetimes.push(name);
+        }
         self.context
             .program
             .types

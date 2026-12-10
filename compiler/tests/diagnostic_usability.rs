@@ -140,7 +140,7 @@ fn contract_limit_source() -> String {
     // Cross the contract state-slot limit within the borrow analysis budget.
     const REFERENCES: usize = 280;
     let mut source = String::from(
-        "i32 main() {\n    return analysis_heavy();\n}\n\ni32 analysis_heavy() {\n    i32 value = 1;\n    i32 total = 0;\n",
+        "import std::ptr;\ni32 main() {\n    return analysis_heavy();\n}\ni32 analysis_heavy() {\n    i32 value = 1;\n    auto address = ptr::as_ptr(&value);\n    i32 total = 0;\n    contract { total = ptr::read(address); }\n",
     );
     for index in 0..REFERENCES {
         writeln!(source, "    auto r{index} = &value;").unwrap();

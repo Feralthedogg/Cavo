@@ -1,10 +1,13 @@
 use super::{
-    BTreeMap, Document, FileId, SourceFile, Span, incremental::Reuse, range,
+    BTreeMap, Document, FileId, SourceFile, Span,
+    incremental::Reuse,
+    navigation::{CursorIndex, ReferenceIndex},
+    range,
     workspace_symbols::SymbolIndex,
 };
 use crate::{
     Compilation,
-    compilation::Cancelled,
+    compilation::{Cancelled, EditorStatus},
     hir::{self, DefId},
     mir::editor::Cache,
     packages::Offsets,
@@ -19,21 +22,25 @@ use std::{
     fs,
     io::{ErrorKind, Read as _},
     path::{Component, Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::{Arc, atomic::AtomicBool},
 };
 
 pub(super) struct Workspace {
     pub compilation: Compilation,
     pub program: Option<hir::Program>,
-    pub checked: bool,
+    pub(super) status: EditorStatus,
     pub(super) full_analysis: bool,
     pub(super) reused: Option<Reuse>,
+    pub(super) last_verified: Option<Box<Workspace>>,
     pub anchor: String,
     pub(super) package_key: Option<PackageKey>,
     pub(super) signature_items: RefCell<HashMap<DefId, Option<usize>>>,
     pub(super) member_bounds: RefCell<HashMap<(DefId, TyId), bool>>,
     pub(super) member_labels: RefCell<HashMap<(TyId, DefId, DefId), String>>,
     pub(super) workspace_symbols: OnceCell<SymbolIndex>,
+    pub(super) reference_index: OnceCell<ReferenceIndex>,
+    pub(super) cursor_index: OnceCell<CursorIndex>,
+    pub(super) input_cache: Arc<PackageInputCache>,
     originals: SourceMap,
     origins: BTreeMap<FileId, Origin>,
 }
@@ -47,7 +54,7 @@ struct Origin {
 
 mod snapshot;
 use snapshot::buffer;
-pub(super) use snapshot::{PackageKey, SourceSnapshot};
+pub(super) use snapshot::{PackageInputCache, PackageKey, SourceSnapshot};
 
 impl Workspace {
     pub fn load(uri: &str, documents: &BTreeMap<String, Document>) -> Option<Box<Self>> {
@@ -60,16 +67,17 @@ impl Workspace {
         uri: &str,
         documents: &BTreeMap<String, Document>,
     ) -> Option<Box<Self>> {
-        SourceSnapshot::read(uri, documents).check(documents)
+        SourceSnapshot::read(uri, documents).check(documents, None)
     }
 
     pub(super) fn inputs(uri: &str, documents: &BTreeMap<String, Document>) -> Option<Box<Self>> {
-        SourceSnapshot::read(uri, documents).inputs(documents)
+        SourceSnapshot::read(uri, documents).inputs(documents, None)
     }
 
     pub(super) fn load_background(
         uri: &str,
         documents: &BTreeMap<String, Document>,
+        input_cache: Option<&PackageInputCache>,
         cache: &mut Option<Box<Cache>>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<Box<Self>>, Cancelled> {
@@ -85,9 +93,11 @@ impl Workspace {
         }) {
             *cache = None;
         }
-        let Some(mut workspace) = SourceSnapshot::read(uri, documents)
-            .workspace(buffer(documents, uri), cache.as_deref().map(Cache::symbols))
-        else {
+        let Some(mut workspace) = SourceSnapshot::read(uri, documents).workspace(
+            buffer(documents, uri),
+            cache.as_deref().map(Cache::symbols),
+            input_cache,
+        ) else {
             return Ok(None);
         };
         workspace.check_with_cache(None, true, Some(cache), cancel)?;
@@ -112,13 +122,15 @@ impl Workspace {
         self.member_bounds.get_mut().clear();
         self.member_labels.get_mut().clear();
         self.workspace_symbols.take();
+        self.reference_index.take();
+        self.cursor_index.take();
         self.compilation.load_imported_std();
         // Small workspaces get complete diagnostics immediately. Large ones
         // publish typed navigation first while the full check runs on idle.
         let full = edited.is_none() && (complete || self.checks_small_workspace());
-        let (program, checked, body_count) =
+        let (program, status, body_count) =
             self.compilation.check_editor(edited, full, cache, cancel)?;
-        self.checked = checked;
+        self.status = status;
         self.full_analysis = full;
         if std::env::var_os("CAVO_LSP_TRACE").is_some() {
             let user_functions = program
@@ -138,7 +150,7 @@ impl Workspace {
                 self.compilation.sources.files().len(),
                 body_count,
                 user_functions,
-                checked,
+                self.checked(),
                 start.elapsed().as_secs_f64() * 1_000.0,
             );
         }
@@ -146,7 +158,18 @@ impl Workspace {
         Ok(())
     }
 
-    fn checks_small_workspace(&self) -> bool {
+    pub(super) fn checked(&self) -> bool {
+        self.status == EditorStatus::Verified
+    }
+
+    pub(super) fn can_preview_edit(&self) -> bool {
+        // Keep the synchronous diagnostics path for small workspaces that
+        // already report errors.
+        self.status.has_complete_types()
+            && (self.compilation.diagnostics.is_empty() || !self.checks_small_workspace())
+    }
+
+    pub(super) fn checks_small_workspace(&self) -> bool {
         self.compilation.sources.files().len() <= 32 && self.compilation.ast.items.len() <= 2_000
     }
 
@@ -311,14 +334,18 @@ pub(super) fn disk_matches(source: &SourceFile) -> bool {
     {
         return false;
     }
-    let Ok(file) = fs::File::open(&source.path) else {
+    let Ok(mut file) = fs::File::open(&source.path) else {
         return false;
     };
-    let mut bytes = Vec::with_capacity(expected.len());
-    file.take(expected.len() as u64 + 1)
-        .read_to_end(&mut bytes)
-        .is_ok()
-        && bytes == expected
+    let mut buffer = [0; 8 * 1024];
+    for chunk in expected.chunks(buffer.len()) {
+        let actual = &mut buffer[..chunk.len()];
+        if file.read_exact(actual).is_err() || actual != chunk {
+            return false;
+        }
+    }
+    // The file may have grown after the metadata check.
+    file.read(&mut buffer[..1]).is_ok_and(|read| read == 0)
 }
 
 pub(super) fn path_from_uri(uri: &str) -> Option<PathBuf> {

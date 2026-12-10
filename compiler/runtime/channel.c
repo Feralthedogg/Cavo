@@ -23,12 +23,34 @@ struct channel_control {
     _Atomic(uint64_t) senders;
     _Atomic(uint64_t) receivers;
     void *handle;
+    _Atomic(uint32_t) receive_misses;
+    uint32_t parallel_receive_probes;
 };
 _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_LONG_LOCK_FREE == 2,
                "channel references require lock-free counters");
-_Static_assert(sizeof(struct channel_control) == 32, "channel layout changed");
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "channel probes require lock-free counters");
+_Static_assert(sizeof(struct channel_control) == 40, "channel layout changed");
+_Static_assert(offsetof(struct channel_control, handle) == 24 &&
+               offsetof(struct channel_control, parallel_receive_probes) == 36 &&
+               _Alignof(struct channel_control) >= 8,
+               "channel fields must match managed loads");
 
-void *cavo_rt_channel_control(void *handle)
+/* The host sets this before it admits any tasks. */
+static bool parallel_probes;
+
+enum {
+    PROBE_WARM_MISSES = 4,
+    PROBE_SAMPLE_INTERVAL = 8,
+};
+
+void cavo_rt_channel_set_processors(uint32_t processors)
+{
+    /* In a small portable pool a two-task exchange can yield to its peer
+     * without searching idle processors. Long probes target larger pools. */
+    parallel_probes = processors > 2;
+}
+
+void *cavo_rt_channel_control(void *handle, uint64_t capacity)
 {
     struct channel_control *c = cavo_rt_allocate(1, sizeof *c, _Alignof(struct channel_control));
     if (c == NULL) return NULL;
@@ -36,12 +58,30 @@ void *cavo_rt_channel_control(void *handle)
     atomic_init(&c->senders, 1);
     atomic_init(&c->receivers, 1);
     c->handle = handle;
+    // The first receive on a new channel may be its only receive.
+    atomic_init(&c->receive_misses, PROBE_SAMPLE_INTERVAL - 1);
+    c->parallel_receive_probes = parallel_probes && capacity == 1;
     return c;
 }
 
-void *cavo_rt_channel_handle(void *pointer)
+uint32_t cavo_rt_channel_probe_receive(void *pointer)
 {
-    return ((struct channel_control *)pointer)->handle;
+    struct channel_control *c = pointer;
+    if (!c->parallel_receive_probes ||
+        atomic_load_explicit(&c->senders, memory_order_relaxed) != 1 ||
+        atomic_load_explicit(&c->receivers, memory_order_relaxed) != 1) return 0;
+
+    /* Try early in a burst. After repeated misses, sample occasionally so
+     * a receiver can recognize new traffic without spinning on every wait. */
+    uint32_t misses = atomic_fetch_add_explicit(&c->receive_misses, 1,
+                                                memory_order_relaxed);
+    return misses < PROBE_WARM_MISSES || misses % PROBE_SAMPLE_INTERVAL == 0;
+}
+
+void cavo_rt_channel_probe_ready(void *pointer)
+{
+    struct channel_control *c = pointer;
+    atomic_store_explicit(&c->receive_misses, 0, memory_order_relaxed);
 }
 
 static uint32_t acquire(_Atomic(uint64_t) *counter)
@@ -136,34 +176,48 @@ static void clear_wait_hint(struct wait_bucket *bucket)
     if (bucket->groups == NULL) atomic_store_explicit(&bucket->waiting, false, memory_order_relaxed);
 }
 
-void *cavo_rt_channel_wait_attach(const void *state, uint64_t observed, void *candidate, void **channel)
+/* Return 1 to request a candidate channel. Every attachment rechecks the
+ * state under the lock. An installed group takes the candidate; otherwise
+ * the caller retains it and can destroy it. */
+uint32_t cavo_rt_channel_wait_register(const _Atomic(uint64_t) *state, uint64_t observed,
+                                       void *candidate, void **ticket, void **channel)
 {
+    *ticket = NULL;
     *channel = NULL;
-    struct wait_group *new_group = candidate == NULL ? NULL : malloc(sizeof *new_group);
-    struct wait_group *group = NULL;
+    if (atomic_load_explicit(state, memory_order_acquire) != observed) return 0;
     struct wait_bucket *bucket = wait_bucket(state);
+    // A stale hint here can only request an extra candidate. The second
+    // attempt will still share an installed group or see a changed state.
+    if (candidate == NULL && !atomic_load_explicit(&bucket->waiting, memory_order_relaxed)) return 1;
+
+    struct wait_group *new_group = candidate == NULL ? NULL : malloc(sizeof *new_group);
+    uint32_t needs_channel = 0;
     lock_waits();
     // The full fences pair with detach. Either a waiter observes the state
     // change here or the notifier observes the hint before skipping the lock.
     atomic_store_explicit(&bucket->waiting, true, memory_order_relaxed);
     atomic_thread_fence(memory_order_seq_cst);
-    if (atomic_load_explicit((const _Atomic(uint64_t) *)state, memory_order_acquire) == observed) {
+    if (atomic_load_explicit(state, memory_order_acquire) == observed) {
         struct wait_group **link = find_wait_group(bucket, state);
-        group = *link;
-        if (group == NULL) {
+        if (*link == NULL && candidate != NULL) {
             if (new_group == NULL) cavo_rt_abort();
-            group = new_group;
-            *group = (struct wait_group){.state = state, .channel = candidate, .attached = true};
-            *link = group;
+            *new_group = (struct wait_group){.state = state, .channel = candidate, .attached = true};
+            *link = new_group;
             new_group = NULL;
         }
-        ++group->refs;
-        *channel = group->channel;
+        struct wait_group *group = *link;
+        if (group != NULL) {
+            ++group->refs;
+            *ticket = group;
+            *channel = group->channel;
+        } else {
+            needs_channel = 1;
+        }
     }
     clear_wait_hint(bucket);
     unlock_waits();
-    free(new_group);
-    return group;
+    if (new_group != NULL) free(new_group);
+    return needs_channel;
 }
 
 void *cavo_rt_channel_wait_detach(const void *state, void **channel)

@@ -3,6 +3,16 @@ use crate::{diagnostic::Diagnostic, symbol::Interner};
 use std::collections::BTreeMap;
 
 impl Report {
+    pub(in crate::mir) fn refine_diagnostics(
+        &mut self,
+        mir: &Program,
+        hir: &hir::Program,
+        context: &crate::mono::Context<'_>,
+        references: Option<&super::super::references::ProgramReferences>,
+    ) {
+        self.specialized = specialization::check(mir, hir, context, self, references);
+    }
+
     /// Diagnose a resource limit against the HIR that produced this report.
     pub fn limit_diagnostic(&self, hir: &hir::Program, symbols: &Interner) -> Option<Diagnostic> {
         for function in &self.functions {
@@ -31,17 +41,19 @@ impl Report {
         symbols: &Interner,
         sources: &crate::source::SourceMap,
     ) -> Vec<Diagnostic> {
-        let mut output = Vec::new();
-        let bodies: BTreeMap<_, _> = mir
-            .functions
-            .iter()
-            .map(|body| (body.definition, body))
-            .collect();
-        for function in &self.functions {
-            let Some(body) = bodies.get(&function.definition) else {
-                continue;
-            };
-            function_diagnostics(function, body, symbols, sources, &mut output);
+        let mut output = self.diagnostics_for(mir, symbols, sources, |function| {
+            !self.has_specialized_diagnostics(function.definition)
+        });
+        if !self.specialized.errors.is_empty() {
+            let mut seen: HashSet<_> = output.iter().collect();
+            let additions: Vec<_> = self
+                .specialized
+                .errors
+                .iter()
+                .filter(|&error| seen.insert(error))
+                .cloned()
+                .collect();
+            output.extend(additions);
         }
         output.sort_by_key(|diagnostic| {
             (
@@ -50,6 +62,36 @@ impl Report {
                 diagnostic.code,
             )
         });
+        output
+    }
+
+    pub(super) fn diagnostics_for(
+        &self,
+        mir: &Program,
+        symbols: &Interner,
+        sources: &crate::source::SourceMap,
+        include: impl Fn(&FunctionReport) -> bool,
+    ) -> Vec<Diagnostic> {
+        let mut selected = self
+            .functions
+            .iter()
+            .filter(|function| !function.findings.is_empty() && include(function))
+            .peekable();
+        if selected.peek().is_none() {
+            return Vec::new();
+        }
+        let mut output = Vec::new();
+        let bodies: BTreeMap<_, _> = mir
+            .functions
+            .iter()
+            .map(|body| (body.definition, body))
+            .collect();
+        for function in selected {
+            let Some(body) = bodies.get(&function.definition) else {
+                continue;
+            };
+            function_diagnostics(function, body, symbols, sources, &mut output);
+        }
         output
     }
 }

@@ -56,6 +56,63 @@ fn core_numeric() {
 }
 
 #[test]
+fn integer_float_conversion_matches_constants_at_both_optimization_levels() {
+    execute(
+        include_str!("fixtures/std_foundation/float_conversion.cavo"),
+        &[Optimization::O0, Optimization::O2],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn integer_float_conversion_rounds_runtime_inputs_at_both_optimization_levels() {
+    let source = include_str!("fixtures/std_foundation/float_conversion_runtime.cavo");
+    let values = [
+        0,
+        1,
+        u64::MAX,
+        1 << 63,
+        9_007_199_254_740_993,
+        9_007_199_254_740_995,
+        9_007_199_791_611_905,
+        (-9_007_199_791_611_905_i64) as u64,
+    ];
+    let image = Image::new();
+    for optimization in [Optimization::O0, Optimization::O2] {
+        if !image.build(source, optimization) {
+            support::accepts(source);
+            return;
+        }
+        let mut child = executable(&image).stdin(Stdio::piped()).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        for value in values {
+            input.write_all(&value.to_le_bytes()).unwrap();
+        }
+        drop(input);
+        assert_exit(&mut child);
+    }
+}
+
+#[test]
+fn pure_float_rounding_preserves_ieee_boundary_values() {
+    let source = include_str!("fixtures/std_foundation/rounding.cavo");
+    let image = Image::new();
+    for runtime in [
+        cavo_compiler::native::Runtime::Llam,
+        cavo_compiler::native::Runtime::None,
+    ] {
+        for optimization in [Optimization::O0, Optimization::O2] {
+            if image.build_runtime(source, runtime, optimization) {
+                assert_exit(&mut executable(&image).spawn().unwrap());
+            } else {
+                support::accepts(source);
+                break;
+            }
+        }
+    }
+}
+
+#[test]
 fn collections_and_algorithms() {
     execute(
         include_str!("fixtures/std_foundation/containers.cavo"),

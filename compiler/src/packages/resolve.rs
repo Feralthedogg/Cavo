@@ -196,10 +196,20 @@ impl Graph {
     }
 }
 
-pub(super) fn read_bounded(path: &Path, limit: usize) -> Result<String, String> {
+pub(super) fn read_bounded(
+    path: &Path,
+    limit: usize,
+    size_hint: Option<u64>,
+) -> Result<String, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let read_limit = limit as u64 + 1;
     let mut text = String::new();
-    file.take(limit as u64 + 1)
+    if let Some(size) = size_hint {
+        text.try_reserve_exact(size.min(read_limit) as usize)
+            .map_err(|e| e.to_string())?;
+    }
+    // The file can change between the metadata lookup and the read.
+    file.take(read_limit)
         .read_to_string(&mut text)
         .map_err(|e| e.to_string())?;
     if text.len() > limit {

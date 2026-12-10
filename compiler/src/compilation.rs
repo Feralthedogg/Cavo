@@ -1,9 +1,12 @@
 //! Frontend inputs, diagnostics, and checked artifacts for one compilation.
 mod bundled;
 mod check;
+mod editor_syntax;
 mod modules;
 mod resolve;
 mod sources;
+pub(crate) use check::EditorStatus;
+pub(crate) use editor_syntax::EditorParse;
 
 use crate::{
     contracts, derive,
@@ -35,7 +38,7 @@ pub struct Compilation {
     pub(crate) stdlib_loaded: bool,
     pub(crate) stdlib_files: std::collections::BTreeSet<FileId>,
     pub(crate) stdlib_imported: std::collections::BTreeSet<&'static str>,
-    reuse_bundled_tokens: bool,
+    reuse_bundled_syntax: bool,
     pub(crate) bundled_interfaces: Vec<stdlib::interface::Interface>,
     pub(crate) checked_dependency_files: std::collections::BTreeSet<FileId>,
     pub(crate) omit_bundled_bodies: bool,

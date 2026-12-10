@@ -23,6 +23,15 @@ impl Evaluator<'_> {
     fn eval_inner(&mut self, expression: &Expr, frame: &mut Frame<'_>) -> EvalResult<Value> {
         match &expression.kind {
             ExprKind::IntegerCast(value) => self.cast_value(*value, expression, frame),
+            ExprKind::IntegerToFloat(operand) => {
+                let value = self.eval(*operand, frame)?;
+                Ok(integer::to_float(
+                    &self.program.types,
+                    value,
+                    expression.ty,
+                    expression.span,
+                )?)
+            }
             ExprKind::If { condition, yes, no } => {
                 self.if_value(*condition, *yes, *no, expression.span, frame)
             }

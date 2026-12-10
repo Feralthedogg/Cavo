@@ -30,9 +30,9 @@ impl Emitter<'_, '_> {
         channel::require(self.module, &mut self.ir, &valid)?;
         self.select_commit(list, b, &index, target, &done)?;
         self.ir.start(&failed);
-        self.select_failed(b, deadline, target, &done, &labels[2])?;
+        self.select_failed(b, list.payload, deadline, target, &done, &labels[2])?;
         self.ir.start(&done);
-        self.select_release(b)?;
+        self.select_release(b, list.payload)?;
         self.ir.line(format!("br label %{}", labels[0]));
         Ok(())
     }
@@ -72,10 +72,11 @@ impl Emitter<'_, '_> {
         self.ir.start(&recv);
         let pointer = indexed(&mut self.ir, &b.received, index, 8);
         let value = self.ir.temp(format!("load ptr, ptr {pointer}, align 8"));
-        let valid = self.ir.temp(format!("icmp ne ptr {value}, null"));
-        channel::require(self.module, &mut self.ir, &valid)?;
-        self.select_outcome(target, 1, Some((b, index)), Some((list.element, &value)))?;
-        self.select_free(&value)?;
+        if matches!(list.payload, channel::Payload::Envelope(_)) {
+            let valid = self.ir.temp(format!("icmp ne ptr {value}, null"));
+            channel::require(self.module, &mut self.ir, &valid)?;
+        }
+        self.select_outcome(target, 1, Some((b, index)), Some((list.payload, &value)))?;
         self.ir.line(format!("br label %{done}"));
         Ok(())
     }
@@ -99,9 +100,11 @@ impl Emitter<'_, '_> {
         // The receiver can already have destroyed T. Clear its former owner
         // without inspecting T, before any cancellation point or source Drop.
         self.vector_tag(&payload, none)?;
-        let field = self.ir.offset(op, 16);
-        self.ir
-            .line(format!("store ptr null, ptr {field}, align 8"));
+        if matches!(list.payload, channel::Payload::Envelope(_)) {
+            let field = self.ir.offset(op, 16);
+            self.ir
+                .line(format!("store ptr null, ptr {field}, align 8"));
+        }
         Ok(())
     }
     fn select_outcome(
@@ -109,7 +112,7 @@ impl Emitter<'_, '_> {
         target: &Address,
         variant: usize,
         index: Option<(&Buffer, &str)>,
-        value: Option<(TyId, &str)>,
+        value: Option<(channel::Payload, &str)>,
     ) -> Result<(), Error> {
         let [ok, _] = crate::owned::result_variants(&self.module.program.hir).expect("Result");
         let out = self.owned_result_slot(target, ok)?;
@@ -124,15 +127,16 @@ impl Emitter<'_, '_> {
                 field.pointer
             ));
         }
-        if let Some((t, pointer)) = value {
+        if let Some((payload, message)) = value {
             let field = self.select_field(&out, variant, 1)?;
-            self.copy_value(&field.pointer, pointer, t)?;
+            self.channel_take_payload(payload, message, &field.pointer)?;
         }
         Ok(())
     }
     fn select_failed(
         &mut self,
         b: &Buffer,
+        payload: channel::Payload,
         deadline: &str,
         target: &Address,
         done: &str,
@@ -158,7 +162,7 @@ impl Emitter<'_, '_> {
         self.select_error(target, 3)?;
         self.ir.line(format!("br label %{done}"));
         self.ir.start(&cleanup);
-        self.select_release(b)?;
+        self.select_release(b, payload)?;
         self.ir.line(format!("br label %{cancel}"));
         Ok(())
     }

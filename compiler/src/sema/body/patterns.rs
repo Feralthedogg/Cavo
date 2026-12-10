@@ -2,6 +2,7 @@
 //! borrows candidate bindings; only the selected arm may consume their payloads.
 
 use super::*;
+mod constants;
 mod extended;
 mod guards;
 mod named;
@@ -50,7 +51,7 @@ impl Body<'_, '_> {
                 view,
                 result.map(|ty| ExpectedType::Value {
                     ty,
-                    argument_of: expectation.and_then(|(_, argument_of)| argument_of),
+                    argument: expectation.and_then(|(_, argument)| argument),
                 }),
             );
             if !self.expression_diverges(arm.value) {
@@ -120,7 +121,7 @@ impl Body<'_, '_> {
             binding_span(&arm.pattern, BindingMode::Shared).is_some()
                 || binding_span(&arm.pattern, BindingMode::Mutable).is_some()
         });
-        if (!subject_copy || borrowed) && self.match_place(subject) {
+        if (!subject_copy || borrowed) && self.is_place(subject) {
             self.inspect_match(subject, temporary, arms, span)
         } else {
             subject
@@ -203,7 +204,7 @@ impl Body<'_, '_> {
         id
     }
 
-    fn match_place(&self, mut value: ExprId) -> bool {
+    pub(super) fn is_place(&self, mut value: ExprId) -> bool {
         for _ in 0..256 {
             match self.expr(value).kind {
                 H::Group(inner) => value = inner,
@@ -271,14 +272,7 @@ impl Body<'_, '_> {
                 PatternKind::Wildcard
             }
             ast::PatternKind::Literal(kind) => self.pattern_literal(*kind, subject.ty, source.span),
-            ast::PatternKind::Binding(name) => {
-                if !subject.shorthand {
-                    self.warn_variant_binding(*name, subject.ty);
-                }
-                let mode = self.value_binding_mode(subject.ty);
-                let local = self.bind(*name, subject.ty, false, Init::Initialized);
-                PatternKind::Binding { local, mode }
-            }
+            ast::PatternKind::Binding(name) => self.bare_pattern(*name, subject),
             ast::PatternKind::Path { .. } => self.pattern_path(source, subject, depth),
         };
         Pattern {
@@ -286,6 +280,18 @@ impl Body<'_, '_> {
             ty: subject.ty,
             span: source.span,
         }
+    }
+
+    fn bare_pattern(&mut self, name: ast::Name, subject: Subject) -> PatternKind {
+        if !subject.shorthand {
+            if let Some(value) = self.pattern_constant(&[name], subject.ty, name.span) {
+                return value.map_or(PatternKind::Wildcard, PatternKind::Literal);
+            }
+            self.warn_variant_binding(name, subject.ty);
+        }
+        let mode = self.value_binding_mode(subject.ty);
+        let local = self.bind(name, subject.ty, false, Init::Initialized);
+        PatternKind::Binding { local, mode }
     }
 
     fn recover_pattern_bindings(&mut self, source: &ast::Pattern, depth: usize) {
@@ -370,9 +376,10 @@ impl Body<'_, '_> {
         };
         let span = source.span;
         if fields.is_none()
-            && let Some(value) = self.qualified_pattern_constant(path, subject.ty, span)
+            && path.len() > 1
+            && let Some(value) = self.pattern_constant(path, subject.ty, span)
         {
-            return PatternKind::Literal(value);
+            return value.map_or(PatternKind::Wildcard, PatternKind::Literal);
         }
         let fields = fields.as_deref().unwrap_or_default();
         let variant = self.pattern_variant(path, subject.ty, true);

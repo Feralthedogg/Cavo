@@ -1,9 +1,9 @@
 use super::*;
-use arithmetic::{mask, signed_value};
-use cavo_compiler::{
+use crate::{
     contracts::{Arithmetic as A, FloatOp as F, Overflow as O, ScalarOp as S},
     syntax::ast::BinaryOp as B,
 };
+use arithmetic::{mask, signed_value};
 
 impl Machine<'_> {
     pub(super) fn scalar_intrinsic(&self, op: S, args: &[Value], ty: TyId) -> Result<Value> {
@@ -23,6 +23,7 @@ impl Machine<'_> {
             S::Size | S::Align => Err(Error::Undefined("unspecialized layout query")),
             S::EmptySlots => self.empty_slots(ty),
             S::Integer(operation, policy) => self.policy(operation, policy, args, ty),
+            S::IntToFloat { signed, bits } => integer_to_float(&args[0], ty, signed, bits),
             S::Float(operation) => {
                 let Ty::Float { bits } = self.program.hir.types.get(args[0].ty) else {
                     return Err(Error::Undefined("floating-point intrinsic type"));
@@ -101,6 +102,21 @@ impl Machine<'_> {
             (O::Wrap, Ok(_)) => unreachable!("wrapping was handled before checked arithmetic"),
         }
     }
+}
+
+fn integer_to_float(value: &Value, ty: TyId, signed: bool, bits: u16) -> Result<Value> {
+    let word = value.unsigned()? as u64;
+    let float_bits = match (signed, bits) {
+        (true, 32) => u64::from((word as i64 as f32).to_bits()),
+        (false, 32) => u64::from((word as f32).to_bits()),
+        (true, 64) => (word as i64 as f64).to_bits(),
+        (false, 64) => (word as f64).to_bits(),
+        _ => return Err(Error::Undefined("integer conversion result width")),
+    };
+    Ok(Value {
+        ty,
+        kind: ValueKind::FloatBits(float_bits),
+    })
 }
 
 fn saturation(op: A, width: u32, signed: bool, left: u128, right: u128) -> u128 {

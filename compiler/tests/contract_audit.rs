@@ -182,6 +182,35 @@ impl Drop for Scratch {
 }
 
 #[test]
+fn monomorphized_output_keeps_the_requested_audit_and_dump() {
+    let scratch = Scratch::new();
+    let text = format!("{CORE}\n{ASSUME}\ni32 main() {{ return 0; }}");
+    let source = scratch.source(&text);
+    let report = scratch.0.join("mono.json");
+    let mut detached = Compilation::default();
+    let file = detached.sources.add(&source, text).unwrap();
+    detached.parse(file);
+    let expected = detached.check_monomorphized().unwrap();
+    let args = [
+        "--no-std".into(),
+        "--emit=mono".into(),
+        "--contract-report".into(),
+        report.as_os_str().into(),
+        source.as_os_str().into(),
+    ];
+    let mut output = Vec::new();
+    let mut error = Vec::new();
+    assert_eq!(
+        driver::run(&args, &mut output, &mut error),
+        0,
+        "{}",
+        String::from_utf8_lossy(&error),
+    );
+    assert_eq!(output, expected.dump(&detached.symbols).as_bytes());
+    assert_eq!(fs::read_to_string(report).unwrap(), json(&detached));
+}
+
+#[test]
 fn report_file_exists_for_success_policy_failure_and_rejected_obligations() {
     for (source, extra, expected) in [(format!("{CORE}\n{ASSUME}"), "--no-std", 0), (format!("{CORE}\n{ASSUME}"), "--deny-local-assume", 1), ("@intrinsic(ptr_read) i32 read(ptr<const i32> p); i32 f(ptr<const i32> p) { contract { return read(p); } }".into(), "--no-std", 1)] {
         let scratch = Scratch::new();

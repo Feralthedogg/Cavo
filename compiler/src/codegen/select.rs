@@ -4,7 +4,7 @@ use super::{body::Emitter, place::Address, *};
 
 struct Candidates {
     ty: TyId,
-    element: TyId,
+    payload: channel::Payload,
     data: String,
     length: String,
 }
@@ -57,7 +57,7 @@ impl Emitter<'_, '_> {
         let ready = self.ir.fresh("select_prepared");
         self.select_prepare(&candidates, &buffer, &partial, &ready)?;
         self.ir.start(&partial);
-        self.select_release(&buffer)?;
+        self.select_release(&buffer, candidates.payload)?;
         self.ir.line(format!("br label %{oom}"));
         self.ir.start(&ready);
         let count = self
@@ -69,7 +69,7 @@ impl Emitter<'_, '_> {
         self.ir
             .line(format!("br i1 {missing}, label %{unused}, label %{wait}"));
         self.ir.start(&unused);
-        self.select_release(&buffer)?;
+        self.select_release(&buffer, candidates.payload)?;
         self.ir.line(format!("br label %{empty}"));
         self.ir.start(&wait);
         self.select_wait(&candidates, &buffer, &count, &deadline, &target, labels)
@@ -92,7 +92,7 @@ impl Emitter<'_, '_> {
         let length = self.ir.temp(format!("load i64, ptr {length}, align 1"));
         Ok(Candidates {
             ty,
-            element,
+            payload: channel::Payload::for_type(self.module, element),
             data,
             length,
         })

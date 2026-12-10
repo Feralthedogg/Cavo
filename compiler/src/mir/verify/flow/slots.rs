@@ -3,7 +3,7 @@ use std::{
     ops::{Index, Range},
 };
 
-const WORD_BITS: usize = u64::BITS as usize;
+pub(super) const WORD_BITS: usize = u64::BITS as usize;
 
 /// The map holds only facts that differ from the column's default. Keep the
 /// default writes separately until the edge is charged so the work budget still
@@ -65,24 +65,28 @@ impl DefaultWrites {
     }
 }
 
-fn for_each_word(indices: Range<usize>, mut visit: impl FnMut(usize, u64)) {
+pub(super) fn word_range(indices: &Range<usize>) -> Range<usize> {
     if indices.is_empty() {
-        return;
+        return 0..0;
     }
+    indices.start / WORD_BITS..(indices.end - 1) / WORD_BITS + 1
+}
+
+pub(super) fn word_mask(indices: &Range<usize>, word: usize) -> u64 {
+    debug_assert!(word_range(indices).contains(&word));
     let last_index = indices.end - 1;
-    let first = indices.start / WORD_BITS;
-    let last = last_index / WORD_BITS;
-    let first_mask = u64::MAX << (indices.start % WORD_BITS);
-    let last_mask = u64::MAX >> (WORD_BITS - 1 - last_index % WORD_BITS);
-    if first == last {
-        visit(first, first_mask & last_mask);
-    } else {
-        visit(first, first_mask);
-        for word in first + 1..last {
-            visit(word, u64::MAX);
-        }
-        visit(last, last_mask);
+    let mut mask = u64::MAX;
+    if word == indices.start / WORD_BITS {
+        mask &= u64::MAX << (indices.start % WORD_BITS);
     }
+    if word == last_index / WORD_BITS {
+        mask &= u64::MAX >> (WORD_BITS - 1 - last_index % WORD_BITS);
+    }
+    mask
+}
+
+pub(super) fn word_masks(indices: Range<usize>) -> impl Iterator<Item = (usize, u64)> {
+    word_range(&indices).map(move |word| (word, word_mask(&indices, word)))
 }
 
 impl<T: Copy + Eq> Slots<T> {
@@ -113,13 +117,13 @@ impl<T: Copy + Eq> Slots<T> {
             self.values
                 .extract_if(indices.clone(), |_, _| true)
                 .for_each(drop);
-            for_each_word(indices, |word, mask| {
+            for (word, mask) in word_masks(indices) {
                 self.default_writes.insert_word(word, mask);
-            });
+            }
         } else {
-            for_each_word(indices.clone(), |word, mask| {
+            for (word, mask) in word_masks(indices.clone()) {
                 self.default_writes.remove_word(word, mask);
-            });
+            }
             self.values.extend(indices.map(|index| (index, value)));
         }
     }

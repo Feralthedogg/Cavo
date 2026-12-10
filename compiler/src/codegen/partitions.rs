@@ -1,7 +1,7 @@
 //! Partition Cavo's own IR before LLVM optimization. Each eligible definition
 //! has one object owner. Cross-object references get a hidden declaration
 //! carrying the same signature and no new validity or aliasing promises.
-pub(crate) mod root;
+pub(crate) mod package;
 mod stable;
 pub(crate) use stable::{canonical_link_identity, concrete_arguments};
 
@@ -110,7 +110,7 @@ pub(crate) fn split(
         .collect();
     let graph = Graph::new(&module);
     let groups = owners_for(&fixed, &graph.indices, &graph.references, root);
-    emit_units(&module, &groups, &graph, program, symbols, managed)
+    emit_units(&module, &groups, &graph, program, symbols, managed, None)
 }
 
 fn emit_units(
@@ -120,19 +120,57 @@ fn emit_units(
     program: &mono::Program,
     symbols: &Interner,
     managed: bool,
+    namespace: Option<&str>,
 ) -> Option<Vec<Unit>> {
     let distinct: BTreeSet<&str> = groups.iter().copied().collect();
     if distinct.len() <= 1 {
         return None;
     }
-    let names = stable::names(module, groups, &graph.indices, program, symbols);
-    let mut emitted = module.emit(groups, &graph.indices, &graph.references, managed, &names)?;
+    let edges = edges(groups, &graph.indices, &graph.references);
+    let mut names = stable::names(module, groups, &graph.indices, program, symbols);
+    if let Some(namespace) = namespace {
+        scope_exports(module, &edges.exported, &mut names, namespace)?;
+    }
+    let mut emitted = module.emit(groups, graph, managed, &names, edges)?;
     if emitted.len() > 1 {
         for unit in &mut emitted {
             unit.ir = rename(&unit.ir, &names);
         }
     }
     (emitted.len() > 1).then_some(emitted)
+}
+
+fn scope_exports(
+    module: &Module<'_>,
+    exported: &BTreeSet<usize>,
+    names: &mut BTreeMap<String, String>,
+    namespace: &str,
+) -> Option<()> {
+    let mut occupied: BTreeSet<String> = module
+        .definitions
+        .iter()
+        .map(|definition| definition.name)
+        .chain(module.declarations.keys().copied())
+        .map(str::to_owned)
+        .chain(names.values().cloned())
+        .collect();
+    for &index in exported {
+        let definition = &module.definitions[index];
+        if !definition.is_local() {
+            continue;
+        }
+        let suffix = names
+            .get(definition.name)
+            .map_or(definition.name, String::as_str);
+        // Libraries can instantiate the same helper or use the same literal.
+        // Keep the new hidden symbol local to this package's link namespace.
+        let scoped = link_name("pkg", format!("{namespace}\0{suffix}").as_bytes());
+        if !occupied.insert(scoped.clone()) {
+            return None;
+        }
+        names.insert(definition.name.to_owned(), scoped);
+    }
+    Some(())
 }
 
 fn link_name(kind: &str, identity: &[u8]) -> String {
@@ -281,13 +319,13 @@ impl<'a> Module<'a> {
     fn emit(
         &self,
         groups: &[&str],
-        indices: &BTreeMap<&str, usize>,
-        references: &[BTreeSet<&str>],
+        graph: &Graph<'_>,
         managed: bool,
         names: &BTreeMap<String, String>,
+        edges: Edges<'_>,
     ) -> Option<Vec<Unit>> {
         let mut contents: BTreeMap<&str, (String, usize)> = BTreeMap::new();
-        let Edges { imports, exported } = edges(groups, indices, references);
+        let Edges { imports, exported } = edges;
         let mut order: Vec<usize> = (0..self.definitions.len()).collect();
         order.sort_by(|&a, &b| {
             stable::sort_key(self.definitions[a].name, names)
@@ -300,11 +338,11 @@ impl<'a> Module<'a> {
                 .entry(group)
                 .or_insert_with(|| (self.preamble.clone(), 0));
             let cross = |name: &str| {
-                indices.get(name).is_some_and(|&target| {
+                graph.indices.get(name).is_some_and(|&target| {
                     groups[target] != group && self.definitions[target].is_function()
                 })
             };
-            if managed && references[index].iter().any(|name| cross(name)) {
+            if managed && graph.references[index].iter().any(|name| cross(name)) {
                 let mut body = String::new();
                 definition.write(&mut body, exported.contains(&index))?;
                 managed_calls(output, &body, markers, cross)?;
@@ -314,7 +352,7 @@ impl<'a> Module<'a> {
         }
         let ctx = EmitContext {
             groups,
-            indices,
+            indices: &graph.indices,
             names,
         };
         contents
@@ -417,6 +455,11 @@ fn annotations(line: &str) -> Option<Vec<Annotation<'_>>> {
 impl Definition<'_> {
     fn is_function(&self) -> bool {
         self.text.starts_with("define ")
+    }
+
+    fn is_local(&self) -> bool {
+        self.text.starts_with("define internal ")
+            || (!self.is_function() && self.text.contains(" = private "))
     }
 
     fn write(&self, output: &mut String, exported: bool) -> Option<()> {

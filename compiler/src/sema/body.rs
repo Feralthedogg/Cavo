@@ -19,7 +19,7 @@ use crate::{
     },
     types::{Ty, TyId},
 };
-use calls::ResolvedCall;
+use calls::{CallBoundary, CallSite, ResolvedCall};
 use std::collections::{HashMap, HashSet};
 
 mod callable_bounds;
@@ -94,22 +94,24 @@ enum Init {
 enum ExpectedType {
     Value {
         ty: TyId,
-        argument_of: Option<DefId>,
+        argument: Option<CallArgument>,
     },
     TrySuccess(TyId),
 }
 
+#[derive(Clone, Copy)]
+struct CallArgument {
+    owner: Option<DefId>,
+}
+
 impl ExpectedType {
     fn exact(ty: TyId) -> Self {
-        Self::Value {
-            ty,
-            argument_of: None,
-        }
+        Self::Value { ty, argument: None }
     }
 
-    fn value(self) -> Option<(TyId, Option<DefId>)> {
+    fn value(self) -> Option<(TyId, Option<CallArgument>)> {
         match self {
-            Self::Value { ty, argument_of } => Some((ty, argument_of)),
+            Self::Value { ty, argument } => Some((ty, argument)),
             Self::TrySuccess(_) => None,
         }
     }
@@ -247,6 +249,14 @@ impl<'a, 'b> Body<'a, 'b> {
                 return self.add_expr(H::Error, TyId::ERROR, span);
             }
         }
+        if let H::Call {
+            callee,
+            type_arguments,
+            ..
+        } = &kind
+        {
+            self.prepare_call_effects(*callee, type_arguments, span);
+        }
         let id = ExprId(self.function.expressions.len() as u32);
         if self.contract_depth != 0
             && matches!(kind, H::Call { .. } | H::DynCall { .. } | H::Spawn { .. })
@@ -366,6 +376,7 @@ impl<'a, 'b> Body<'a, 'b> {
     }
     fn coerce(&mut self, value: ExprId, expected: TyId) -> ExprId {
         let actual = self.ty(value);
+        self.context.prepare_drop_effects();
         if self.context.program.types.compatible(actual, expected) {
             return value;
         }
@@ -505,7 +516,8 @@ impl<'a, 'b> Body<'a, 'b> {
                     },
                 );
                 self.record_editor_binding(local, source.span.end);
-                if let Some(value) = constant {
+                if variable.constant {
+                    let value = constant.unwrap_or(super::constants::ConstBinding::Runtime);
                     self.constant_values.insert(local, value);
                 }
                 S::Declare { local, initializer }
@@ -736,6 +748,15 @@ impl<'a, 'b> Body<'a, 'b> {
     }
 
     fn expression_expected(&mut self, id: ast::ExprId, expected: Option<ExpectedType>) -> ExprId {
+        self.expression_at(id, expected, CallBoundary::Ordinary)
+    }
+
+    fn expression_at(
+        &mut self,
+        id: ast::ExprId,
+        expected: Option<ExpectedType>,
+        boundary: CallBoundary,
+    ) -> ExprId {
         if self.depth >= 128 || self.expression_frames >= 256 {
             let span = self.context.ast.expr(id).span;
             self.context.error(
@@ -748,16 +769,21 @@ impl<'a, 'b> Body<'a, 'b> {
         let nested = usize::from(!matches!(self.context.ast.expr(id).kind, A::Binary { .. }));
         self.depth += nested;
         self.expression_frames += 1;
-        let value = self.expression_inner(id, expected);
+        let value = self.expression_inner(id, expected, boundary);
         self.depth -= nested;
         self.expression_frames -= 1;
-        if let Some((ty, argument_of)) = expected.and_then(ExpectedType::value) {
-            self.coerce_call_argument(value, ty, argument_of)
-        } else {
-            value
+        match expected.and_then(ExpectedType::value) {
+            Some((ty, Some(argument))) => self.coerce_call_argument(value, ty, argument.owner),
+            Some((ty, None)) => self.coerce(value, ty),
+            None => value,
         }
     }
-    fn expression_inner(&mut self, id: ast::ExprId, expectation: Option<ExpectedType>) -> ExprId {
+    fn expression_inner(
+        &mut self,
+        id: ast::ExprId,
+        expectation: Option<ExpectedType>,
+        boundary: CallBoundary,
+    ) -> ExprId {
         let expected = expectation.and_then(ExpectedType::value).map(|(ty, _)| ty);
         if let Some(value) = self.contextual_none(id, expected) {
             return value;
@@ -1064,7 +1090,13 @@ impl<'a, 'b> Body<'a, 'b> {
                 callee,
                 type_arguments,
                 arguments,
-            } => return self.call(*callee, type_arguments, arguments, expectation, source.span),
+            } => {
+                let site = CallSite {
+                    span: source.span,
+                    boundary,
+                };
+                return self.call(*callee, type_arguments, arguments, expectation, site);
+            }
             A::TypeMember { owner, name } => self.type_member_value(*owner, *name, source.span),
             A::FunctionValue { callee, arguments } => {
                 self.explicit_function_value(*callee, arguments, source.span)
@@ -1296,6 +1328,13 @@ impl<'a, 'b> Body<'a, 'b> {
     }
 
     fn local_expression(&mut self, local: LocalId, span: Span) -> ExprId {
+        self.record_local_reference(local, span);
+        let ty = self.function.locals[local].ty;
+        // Initialization at uses is checked on the CFG, including loop backedges.
+        self.add_expr(H::Local(local), ty, span)
+    }
+
+    fn record_local_reference(&mut self, local: LocalId, span: Span) {
         let binding = &self.function.locals[local];
         if let Some(navigation) = &mut self.context.navigation {
             navigation.locals.insert(
@@ -1306,8 +1345,6 @@ impl<'a, 'b> Body<'a, 'b> {
                 },
             );
         }
-        // Initialization at uses is checked on the CFG, including loop backedges.
-        self.add_expr(H::Local(local), binding.ty, span)
     }
     fn place_expression(&mut self, id: ast::ExprId) -> ExprId {
         let source = self.context.ast.expr(id);

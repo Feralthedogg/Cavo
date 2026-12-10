@@ -16,7 +16,7 @@ use crate::{
     source::Span,
     symbol::Symbol,
     syntax::ast::{BinaryOp, ClauseKind, UnaryOp, Visibility},
-    types::{GenericArg, GenericParamKind, TyId, TypeContext},
+    types::{GenericArg, GenericParamKind, Ty, TyId, TypeContext},
 };
 use std::sync::Arc;
 
@@ -201,6 +201,13 @@ pub struct Enum {
 }
 
 impl Program {
+    pub(crate) fn variant_payload_types(&self, variant: DefId) -> &[TyId] {
+        match self.types.get(self.definitions[variant].ty) {
+            Ty::Function { parameters, .. } => parameters,
+            _ => &[],
+        }
+    }
+
     pub fn named_variant_fields(&self, variant: DefId) -> Option<&[Symbol]> {
         let DefinitionKind::Variant { parent, index } =
             self.definitions.get(variant.0 as usize)?.kind

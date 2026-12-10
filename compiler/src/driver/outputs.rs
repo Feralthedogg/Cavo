@@ -4,7 +4,7 @@ use crate::{
     artifact::{atomic_bytes, ordinary_or_missing, reserve_text},
     external::{
         Digest,
-        digest::sha256,
+        digest::{sha256, sha256_bounded},
         json::{self, Json},
     },
 };
@@ -335,14 +335,9 @@ fn file_hash(path: &Path) -> Result<Digest, String> {
     if file.metadata().map_err(|error| error.to_string())?.len() > 256 * 1024 * 1024 {
         return Err("output exceeds the 256 MiB ownership hashing limit".into());
     }
-    let mut bytes = Vec::new();
-    file.take(256 * 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
-    if bytes.len() > 256 * 1024 * 1024 {
-        return Err("output changed beyond its ownership hashing limit".into());
-    }
-    Ok(sha256(&bytes))
+    sha256_bounded(file, 256 * 1024 * 1024)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "output changed beyond its ownership hashing limit".into())
 }
 fn read_record(path: &Path) -> Result<(String, Digest, BuildReceipt), String> {
     ordinary_or_missing(path)?;

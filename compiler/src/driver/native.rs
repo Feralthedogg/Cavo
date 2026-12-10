@@ -99,18 +99,19 @@ pub(super) fn package_build(
             writeln!(error, "cavo cache: executable hit")?;
         }
         error.write_all(warnings.as_bytes())?;
+        options.progress.phase("Reusing cached executable");
         if let Err(problem) = publish_output(&invocation) {
             return report(problem, None, error).map(Some);
         }
-        return finish(options.mode, &invocation, output, error).map(Some);
+        return finish(options, &invocation, output, error).map(Some);
     }
-    match separate_build(&invocation, graph, &cache, options.no_std) {
+    match separate_build(&invocation, graph, &cache, options) {
         Ok(receipt) => {
             record_build(&invocation, receipt).map_err(io::Error::other)?;
             if let Err(problem) = publish_output(&invocation) {
                 return report(problem, None, error).map(Some);
             }
-            return finish(options.mode, &invocation, output, error).map(Some);
+            return finish(options, &invocation, output, error).map(Some);
         }
         Err(incremental::native::BuildError::Native(problem)) => {
             return report(*problem, None, error).map(Some);
@@ -146,7 +147,7 @@ fn separate_build(
     invocation: &Invocation,
     graph: &Graph,
     cache: &CachePlan,
-    no_std: bool,
+    options: &options::Options,
 ) -> Result<outputs::BuildReceipt, incremental::native::BuildError> {
     let interfaces = invocation.store.cache_directory("incremental")?;
     let build = incremental::native::Build {
@@ -157,10 +158,13 @@ fn separate_build(
         output: &invocation.path,
         toolchain: cache.toolchain,
         previous_link: cache.previous.link,
-        no_std,
+        no_std: options.no_std,
+        progress: &options.progress,
+        package_progress: options
+            .progress
+            .indexed_batch("Compiling packages", graph.packages.len()),
     };
     let link = build.execute()?;
-    incremental::frontend::record_native_check(&interfaces, graph, no_std);
     Ok(outputs::BuildReceipt {
         input: Some(cache.input),
         link,
@@ -292,19 +296,29 @@ fn build_checked(
     if let Err(problem) = publish_output(invocation) {
         return report(problem, Some(compilation), error);
     }
-    finish(options.mode, invocation, output, error)
+    finish(options, invocation, output, error)
 }
 
 fn finish(
-    mode: Mode,
+    options: &options::Options,
     invocation: &Invocation,
     output: &mut dyn Write,
     error: &mut dyn Write,
 ) -> io::Result<u8> {
     let path = invocation.final_path();
-    if mode == Mode::Run {
+    if options.mode == Mode::Run {
+        options.progress.clear();
         // The owning invocation keeps the output lock until the child exits.
         let mut command = Command::new(path);
+        command.args(&options.run_args);
+        if let Some(trace_path) = &options.trace {
+            if let Err(problem) = invocation.compiler.require_task_trace() {
+                return report(problem, None, error);
+            }
+            if let Err(problem) = trace::configure(&mut command, path, trace_path) {
+                return simple_error("E-RUNTIME-TRACE", &problem.to_string(), error);
+            }
+        }
         match invocation.compiler.managed_loader_path() {
             Ok(Some(path)) => {
                 command.env("PATH", path);
@@ -328,7 +342,9 @@ fn test_executable(
 ) -> Result<u8, backend::Error> {
     let root =
         project_root(options, None).map_err(|message| native_error("E-NATIVE-PROJECT", message))?;
+    options.progress.phase("Preparing native toolchain");
     let compiler = backend::Compiler::new(&settings(options, &root))?
+        .with_progress(&options.progress)
         .with_selector(options.native.selector)
         .with_link_optimization(options.native.link)?;
     compiler
@@ -341,11 +357,9 @@ fn checked_program(
     options: &options::Options,
     error: &mut dyn Write,
 ) -> io::Result<Option<crate::mono::Program>> {
-    let program = if matches!(options.emit, Emit::Object | Emit::Shared) {
-        compilation.check_monomorphized()
-    } else {
-        compilation.check_executable()
-    };
+    options.progress.phase("Checking and specializing source");
+    let executable = !matches!(options.emit, Emit::Object | Emit::Shared);
+    let program = compilation.check_native_program(executable, options.contract_report.is_some());
     if emit_diagnostics(compilation, error)? {
         return Ok(None);
     }
@@ -380,6 +394,7 @@ fn compile_c_object(
         Ok(invocation) => invocation,
         Err(problem) => return report(problem, Some(compilation), error),
     };
+    options.progress.phase("Compiling C object");
     let result = invocation.compiler.c_object(
         compilation,
         options
@@ -438,6 +453,7 @@ fn invocation_with_cache(
     package: Option<&crate::packages::Graph>,
     use_cache: bool,
 ) -> Result<Invocation, backend::Error> {
+    options.progress.phase("Preparing native toolchain");
     let root = project_root(options, package)
         .map_err(|message| native_error("E-NATIVE-PROJECT", message))?;
     let store =
@@ -447,6 +463,7 @@ fn invocation_with_cache(
         .flatten()
         .map(|dir| dir.join("llvm-tools"));
     let compiler = backend::Compiler::new_cached(&settings(options, &root), tool_cache.as_deref())?
+        .with_progress(&options.progress)
         .with_selector(options.native.selector)
         .with_link_optimization(options.native.link)?
         .with_managed_libraries(&options.native.managed_libraries)?;
@@ -549,10 +566,7 @@ fn project_root(
 fn settings(options: &options::Options, root: &Path) -> backend::Options {
     let mut settings = options.native.backend.clone();
     if settings.llam_sdk.is_none() && std::env::var_os("CAVO_LLAM_SDK").is_none() {
-        settings.llam_sdk = Some(
-            root.join("target/cavo-native-sdk")
-                .join(backend::LLAM_SDK_DIRECTORY),
-        );
+        settings.llam_sdk = Some(backend::default_sdk_path(Some(root)));
     }
     settings
 }
@@ -635,29 +649,29 @@ fn prepare(
     output: &mut dyn Write,
     error: &mut dyn Write,
 ) -> io::Result<u8> {
+    let prebuild_only = options.native.source.is_none() && options.native.archive.is_none();
     let destination = options
         .native
         .output
         .clone()
         .or_else(|| {
-            (options.native.source.is_none() && options.native.archive.is_none())
+            prebuild_only
                 .then(|| std::env::var_os("CAVO_LLAM_SDK").map(PathBuf::from))
                 .flatten()
         })
         .unwrap_or_else(|| {
-            root.join("target/cavo-native-sdk")
-                .join(backend::LLAM_SDK_DIRECTORY)
+            if prebuild_only {
+                backend::default_sdk_path(Some(root))
+            } else {
+                root.join("target/cavo-native-sdk")
+                    .join(backend::LLAM_SDK_DIRECTORY)
+            }
         });
     if let Some(prepared) = prepare_sdk_files(&options.native, &destination) {
         if let Err(problem) = prepared {
             return report(problem, None, error);
         }
-        writeln!(
-            output,
-            "prepared LLAM {} SDK: {}",
-            backend::LLAM_RELEASE,
-            destination.display()
-        )?;
+        writeln!(output, "prepared LLAM SDK: {}", destination.display())?;
     }
     if options.native.prebuild_std {
         let settings = backend::Options {
@@ -754,16 +768,15 @@ fn print_doctor(
         "target: {}\nsysroot: {}",
         report.target, report.sysroot
     )?;
-    writeln!(
-        output,
-        "LLAM: {} / {}",
+    let (release, revision, abi) = report.sdk_version.unwrap_or((
         backend::LLAM_RELEASE,
-        backend::LLAM_REVISION
-    )?;
+        backend::LLAM_REVISION,
+        backend::LLAM_PUBLIC_ABI,
+    ));
+    writeln!(output, "LLAM: {release} / {revision}")?;
     writeln!(
         output,
-        "public ABI: {}\nmanaged compiler ABI: 1.0 / LLPM2",
-        backend::LLAM_PUBLIC_ABI
+        "public ABI: {abi}\nmanaged compiler ABI: 1.0 / LLPM2"
     )?;
     if let Some(sdk) = &report.sdk {
         writeln!(output, "SDK: {}", sdk.display())?;

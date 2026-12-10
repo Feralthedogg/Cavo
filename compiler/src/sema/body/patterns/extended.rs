@@ -45,29 +45,24 @@ impl Body<'_, '_> {
                 else {
                     return None;
                 };
-                value
+                Some(Ok(value))
             }
-            ast::PatternKind::Negative(span) => self.negative_pattern(*span, ty),
-            ast::PatternKind::Path { path, fields: None } => {
-                let Some(value) = self.qualified_pattern_constant(path, ty, source.span) else {
-                    self.context.error(
-                        "E-MATCH-RANGE",
-                        "range endpoint does not name a qualified constant",
-                        source.span,
-                    );
-                    return None;
-                };
-                value
+            ast::PatternKind::Negative(span) => Some(Ok(self.negative_pattern(*span, ty))),
+            ast::PatternKind::Binding(name) => self.pattern_constant(&[*name], ty, source.span),
+            ast::PatternKind::Path { path, fields: None } if path.len() > 1 => {
+                self.pattern_constant(path, ty, source.span)
             }
-            _ => {
-                self.context.error(
-                    "E-MATCH-RANGE",
-                    "range endpoints must be compile-time integer or character constants",
-                    source.span,
-                );
-                return None;
-            }
+            _ => None,
         };
+        let Some(value) = value else {
+            self.context.error(
+                "E-MATCH-RANGE",
+                "range endpoints must be compile-time integer or character constants",
+                source.span,
+            );
+            return None;
+        };
+        let value = value.ok()?;
         if matches!(
             value,
             hir::Constant::Integer { .. } | hir::Constant::Char(_)
@@ -80,48 +75,6 @@ impl Body<'_, '_> {
                 source.span,
             );
             None
-        }
-    }
-
-    pub(super) fn qualified_pattern_constant(
-        &mut self,
-        path: &[ast::Name],
-        ty: TyId,
-        span: Span,
-    ) -> Option<hir::Constant> {
-        if path.len() < 2 {
-            return None;
-        }
-        let definition = self.context.resolve(self.module, path)?;
-        if self.context.definition(definition).kind != hir::DefinitionKind::Global {
-            return None;
-        }
-        match self.context.constant_value(definition) {
-            Ok(value) => {
-                if !self.context.program.types.compatible(value.ty, ty) {
-                    self.mismatch(value.ty, ty, span);
-                }
-                let value = value.scalar();
-                if !matches!(
-                    value,
-                    Some(
-                        hir::Constant::Integer { .. }
-                            | hir::Constant::Char(_)
-                            | hir::Constant::Bool(_)
-                    )
-                ) {
-                    self.context.error(
-                        "E-MATCH-PATTERN",
-                        "constant patterns require integer, character or boolean values",
-                        span,
-                    );
-                }
-                value
-            }
-            Err(error) => {
-                self.context.report_constant(error);
-                None
-            }
         }
     }
 

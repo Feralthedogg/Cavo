@@ -8,7 +8,7 @@ pub(super) fn adapt(
 ) -> Option<FunctionSummary> {
     let effects = &record.effects;
     if record.status != SummaryStatus::Assumed
-        || !frame.complete
+        || !frame.is_complete()
         || [
             effects.no_retain,
             effects.no_free,

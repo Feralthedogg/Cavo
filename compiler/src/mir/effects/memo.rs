@@ -1,4 +1,4 @@
-use super::{Boundedness, FunctionEffects, effect_graph};
+use super::{Boundedness, EffectCall, FunctionEffects, effect_graph};
 use crate::{
     mir::{
         drop::editor::{EffectInputs, GlueMatch},
@@ -10,7 +10,7 @@ use crate::{
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Direct {
     pub effects: FunctionEffects,
-    pub calls: Vec<usize>,
+    pub calls: Vec<EffectCall>,
     pub recursion: Vec<usize>,
 }
 
@@ -105,8 +105,8 @@ fn affected(old: &Cache, new: &[Direct], bounded: &[Boundedness]) -> Vec<bool> {
         if *local != old.direct[i] || bounded[i] != old.bounded[i] {
             pending.push(i);
         }
-        for &callee in local.calls.iter().chain(&old.direct[i].calls) {
-            reverse[callee].push(i);
+        for call in local.calls.iter().chain(&old.direct[i].calls) {
+            reverse[call.target].push(i);
         }
     }
     while let Some(body) = pending.pop() {

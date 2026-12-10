@@ -17,8 +17,10 @@ mod intrinsics;
 mod io;
 mod ir;
 mod locks;
+mod memory;
 mod module;
 mod owned;
+mod package;
 pub(crate) mod partitions;
 mod place;
 mod polls;
@@ -44,6 +46,7 @@ use crate::{
     types::{Ty, TyId},
 };
 use module::Module;
+pub(crate) use package::PackageProgram;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::{self, Write},
@@ -183,28 +186,6 @@ pub(crate) fn emit_shared(
     )
 }
 
-pub(crate) fn emit_unit(
-    program: &mut mono::Program,
-    symbols: &Interner,
-    triple: &str,
-    runtime: Runtime,
-    executable: bool,
-    bindings: &UnitBindings,
-) -> Result<Artifact, Error> {
-    emit_inner(
-        program,
-        symbols,
-        triple,
-        runtime,
-        Emission {
-            executable,
-            shared: false,
-            bindings: Some(bindings),
-            managed_artifacts: &[],
-        },
-    )
-}
-
 fn emit_inner(
     program: &mut mono::Program,
     symbols: &Interner,
@@ -212,12 +193,27 @@ fn emit_inner(
     runtime: Runtime,
     emission: Emission<'_>,
 ) -> Result<Artifact, Error> {
-    let span = program
+    let span = input_span(program);
+    validate_input(program, span)?;
+    emit_checked(program, symbols, triple, runtime, emission)
+}
+
+fn input_span(program: &mono::Program) -> Span {
+    program
         .hir
         .definitions
         .first()
-        .map_or(Span::new(crate::source::FileId(0), 0, 0), |d| d.span);
-    validate_input(program, span)?;
+        .map_or(Span::new(crate::source::FileId(0), 0, 0), |d| d.span)
+}
+
+fn emit_checked(
+    program: &mut mono::Program,
+    symbols: &Interner,
+    triple: &str,
+    runtime: Runtime,
+    emission: Emission<'_>,
+) -> Result<Artifact, Error> {
+    let span = input_span(program);
     coverage(program, symbols)?;
     let entry = if emission.executable {
         Some(entry(
@@ -246,6 +242,14 @@ fn emit_inner(
     if let Some(entry) = entry {
         module.entry(entry)?;
     }
+    finish_artifact(module, entry, emission)
+}
+
+fn finish_artifact(
+    module: Module<'_>,
+    entry: Option<hir::DefId>,
+    emission: Emission<'_>,
+) -> Result<Artifact, Error> {
     let c_abi = module.c_abi.clone();
     if emission.shared
         && c_abi
@@ -254,7 +258,7 @@ fn emit_inner(
             .all(|function| function.implementation.is_none())
     {
         return Err(problem(
-            span,
+            module.span,
             "a managed shared library needs an extern \"C\" definition",
         ));
     }
@@ -263,7 +267,7 @@ fn emit_inner(
         .bridge_source(
             &module.program.hir,
             &module.program.external,
-            runtime == Runtime::Llam,
+            module.runtime == Runtime::Llam,
             emission.shared,
             emission.managed_artifacts,
         )
@@ -272,12 +276,13 @@ fn emit_inner(
             span: error.span,
             message: error.message,
         })?;
+    let external = module.program.external.clone();
     Ok(Artifact {
         llvm_ir: module.finish()?,
         entry,
         c_abi,
         c_bridge,
-        external: program.external.clone(),
+        external,
         io,
     })
 }
@@ -299,7 +304,7 @@ fn validate_input(program: &mut mono::Program, span: Span) -> Result<(), Error> 
     program
         .analysis
         .drops
-        .validate(&program.mir, &mut program.hir)
+        .validate_checked(&program.mir, &mut program.hir)
         .map_err(|e| validate(e.to_string()))?;
     program
         .analysis
@@ -537,6 +542,8 @@ i32 main() { return 0; }
             &compilation.symbols,
             &[],
             &compilation.sources,
+            mir::ReportLifetime::Detached,
+            mir::BorrowCheck::Shared,
         )
         .unwrap_or_else(|error| panic!("{}: {}", error.code, error.message));
         let mut errors = Vec::new();
@@ -610,6 +617,8 @@ i32 main() { return 0; }
             &compilation.symbols,
             &[],
             &compilation.sources,
+            mir::ReportLifetime::Detached,
+            mir::BorrowCheck::Shared,
         )
         .unwrap_or_else(|error| panic!("{}: {}", error.code, error.message));
         assert!(!program.analysis.effects.violations.is_empty());

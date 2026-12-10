@@ -80,36 +80,48 @@ impl Emitter<'_, '_> {
         self.ir
             .line(format!("br i1 {present}, label %{prepare}, label %{next}"));
         self.ir.start(&prepare);
-        let l = self.module.layout(list.element)?;
-        let (size, alignment) = (l.size.max(1), l.alignment);
-        let envelope = self.ir.temp(format!(
-            "call ptr @cavo_rt_allocate(i64 1, i64 {size}, i64 {alignment})"
-        ));
+        let original = self.select_field(&payload, some, 0)?;
+        let message = self.select_message(list.payload, &original.pointer, oom)?;
+        let endpoint = self.select_field(value, send, 0)?;
+        self.select_append(b, index, &endpoint.pointer, &message, &value.pointer, true)?;
+        self.ir.line(format!("br label %{next}"));
+        Ok(())
+    }
+    fn select_message(
+        &mut self,
+        payload: channel::Payload,
+        source: &str,
+        oom: &str,
+    ) -> Result<String, Error> {
+        let ty = match payload {
+            channel::Payload::Inline(bits) => {
+                let value = self.ir.temp(format!("load i{bits}, ptr {source}, align 1"));
+                return Ok(channel::Payload::integer_token(&mut self.ir, bits, &value));
+            }
+            channel::Payload::Envelope(ty) => ty,
+        };
+        let envelope = self.channel_envelope(ty)?;
         let missing = self.ir.temp(format!("icmp eq ptr {envelope}, null"));
         let ready = self.ir.fresh("select_send_envelope");
         self.ir
             .line(format!("br i1 {missing}, label %{oom}, label %{ready}"));
         self.ir.start(&ready);
-        let original = self.select_field(&payload, some, 0)?;
-        self.copy_value(&envelope, &original.pointer, list.element)?;
-        let endpoint = self.select_field(value, send, 0)?;
-        self.select_append(b, index, &endpoint.pointer, &envelope, &value.pointer, true)?;
-        self.ir.line(format!("br label %{next}"));
-        Ok(())
+        self.copy_value(&envelope, source, ty)?;
+        Ok(envelope)
     }
     fn select_append(
         &mut self,
         b: &Buffer,
         index: &str,
         endpoint: &str,
-        envelope: &str,
+        message: &str,
         source: &str,
         send: bool,
     ) -> Result<(), Error> {
         let count = self.ir.temp(format!("load i64, ptr {}, align 8", b.count));
         let op = indexed(&mut self.ir, &b.ops, &count, 40);
         let c = self.ir.temp(format!("load ptr, ptr {endpoint}, align 1"));
-        let handle = channel::handle(self.module, &mut self.ir, &c)?;
+        let handle = channel::handle(&mut self.ir, &c);
         self.ir.line(format!(
             "store i64 {}, ptr {op}, align 8",
             if send { 2 } else { 1 }
@@ -119,7 +131,7 @@ impl Emitter<'_, '_> {
             .line(format!("store ptr {handle}, ptr {field}, align 8"));
         let field = self.ir.offset(&op, 16);
         self.ir
-            .line(format!("store ptr {envelope}, ptr {field}, align 8"));
+            .line(format!("store ptr {message}, ptr {field}, align 8"));
         let received = indexed(&mut self.ir, &b.received, &count, 8);
         self.ir
             .line(format!("store ptr null, ptr {received}, align 8"));
@@ -139,7 +151,14 @@ impl Emitter<'_, '_> {
             .line(format!("store i64 {next}, ptr {}, align 8", b.count));
         Ok(())
     }
-    pub(super) fn select_release(&mut self, b: &Buffer) -> Result<(), Error> {
+    pub(super) fn select_release(
+        &mut self,
+        b: &Buffer,
+        payload: channel::Payload,
+    ) -> Result<(), Error> {
+        if matches!(payload, channel::Payload::Inline(_)) {
+            return self.select_free(&b.ops);
+        }
         let cursor = self.ir.alloca(8, 8);
         self.ir.line(format!("store i64 0, ptr {cursor}, align 8"));
         let check = self.ir.fresh("select_release_check");

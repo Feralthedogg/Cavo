@@ -85,10 +85,9 @@ pub(super) fn from_signature(
     hir: &hir::Program,
     properties: &Structural,
 ) -> Option<FunctionSummary> {
-    // Read-only reference paths do not describe shared interior writes. Until
-    // the abstract frame has Cell-specific alias identities, no row allowing
-    // memory writes may silently treat these payloads as unchanged.
-    if frame.origin_cells
+    // These writes require shared alias identities outside signature-only
+    // frames. A read-only reference permission says nothing about the payload.
+    if frame.shared_reference_storage
         && contract
             .upper
             .contains(&crate::mir::effects::Effect::MemoryWrite)
@@ -96,7 +95,7 @@ pub(super) fn from_signature(
         return None;
     }
     let mut summary = FunctionSummary::bottom(definition);
-    summary.complete = frame.complete;
+    summary.complete = frame.covers_contract(contract);
     accesses(&mut summary, contract, frame)?;
     let mut normal = Outcome::default();
     returns(&mut normal, contract, frame, result, hir, properties)?;
@@ -129,6 +128,9 @@ fn accesses(
     frame: &Frame,
 ) -> Option<()> {
     for write in [false, true] {
+        if write && contract.memory_read_only() {
+            continue;
+        }
         let paths = if write {
             &contract.writes
         } else {
@@ -174,7 +176,7 @@ fn returns(
         if matches!(
             hir.types.get(result),
             Ty::Parameter { .. } | Ty::Named { .. }
-        ) && !frame.result_complete
+        ) && !frame.result.is_complete()
         {
             outcome.returned.unknown = true;
         }
@@ -191,7 +193,7 @@ fn explicit_return_origins(
 ) -> Option<()> {
     for source in paths {
         if let Some(origin) = external::origin(source, frame) {
-            if frame.result.is_empty() {
+            if frame.result.paths.is_empty() {
                 outcome
                     .returned
                     .fields
@@ -199,7 +201,7 @@ fn explicit_return_origins(
                     .or_default()
                     .insert(origin);
             }
-            for requirement in &frame.result {
+            for requirement in &frame.result.paths {
                 add_reference_return(outcome, origin, requirement, frame, hir, properties)?;
             }
         } else {
@@ -221,7 +223,7 @@ fn default_return_origins(
     hir: &hir::Program,
     properties: &Structural,
 ) -> Option<()> {
-    for requirement in &frame.result {
+    for requirement in &frame.result.paths {
         if requirement.path.contains(&Step::Deref) {
             continue;
         }
@@ -286,7 +288,7 @@ fn add_reference_return(
     let Ty::Reference { inner, .. } = hir.types.get(frame.inputs[input as usize].ty) else {
         return Some(());
     };
-    let mut paths = return_targets(*inner, requirement.pointee, hir, properties)?;
+    let mut paths = return_targets(*inner, requirement.pointee, hir, properties)?.paths;
     let opaque_view = paths.is_empty() && byte_view(*inner, requirement.pointee, hir, properties);
     if opaque_view {
         // A byte view can describe owned storage (String -> str), not a source
@@ -408,30 +410,72 @@ fn add_task_return(
     Some(())
 }
 
+/// A mismatched pointee is irrelevant only when its storage projections are
+/// understood. Opaque referents and unsupported view conversions are unknown.
+pub(super) fn disjoint_return_source(
+    input: &Input,
+    requirement: &Requirement,
+    hir: &hir::Program,
+    properties: &Structural,
+) -> bool {
+    if requirement.kind != RequirementKind::Reference
+        || matches!(
+            hir.types.get(requirement.pointee),
+            Ty::Dynamic { .. } | Ty::Parameter { .. } | Ty::Str | Ty::Slice(_)
+        )
+    {
+        return false;
+    }
+    let Ty::Reference { inner, .. } = hir.types.get(input.ty) else {
+        return false;
+    };
+    return_targets(*inner, requirement.pointee, hir, properties)
+        .is_some_and(|targets| targets.complete && targets.paths.is_empty())
+}
+
+struct ReturnTargets {
+    paths: Vec<Vec<Step>>,
+    complete: bool,
+}
+
 fn return_targets(
     root: TyId,
     target: TyId,
     hir: &hir::Program,
     properties: &Structural,
-) -> Option<Vec<Vec<Step>>> {
+) -> Option<ReturnTargets> {
     let mut pending = vec![(root, Vec::new())];
-    let mut result = Vec::new();
+    let mut result = ReturnTargets {
+        paths: Vec::new(),
+        complete: true,
+    };
     let mut budget = 4096usize;
     while let Some((ty, path)) = pending.pop() {
         budget = budget.checked_sub(1)?;
-        if path.len() > 64 || result.len() >= 128 {
+        if path.len() > 64 || result.paths.len() >= 128 {
             return None;
         }
         if hir.types.compatible(ty, target) {
-            result.push(path);
-        } else if !matches!(hir.types.get(ty), Ty::Reference { .. } | Ty::Pointer { .. })
-            && let Some(fields) = children(ty, hir, properties)
-        {
+            result.paths.push(path);
+        } else if let Some(fields) = children(ty, hir, properties) {
             for (suffix, ty) in fields {
                 let mut projected = path.clone();
                 projected.extend(suffix);
                 pending.push((ty, projected));
             }
+        } else {
+            // A nested reference already has its own input in the frame.
+            result.complete &= matches!(
+                hir.types.get(ty),
+                Ty::Void
+                    | Ty::Bool
+                    | Ty::Char
+                    | Ty::Integer { .. }
+                    | Ty::Float { .. }
+                    | Ty::Reference { .. }
+                    | Ty::Function { .. }
+                    | Ty::ForAll { .. }
+            );
         }
     }
     Some(result)
@@ -444,6 +488,9 @@ fn writes(
     hir: &hir::Program,
     properties: &Structural,
 ) -> Option<Vec<Write>> {
+    if contract.memory_read_only() {
+        return Some(Vec::new());
+    }
     let mut result = Vec::new();
     let specified: BTreeSet<_> = stores
         .iter()

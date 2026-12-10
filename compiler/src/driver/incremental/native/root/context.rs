@@ -1,8 +1,8 @@
-//! Keep declarations in every handler key. Ordinary private free functions
-//! contribute their implementations only to handlers that can reference them.
+//! Keep declarations in every handler key. Private functions and eligible
+//! inherent methods contribute bodies only to handlers that can reference them.
 //! A name collision, including a mention in a literal, keeps all candidates.
 use super::{Bodies, Compilation, Digest, ItemKind, MAX_SLOTS, Replacement, Span, identity, shape};
-use crate::syntax::ast::Visibility;
+use crate::syntax::ast::{Item, Visibility};
 use std::collections::{BTreeMap, BTreeSet};
 
 struct Function<'a> {
@@ -63,41 +63,75 @@ pub(super) fn keys(
 }
 
 fn candidates<'a>(syntax: &'a Compilation, sites: &[(Span, Replacement)]) -> Vec<Function<'a>> {
-    let mut functions = Vec::new();
-    for id in syntax.ast.modules.iter().flat_map(|m| &m.items) {
-        let item = syntax.ast.item(*id);
-        let (ItemKind::Function(f), Some(name)) = (&item.kind, item.name) else {
-            continue;
-        };
-        let Some(body) = &f.body else { continue };
-        if item.visibility == Visibility::Public
-            || f.constant
-            || !f.generics.is_empty()
-            || !f.clauses.is_empty()
-            || !item.attributes.iter().all(|a| {
-                matches!(
-                    syntax.symbols.get(a.name.symbol),
-                    "effects" | "nosuspend" | "bounded" | "nopreempt"
-                )
-            })
-            || sites.iter().any(|(span, _)| *span == body.span)
-        {
-            continue;
-        }
-        functions.push(Function {
-            name: syntax.symbols.get(name.symbol),
-            declaration: name.span,
-            body: body.span,
-            digest: crate::external::digest::sha256(
-                syntax
-                    .sources
-                    .file(body.span.file)
-                    .slice(body.span)
-                    .as_bytes(),
-            ),
-        });
+    let ast = &syntax.ast;
+    let items = ast
+        .modules
+        .iter()
+        .flat_map(|module| module.items.iter().map(|&id| ast.item(id)));
+    let mut functions: Vec<_> = items
+        .clone()
+        .filter_map(|item| candidate(syntax, sites, item))
+        .take(MAX_SLOTS + 1)
+        .collect();
+    let Some(available) = MAX_SLOTS.checked_sub(functions.len()) else {
+        return functions;
+    };
+    // Inherent methods are referenced by name. Trait implementations can
+    // participate in dispatch or cleanup without an explicit source call.
+    let methods: Vec<_> = items
+        .filter_map(|item| match &item.kind {
+            ItemKind::Impl {
+                negative: false,
+                generics,
+                trait_type: None,
+                methods,
+                trusted_reason: None,
+                ..
+            } if generics.is_empty() => Some(methods),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|&id| candidate(syntax, sites, ast.item(id)))
+        .take(available + 1)
+        .collect();
+    // Preserve free-function projection in packages with many methods.
+    if methods.len() <= available {
+        functions.extend(methods);
     }
     functions
+}
+
+fn candidate<'a>(
+    syntax: &'a Compilation,
+    sites: &[(Span, Replacement)],
+    item: &Item,
+) -> Option<Function<'a>> {
+    let (ItemKind::Function(f), Some(name)) = (&item.kind, item.name) else {
+        return None;
+    };
+    let body = f.body.as_ref()?.span;
+    if item.visibility == Visibility::Public
+        || f.constant
+        || !f.generics.is_empty()
+        || !f.clauses.is_empty()
+        || !item.attributes.iter().all(|a| {
+            matches!(
+                syntax.symbols.get(a.name.symbol),
+                "effects" | "nosuspend" | "bounded" | "nopreempt"
+            )
+        })
+        || sites.iter().any(|(span, _)| *span == body)
+    {
+        return None;
+    }
+    Some(Function {
+        name: syntax.symbols.get(name.symbol),
+        declaration: name.span,
+        body,
+        digest: crate::external::digest::sha256(
+            syntax.sources.file(body.file).slice(body).as_bytes(),
+        ),
+    })
 }
 
 fn shared_references(

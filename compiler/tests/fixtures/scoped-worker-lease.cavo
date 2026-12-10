@@ -1,0 +1,51 @@
+import std::sync;
+
+@must_finish
+struct Lease<'a> { &'a mut i32 value; }
+
+impl<'a> Drop for Lease<'a> {
+    @effects() @bounded void drop(&mut self) {}
+}
+
+impl<'a> Lease<'a> {
+    @finishes @effects(write_memory) @bounded
+    i32 finish(move self) {
+        *self.value += 1;
+        return *self.value;
+    }
+}
+
+type Worker = for<'a, 'b> fn(Lease<'a>, &'b sync::Mutex<i32>) -> Result<i32, Lease<'a>>;
+
+Result<i32, Lease<'a>> work<'a, 'b>(Lease<'a> lease, &'b sync::Mutex<i32> sync_state) {
+    auto guard = sync_state.lock();
+    *guard.get_mut() = 1;
+    return Err(move lease);
+}
+
+Result<i32, Lease<'a>> relay<'a, 'b>(
+    Lease<'a> lease, &'b sync::Mutex<i32> sync_state, &mut bool admitted
+) {
+    Worker worker = work;
+    scope {
+        return match (spawn worker(move lease, sync_state)) {
+            .Ok(child) => {
+                *admitted = true;
+                match (child.join()) { .Ok(result) => move result, .Err(_) => Ok(91) }
+            },
+            .Err(failed) => (move failed.capture)(),
+        };
+    }
+}
+
+i32 main() {
+    i32 value = 41;
+    bool admitted = false;
+    auto joined = {
+        auto state = match (sync::Mutex::new(0)) { .Ok(state) => move state, _ => { return 92; } };
+        relay(Lease { value: &mut value }, &state, &mut admitted)
+    };
+    i32 settled = match (move joined) { .Err(lease) => lease.finish(), .Ok(error) => { return error; } };
+    if (settled != 42 || value != 42) { return 93; }
+    return if (admitted) { 0 } else { 81 };
+}

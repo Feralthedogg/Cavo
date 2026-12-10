@@ -131,6 +131,7 @@ fn inherit_method_contract(
             }
         }
     }
+    inherited.inherited_effects = true;
     let Some(own) = program.modular.functions.get_mut(&implementation) else {
         program.modular.functions.insert(implementation, inherited);
         return;

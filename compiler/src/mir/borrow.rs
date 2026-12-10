@@ -5,18 +5,23 @@ mod diagnostics;
 mod flow;
 pub(crate) mod live;
 pub(super) mod memo;
+mod retained;
+mod solver;
+mod specialization;
 pub mod summary;
 mod uses;
 
 use super::*;
 use crate::{hir::properties::Structural, types::Ty};
+use solver::{BlockInput, solve};
 use std::{
-    collections::{BTreeSet, BinaryHeap, HashSet, VecDeque},
+    collections::{BTreeSet, HashSet, VecDeque},
     fmt::Write,
 };
 
 type Loans = BTreeSet<LoanId>;
-type CallSites = Vec<std::collections::BTreeMap<hir::DefId, [Vec<LoanId>; 3]>>;
+type CallSite = std::collections::BTreeMap<hir::DefId, [Vec<LoanId>; 3]>;
+type CallSites = Vec<CallSite>;
 const WORK_LIMIT: usize = 16_000_000;
 const STATE_LIMIT: usize = 2_000_000;
 const ORIGIN_LIMIT: usize = 128;
@@ -37,6 +42,7 @@ pub struct Report {
     pub functions: Vec<FunctionReport>,
     pub summaries: Vec<summary::FunctionSummary>,
     pub(crate) declared_complete: BTreeSet<hir::DefId>,
+    specialized: specialization::Diagnostics,
 }
 
 #[derive(Clone, Debug)]
@@ -152,13 +158,29 @@ impl GapKind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Gap {
     pub kind: GapKind,
     pub span: Span,
+    /// The source diagnostic can await concrete call analysis.
+    pub(super) deferred_to_specialization: bool,
+}
+
+impl Gap {
+    fn at(kind: GapKind, span: Span) -> Self {
+        Self {
+            kind,
+            span,
+            deferred_to_specialization: false,
+        }
+    }
 }
 
 impl Report {
+    pub(super) fn has_specialized_diagnostics(&self, definition: hir::DefId) -> bool {
+        self.specialized.bodies.contains(&definition)
+    }
+
     pub(crate) fn checked_image_destructors(
         &self,
         hir: &mut hir::Program,
@@ -196,6 +218,9 @@ impl Report {
                 function.verdict,
                 function.loans.len()
             );
+            if self.has_specialized_diagnostics(function.definition) {
+                let _ = writeln!(text, "    diagnostics checked on the specialized body");
+            }
             for finding in &function.findings {
                 let _ = writeln!(
                     text,
@@ -253,18 +278,47 @@ pub(crate) fn analyze_validated(
     analyze_memoized(mir, hir, external, Some(&mut memo::Memo::default()))
 }
 
+pub(super) fn analyze_with_handoff(
+    mir: &Program,
+    hir: &mut hir::Program,
+    external: &[crate::external::SummaryReport],
+    handoff: live::LivenessHandoff<'_>,
+) -> Report {
+    let mut memo = memo::Memo::default();
+    memo.liveness = Some(handoff);
+    analyze_memoized(mir, hir, external, Some(&mut memo))
+}
+
 pub(super) fn analyze_memoized(
     mir: &Program,
     hir: &mut hir::Program,
     external: &[crate::external::SummaryReport],
-    mut memo: Option<&mut memo::Memo<'_>>,
+    memo: Option<&mut memo::Memo<'_>>,
 ) -> Report {
     let properties = Structural::compute(hir);
+    analyze_with_properties(mir, hir, external, &properties, memo, None)
+}
+
+pub(super) fn analyze_with_properties(
+    mir: &Program,
+    hir: &hir::Program,
+    external: &[crate::external::SummaryReport],
+    properties: &Structural,
+    mut memo: Option<&mut memo::Memo<'_>>,
+    references: Option<&super::references::ProgramReferences>,
+) -> Report {
     let start = memo
         .as_ref()
         .filter(|memo| memo.next.is_some())
         .map(|_| std::time::Instant::now());
-    let summaries = summary::infer(mir, hir, &properties, external, memo.as_deref_mut());
+    let summaries = summary::infer(
+        mir,
+        hir,
+        properties,
+        external,
+        memo.as_deref_mut(),
+        references,
+    );
     if let (Some(memo), Some(start)) = (memo.as_deref_mut(), start) {
         memo.inference = start.elapsed();
     }
@@ -277,11 +331,11 @@ pub(super) fn analyze_memoized(
                 if let Some(result) = memo.body_report(index, mir, &summaries) {
                     return result;
                 }
-                let result = analyze_body(body, hir, &properties, &summaries);
+                let result = analyze_body(body, hir, properties, &summaries);
                 memo.save_body(&result, &summaries);
                 result
             } else {
-                analyze_body(body, hir, &properties, &summaries)
+                analyze_body(body, hir, properties, &summaries)
             }
         })
         .collect();
@@ -295,6 +349,7 @@ pub(super) fn analyze_memoized(
             .map(std::sync::Arc::unwrap_or_clone)
             .collect(),
         declared_complete,
+        specialized: specialization::Diagnostics::default(),
     }
 }
 
@@ -306,20 +361,7 @@ fn declared_complete(hir: &hir::Program, summaries: &summary::Summaries) -> BTre
         .filter(|summary| {
             summary.complete
                 && !summary.limited
-                // Private callers use inferred return and store facts. A
-                // declaration may bound more reads or unwinds, but must
-                // preserve those facts when the implementation is hidden.
-                && (hir.definitions[summary.definition].visibility
-                    != crate::syntax::ast::Visibility::Private
-                    || summaries.functions[summary.definition.0 as usize].as_ref()
-                        .is_some_and(|body| {
-                            body.normal == summary.normal
-                                && [(&body.panic, &summary.panic), (&body.cancel, &summary.cancel)]
-                                    .into_iter().all(|(actual, declared)| match (actual, declared) {
-                                        (None, Some(outcome)) => *outcome == summary::Outcome::default(),
-                                        _ => actual == declared,
-                                    })
-                        }))
+                && preserves_body_outcomes(hir, summaries, summary)
                 && [&summary.normal, &summary.panic, &summary.cancel]
                     .into_iter()
                     .flatten()
@@ -327,6 +369,35 @@ fn declared_complete(hir: &hir::Program, summaries: &summary::Summaries) -> BTre
         })
         .map(|summary| summary.definition)
         .collect()
+}
+
+fn preserves_body_outcomes(
+    hir: &hir::Program,
+    summaries: &summary::Summaries,
+    declaration: &summary::FunctionSummary,
+) -> bool {
+    let definition = declaration.definition;
+    if hir.definitions[definition].visibility != crate::syntax::ast::Visibility::Private
+        && !summaries.uses_body_outcomes(definition)
+    {
+        return true;
+    }
+    // Hiding the implementation must preserve the caller's return, store and
+    // task-observation facts. The declared bound can include extra empty exits.
+    summaries.functions[definition.0 as usize]
+        .as_ref()
+        .is_some_and(|body| {
+            body.normal == declaration.normal
+                && [
+                    (&body.panic, &declaration.panic),
+                    (&body.cancel, &declaration.cancel),
+                ]
+                .into_iter()
+                .all(|(actual, declared)| match (actual, declared) {
+                    (None, Some(outcome)) => *outcome == summary::Outcome::default(),
+                    _ => actual == declared,
+                })
+        })
 }
 
 fn analyze_body(
@@ -346,22 +417,23 @@ fn analyze_body(
         loans: &loans,
     };
     let mut recorder = Recorder::default();
+    let entry = body.block(body.entry).span;
     if let Some(gap) = summaries
         .inferred(body.definition)
         .and_then(summary::FunctionSummary::coverage_gap)
     {
-        recorder.gap(Point::entry(body), gap);
+        recorder.gap(Gap::at(gap, entry));
     }
     if !context.sites.complete {
-        recorder.gap(Point::entry(body), GapKind::ResourceLimit);
+        recorder.gap(Gap::at(GapKind::ResourceLimit, entry));
         return recorder.into_report(body.definition, loans);
     }
     match live::Liveness::compute(body, properties) {
         Some(liveness) => match solve(&context, &liveness) {
             Some(inputs) => replay(&context, &liveness, inputs, &mut recorder),
-            None => recorder.gap(Point::entry(body), GapKind::ResourceLimit),
+            None => recorder.gap(Gap::at(GapKind::ResourceLimit, entry)),
         },
-        None => recorder.gap(Point::entry(body), GapKind::ResourceLimit),
+        None => recorder.gap(Gap::at(GapKind::ResourceLimit, entry)),
     }
     recorder.attach_witnesses(&context);
     recorder.into_report(body.definition, loans)
@@ -388,7 +460,7 @@ struct Sites {
     spawn_regions: Vec<Option<LoanId>>,
     owned_borrows: Vec<Option<LoanId>>,
     split_borrows: Vec<Option<[LoanId; 2]>>,
-    calls: Vec<std::collections::BTreeMap<hir::DefId, [Vec<LoanId>; 3]>>,
+    calls: CallSites,
     static_loan: Option<LoanId>,
     iterations: Vec<std::collections::BTreeMap<Vec<summary::Step>, LoanId>>,
     complete: bool,
@@ -457,8 +529,9 @@ impl Sites {
                     .collect()
             })
             .collect();
-        let (calls, mut complete) = Self::call_sites(body, hir, summaries, loans);
-        let signatures = Self::signature_sites(body, hir, properties, loans, &mut complete);
+        let (calls, mut complete) = Self::call_sites(body, hir, properties, summaries, loans);
+        let signatures =
+            Self::signature_sites(body, hir, properties, summaries, loans, &mut complete);
         let spawn_regions = body
             .blocks
             .iter()
@@ -470,9 +543,12 @@ impl Sites {
         let owned_borrows = Self::owned_sites(body, hir, loans);
         let split_borrows = Self::split_sites(body, hir, loans);
         let iterations = Self::iteration_sites(body, hir, properties, loans, &mut complete);
-        let static_loan = summaries
-            .static_origin
-            .then(|| Self::push(loans, false, span));
+        let has_static_origin = summaries.static_origin
+            || signatures
+                .iter()
+                .flatten()
+                .any(|site| summary::has_static_origin(&site.summary));
+        let static_loan = has_static_origin.then(|| Self::push(loans, false, span));
         Self {
             signatures,
             inputs,
@@ -549,14 +625,21 @@ impl Sites {
         body: &Body,
         hir: &hir::Program,
         properties: &Structural,
+        summaries: &summary::Summaries,
         loans: &mut Vec<Loan>,
         complete: &mut bool,
     ) -> Vec<Option<summary::Callable>> {
         body.blocks
             .iter()
             .map(|block| {
-                let mut callable =
-                    summary::Callable::build(body, &block.terminator, hir, properties)?;
+                let mut callable = summary::Callable::declared_instance(
+                    body,
+                    &block.terminator,
+                    hir,
+                    properties,
+                    summaries,
+                )
+                .or_else(|| summary::Callable::build(body, &block.terminator, hir, properties))?;
                 let outcomes = [
                     &callable.summary.normal,
                     &callable.summary.panic,
@@ -586,14 +669,16 @@ impl Sites {
     fn call_sites(
         body: &Body,
         hir: &hir::Program,
+        properties: &Structural,
         summaries: &summary::Summaries,
         loans: &mut Vec<Loan>,
     ) -> (CallSites, bool) {
         let mut indirect = None;
+        let mut witnesses = None;
         let mut complete = true;
         let mut calls = Vec::with_capacity(body.blocks.len());
         for block in &body.blocks {
-            let mut sites = std::collections::BTreeMap::new();
+            let spawn_targets;
             let (direct, candidates) = match &block.terminator {
                 Terminator::Call {
                     callee: Operand::Function { definition, .. },
@@ -603,6 +688,16 @@ impl Sites {
                     callee: Operand::Function { definition, .. },
                     ..
                 } => (Some(*definition), None),
+                Terminator::Spawn {
+                    callee,
+                    child_result,
+                    ..
+                } if properties.carries_origins(*child_result) => {
+                    let witnesses =
+                        witnesses.get_or_insert_with(|| super::effects::Witnesses::compute(body));
+                    spawn_targets = witnesses.function_targets(callee);
+                    (None, spawn_targets.as_ref())
+                }
                 Terminator::Call { .. } | Terminator::DynCall { .. } => {
                     let candidates = indirect
                         .get_or_insert_with(|| summary::indirect_targets(body, hir, summaries))
@@ -612,24 +707,40 @@ impl Sites {
                 }
                 _ => (None, None),
             };
-            for target in direct
+            let targets = direct
                 .into_iter()
-                .chain(candidates.into_iter().flatten().copied())
-            {
-                match Self::allocate_call_loans(target, block.span, hir, summaries, loans) {
-                    Ok(Some(ids)) => {
-                        sites.insert(target, ids);
-                    }
-                    Ok(None) => {}
-                    Err(()) => {
-                        complete = false;
-                        break;
-                    }
-                }
-            }
-            calls.push(sites);
+                .chain(candidates.into_iter().flatten().copied());
+            let sites = Self::allocate_call_sites(block, hir, summaries, loans, targets);
+            complete &= sites.is_ok();
+            calls.push(sites.unwrap_or_default());
         }
         (calls, complete)
+    }
+
+    fn allocate_call_sites(
+        block: &Block,
+        hir: &hir::Program,
+        summaries: &summary::Summaries,
+        loans: &mut Vec<Loan>,
+        targets: impl Iterator<Item = hir::DefId>,
+    ) -> Result<CallSite, ()> {
+        // Keep the closed target set for indirect children even when some
+        // callees forward input loans without allocating a new return loan.
+        let indirect_child = matches!(
+            block.terminator,
+            Terminator::Spawn {
+                callee: Operand::Copy(_) | Operand::Move(_),
+                ..
+            }
+        );
+        let mut sites = std::collections::BTreeMap::new();
+        for target in targets {
+            let slots = Self::allocate_call_loans(target, block.span, hir, summaries, loans)?;
+            if let Some(slots) = slots.or_else(|| indirect_child.then(Default::default)) {
+                sites.insert(target, slots);
+            }
+        }
+        Ok(sites)
     }
     fn allocate_call_loans(
         target: hir::DefId,
@@ -728,13 +839,6 @@ struct Point {
     span: Span,
 }
 impl Point {
-    fn entry(body: &Body) -> Self {
-        Self {
-            block: body.entry,
-            statement: None,
-            span: body.block(body.entry).span,
-        }
-    }
     fn statement(block: BlockId, index: usize, statement: &Statement) -> Self {
         Self {
             block,
@@ -904,7 +1008,7 @@ trait Reporter {
     const FOLLOW_EDGES: bool = false;
 
     fn finding(&mut self, point: Point, kind: FindingKind, loan: Option<LoanId>);
-    fn gap(&mut self, point: Point, kind: GapKind);
+    fn gap(&mut self, gap: Gap);
     fn local_escape(&mut self, point: Point, loan: LoanId, _: LocalId) {
         self.finding(point, FindingKind::LocalEscape, Some(loan));
     }
@@ -922,7 +1026,7 @@ impl Reporter for Silent {
     const FOLLOW_EDGES: bool = true;
 
     fn finding(&mut self, _: Point, _: FindingKind, _: Option<LoanId>) {}
-    fn gap(&mut self, _: Point, _: GapKind) {}
+    fn gap(&mut self, _: Gap) {}
 }
 #[derive(Default)]
 struct Recorder {
@@ -930,7 +1034,7 @@ struct Recorder {
     gaps: Vec<Gap>,
     assumptions: BTreeSet<crate::external::AssumptionId>,
     seen_findings: HashSet<(Point, FindingKind, Option<LoanId>, Option<LocalId>)>,
-    seen_gaps: HashSet<(Span, GapKind)>,
+    seen_gaps: HashSet<Gap>,
     uses: uses::UseSites,
 }
 
@@ -993,90 +1097,9 @@ impl Reporter for Recorder {
     fn storage_expired(&mut self, point: Point, loan: Option<LoanId>, owner: LocalId) {
         self.record(point, FindingKind::DanglingReference, loan, Some(owner));
     }
-    fn gap(&mut self, point: Point, kind: GapKind) {
-        if self.seen_gaps.insert((point.span, kind)) {
-            self.gaps.push(Gap {
-                kind,
-                span: point.span,
-            });
-        }
-    }
-}
-
-struct BlockInput {
-    state: flow::State,
-    weight: usize,
-}
-
-impl BlockInput {
-    fn new(state: flow::State) -> Self {
-        let weight = state.weight();
-        Self { state, weight }
-    }
-}
-
-fn solve(context: &Context<'_>, liveness: &live::Liveness) -> Option<Vec<Option<BlockInput>>> {
-    let body = context.body;
-    if body.blocks.len() > STATE_LIMIT {
-        return None;
-    }
-    let mut inputs = Vec::new();
-    inputs.resize_with(body.blocks.len(), || None);
-    let initial = BlockInput::new(flow::State::initial(context));
-    let mut retained = inputs.len().checked_add(initial.weight)?;
-    if retained > STATE_LIMIT {
-        return None;
-    }
-    inputs[body.entry.0 as usize] = Some(initial);
-    // Reverse postorder processes forward predecessors before their joins.
-    // Changed loop inputs still requeue their blocks until the state settles.
-    let priority = |block: BlockId| (liveness.postorder[block.0 as usize], block);
-    let mut queue = BinaryHeap::from([priority(body.entry)]);
-    let mut queued = vec![false; body.blocks.len()];
-    queued[body.entry.0 as usize] = true;
-    let mut budget = WORK_LIMIT;
-    let mut transfer = Transfer::new(context, liveness);
-    while let Some((_, block)) = queue.pop() {
-        queued[block.0 as usize] = false;
-        let input = inputs[block.0 as usize].as_ref()?;
-        budget = budget.checked_sub(input.weight + body.block(block).statements.len() + 1)?;
-        let edges = transfer.block(block, input.state.clone(), &mut Silent);
-        for (target, mut state) in edges {
-            state.canonicalize();
-            let incoming = BlockInput::new(state);
-            budget = budget.checked_sub(incoming.weight)?;
-            if !incoming.state.bounded() {
-                return None;
-            }
-            let slot = &mut inputs[target.0 as usize];
-            let before = slot.as_ref().map_or(0, |input| input.weight);
-            let changed = merge_input(slot, incoming);
-            let after = slot.as_ref()?.weight;
-            retained = retained.checked_sub(before)?.checked_add(after)?;
-            if retained > STATE_LIMIT {
-                return None;
-            }
-            if changed && !queued[target.0 as usize] {
-                queued[target.0 as usize] = true;
-                queue.push(priority(target));
-            }
-        }
-    }
-    Some(inputs)
-}
-
-fn merge_input(input: &mut Option<BlockInput>, incoming: BlockInput) -> bool {
-    match input {
-        Some(previous) => {
-            let changed = previous.state.merge(incoming.state);
-            if changed {
-                previous.weight = previous.state.weight();
-            }
-            changed
-        }
-        None => {
-            *input = Some(incoming);
-            true
+    fn gap(&mut self, gap: Gap) {
+        if self.seen_gaps.insert(gap) {
+            self.gaps.push(gap);
         }
     }
 }

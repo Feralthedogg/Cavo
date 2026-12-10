@@ -2,15 +2,17 @@
 use super::{Origin, Workspace, path_from_uri, uri_from_path};
 use crate::{
     Compilation,
+    compilation::{EditorParse, EditorStatus},
     driver::lsp::{Document, MAX_OPEN_BYTES},
-    packages::{EditorGraph, EditorInputs, Offsets, resolve_editor},
+    packages::{EditorGraph, EditorInputs, EditorNamesCache, Offsets, resolve_editor},
     sema::Navigation,
-    source::{FileId, SourceMap},
+    source::{FileCache, FileId, SourceFile, SourceMap},
     symbol::Interner,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// Package resolution and editor buffers captured for one workspace operation.
@@ -25,6 +27,12 @@ struct PackageSnapshot {
     files: BTreeMap<PathBuf, PackageFile>,
 }
 
+#[derive(Default)]
+pub(in crate::driver::lsp) struct PackageInputCache {
+    names: EditorNamesCache,
+    syntax: FileCache<EditorParse>,
+}
+
 /// Resolved package configuration and source ownership. Source bytes are
 /// compared against the editor overlays separately.
 #[derive(Clone, PartialEq, Eq)]
@@ -37,6 +45,7 @@ pub(in crate::driver::lsp) struct PackageKey {
 #[derive(Clone, PartialEq, Eq)]
 struct PackageMapping {
     id: String,
+    namespace: String,
     directory: PathBuf,
     sources: Vec<String>,
     discovers_sources: bool,
@@ -44,6 +53,18 @@ struct PackageMapping {
 }
 
 impl PackageKey {
+    pub(in crate::driver::lsp) fn dependency_namespaces(
+        &self,
+        namespace: &str,
+    ) -> impl Iterator<Item = (&str, &str)> {
+        self.packages
+            .iter()
+            .find(|package| package.namespace == namespace)
+            .into_iter()
+            .flat_map(|package| &package.dependencies)
+            .map(|(alias, &index)| (alias.as_str(), self.packages[index].namespace.as_str()))
+    }
+
     pub(in crate::driver::lsp) fn watches_source(&self, path: &Path) -> bool {
         self.source_under(path, true)
     }
@@ -66,9 +87,13 @@ impl PackageKey {
     }
 
     pub(super) fn covers_folder(&self, folder: &Path) -> bool {
+        self.directories().any(|directory| directory == folder)
+    }
+
+    pub(in crate::driver::lsp) fn directories(&self) -> impl Iterator<Item = &Path> {
         self.packages
             .iter()
-            .any(|package| package.directory == folder)
+            .map(|package| package.directory.as_path())
     }
 
     pub(super) fn root_directory(&self) -> &Path {
@@ -81,6 +106,7 @@ impl PackageKey {
             .iter()
             .map(|package| PackageMapping {
                 id: package.id.clone(),
+                namespace: package.namespace.clone(),
                 directory: package.directory.clone(),
                 sources: package
                     .sources
@@ -133,8 +159,9 @@ impl SourceSnapshot {
     pub(in crate::driver::lsp) fn check(
         &self,
         documents: &BTreeMap<String, Document>,
+        previous: Option<&PackageInputCache>,
     ) -> Option<Box<Workspace>> {
-        let mut workspace = self.inputs(documents)?;
+        let mut workspace = self.inputs(documents, previous)?;
         workspace.check(None, false);
         Some(workspace)
     }
@@ -142,8 +169,9 @@ impl SourceSnapshot {
     pub(in crate::driver::lsp) fn inputs(
         &self,
         documents: &BTreeMap<String, Document>,
+        previous: Option<&PackageInputCache>,
     ) -> Option<Box<Workspace>> {
-        self.workspace(buffer(documents, &self.anchor), None)
+        self.workspace(buffer(documents, &self.anchor), None, previous)
     }
 
     pub(in crate::driver::lsp) fn source_uris(&self) -> impl Iterator<Item = &str> {
@@ -166,13 +194,17 @@ impl SourceSnapshot {
         let local_file = local_file.filter(|uri| {
             edits.len() == 1
                 && edits.contains_key(*uri)
-                && original.checked
+                && original.checked()
                 && !original.checks_small_workspace()
         });
         if original.package_key.is_some() {
             self.package.as_mut()?.apply_edits(&mut edits)?;
         }
-        let mut workspace = self.workspace(edits.get(&self.anchor).map(String::as_str), None)?;
+        let mut workspace = self.workspace(
+            edits.get(&self.anchor).map(String::as_str),
+            None,
+            Some(&original.input_cache),
+        )?;
         let bodies = local_file.and_then(|uri| workspace.preview_body(original, uri));
         workspace.check(bodies.as_ref(), false);
         Some(workspace)
@@ -202,16 +234,56 @@ impl SourceSnapshot {
         }
     }
 
+    /// Source changes can also affect other open projects. On a topology
+    /// change either version of the package graph may have shared inputs.
+    pub(in crate::driver::lsp) fn changed_paths(&self, previous: &Workspace) -> BTreeSet<PathBuf> {
+        let topology_changed =
+            previous.package_key.as_ref() != self.package.as_ref().map(|package| &package.key);
+        let mut paths: BTreeSet<_> = previous
+            .origins
+            .values()
+            .filter_map(|origin| {
+                let source = previous.originals.file(origin.file);
+                if !topology_changed
+                    && self
+                        .package
+                        .as_ref()
+                        .is_some_and(|package| package.matches_source(source, &origin.uri))
+                {
+                    return None;
+                }
+                if previous.package_key.is_some() {
+                    Some(source.path.clone())
+                } else {
+                    path_from_uri(&origin.uri)
+                }
+            })
+            .collect();
+        if topology_changed && let Some(package) = &self.package {
+            paths.extend(package.files.keys().cloned());
+        }
+        paths
+    }
+
     pub(super) fn workspace(
         &self,
         standalone_source: Option<&str>,
         symbols: Option<&Interner>,
+        previous: Option<&PackageInputCache>,
     ) -> Option<Box<Workspace>> {
         let package = self.package.as_ref().and_then(|package| {
-            let inputs = package.inputs(symbols)?;
+            let inputs = package.inputs(symbols, previous)?;
             Some((inputs, Some(package.key.clone())))
         });
-        let ((mut compilation, originals, origins), package_key) = match package {
+        let (
+            Inputs {
+                mut compilation,
+                originals,
+                origins,
+                cache,
+            },
+            package_key,
+        ) = match package {
             Some(inputs) => inputs,
             None => (standalone(&self.anchor, standalone_source?, symbols)?, None),
         };
@@ -219,15 +291,19 @@ impl SourceSnapshot {
         Some(Box::new(Workspace {
             compilation,
             program: None,
-            checked: false,
+            status: EditorStatus::Partial,
             full_analysis: false,
             reused: None,
+            last_verified: None,
             anchor: self.anchor.clone(),
             package_key,
             signature_items: Default::default(),
             member_bounds: Default::default(),
             member_labels: Default::default(),
             workspace_symbols: Default::default(),
+            reference_index: Default::default(),
+            cursor_index: Default::default(),
+            input_cache: Arc::new(cache),
             originals,
             origins,
         }))
@@ -251,7 +327,11 @@ impl PackageSnapshot {
         Some(Self { graph, key, files })
     }
 
-    fn inputs(&self, symbols: Option<&Interner>) -> Option<Inputs> {
+    fn inputs(
+        &self,
+        symbols: Option<&Interner>,
+        previous: Option<&PackageInputCache>,
+    ) -> Option<Inputs> {
         let bytes = self
             .files
             .values()
@@ -263,7 +343,12 @@ impl PackageSnapshot {
         let mut compilation = Compilation::with_editor_std(symbols);
         let mut originals = SourceMap::default();
         let mut origins = BTreeMap::new();
-        for mapped in self.graph.editor_sources().ok()? {
+        let mut cache = PackageInputCache::default();
+        for mapped in self
+            .graph
+            .editor_sources(previous.map(|old| &old.names), &mut cache.names)
+            .ok()?
+        {
             let input = self.files.get(&mapped.path)?;
             let file = originals
                 .add(&mapped.path, self.source(input).to_owned())
@@ -272,7 +357,15 @@ impl PackageSnapshot {
                 .sources
                 .add(mapped.source.name, mapped.source.text)
                 .ok()?;
-            let arguments = compilation.parse_editor(id);
+            let arguments = match cache.syntax.retain(
+                previous.map(|old| &old.syntax),
+                &mapped.path,
+                compilation.sources.file(id).text(),
+                EditorParse::parse,
+            ) {
+                Some(parsed) => parsed.append(&mut compilation, id),
+                None => compilation.parse_editor(id),
+            };
             origins.insert(
                 id,
                 Origin {
@@ -283,17 +376,33 @@ impl PackageSnapshot {
                 },
             );
         }
-        Some((compilation, originals, origins))
+        if std::env::var_os("CAVO_LSP_TRACE").is_some() {
+            eprintln!(
+                "cavo-lsp source-cache files={} names_reused={} syntax_reused={}",
+                origins.len(),
+                cache.names.reused(),
+                cache.syntax.reused()
+            );
+        }
+        Some(Inputs {
+            compilation,
+            originals,
+            origins,
+            cache,
+        })
     }
 
     fn matches_sources(&self, workspace: &Workspace) -> bool {
         self.files.len() == workspace.origins.len()
             && workspace.origins.values().all(|origin| {
-                let original = workspace.originals.file(origin.file);
-                self.files.get(&original.path).is_some_and(|file| {
-                    file.uri == origin.uri && original.text() == self.source(file)
-                })
+                self.matches_source(workspace.originals.file(origin.file), &origin.uri)
             })
+    }
+
+    fn matches_source(&self, original: &SourceFile, uri: &str) -> bool {
+        self.files
+            .get(&original.path)
+            .is_some_and(|file| file.uri == uri && original.text() == self.source(file))
     }
 
     fn source(&self, file: &PackageFile) -> &str {
@@ -310,7 +419,12 @@ impl PackageSnapshot {
     }
 }
 
-type Inputs = (Compilation, SourceMap, BTreeMap<FileId, Origin>);
+struct Inputs {
+    compilation: Compilation,
+    originals: SourceMap,
+    origins: BTreeMap<FileId, Origin>,
+    cache: PackageInputCache,
+}
 
 fn resolve_package(uri: &str, documents: &BTreeMap<String, Document>) -> Option<PackageSnapshot> {
     let path = path_from_uri(uri)?;
@@ -366,10 +480,10 @@ fn standalone(uri: &str, source: &str, symbols: Option<&Interner>) -> Option<Inp
     let id = compilation.sources.add(uri, source.to_owned()).ok()?;
     let file = originals.add(uri, source.to_owned()).ok()?;
     let arguments = compilation.parse_editor(id);
-    Some((
+    Some(Inputs {
         compilation,
         originals,
-        BTreeMap::from([(
+        origins: BTreeMap::from([(
             id,
             Origin {
                 uri: uri.into(),
@@ -378,5 +492,6 @@ fn standalone(uri: &str, source: &str, symbols: Option<&Interner>) -> Option<Inp
                 arguments,
             },
         )]),
-    ))
+        cache: PackageInputCache::default(),
+    })
 }

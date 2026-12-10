@@ -66,7 +66,7 @@ impl Inputs {
                 next.predicates.get(id).is_some_and(|current| {
                     predicate.memory == current.memory
                         && match (&predicate.body, &current.body) {
-                            (Some(old), Some(new)) => spans.same_hir(old.clone(), new),
+                            (Some(old), Some(new)) => spans.same_hir(old.clone(), new, None),
                             (None, None) => true,
                             _ => false,
                         }
@@ -150,6 +150,10 @@ pub(crate) struct SpanMap {
 impl SpanMap {
     pub fn unchanged(&self) -> bool {
         self.edits.is_empty()
+    }
+
+    pub(super) fn keeps_locations(&self, file: Option<FileId>) -> bool {
+        self.unchanged() || file.is_some_and(|file| !self.edits.contains_key(&file))
     }
 
     pub fn project(&self, old: Span) -> Option<Span> {
@@ -298,8 +302,9 @@ pub(super) fn compatible_symbols(old: &Interner, new: &Interner) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::spans::mir_span_file;
     use super::*;
-    use crate::Compilation;
+    use crate::{Compilation, contracts, mir};
 
     fn inputs(sources: [&str; 2]) -> Inputs {
         let mut compilation = Compilation::default();
@@ -340,5 +345,52 @@ mod tests {
             );
             assert!(map.project(body).is_none());
         }
+    }
+
+    #[test]
+    fn mir_file_proof_includes_cross_file_contract_declarations() {
+        let mut compilation = Compilation::default();
+        let file = compilation
+            .sources
+            .add("main.cavo", "void run() {}".into())
+            .unwrap();
+        compilation.parse(file);
+        let mut hir = compilation.check_types().unwrap();
+        let mut body = mir::lower(&mut hir).unwrap().functions.remove(0);
+        let other = FileId(file.0 + 1);
+        let spans = SpanMap {
+            edits: BTreeMap::from([(
+                other,
+                vec![TextEdit {
+                    baseline: 2..2,
+                    current: 2..5,
+                }],
+            )]),
+        };
+        assert_eq!(mir_span_file(&mut body), Some(file));
+        assert!(spans.keeps_locations(Some(file)));
+
+        let entry = body.entry.0 as usize;
+        body.blocks[entry].statements.push(mir::Statement {
+            span: Span::new(file, 5, 8),
+            kind: mir::StatementKind::Contract(contracts::Statement {
+                action: contracts::Action::Requirement,
+                atom: contracts::Atom {
+                    predicate: contracts::MemoryPredicate::Scalar,
+                    type_arguments: Vec::new(),
+                    arguments: Vec::new(),
+                    declaration: Span::new(other, 6, 10),
+                },
+            }),
+        });
+        let span_file = mir_span_file(&mut body);
+        assert_eq!(span_file, None);
+        spans.project_mir(&mut body, span_file).unwrap();
+        let statement = body.blocks[entry].statements.last().unwrap();
+        let mir::StatementKind::Contract(contract) = &statement.kind else {
+            panic!("expected contract statement");
+        };
+        assert_eq!(statement.span, Span::new(file, 5, 8));
+        assert_eq!(contract.atom.declaration, Span::new(other, 9, 13));
     }
 }

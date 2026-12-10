@@ -1,5 +1,5 @@
 use super::*;
-use cavo_compiler::syntax::ast::{BinaryOp as B, UnaryOp as U};
+use crate::syntax::ast::{BinaryOp as B, UnaryOp as U};
 
 impl Machine<'_> {
     pub(super) fn unary(&self, op: U, value: Value) -> Result<Value> {

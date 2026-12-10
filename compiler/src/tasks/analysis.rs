@@ -402,7 +402,7 @@ fn frame_requirements(
         let parks = input.parks[index];
         for (point, values) in live.before[index].iter().enumerate() {
             let park = parks && point == block.statements.len();
-            for &local in values.keys() {
+            for (local, _) in values.iter() {
                 let needs = &mut candidates[local];
                 if !needs.any() || !available.contains(local) {
                     continue;

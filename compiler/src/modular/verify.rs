@@ -15,7 +15,8 @@ pub(crate) fn analyze(
     borrows: &mir::borrow::Report,
     effects: &mir::effects::Report,
 ) -> Report {
-    analyze_inner(mir, hir, borrows, effects, None)
+    let properties = Properties::compute(hir);
+    analyze_inner(mir, hir, borrows, effects, &properties, None)
 }
 
 #[derive(Default)]
@@ -47,29 +48,30 @@ struct Facts<'a> {
 
 pub(crate) fn analyze_editor(
     mir: &mir::Program,
-    hir: &mut hir::Program,
+    hir: &hir::Program,
     borrows: &mir::borrow::Report,
     effects: &mir::effects::Report,
     previous: Option<(&Refinements, &mir::editor::SpanMap)>,
+    properties: &Properties,
 ) -> (Report, Refinements) {
     let mut memo = Memo {
         previous,
         next: Refinements::default(),
     };
-    let report = analyze_inner(mir, hir, borrows, effects, Some(&mut memo));
+    let report = analyze_inner(mir, hir, borrows, effects, properties, Some(&mut memo));
     (report, memo.next)
 }
 
 fn analyze_inner(
     mir: &mir::Program,
-    hir: &mut hir::Program,
+    hir: &hir::Program,
     borrows: &mir::borrow::Report,
     effects: &mir::effects::Report,
+    properties: &Properties,
     mut memo: Option<&mut Memo<'_>>,
 ) -> Report {
-    let properties = Properties::compute(hir);
     let mut report = Report::default();
-    validate_union_storage(mir, hir, &properties, &mut report);
+    validate_union_storage(mir, hir, properties, &mut report);
     let summaries: BTreeMap<_, _> = borrows
         .summaries
         .iter()
@@ -101,7 +103,7 @@ fn analyze_inner(
             .as_deref()
             .and_then(|memo| memo.previous)
             .and_then(|(old, spans)| old.entries.get(&definition)?.reuse(&facts, spans));
-        let diagnostics = saved.unwrap_or_else(|| refine(&facts, contract, hir, &properties));
+        let diagnostics = saved.unwrap_or_else(|| refine(&facts, contract, hir, properties));
         if let Some(memo) = memo.as_deref_mut() {
             memo.next
                 .entries
@@ -232,7 +234,7 @@ fn validate_memory(
     frame: &Frame,
     report: &mut Report,
 ) {
-    if !actual.complete || actual.limited || !frame.complete {
+    if !actual.complete || actual.limited || !frame.covers_contract(contract) {
         reject(report, contract, "memory refinement coverage is incomplete");
         return;
     }

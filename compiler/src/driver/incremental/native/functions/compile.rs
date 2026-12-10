@@ -18,6 +18,7 @@ pub(super) struct Prepared {
     callees: BTreeMap<hir::DefId, crate::external::Digest>,
     image: BTreeSet<hir::DefId>,
     scalar: BTreeSet<hir::DefId>,
+    source_check_clean: bool,
 }
 
 impl Prepared {
@@ -41,7 +42,7 @@ impl Prepared {
             .map(|c| c.spans(&compilation))
             .unwrap_or_default();
         let boundaries = spans.keys().copied().filter(|_| dirty.len() == 1).collect();
-        let mut hir = compilation
+        let (mut hir, source_check_clean) = compilation
             .check_native_function_templates(&boundaries)
             .ok_or_else(|| {
                 compilation
@@ -50,6 +51,9 @@ impl Prepared {
                     .map(|d| d.render(&compilation.sources))
                     .unwrap_or("function input check failed".into())
             })?;
+        if native.is_none() && !source_check_clean {
+            return Err("function input needs whole-source coverage diagnostics".into());
+        }
         if !compilation.warnings.is_empty()
             || compilation
                 .mir_analysis
@@ -113,6 +117,7 @@ impl Prepared {
             callees,
             image,
             scalar,
+            source_check_clean,
         })
     }
 
@@ -239,6 +244,7 @@ impl Prepared {
                 object,
                 instances,
                 standard,
+                source_check_clean: self.source_check_clean,
             },
             dependencies,
         ))
@@ -252,8 +258,8 @@ fn specialize(
     label: &str,
     linked: &BTreeSet<hir::DefId>,
     provider: Option<&mono::InstanceProvider<'_>>,
-) -> Result<mono::Program, String> {
-    let program = mono::instantiate_with_provider(
+) -> Result<crate::codegen::PackageProgram, String> {
+    let program = crate::codegen::PackageProgram::specialize(
         hir,
         &root_keys(roots),
         mono::Context {
@@ -261,9 +267,9 @@ fn specialize(
             sources: &c.sources,
             external: &[],
         },
-        mono::Options::default(),
         linked,
         provider,
+        None,
     )
     .map_err(|e| source_error(c, e.span, &e))?;
     check_ownership(&program.analysis, roots, label)?;

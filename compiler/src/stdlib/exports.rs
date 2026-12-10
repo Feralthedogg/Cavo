@@ -16,23 +16,27 @@ pub(crate) struct Provider {
     pub hir: hir::Program,
     pub roots: Vec<mono::InstanceKey>,
     pub image: BTreeSet<hir::DefId>,
+    pub liveness: Option<crate::mir::LivenessSeed>,
 }
 
 pub(crate) fn library(
     library: super::interface::Library,
     compilation: &mut Compilation,
 ) -> Result<Provider, String> {
-    let checked = compilation.check_package_interface().ok_or_else(|| {
-        compilation.diagnostics.first().map_or_else(
-            || "bundled standard library check failed".into(),
-            |diag| {
-                format!(
-                    "bundled standard library check failed ({}: {})",
-                    diag.code, diag.message
-                )
-            },
-        )
-    })?;
+    let mut recorder = crate::mir::LivenessRecorder::default();
+    let checked = compilation
+        .check_package_interface(Some(&mut recorder))
+        .ok_or_else(|| {
+            compilation.diagnostics.first().map_or_else(
+                || "bundled standard library check failed".into(),
+                |diag| {
+                    format!(
+                        "bundled standard library check failed ({}: {})",
+                        diag.code, diag.message
+                    )
+                },
+            )
+        })?;
     verify_assumptions(compilation)?;
     let mut hir = checked.hir;
     let mir = checked.mir;
@@ -83,7 +87,13 @@ pub(crate) fn library(
         .into_iter()
         .filter(|root| exported.contains(&root.definition) && !blocked.contains(&root.definition))
         .collect();
-    Ok(Provider { hir, roots, image })
+    let liveness = recorder.finish(mir);
+    Ok(Provider {
+        hir,
+        roots,
+        image,
+        liveness,
+    })
 }
 
 /// Return template definition IDs on both sides. The concrete graph uses a

@@ -256,6 +256,58 @@ fn stronger_closures_satisfy_consuming_callable_bounds_through_real_adapters() {
 }
 
 #[test]
+fn closure_adapters_include_checkpoint_effects_without_widening_the_source() {
+    use cavo_compiler::mir::effects::Effect::*;
+
+    for (closure, upper, adapters) in [
+        (
+            "[]() -> i32 @effects(panic) @bounded { return 99; }",
+            &[Panic][..],
+            2,
+        ),
+        (
+            "[]() -> i32 @effects(alloc) @bounded { return 99; }",
+            &[Allocate][..],
+            2,
+        ),
+        (
+            "[&mut n]() -> i32 @effects(write_memory, panic) @bounded { n += 1; return n; }",
+            &[MemoryWrite, Panic][..],
+            1,
+        ),
+    ] {
+        let (_, hir) = checked(&format!(
+            "i32 main() {{ i32 n = 98; auto op = {closure}; return op() - 99; }}"
+        ));
+        let closure = &hir.closures[0];
+        let effects = |id: hir::DefId| {
+            let Ty::Function { effects, .. } = hir.types.get(hir.definitions[id].ty) else {
+                panic!("callable signature");
+            };
+            assert!(effects.bounded);
+            &effects.upper
+        };
+        assert_eq!(effects(closure.function), &upper.iter().copied().collect());
+        assert_eq!(closure.adapters.len(), adapters);
+        let expected = upper.iter().copied().chain([Poll, Cancel]).collect();
+        for &(_, adapter) in &closure.adapters {
+            assert_eq!(effects(adapter), &expected);
+        }
+    }
+}
+
+#[test]
+fn contextual_callable_returns_can_infer_other_bound_arguments() {
+    checked(
+        "F wait_for_callback<F, T, effect E>() where F: FnOnce() -> T @effects(E) { loop {} }
+         i32 main() {
+             fn() -> i32 @effects() callback = wait_for_callback();
+             return callback();
+         }",
+    );
+}
+
+#[test]
 fn omitted_closure_results_are_rejected_with_a_local_repair_hint() {
     for expression in ["[]() {}", "[]() { return 1; }", "[](i32 n) { return n; }"] {
         let source =

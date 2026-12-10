@@ -50,6 +50,77 @@ fn boolean_and_scalar_patterns_select_only_the_matching_arm() {
 }
 
 #[test]
+fn constant_patterns_match_values_and_cover_constant_ranges() {
+    let (compilation, hir, mir) = checked(
+        "const u8 A = 1; const u8 B = A + 1;\n\
+         i32 choose(u8 x) { return match (x) { A => 10, B => 20, _ => 30 }; }\n\
+         i32 classify(u8 x) {\n\
+             const u8 begin = B + 1;\n\
+             return match (x) { 0 | A | B => 40, begin..=u8::MAX => 50 };\n\
+         }",
+    );
+    for value in 0..=255 {
+        let run = |name| {
+            Machine::new(
+                &compilation,
+                &hir,
+                &mir,
+                name,
+                vec![("x", Value::Integer(value))],
+            )
+            .run()
+        };
+        assert_eq!(
+            run("choose"),
+            Value::Integer(match value {
+                1 => 10,
+                2 => 20,
+                _ => 30,
+            }),
+        );
+        assert_eq!(
+            run("classify"),
+            Value::Integer(if value <= 2 { 40 } else { 50 }),
+        );
+    }
+}
+
+#[test]
+fn constant_patterns_respect_scope_and_record_shorthand() {
+    let (compilation, hir, mir) = checked(
+        "const bool ready = false;\n\
+         struct Flags { bool ready; bool armed; }\n\
+         i32 f(Flags x) {\n\
+             const bool ready = true;\n\
+             return match (x) { Flags { ready, armed: ready } => 1,\n\
+                                Flags { ready, armed: false } if (ready) => 2,\n\
+                                _ => 3 };\n\
+         }",
+    );
+    for (ready, armed, result) in [(false, true, 1), (true, false, 2), (false, false, 3)] {
+        let flags = Value::Fields(vec![Some(Value::Bool(ready)), Some(Value::Bool(armed))]);
+        let mut machine = Machine::new(&compilation, &hir, &mir, "f", vec![("x", flags)]);
+        assert_eq!(machine.run(), Value::Integer(result));
+    }
+}
+
+#[test]
+fn invalid_constants_are_rejected_instead_of_binding() {
+    rejected(
+        "const u8 A = 1; i32 f(u8 x) { return match (x) { A => 10 }; }",
+        "E-MATCH-EXHAUSTIVE",
+    );
+    rejected(
+        "const i32 A = 1; i32 f(u8 x) { return match (x) { A => 10, _ => 20 }; }",
+        "E-TYPE-MISMATCH",
+    );
+    rejected(
+        "i32 f(u8 x) { const u8 KEY = x; return match (x) { KEY => 10, _ => 20 }; }",
+        "E-MATCH-PATTERN",
+    );
+}
+
+#[test]
 fn nested_positional_patterns_cover_the_actual_payload_product() {
     let (compilation, hir, mir) = checked(
         "enum Inner { Flag(bool), Empty } enum Outer { Wrap(Inner), Other } i32 f(Outer value) { return match (value) { Outer::Wrap(Inner::Flag(true)) => 1, Outer::Wrap(Inner::Flag(false)) => 2, Outer::Wrap(Inner::Empty) => 3, Outer::Other => 4 }; }",

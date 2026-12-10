@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     Compilation,
-    codegen::UnitBindings,
+    codegen::{PackageProgram, UnitBindings},
     external::{Digest, interface::qualified},
     hir,
     modular::capsule::NativeView,
@@ -309,7 +309,7 @@ impl Prepared<'_> {
             definition: self.definition,
             arguments,
         };
-        let mut program = mono::instantiate(
+        let mut program = PackageProgram::specialize(
             &self.hir,
             &[root],
             mono::Context {
@@ -317,7 +317,9 @@ impl Prepared<'_> {
                 sources: &self.compilation.sources,
                 external: &[],
             },
-            mono::Options::default(),
+            &BTreeSet::new(),
+            None,
+            None,
         )
         .map_err(|error| error.to_string())?;
         let name = request.to_string();

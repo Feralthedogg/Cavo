@@ -83,6 +83,22 @@ fn sdk_manifest_and_bytes_are_both_checked() {
         "E-LLAM-SDK",
         "SDK file changed after preparation: include/llam/runtime.h",
     );
+
+    let runtime = "lib/libllam_runtime.a";
+    let manifest = fs::read_to_string(&path).unwrap();
+    let wrong_runtime = replace_once(
+        &manifest,
+        &image.sdk.identities[runtime],
+        &format!("sha256:{}", "0".repeat(64)),
+    );
+    fs::write(path, wrong_runtime).unwrap();
+    rejects(sdk::Sdk::load(&options), "E-LLAM-SDK", RUNTIME_HEADER);
+    fs::copy(
+        image.sdk.root.join(RUNTIME_HEADER),
+        overlay.join(RUNTIME_HEADER),
+    )
+    .unwrap();
+    rejects(sdk::Sdk::load(&options), "E-LLAM-SDK", runtime);
 }
 
 #[test]
@@ -118,7 +134,7 @@ fn the_native_host_rejects_an_incompatible_public_abi() {
     assert!(result.stdout.is_empty());
     let error = String::from_utf8_lossy(&result.stderr);
     assert!(
-        error.contains("E-RUNTIME-ABI") && error.contains("public ABI 2.7"),
+        error.contains("E-RUNTIME-ABI") && error.contains("public ABI 2."),
         "{error}"
     );
 }

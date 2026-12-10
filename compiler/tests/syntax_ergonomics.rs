@@ -893,6 +893,32 @@ fn a_bare_effect_argument_can_constrain_an_earlier_compound_row() {
 }
 
 #[test]
+fn ambiguous_effect_diagnostic_names_only_the_missing_argument() {
+    let source = r#"
+        trait Transport<effect E> {}
+        struct Input {}
+        impl Transport<effect()> for Input {}
+        impl Transport<effect(write_memory)> for Input {}
+        @effects(E) i32 read<effect E, T>(&T item)
+            where T: Transport<effect(E)> { return 42; }
+        i32 main() { Input input = Input {}; return read(&input); }
+    "#;
+    let compilation = check(source);
+    let [diagnostic] = compilation.diagnostics.as_slice() else {
+        panic!("{:#?}", compilation.diagnostics);
+    };
+    assert_eq!(diagnostic.code, "E-TYPE-INFER");
+    assert_eq!(diagnostic.notes, ["unresolved arguments are effect `E`"]);
+    assert!(
+        diagnostic
+            .helps
+            .iter()
+            .any(|help| help.contains("`effect(...)`"))
+    );
+    accepted(&source.replace("read(&input)", "read::<effect()>(&input)"));
+}
+
+#[test]
 fn inferred_effects_are_checked_against_the_callers_contract() {
     let compilation = check(
         r#"

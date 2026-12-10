@@ -1,72 +1,22 @@
 use super::{body::Emitter, place::Address, *};
 use crate::contracts::Intrinsic as I;
 
+mod payload;
+mod wait;
+pub(super) use payload::Payload;
+pub(super) use wait::select_receive;
+use wait::{Operation, Selection};
+
 enum SendFailure {
     Closed,
     Allocation,
 }
 
-pub(super) struct Selection {
-    pub status: String,
-    pub error: String,
-    pub value: String,
-}
-
-/// Stack metadata has one public LLAM operation. The SDK acknowledges all wait
-/// nodes before returning; no pointer into this frame survives the call.
-pub(super) fn select_one(
-    module: &mut Module<'_>,
-    ir: &mut ir::Writer,
-    handle: &str,
-    send: Option<&str>,
-    deadline: &str,
-) -> Result<Selection, Error> {
-    module.declare(
-        "llam_channel_select",
-        "declare i32 @llam_channel_select(ptr, i64, i64, ptr)".into(),
-    )?;
-    let op = ir.alloca(40, 8);
-    let received = ir.alloca(8, 8);
-    let selected = ir.alloca(8, 8);
-    ir.line(format!("store i64 0, ptr {op}, align 8"));
-    ir.line(format!(
-        "store i32 {}, ptr {op}, align 8",
-        if send.is_some() { 2 } else { 1 }
-    ));
-    let field = ir.offset(&op, 8);
-    ir.line(format!("store ptr {handle}, ptr {field}, align 8"));
-    let field = ir.offset(&op, 16);
-    ir.line(format!(
-        "store ptr {}, ptr {field}, align 8",
-        send.unwrap_or("null")
-    ));
-    let field = ir.offset(&op, 24);
-    ir.line(format!("store ptr {received}, ptr {field}, align 8"));
-    let error = ir.offset(&op, 32);
-    ir.line(format!("store i32 0, ptr {error}, align 8"));
-    ir.line(format!("store ptr null, ptr {received}, align 8"));
-    let status = ir.temp(format!(
-        "call i32 @llam_channel_select(ptr {op}, i64 1, i64 {deadline}, ptr {selected})"
-    ));
-    let error = ir.temp(format!("load i32, ptr {error}, align 8"));
-    let value = ir.temp(format!("load ptr, ptr {received}, align 8"));
-    Ok(Selection {
-        status,
-        error,
-        value,
-    })
-}
-
-pub(super) fn handle(
-    module: &mut Module<'_>,
-    ir: &mut ir::Writer,
-    control: &str,
-) -> Result<String, Error> {
-    module.runtime_import(
-        "cavo_rt_channel_handle",
-        "declare ptr @cavo_rt_channel_handle(ptr)",
-    )?;
-    Ok(ir.temp(format!("call ptr @cavo_rt_channel_handle(ptr {control})")))
+pub(super) fn handle(ir: &mut ir::Writer, control: &str) -> String {
+    // The endpoint pins the control block. channel.c checks the offset of
+    // its immutable handle, so reading it does not need a native call.
+    let field = ir.offset(control, 24);
+    ir.temp(format!("load ptr, ptr {field}, align 8"))
 }
 pub(super) fn require(
     module: &mut Module<'_>,
@@ -117,7 +67,7 @@ impl Emitter<'_, '_> {
             I::ChannelClone => self.channel_clone(&args[0], &target, &labels[2])?,
             I::ChannelClose => {
                 let (_, control) = self.channel_receiver(&args[0])?;
-                let h = handle(self.module, &mut self.ir, &control)?;
+                let h = handle(&mut self.ir, &control);
                 self.llam_status("llam_channel_close", &h)?;
             }
             _ => unreachable!("channel intrinsic"),
@@ -169,7 +119,7 @@ impl Emitter<'_, '_> {
         )?;
         self.module.runtime_import(
             "cavo_rt_channel_control",
-            "declare ptr @cavo_rt_channel_control(ptr)",
+            "declare ptr @cavo_rt_channel_control(ptr, i64)",
         )?;
         let h = self
             .ir
@@ -180,9 +130,9 @@ impl Emitter<'_, '_> {
             "br i1 {missing}, label %{failed}, label %{prepare}"
         ));
         self.ir.start(&prepare);
-        let c = self
-            .ir
-            .temp(format!("call ptr @cavo_rt_channel_control(ptr {h})"));
+        let c = self.ir.temp(format!(
+            "call ptr @cavo_rt_channel_control(ptr {h}, i64 {capacity})"
+        ));
         let missing = self.ir.temp(format!("icmp eq ptr {c}, null"));
         let rollback = self.ir.fresh("channel_rollback");
         let ready = self.ir.fresh("channel_control_ready");
@@ -227,24 +177,6 @@ impl Emitter<'_, '_> {
             .line(format!("store ptr {c}, ptr {}, align 1", target.pointer));
         Ok(())
     }
-    fn channel_envelope(&mut self, t: TyId) -> Result<String, Error> {
-        let l = self.module.layout(t)?;
-        let (size, alignment) = (l.size.max(1), l.alignment);
-        self.module.runtime_import(
-            "cavo_rt_allocate",
-            "declare ptr @cavo_rt_allocate(i64, i64, i64)",
-        )?;
-        Ok(self.ir.temp(format!(
-            "call ptr @cavo_rt_allocate(i64 1, i64 {size}, i64 {alignment})"
-        )))
-    }
-    fn channel_free(&mut self, pointer: &str) -> Result<(), Error> {
-        self.module
-            .runtime_import("cavo_rt_free", "declare void @cavo_rt_free(ptr)")?;
-        self.ir
-            .line(format!("call void @cavo_rt_free(ptr {pointer})"));
-        Ok(())
-    }
     fn channel_send(
         &mut self,
         args: &[mir::Operand],
@@ -254,61 +186,60 @@ impl Emitter<'_, '_> {
         let (ty, c) = self.channel_receiver(&args[0])?;
         let t = crate::channel::element(&self.module.program.hir, ty)
             .ok_or_else(|| self.error("channel operation requires a channel endpoint"))?;
-        let h = handle(self.module, &mut self.ir, &c)?;
-        let envelope = self.channel_envelope(t)?;
-        let missing = self.ir.temp(format!("icmp eq ptr {envelope}, null"));
-        let allocate = self.ir.fresh("send_payload");
-        let error = self.ir.fresh("send_original");
+        let h = handle(&mut self.ir, &c);
         let done = self.ir.fresh("send_done");
-        self.ir.line(format!(
-            "br i1 {missing}, label %{error}, label %{allocate}"
-        ));
-        self.ir.start(&allocate);
-        self.copy_operand(&envelope, &args[1], t)?;
-        self.channel_send_wait(&h, &envelope, t, target, &done, cancel)?;
-        self.ir.start(&error);
-        let out = self.channel_send_error(target, SendFailure::Allocation)?;
-        self.copy_operand(&out, &args[1], t)?;
-        self.ir.line(format!("br label %{done}"));
+        let payload = Payload::for_type(self.module, t);
+        match payload {
+            Payload::Inline(bits) => {
+                let (_, value) = self.scalar(&args[1])?;
+                let message = Payload::integer_token(&mut self.ir, bits, &value);
+                let s = self.channel_wait(&h, Operation::Send(&message), payload, cancel)?;
+                self.channel_send_selected(&s.error, &message, payload, target, &done)?;
+            }
+            Payload::Envelope(ty) => {
+                self.channel_send_envelope(&h, &args[1], ty, target, &done, cancel)?;
+            }
+        }
         self.ir.start(&done);
         Ok(())
     }
-    fn channel_send_wait(
+    fn channel_send_envelope(
         &mut self,
-        h: &str,
-        envelope: &str,
+        handle: &str,
+        value: &mir::Operand,
         t: TyId,
         target: &Address,
         done: &str,
         cancel: &str,
     ) -> Result<(), Error> {
-        let attempts = self.ir.alloca(4, 4);
-        self.ir
-            .line(format!("store i32 128, ptr {attempts}, align 4"));
-        let attempt = self.ir.fresh("send_wait");
-        let retry = self.ir.fresh("send_retry");
-        let selected = self.ir.fresh("send_selected");
+        let envelope = self.channel_envelope(t)?;
+        let missing = self.ir.temp(format!("icmp eq ptr {envelope}, null"));
+        let allocate = self.ir.fresh("send_payload");
+        let error = self.ir.fresh("send_original");
+        self.ir.line(format!(
+            "br i1 {missing}, label %{error}, label %{allocate}"
+        ));
+        self.ir.start(&allocate);
+        self.copy_operand(&envelope, value, t)?;
         let cancelled = self.ir.fresh("send_cancelled");
-        self.ir.line(format!("br label %{attempt}"));
-        self.ir.start(&attempt);
-        let s = select_one(self.module, &mut self.ir, h, Some(envelope), "-1")?;
-        let yes = self.ir.temp(format!("icmp eq i32 {}, 0", s.status));
-        self.ir
-            .line(format!("br i1 {yes}, label %{selected}, label %{retry}"));
-        self.ir.start(&retry);
-        self.parking_retry(&attempts, &attempt, &cancelled)?;
+        let payload = Payload::Envelope(t);
+        let s = self.channel_wait(handle, Operation::Send(&envelope), payload, &cancelled)?;
+        self.channel_send_selected(&s.error, &envelope, payload, target, done)?;
         self.ir.start(&cancelled);
-        self.channel_drop_message(t, envelope)?;
-        self.channel_free(envelope)?;
+        self.channel_drop_message(t, &envelope)?;
+        self.channel_free(&envelope)?;
         self.ir.line(format!("br label %{cancel}"));
-        self.ir.start(&selected);
-        self.channel_send_selected(&s.error, envelope, t, target, done)
+        self.ir.start(&error);
+        let out = self.channel_send_error(target, SendFailure::Allocation)?;
+        self.copy_operand(&out, value, t)?;
+        self.ir.line(format!("br label %{done}"));
+        Ok(())
     }
     fn channel_send_selected(
         &mut self,
         error: &str,
-        envelope: &str,
-        t: TyId,
+        message: &str,
+        payload: Payload,
         target: &Address,
         done: &str,
     ) -> Result<(), Error> {
@@ -327,8 +258,7 @@ impl Emitter<'_, '_> {
         let is_closed = closed(self.module, &mut self.ir, error)?;
         require(self.module, &mut self.ir, &is_closed)?;
         let out = self.channel_send_error(target, SendFailure::Closed)?;
-        self.copy_value(&out, envelope, t)?;
-        self.channel_free(envelope)?;
+        self.channel_take_payload(payload, message, &out)?;
         self.ir.line(format!("br label %{done}"));
         Ok(())
     }
@@ -381,31 +311,18 @@ impl Emitter<'_, '_> {
         let (ty, c) = self.channel_receiver(arg)?;
         let t = crate::channel::element(&self.module.program.hir, ty)
             .ok_or_else(|| self.error("channel operation requires a channel endpoint"))?;
-        let h = handle(self.module, &mut self.ir, &c)?;
-        let remaining = self.ir.alloca(4, 4);
-        self.ir
-            .line(format!("store i32 128, ptr {remaining}, align 4"));
-        let attempt = self.ir.fresh("recv_wait");
-        let retry = self.ir.fresh("recv_retry");
-        let selected = self.ir.fresh("recv_selected");
+        let h = handle(&mut self.ir, &c);
         let done = self.ir.fresh("recv_done");
-        self.ir.line(format!("br label %{attempt}"));
-        self.ir.start(&attempt);
-        let s = select_one(self.module, &mut self.ir, &h, None, "-1")?;
-        let yes = self.ir.temp(format!("icmp eq i32 {}, 0", s.status));
-        self.ir
-            .line(format!("br i1 {yes}, label %{selected}, label %{retry}"));
-        self.ir.start(&retry);
-        self.parking_retry(&remaining, &attempt, cancel)?;
-        self.ir.start(&selected);
-        self.channel_recv_selected(&s, t, target, &done)?;
+        let payload = Payload::for_type(self.module, t);
+        let s = self.channel_wait(&h, Operation::Receive(&c), payload, cancel)?;
+        self.channel_recv_selected(&s, payload, target, &done)?;
         self.ir.start(&done);
         Ok(())
     }
     fn channel_recv_selected(
         &mut self,
         s: &Selection,
-        t: TyId,
+        payload: Payload,
         target: &Address,
         done: &str,
     ) -> Result<(), Error> {
@@ -417,9 +334,8 @@ impl Emitter<'_, '_> {
         self.ir.start(&received);
         let [some, none] = crate::vector::option_variants(&self.module.program.hir)
             .ok_or_else(|| self.error("channel recv requires Option language item"))?;
-        let payload = self.vector_payload(target, some)?;
-        self.copy_value(&payload.pointer, &s.value, t)?;
-        self.channel_free(&s.value)?;
+        let out = self.vector_payload(target, some)?;
+        self.channel_take_payload(payload, &s.value, &out.pointer)?;
         self.ir.line(format!("br label %{done}"));
         self.ir.start(&eof);
         let is_closed = closed(self.module, &mut self.ir, &s.error)?;

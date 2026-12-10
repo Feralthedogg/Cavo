@@ -83,6 +83,7 @@ impl Build<'_> {
             .iter()
             .map(|p| p.dependencies.values().copied().collect())
             .collect();
+        self.package_progress.resume();
         let units = std::thread::scope(|scope| {
             if demand.database.contains(&true) {
                 scope.spawn(load_db);
@@ -157,12 +158,14 @@ impl Build<'_> {
         if let Some(unit) = cached {
             trace_package(&package.manifest.name, "hit");
             unit.objects.trace(&package.namespace);
+            self.package_progress.completed(index, true);
             return Ok(unit);
         }
         let unit = self
             .compile_package(index, &dependencies, bundled, root)?
             .into_objects(session, &package.namespace)?;
         cache.write(&unit);
+        self.package_progress.completed(index, false);
         Ok(unit)
     }
 

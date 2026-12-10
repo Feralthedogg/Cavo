@@ -115,7 +115,7 @@ impl FolderSymbols {
 impl FolderIndex {
     fn load(path: &Path, documents: &Documents) -> Option<Self> {
         let snapshot = SourceSnapshot::read_folder(path, documents)?;
-        let mut workspace = snapshot.inputs(documents)?;
+        let mut workspace = snapshot.inputs(documents, None)?;
         // A symbol query only needs declarations. Retain the index and release
         // the frontend state for a project with no open documents.
         workspace.check(Some(&HashSet::new()), false);

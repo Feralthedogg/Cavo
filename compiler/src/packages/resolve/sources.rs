@@ -123,7 +123,7 @@ impl SourceInputs<'_> {
         let mut bytes = 0usize;
         for path in paths {
             let buffer = self.buffer(&path);
-            let path = checked_source(root, &path, buffer.is_some())?;
+            let (path, size_hint) = checked_source(root, &path, buffer.is_some())?;
             let name = path
                 .strip_prefix(root)
                 .map_err(|e| e.to_string())?
@@ -132,7 +132,7 @@ impl SourceInputs<'_> {
                 .replace('\\', "/");
             let text = match buffer.or_else(|| self.buffer(&path)) {
                 Some(text) => text.to_owned(),
-                None => read_bounded(&path, 1024 * 1024)?,
+                None => read_bounded(&path, 1024 * 1024, size_hint)?,
             };
             bytes = bytes.saturating_add(text.len());
             if bytes > self.byte_limit() {
@@ -187,7 +187,11 @@ fn is_source(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == "cavo")
 }
 
-fn checked_source(root: &Path, path: &Path, buffered: bool) -> Result<PathBuf, String> {
+fn checked_source(
+    root: &Path,
+    path: &Path,
+    buffered: bool,
+) -> Result<(PathBuf, Option<u64>), String> {
     if !is_source(path) {
         return Err("package sources must use .cavo".into());
     }
@@ -204,16 +208,20 @@ fn checked_source(root: &Path, path: &Path, buffered: bool) -> Result<PathBuf, S
             }
             Ok(_) => {}
             Err(error) if buffered && error.kind() == ErrorKind::NotFound => {
-                return Ok(path.to_owned());
+                return Ok((path.to_owned(), None));
             }
             Err(error) => return Err(error.to_string()),
         }
     }
     let canonical = path.canonicalize().map_err(|e| e.to_string())?;
-    if !canonical.starts_with(root) || !canonical.is_file() {
-        return Err("package source is not a regular contained file".into());
-    }
-    Ok(canonical)
+    let size = canonical
+        .starts_with(root)
+        .then(|| canonical.metadata().ok())
+        .flatten()
+        .filter(fs::Metadata::is_file)
+        .ok_or("package source is not a regular contained file")?
+        .len();
+    Ok((canonical, Some(size)))
 }
 
 fn discover(root: &Path) -> Result<Vec<PathBuf>, String> {

@@ -63,6 +63,7 @@ pub(crate) fn module_root(
     Parser::new(file, tokens, symbols, &mut ast, diagnostics)
         .module_name()
         .ok()?
+        .0
         .first()
         .map(|name| name.symbol)
 }
@@ -98,7 +99,7 @@ enum BlockEntry {
 struct Parser<'a> {
     file: FileId,
     tokens: &'a [Token],
-    symbols: &'a Interner,
+    symbols: &'a mut Interner,
     position: usize,
     pending: Option<Token>,
     previous: Span,
@@ -1362,9 +1363,12 @@ impl<'a> Parser<'a> {
                 ..mode
             },
         )?;
-        if op == UnaryOp::Spawn && !matches!(self.ast.expr(operand).kind, ExprKind::Call { .. }) {
-            self.reject_spawn_operand(start, operand);
-            return Err(());
+        if op == UnaryOp::Spawn {
+            if !matches!(self.ast.expr(operand).kind, ExprKind::Call { .. }) {
+                self.reject_spawn_operand(start, operand);
+                return Err(());
+            }
+            self.symbols.reserve_capture_lifetimes();
         }
         Ok(self
             .ast

@@ -102,8 +102,8 @@ impl Stamp {
     }
 }
 
-/// A successful split native build checked the surrounding callers with opaque
-/// declarations, and checked every deferred body, including unused scalar templates.
+/// The native build checked source-level diagnostics in the surrounding
+/// package and its deferred bodies.
 pub(in crate::driver::incremental) fn seed_native<'a>(
     directory: &Path,
     graph: &'a Graph,

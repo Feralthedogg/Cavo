@@ -10,6 +10,7 @@ impl Emitter<'_, '_> {
         args: &[mir::Operand],
         destination: &mir::Place,
         normal: &str,
+        statements: &[mir::Statement],
     ) -> Result<(), Error> {
         let output = self.address(destination)?;
         if role == I::AtomicNew {
@@ -26,8 +27,10 @@ impl Emitter<'_, '_> {
             )?;
             self.ir
                 .line(format!("call void @cavo_rt_atomic_fence(i32 {order})"));
+        } else if let Some(orders) = self.inline_rmw_orders(role, args, statements) {
+            self.inline_rmw(role, args, &output, orders)?;
         } else {
-            self.atomic_rmw(role, args, &output)?;
+            self.guarded_rmw(role, args, &output)?;
         }
         self.ir.line(format!("br label %{normal}"));
         Ok(())
@@ -126,7 +129,90 @@ impl Emitter<'_, '_> {
         Ok((t, value))
     }
 
-    fn atomic_rmw(
+    fn inline_rmw_orders(
+        &self,
+        role: I,
+        args: &[mir::Operand],
+        statements: &[mir::Statement],
+    ) -> Option<[&'static str; 2]> {
+        if !self.module.inline_atomic_rmw {
+            return None;
+        }
+        let indices = crate::atomic::order_indices(role);
+        let success = self.literal_atomic_order(&args[indices[0]], statements)?;
+        let failure = match indices.get(1) {
+            Some(&index) => self.literal_atomic_order(&args[index], statements)?,
+            None => 0,
+        };
+        crate::atomic::order_valid(role, success, failure)
+            .then(|| [ORDERS[success], ORDERS[failure]])
+    }
+
+    fn literal_atomic_order(
+        &self,
+        operand: &mir::Operand,
+        statements: &[mir::Statement],
+    ) -> Option<usize> {
+        let (mir::Operand::Copy(place) | mir::Operand::Move(place)) = operand else {
+            return None;
+        };
+        if !place.projection.is_empty()
+            || self.core.locals[place.local].kind != mir::LocalKind::Temporary
+        {
+            return None;
+        }
+        // Checked order literals are lowered into fresh temporaries immediately
+        // before the call. Stop at any statement outside that sequence.
+        for statement in statements.iter().rev() {
+            match &statement.kind {
+                mir::StatementKind::StorageLive(local) if *local != place.local => {}
+                mir::StatementKind::Assign {
+                    destination,
+                    value: mir::Rvalue::Variant { definition, fields },
+                } if destination.projection.is_empty() && fields.is_empty() => {
+                    if destination.local == place.local {
+                        return crate::atomic::order_variant(&self.module.program.hir, *definition);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn inline_rmw(
+        &mut self,
+        role: I,
+        args: &[mir::Operand],
+        out: &place::Address,
+        [success, failure]: [&str; 2],
+    ) -> Result<(), Error> {
+        let (_, pointer) = self.scalar(&args[0])?;
+        let (t, value) = self.scalar(&args[1])?;
+        let llvm = self.module.scalar_type(t)?;
+        let alignment = self.module.layout(t)?.alignment;
+        let (instruction, _) = rmw_operation(role);
+        if role == I::AtomicCompareExchange {
+            let (_, desired) = self.scalar(&args[2])?;
+            let pair = self.ir.temp(format!(
+                "cmpxchg ptr {pointer}, {llvm} {value}, {llvm} {desired} {success} {failure}, align {alignment}"
+            ));
+            let old = self
+                .ir
+                .temp(format!("extractvalue {{ {llvm}, i1 }} {pair}, 0"));
+            let matched = self
+                .ir
+                .temp(format!("extractvalue {{ {llvm}, i1 }} {pair}, 1"));
+            self.atomic_result(out, t, &old, &matched)
+        } else {
+            let old = self.ir.temp(format!(
+                "atomicrmw {instruction} ptr {pointer}, {llvm} {value} {success}, align {alignment}"
+            ));
+            self.store_scalar(&out.pointer, t, &old)
+        }
+    }
+
+    fn guarded_rmw(
         &mut self,
         role: I,
         args: &[mir::Operand],
@@ -152,7 +238,7 @@ impl Emitter<'_, '_> {
         } else {
             "0".into()
         };
-        let op = rmw_opcode(role);
+        let (_, op) = rmw_operation(role);
         let bits = self.module.layout(t)?.size * 8;
         let name = format!("cavo_rt_atomic_rmw{bits}");
         self.module.runtime_import(
@@ -168,7 +254,9 @@ impl Emitter<'_, '_> {
             self.ir.temp(format!("trunc i64 {old} to {llvm}"))
         };
         if role == I::AtomicCompareExchange {
-            self.atomic_result(out, t, &old, &matched)
+            let flag = self.ir.temp(format!("load i8, ptr {matched}, align 1"));
+            let condition = self.ir.temp(format!("icmp ne i8 {flag}, 0"));
+            self.atomic_result(out, t, &old, &condition)
         } else {
             self.store_scalar(&out.pointer, t, &old)
         }
@@ -179,10 +267,8 @@ impl Emitter<'_, '_> {
         out: &place::Address,
         t: TyId,
         old: &str,
-        matched: &str,
+        condition: &str,
     ) -> Result<(), Error> {
-        let flag = self.ir.temp(format!("load i8, ptr {matched}, align 1"));
-        let condition = self.ir.temp(format!("icmp ne i8 {flag}, 0"));
         let ok = self.ir.fresh("atomic_matched");
         let err = self.ir.fresh("atomic_not_matched");
         let done = self.ir.fresh("atomic_compared");
@@ -201,16 +287,16 @@ impl Emitter<'_, '_> {
     }
 }
 
-// Stable private runtime ABI, matching enum atomic_operation in atomic.c.
-fn rmw_opcode(role: I) -> u32 {
+// LLVM operation and the private ABI opcode in enum atomic_operation (atomic.c).
+fn rmw_operation(role: I) -> (&'static str, u32) {
     match role {
-        I::AtomicSwap => 0,
-        I::AtomicFetchAdd => 1,
-        I::AtomicFetchSub => 2,
-        I::AtomicFetchAnd => 3,
-        I::AtomicFetchOr => 4,
-        I::AtomicFetchXor => 5,
-        I::AtomicCompareExchange => 6,
+        I::AtomicSwap => ("xchg", 0),
+        I::AtomicFetchAdd => ("add", 1),
+        I::AtomicFetchSub => ("sub", 2),
+        I::AtomicFetchAnd => ("and", 3),
+        I::AtomicFetchOr => ("or", 4),
+        I::AtomicFetchXor => ("xor", 5),
+        I::AtomicCompareExchange => ("cmpxchg", 6),
         _ => unreachable!("validated RMW role"),
     }
 }

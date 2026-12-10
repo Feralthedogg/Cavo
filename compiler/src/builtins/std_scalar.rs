@@ -37,6 +37,7 @@ pub enum ScalarOp {
     RotateRight,
     SwapBytes,
     Integer(Arithmetic, Overflow),
+    IntToFloat { signed: bool, bits: u16 },
     Float(FloatOp),
     ParseFloat,
 }
@@ -86,6 +87,22 @@ impl ScalarOp {
             "int_saturating_add" => Self::Integer(Add, Saturate),
             "int_saturating_sub" => Self::Integer(Sub, Saturate),
             "int_saturating_mul" => Self::Integer(Mul, Saturate),
+            "num_i64_to_f32" => Self::IntToFloat {
+                signed: true,
+                bits: 32,
+            },
+            "num_i64_to_f64" => Self::IntToFloat {
+                signed: true,
+                bits: 64,
+            },
+            "num_u64_to_f32" => Self::IntToFloat {
+                signed: false,
+                bits: 32,
+            },
+            "num_u64_to_f64" => Self::IntToFloat {
+                signed: false,
+                bits: 64,
+            },
             "num_parse_float" => Self::ParseFloat,
             name => Self::Float(FloatOp::parse(name.strip_prefix("math_")?)?),
         })
@@ -140,8 +157,13 @@ impl FloatOp {
             Self::Sqrt => Some("sqrt"),
             Self::Abs => Some("fabs"),
             Self::Fma => Some("fma"),
+            Self::Floor | Self::Ceil | Self::Round | Self::Trunc => Some(self.name()),
             _ => None,
         }
+    }
+
+    pub(crate) fn rounds(self) -> bool {
+        matches!(self, Self::Floor | Self::Ceil | Self::Round | Self::Trunc)
     }
 
     pub(crate) fn classifies(self) -> bool {
@@ -195,6 +217,10 @@ pub(crate) fn shape(types: &TypeContext, args: &[TyId], result: TyId, op: Scalar
                         Ty::Named { arguments, .. } if arguments == &[GenericArg::Type(*left)]),
                     _ => result == *left,
                 }
+        }
+        (ScalarOp::IntToFloat { signed, bits }, [word]) => {
+            matches!(types.get(*word), Ty::Integer { bits: 64, signed: actual } if *actual == signed)
+                && types.get(result) == &(Ty::Float { bits })
         }
         (ScalarOp::Float(operation), [first, ..]) => {
             matches!(types.get(*first), Ty::Float { bits: 32 | 64 })

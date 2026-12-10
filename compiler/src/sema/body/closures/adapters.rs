@@ -70,7 +70,7 @@ impl Body<'_, '_> {
             ast::Visibility::Private,
             None,
         );
-        self.inherit_closure_generics(owner, span);
+        self.inherit_closure_generics(owner, []);
         let placeholder = self.context.program.types.intern(Ty::Function {
             effects: Default::default(),
             parameters: Vec::new(),
@@ -103,16 +103,21 @@ impl Body<'_, '_> {
         let value = checker.call_resolved(target, &[], &[], Some(expected), span);
         let returned = checker.add_stmt(S::Return(Some(value)), span);
         checker.function.body.statements.push(returned);
-        let function = checker.finish_adapter(effects, span);
+        let owned = (requested == ClosureKind::FnOnce).then_some(environment);
+        let function = checker.finish_adapter(effects, owned, span);
         self.context.program.functions.push(function);
         owner
     }
 
     fn finish_adapter(
         mut self,
-        effects: crate::types::CallableEffects,
+        mut effects: crate::types::CallableEffects,
+        owned_environment: Option<TyId>,
         span: Span,
     ) -> hir::Function {
+        if let Some(ty) = owned_environment {
+            self.include_environment_drop(&mut effects, ty);
+        }
         let owner = self.definition;
         let parameters = self
             .function
@@ -131,6 +136,48 @@ impl Body<'_, '_> {
         self.function
     }
 
+    fn include_environment_drop(
+        &mut self,
+        effects: &mut crate::types::CallableEffects,
+        environment: TyId,
+    ) {
+        if effects.row.is_none() && effects.upper == crate::mir::effects::all_effects() {
+            return;
+        }
+        let Ty::Named { definition, .. } = self.type_kind(environment) else {
+            unreachable!("closure environment type");
+        };
+        let record = self.context.record_indices[definition.0 as usize].expect("closure record");
+        if self.context.program.records[record].fields.is_empty() {
+            return;
+        }
+        let properties = self.context.structural();
+        let cleanup = crate::mir::effects::drop_effect_row(
+            &mut self.context.program,
+            environment,
+            &properties,
+        );
+        if cleanup.fixed.is_empty() && cleanup.terms.is_empty() {
+            return;
+        }
+        if cleanup.terms.is_empty() && effects.row.is_none() {
+            effects.upper.extend(cleanup.fixed);
+            return;
+        }
+        let types = &mut self.context.program.types;
+        let mut row = effects.row.map_or_else(
+            || crate::types::EffectRow {
+                fixed: effects.upper.clone(),
+                ..Default::default()
+            },
+            |id| types.effect_row(id).clone(),
+        );
+        row.union(&cleanup);
+        let row = types.intern_effect_row(row);
+        effects.upper.extend(types.effect_upper(row));
+        effects.row = Some(row);
+    }
+
     fn adapter_effects(
         &mut self,
         entry: &Entry,
@@ -144,10 +191,16 @@ impl Body<'_, '_> {
             effects: entry.effects.clone(),
         });
         let signature = self.closure_substitute(signature, source, arguments, span);
-        match self.type_kind(signature) {
+        let mut effects = match self.type_kind(signature) {
             Ty::Function { effects, .. } => effects.clone(),
             _ => Default::default(),
+        };
+        // A forwarding call uses the source's declared bound. If that bound
+        // cannot omit the adapter's entry checkpoint, expose its effects here.
+        if !crate::mir::effects::cleanup_safe_bound(effects.bounded, &effects.upper) {
+            effects.include_checkpoint(&mut self.context.program.types);
         }
+        effects
     }
 
     fn register_adapter_contract(&mut self, owner: DefId, span: Span) {

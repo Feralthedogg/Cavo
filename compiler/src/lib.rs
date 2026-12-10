@@ -23,6 +23,9 @@ pub mod mono;
 pub mod native;
 mod obligations;
 pub mod packages;
+mod progress;
+#[doc(hidden)]
+pub mod reference;
 pub mod sema;
 pub mod source;
 pub mod stdlib;

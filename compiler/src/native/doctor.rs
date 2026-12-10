@@ -8,6 +8,7 @@ pub struct Doctor {
     pub target: String,
     pub sysroot: String,
     pub sdk: Option<PathBuf>,
+    pub sdk_version: Option<(&'static str, &'static str, &'static str)>,
     pub producer: Option<String>,
     pub verifier: Option<String>,
     pub effective_policy: &'static str,
@@ -65,6 +66,7 @@ pub(crate) fn diagnose_with_selector(
         target: tools.target,
         sysroot,
         sdk: sdk.as_ref().map(|sdk| sdk.root.clone()),
+        sdk_version: sdk.as_ref().map(|sdk| sdk.pin.version()),
         producer: sdk
             .as_ref()
             .and_then(|sdk| sdk.identities.get(sdk::NATIVE_PLUGIN).cloned()),

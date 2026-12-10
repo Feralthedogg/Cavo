@@ -1,5 +1,5 @@
 use super::*;
-use cavo_compiler::{contracts::SimdOperation as V, syntax::ast::BinaryOp as B};
+use crate::{contracts::SimdOperation as V, syntax::ast::BinaryOp as B};
 
 impl Machine<'_> {
     pub(super) fn simd(&mut self, operation: V, arguments: &[Value], ty: TyId) -> Result<Value> {

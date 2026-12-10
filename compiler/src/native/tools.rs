@@ -34,6 +34,7 @@ pub(super) struct Tools {
     pub selector: InstructionSelector,
     pub linker: Option<linker::Linker>,
     pub managed_libraries: Vec<PathBuf>,
+    pub progress: crate::progress::Progress,
 }
 
 impl Tools {
@@ -103,6 +104,7 @@ impl Tools {
             selector: InstructionSelector::Dag,
             linker: None,
             managed_libraries: Vec::new(),
+            progress: crate::progress::Progress::default(),
         })
     }
 
@@ -233,18 +235,52 @@ fn cache_environment() -> bool {
 
 fn native_object_tools(bin: &Path) -> bool {
     cfg!(unix)
-        && ["opt", "llc"].into_iter().all(|name| {
-            let mut magic = [0; 4];
-            std::fs::File::open(bin.join(executable(name)))
-                .and_then(|mut tool| tool.read_exact(&mut magic))
-                .is_ok()
-                && matches!(
-                    u32::from_be_bytes(magic),
-                    0x7f454c46 // ELF
-                        | 0xfeedfacf | 0xcffaedfe // Mach-O 64
-                        | 0xcafebabe | 0xcafebabf // Mach-O universal
-                )
-        })
+        && ["opt", "llc"]
+            .into_iter()
+            .all(|name| native_tool(bin, name))
+}
+
+fn native_tool(bin: &Path, name: &str) -> bool {
+    let mut magic = [0; 4];
+    std::fs::File::open(bin.join(executable(name)))
+        .and_then(|mut tool| tool.read_exact(&mut magic))
+        .is_ok()
+        && matches!(
+            u32::from_be_bytes(magic),
+            0x7f454c46 // ELF
+                | 0xfeedfacf | 0xcffaedfe // Mach-O 64
+                | 0xcafebabe | 0xcafebabf // Mach-O universal
+        )
+}
+
+fn stamp_search_path(bin: &Path, input: &mut String) {
+    use std::fmt::Write as _;
+
+    let path = std::env::var_os("PATH");
+    if !cfg!(unix) || !TOOL_NAMES.into_iter().all(|name| native_tool(bin, name)) {
+        let _ = writeln!(input, "PATH={path:?}");
+        return;
+    }
+
+    // A missing or empty directory supplies no programs. Preserve lookup
+    // order and the empty component, which denotes the current directory.
+    let search = path.as_ref().map(|path| {
+        std::env::split_paths(path)
+            .filter(|directory| searchable_directory(directory))
+            .collect::<Vec<_>>()
+    });
+    let _ = writeln!(input, "search-path={search:?}");
+}
+
+fn searchable_directory(directory: &Path) -> bool {
+    use std::io::ErrorKind;
+    if directory.as_os_str().is_empty() {
+        return true;
+    }
+    match std::fs::read_dir(directory) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(error) => !matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+    }
 }
 
 fn binary_identity(bin: &Path, include_path: bool) -> Option<Digest> {
@@ -254,7 +290,7 @@ fn binary_identity(bin: &Path, include_path: bool) -> Option<Digest> {
         stamp(&bin.join(executable(name)), &mut input)?;
     }
     if include_path {
-        let _ = writeln!(input, "PATH={:?}", std::env::var_os("PATH"));
+        stamp_search_path(bin, &mut input);
     }
     for key in [
         "DEVELOPER_DIR",

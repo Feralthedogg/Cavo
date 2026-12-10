@@ -1,9 +1,10 @@
 use super::*;
+use crate::sema::FieldShorthand;
 
 #[derive(Clone, Copy)]
 struct FieldPattern<'a> {
     source: &'a ast::Pattern,
-    shorthand: bool,
+    label: Span,
 }
 
 impl Body<'_, '_> {
@@ -77,10 +78,27 @@ impl Body<'_, '_> {
         };
         let selected = self.named_pattern_fields(&names, fields, *rest, depth, span);
         let types = self.variant_fields(subject.ty, variant);
+        self.variant_pattern_field_references(variant, &selected, &types);
         let fields = self.typed_pattern_fields(selected, types, depth, span);
         PatternKind::Variant {
             definition: variant,
             fields,
+        }
+    }
+
+    fn variant_pattern_field_references(
+        &mut self,
+        variant: DefId,
+        fields: &[Option<FieldPattern<'_>>],
+        types: &[TyId],
+    ) {
+        let Some(navigation) = &mut self.context.navigation else {
+            return;
+        };
+        for (index, (field, &ty)) in fields.iter().zip(types).enumerate() {
+            if let Some(field) = field {
+                navigation.reference_variant_field(variant, index, field.label, ty);
+            }
         }
     }
 
@@ -95,9 +113,14 @@ impl Body<'_, '_> {
             .into_iter()
             .zip(types)
             .map(|(source, ty)| match source {
-                Some(FieldPattern { source, shorthand }) => {
-                    self.pattern(source, Subject { ty, shorthand }, depth + 1)
-                }
+                Some(FieldPattern { source, label }) => self.pattern(
+                    source,
+                    Subject {
+                        ty,
+                        shorthand: label == source.span,
+                    },
+                    depth + 1,
+                ),
                 None => Pattern {
                     kind: PatternKind::Wildcard,
                     ty,
@@ -136,9 +159,10 @@ impl Body<'_, '_> {
             } else {
                 selected[index] = Some(FieldPattern {
                     source: pattern,
-                    shorthand: name.span == pattern.span,
+                    label: name.span,
                 });
-                self.context.field_shorthand(name.span, pattern.span);
+                self.context
+                    .field_shorthand(name.span, pattern.span, FieldShorthand::Pattern);
             }
         }
         if !rest && selected.iter().any(Option::is_none) {

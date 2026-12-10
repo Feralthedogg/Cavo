@@ -2,7 +2,7 @@ use super::{body::Emitter, place::Address, *};
 use crate::contracts::Intrinsic as I;
 
 const MUTEX_PROBES: u32 = 64;
-const MUTEX_POLL_MASK: u32 = 7;
+const MUTEX_PROBE_BATCH: u32 = 8;
 
 struct MutexLayout {
     payload: u64,
@@ -145,11 +145,14 @@ impl Emitter<'_, '_> {
             "llam_mutex_lock",
             "declare i32 @llam_mutex_lock(ptr)".into(),
         )?;
-        let remaining = self.mutex_retry_budget();
+        let park = self.ir.fresh("mutex_park");
         let attempt = self.ir.fresh("mutex_lock");
         let retry = self.ir.fresh("mutex_retry");
         let acquired = self.ir.fresh("mutex_acquired");
-        self.probe_mutex(&handle, &acquired, &attempt, cancel)?;
+        self.probe_mutex(&handle, &acquired, &park, cancel)?;
+        self.ir.start(&park);
+        let remaining = self.mutex_retry_budget();
+        self.ir.line(format!("br label %{attempt}"));
         self.ir.start(&attempt);
         let status = self
             .ir
@@ -178,12 +181,10 @@ impl Emitter<'_, '_> {
             "llam_mutex_trylock",
             "declare i32 @llam_mutex_trylock(ptr)".into(),
         )?;
-        self.module
-            .runtime_import("cavo_rt_task_poll", "declare i32 @cavo_rt_task_poll(ptr)")?;
         let entry = self.ir.label.clone();
         let probe = self.ir.fresh("mutex_probe");
         let missed = self.ir.fresh("mutex_probe_missed");
-        let poll_block = self.ir.fresh("mutex_probe_poll");
+        let backoff = self.ir.fresh("mutex_probe_backoff");
         let retry = self.ir.fresh("mutex_probe_retry");
         let next = self.ir.fresh("mutex_probes_left");
         self.ir.line(format!("br label %{probe}"));
@@ -199,23 +200,16 @@ impl Emitter<'_, '_> {
             .line(format!("br i1 {ok}, label %{acquired}, label %{missed}"));
         self.ir.start(&missed);
         self.ir.line(format!("%{next} = sub i32 {left}, 1"));
-        // Poll task cancellation every 8 misses (including the final miss at 0)
-        // to cut foreign-leaf overhead on briefly contended locks.
-        let stride = self.ir.temp(format!("and i32 %{next}, {MUTEX_POLL_MASK}"));
-        let poll_due = self.ir.temp(format!("icmp eq i32 {stride}, 0"));
-        self.ir.line(format!(
-            "br i1 {poll_due}, label %{poll_block}, label %{retry}"
-        ));
-        self.ir.start(&poll_block);
-        let status = self
-            .ir
-            .temp("call i32 @cavo_rt_task_poll(ptr %context)".into());
-        let cancelled = self.ir.temp(format!("icmp eq i32 {status}, 2"));
-        self.ir.line(format!(
-            "br i1 {cancelled}, label %{cancel}, label %{retry}"
-        ));
-        self.ir.start(&retry);
         let more = self.ir.temp(format!("icmp ne i32 %{next}, 0"));
+        let mask = MUTEX_PROBE_BATCH - 1;
+        let stride = self.ir.temp(format!("and i32 %{next}, {mask}"));
+        let batch_done = self.ir.temp(format!("icmp eq i32 {stride}, 0"));
+        self.ir.line(format!(
+            "br i1 {batch_done}, label %{backoff}, label %{retry}"
+        ));
+        self.ir.start(&backoff);
+        self.wait_probe_backoff(&more, &retry, cancel)?;
+        self.ir.start(&retry);
         self.ir
             .line(format!("br i1 {more}, label %{probe}, label %{park}"));
         Ok(())
@@ -342,9 +336,7 @@ impl Emitter<'_, '_> {
         self.ir.start(&failed);
         self.abort()?;
         self.ir.start(&yield_retry);
-        self.module
-            .declare("llam_yield", "declare void @llam_yield()".into())?;
-        self.ir.line("call void @llam_yield()".into());
+        self.yield_task()?;
         self.ir.line(format!("br label %{attempt}"));
         Ok(())
     }

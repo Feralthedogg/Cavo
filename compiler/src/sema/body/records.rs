@@ -1,6 +1,9 @@
 use super::*;
 mod named;
-use crate::types::{GenericArg, GenericParamKind};
+use crate::{
+    sema::FieldShorthand,
+    types::{GenericArg, GenericParamKind},
+};
 
 struct Construction {
     kind: Constructor,
@@ -329,33 +332,53 @@ impl Body<'_, '_> {
                 self.expression(value, None);
                 continue;
             };
-            if self.context.navigation.is_some()
-                && matches!(construction.kind, Constructor::Record)
-                && let Some(slot) = self.context.record_indices[construction.definition.0 as usize]
-            {
-                let field = self.context.program.records[slot].fields[index].span;
-                self.context.field_reference(name.span, field, ty);
-            }
-            self.context
-                .field_shorthand(name.span, self.context.ast.expr(value).span);
+            self.context.field_shorthand(
+                name.span,
+                self.context.ast.expr(value).span,
+                FieldShorthand::Initializer,
+            );
             let hint = self.record_hint(ty, construction, span);
             let value = self.expression(value, hint);
+            let value_ty = self.ty(value);
+            self.initializer_field_reference(
+                construction,
+                index,
+                name.span,
+                hint.unwrap_or(value_ty),
+            );
             let mut slots = generics::GenericSlots::new(
                 &mut construction.inferred,
                 &construction.fixed,
                 &mut effects,
             );
-            self.infer_generic_with(
-                ty,
-                self.ty(value),
-                construction.definition,
-                &mut slots,
-                1,
-                span,
-            );
+            self.infer_generic_with(ty, value_ty, construction.definition, &mut slots, 1, span);
             values.push((index as u32, value, ty));
         }
         values
+    }
+
+    fn initializer_field_reference(
+        &mut self,
+        construction: &Construction,
+        index: usize,
+        span: Span,
+        ty: TyId,
+    ) {
+        let Some(navigation) = &mut self.context.navigation else {
+            return;
+        };
+        match construction.kind {
+            Constructor::Record => {
+                if let Some(slot) = self.context.record_indices[construction.definition.0 as usize]
+                {
+                    let field = self.context.program.records[slot].fields[index].span;
+                    navigation.reference_field(span, field, ty);
+                }
+            }
+            Constructor::Variant(variant) => {
+                navigation.reference_variant_field(variant, index, span, ty)
+            }
+        }
     }
 
     fn record_hint(&mut self, ty: TyId, construction: &Construction, span: Span) -> Option<TyId> {

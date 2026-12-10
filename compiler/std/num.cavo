@@ -119,6 +119,18 @@ pub T saturating_sub<T: Integer>(T left, T right);
 @intrinsic(int_saturating_mul) @effects() @bounded
 pub T saturating_mul<T: Integer>(T left, T right);
 
+@intrinsic(num_i64_to_f32) @effects() @bounded
+pub f32 i64_to_f32(i64 value);
+
+@intrinsic(num_i64_to_f64) @effects() @bounded
+pub f64 i64_to_f64(i64 value);
+
+@intrinsic(num_u64_to_f32) @effects() @bounded
+pub f32 u64_to_f32(u64 value);
+
+@intrinsic(num_u64_to_f64) @effects() @bounded
+pub f64 u64_to_f64(u64 value);
+
 pub enum FloatParseError { Empty, Invalid(usize), Overflow, TooLong, Allocation }
 impl Copy for FloatParseError {}
 

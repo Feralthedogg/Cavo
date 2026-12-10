@@ -20,6 +20,7 @@ pub(crate) fn analyze(
     effects: &[FunctionEffects],
     permissions: &FramePermissions,
     previous: Option<(&Cache, &Reuse)>,
+    properties: Option<&Structural>,
 ) -> Result<(Cache, Vec<Diagnostic>, usize), AnalysisError> {
     let mut diagnostics = Vec::new();
     let mut cache = Cache::default();
@@ -27,8 +28,15 @@ pub(crate) fn analyze(
     if hir.tasks.scopes.is_empty() {
         return Ok((cache, diagnostics, checked));
     }
-    let properties = Structural::compute(hir);
-    let context = Frames::new(hir, &properties, symbols, effects, permissions);
+    let fresh;
+    let properties = match properties {
+        Some(properties) => properties,
+        None => {
+            fresh = Structural::compute(hir);
+            &fresh
+        }
+    };
+    let context = Frames::new(hir, properties, symbols, effects, permissions);
     for (index, body) in mir.functions.iter().enumerate() {
         let input = context.input(body);
         let current = match reuse(previous, index, &input) {

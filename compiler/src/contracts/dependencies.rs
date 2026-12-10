@@ -4,7 +4,10 @@
 use super::*;
 use crate::{
     external::{SummaryReport, SummaryStatus},
-    mir,
+    mir::{
+        self,
+        references::{BodyReferences, DispatchTargets, ProgramReferences},
+    },
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,6 +16,7 @@ pub(crate) fn collect(
     hir: &hir::Program,
     external: &[SummaryReport],
     properties: &crate::hir::properties::Properties,
+    references: Option<&ProgramReferences>,
 ) -> Result<BTreeMap<hir::DefId, BTreeSet<Trust>>, String> {
     let mut trust = hir.modular.assumptions.clone();
     if hir
@@ -41,10 +45,29 @@ pub(crate) fn collect(
         .map(|(i, f)| (f.definition, i))
         .collect();
     let mut drops = mir::borrow::summary::drops::Dependencies::new(hir, properties);
+    let scanned_dispatch;
+    let dispatch = match references {
+        Some(references) => &references.dispatch,
+        None => {
+            scanned_dispatch = DispatchTargets::collect(hir);
+            &scanned_dispatch
+        }
+    };
     let targets: Vec<_> = mir
         .functions
         .iter()
-        .map(|body| body_dependencies(body, hir, &mut drops))
+        .enumerate()
+        .map(|(index, body)| {
+            let scanned;
+            let references = match references {
+                Some(references) => &references.bodies[index],
+                None => {
+                    scanned = BodyReferences::collect(body);
+                    &scanned
+                }
+            };
+            body_dependencies(body, references, dispatch, &mut drops)
+        })
         .collect();
     let edges: Vec<Vec<_>> = targets
         .iter()
@@ -61,22 +84,20 @@ pub(crate) fn collect(
 
 fn body_dependencies(
     body: &mir::Body,
-    hir: &hir::Program,
+    references: &BodyReferences,
+    dispatch: &DispatchTargets,
     drops: &mut mir::borrow::summary::drops::Dependencies<'_>,
-) -> BTreeSet<hir::DefId> {
-    let mut targets = mir::borrow::summary::body_targets(body, hir);
-    targets.extend(drops.for_body(body));
-    for block in &body.blocks {
-        if let mir::Terminator::DynCall { trait_method, .. } = block.terminator {
-            targets.insert(trait_method);
-        }
-    }
-    targets
+) -> Vec<hir::DefId> {
+    let mut additional = drops.for_places(body, references.drop_places(body));
+    dispatch.add_targets(&references.dynamic_declarations, &mut additional);
+    // Trust also follows assumptions on the trait method's own declaration.
+    additional.extend(&references.dynamic_declarations);
+    references.functions.union(&additional).copied().collect()
 }
 
 fn propagate(
     mir: &mir::Program,
-    targets: &[BTreeSet<hir::DefId>],
+    targets: &[Vec<hir::DefId>],
     edges: &[Vec<usize>],
     trust: &mut BTreeMap<hir::DefId, BTreeSet<Trust>>,
 ) -> Result<(), String> {

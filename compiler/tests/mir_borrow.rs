@@ -25,6 +25,57 @@ fn report(source: &str) -> mir::borrow::Report {
 }
 
 #[test]
+fn recursive_scalar_field_updates_do_not_exhaust_the_origin_budget() {
+    let fields = (0..160)
+        .map(|index| format!("i32 field_{index};\n"))
+        .collect::<String>();
+    let updates = (0..160)
+        .map(|index| format!("if (step > {index}) {{ vm.field_{index} = step; }}\n"))
+        .collect::<String>();
+    let source = format!(
+        "struct Vm {{ {fields} }}
+        i32 right(&mut Vm vm, i32 step) {{
+            if (step == 0) {{ return vm.field_0; }}
+            return left(&mut *vm, step - 1);
+        }}
+        i32 left(&mut Vm vm, i32 step) {{
+            {updates}
+            if (step == 0) {{ return vm.field_0; }}
+            return right(&mut *vm, step - 1);
+        }}"
+    );
+    let checked = report(&source);
+    assert!(
+        checked
+            .functions
+            .iter()
+            .all(|body| body.verdict == Verdict::Established),
+        "{:?}",
+        checked
+            .functions
+            .iter()
+            .map(|body| &body.gaps)
+            .collect::<Vec<_>>(),
+    );
+
+    let conflict = report(&format!(
+        "{source}
+        i32 conflict(&mut Vm vm) {{
+            auto held = &vm.field_0;
+            auto changed = left(&mut *vm, 2);
+            return *held + changed;
+        }}"
+    ));
+    assert!(
+        conflict
+            .functions
+            .iter()
+            .flat_map(|body| &body.findings)
+            .any(|finding| finding.kind == FindingKind::Conflict)
+    );
+}
+
+#[test]
 fn checked_distinct_index_arguments_allow_two_live_element_borrows() {
     let source = "
         void update(&mut [i32] values, usize first, usize second) {

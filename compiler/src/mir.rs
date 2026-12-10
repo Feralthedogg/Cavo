@@ -9,6 +9,7 @@ mod analysis;
 mod dump;
 pub(crate) mod editor;
 mod lower;
+pub(crate) mod references;
 mod verify;
 
 pub mod borrow;
@@ -21,6 +22,7 @@ pub(crate) use analysis::{
     AnalysisError, BorrowCheck, BoundAnalysis, ReportLifetime, analyze, analyze_bound,
     analyze_for_frames, coverage_warnings,
 };
+pub(crate) use borrow::live::{LivenessHandoff, LivenessRecorder, LivenessSeed};
 pub use lower::{LowerError, lower};
 pub use verify::InvariantError;
 

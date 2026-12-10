@@ -231,6 +231,10 @@ impl Machine<'_> {
         if let Some(outcome) = self.terminal(&block.terminator, frame)? {
             return Ok(Step::Finish(outcome));
         }
+        let site = CallSite {
+            caller: body.definition,
+            block: source,
+        };
         let branch = match &block.terminator {
             mir::Terminator::Goto(_) | mir::Terminator::Poll { .. } => 0,
             mir::Terminator::Switch { condition, .. } => {
@@ -251,26 +255,25 @@ impl Machine<'_> {
                 arguments,
                 destination,
                 ..
-            } => self.call_branch(callee, arguments, destination, frame)?,
+            } => self.call_branch(callee, arguments, destination, site, frame)?,
             mir::Terminator::DynCall {
                 receiver,
                 trait_method,
                 arguments,
                 destination,
                 ..
-            } => self.dynamic_branch(receiver, *trait_method, arguments, destination, frame)?,
+            } => {
+                self.dynamic_branch(receiver, *trait_method, arguments, destination, site, frame)?
+            }
             mir::Terminator::IteratorNext {
                 iterator,
                 destination,
                 ..
             } => self.iterator_branch(*iterator, destination, frame)?,
-            mir::Terminator::Spawn { .. } => self.spawn_branch(&block.terminator, frame)?,
-            mir::Terminator::TaskDrain { registry, .. } => {
-                if self.drain(*registry, frame)? {
-                    0
-                } else {
-                    1
-                }
+            mir::Terminator::Spawn { .. } => self.spawn_branch(&block.terminator, site, frame)?,
+            mir::Terminator::TaskDrain { registry, exit, .. } => {
+                self.drain(*registry, *exit, frame)?;
+                0
             }
             _ => return Err(Error::Undefined("unelaborated cleanup reached execution")),
         };
@@ -336,6 +339,7 @@ impl Machine<'_> {
         callee: &mir::Operand,
         arguments: &[mir::Operand],
         destination: &mir::Place,
+        site: CallSite,
         frame: &mut Frame<'_>,
     ) -> Result<usize> {
         let callee = self.operand(callee, frame)?;
@@ -350,7 +354,7 @@ impl Machine<'_> {
         let outcome = if let Some(&role) = self.program.hir.contracts.intrinsics.get(&definition) {
             self.intrinsic(role, arguments, address.ty)?
         } else {
-            self.invoke(definition, arguments)?
+            self.invoke_at(definition, arguments, Some(site))?
         };
         self.call_outcome(outcome, &address)
     }
@@ -373,6 +377,7 @@ impl Machine<'_> {
         method: hir::DefId,
         arguments: &[mir::Operand],
         destination: &mir::Place,
+        site: CallSite,
         frame: &mut Frame<'_>,
     ) -> Result<usize> {
         let receiver = self.operand(receiver, frame)?;
@@ -404,7 +409,7 @@ impl Machine<'_> {
                 .map(|value| self.operand(value, frame))
                 .collect::<Result<Vec<_>>>()?,
         );
-        let outcome = self.invoke(definition, values)?;
+        let outcome = self.invoke_at(definition, values, Some(site))?;
         let destination = self.place(destination, frame)?;
         self.call_outcome(outcome, &destination)
     }

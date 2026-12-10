@@ -50,24 +50,24 @@ pub struct Contract {
     pub panic: Vec<ReferenceStore>,
     pub cancel: Vec<ReferenceStore>,
     pub explicit: bool,
+    /// The implementation uses the trait method's effect envelope.
+    pub(crate) inherited_effects: bool,
     pub affinity: bool,
     pub span: Span,
 }
 
 impl Contract {
+    pub(crate) fn memory_read_only(&self) -> bool {
+        self.writes
+            .as_ref()
+            .map_or_else(|| self.upper.is_empty(), Vec::is_empty)
+            && self.normal.is_empty()
+            && self.panic.is_empty()
+            && self.cancel.is_empty()
+    }
+
     pub(crate) fn cleanup_safe(&self) -> bool {
-        use Effect::*;
-        self.bounded
-            && self.upper.is_disjoint(&BTreeSet::from([
-                Poll,
-                AsyncPreempt,
-                Park,
-                Cancel,
-                Panic,
-                Allocate,
-                Block,
-                Thread,
-            ]))
+        crate::mir::effects::cleanup_safe_bound(self.bounded, &self.upper)
     }
     pub(crate) fn conservative(span: Span) -> Self {
         Self {
@@ -85,6 +85,7 @@ impl Contract {
             panic: Vec::new(),
             cancel: Vec::new(),
             explicit: false,
+            inherited_effects: false,
             affinity: false,
             span,
         }

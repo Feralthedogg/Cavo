@@ -222,8 +222,9 @@ impl Body<'_, '_> {
         explicit: &[ast::GenericArg],
         arguments: &[ast::ExprId],
         expected: Option<ExpectedType>,
-        span: Span,
+        site: CallSite,
     ) -> Option<ExprId> {
+        let span = site.span;
         let A::Field { base, name } = self.context.ast.expr(callee).kind else {
             return None;
         };
@@ -251,7 +252,7 @@ impl Body<'_, '_> {
                 generic_arguments: Vec::new(),
                 prelude: Vec::new(),
             };
-            return Some(self.call_resolved(target, explicit, arguments, expected, span));
+            return Some(self.call_resolved_at(target, explicit, arguments, expected, site));
         }
         let Some(selection) = self.unique_method(candidates, name) else {
             return Some(self.error_call(arguments, span));
@@ -789,29 +790,7 @@ impl Body<'_, '_> {
             return Some(self.add_expr(H::Error, TyId::ERROR, self.expr(value).span));
         }
         if mutable && !expected_mutable {
-            let span = self.expr(value).span;
-            let place = self.add_expr(
-                H::Unary {
-                    op: U::Dereference,
-                    operand: value,
-                },
-                inner,
-                span,
-            );
-            let region = self.context.program.types.fresh_region();
-            let ty = self.context.program.types.intern(Ty::Reference {
-                region,
-                mutable: false,
-                inner,
-            });
-            value = self.add_expr(
-                H::Unary {
-                    op: U::Borrow,
-                    operand: place,
-                },
-                ty,
-                span,
-            );
+            value = self.shared_reborrow(value, inner);
         }
         Some(self.make_dynamic(value, expected, &reference, inner, false))
     }

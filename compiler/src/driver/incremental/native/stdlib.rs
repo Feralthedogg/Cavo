@@ -318,7 +318,7 @@ fn lower(
     name: &str,
 ) -> Result<(crate::codegen::Artifact, BTreeSet<crate::hir::DefId>), String> {
     let started = Instant::now();
-    let mut program = mono::instantiate_linked(
+    let mut program = crate::codegen::PackageProgram::specialize(
         &provider.hir,
         &provider.roots,
         mono::Context {
@@ -326,8 +326,9 @@ fn lower(
             sources: &compilation.sources,
             external: &[],
         },
-        mono::Options::default(),
         &provider.image,
+        None,
+        provider.liveness.as_ref(),
     )
     .map_err(|error| super::source_error(compilation, error.span, &error))?;
     timing("mono", name, started.elapsed());

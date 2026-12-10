@@ -47,17 +47,39 @@ impl Emitter<'_, '_> {
             "declare ptr @llam_channel_create(i64)".into(),
         )?;
         self.module.runtime_import(
-            "cavo_rt_channel_wait_attach",
-            "declare ptr @cavo_rt_channel_wait_attach(ptr, i64, ptr, ptr)",
+            "cavo_rt_channel_wait_register",
+            "declare i32 @cavo_rt_channel_wait_register(ptr, i64, ptr, ptr, ptr)",
         )?;
-        let slot = self.ir.alloca(8, 8);
-        let candidate = self.ir.temp("call ptr @llam_channel_create(i64 1)".into());
-        let ticket = self.ir.temp(format!(
-            "call ptr @cavo_rt_channel_wait_attach(ptr {state}, i64 {observed}, ptr {candidate}, ptr {slot})"
-        ));
-        let channel = self.ir.temp(format!("load ptr, ptr {slot}, align 8"));
-        let unused = self.ir.fresh("coordination_unused_candidate");
+        let ticket_slot = self.ir.alloca(8, 8);
+        let channel_slot = self.ir.alloca(8, 8);
+        let register = |candidate: &str| {
+            format!(
+                "call i32 @cavo_rt_channel_wait_register(ptr {state}, i64 {observed}, ptr {candidate}, ptr {ticket_slot}, ptr {channel_slot})"
+            )
+        };
+        let allocate = self.ir.fresh("coordination_allocate_candidate");
         let registered = self.ir.fresh("coordination_attach_done");
+        let status = self.ir.temp(register("null"));
+        let needs_channel = self.ir.temp(format!("icmp ne i32 {status}, 0"));
+        self.ir.line(format!(
+            "br i1 {needs_channel}, label %{allocate}, label %{registered}"
+        ));
+        self.ir.start(&allocate);
+        let candidate = self.ir.temp("call ptr @llam_channel_create(i64 1)".into());
+        let status = self.ir.temp(register(&candidate));
+        let checked = self.ir.fresh("coordination_candidate_checked");
+        let failed = self.ir.fresh("coordination_candidate_failed");
+        let resolved = self.ir.temp(format!("icmp eq i32 {status}, 0"));
+        self.ir.line(format!(
+            "br i1 {resolved}, label %{checked}, label %{failed}"
+        ));
+        self.ir.start(&failed);
+        self.abort()?;
+        self.ir.start(&checked);
+        let channel = self
+            .ir
+            .temp(format!("load ptr, ptr {channel_slot}, align 8"));
+        let unused = self.ir.fresh("coordination_unused_candidate");
         let different = self.ir.temp(format!("icmp ne ptr {candidate}, {channel}"));
         let allocated = self.ir.temp(format!("icmp ne ptr {candidate}, null"));
         let distinct = self.ir.temp(format!("and i1 {allocated}, {different}"));
@@ -68,6 +90,12 @@ impl Emitter<'_, '_> {
         self.llam_status("llam_channel_destroy", &candidate)?;
         self.ir.line(format!("br label %{registered}"));
         self.ir.start(&registered);
+        let ticket = self
+            .ir
+            .temp(format!("load ptr, ptr {ticket_slot}, align 8"));
+        let channel = self
+            .ir
+            .temp(format!("load ptr, ptr {channel_slot}, align 8"));
         Ok((ticket, channel))
     }
 
@@ -77,21 +105,14 @@ impl Emitter<'_, '_> {
         channel: &str,
         labels: &[String],
     ) -> Result<(), Error> {
-        self.module.declare(
-            "llam_channel_recv_result",
-            "declare i32 @llam_channel_recv_result(ptr, ptr)".into(),
-        )?;
-        let value = self.ir.alloca(8, 8);
-        let status = self.ir.temp(format!(
-            "call i32 @llam_channel_recv_result(ptr {channel}, ptr {value})"
-        ));
-        // A closed channel carries the notification. Save errno before releasing
-        // the ticket, which may invoke further runtime calls.
-        let error = self.ir.temp("call i32 @cavo_rt_sys_errno()".into());
+        // A closed channel carries the notification. Keep its terminal code
+        // in the operation, since a portable task can resume on another M.
+        let (status, s) =
+            crate::codegen::channel::select_receive(self.module, &mut self.ir, channel, "-1")?;
         self.release_waiter(ticket)?;
-        let closed = crate::codegen::channel::closed(self.module, &mut self.ir, &error)?;
-        let failed = self.ir.temp(format!("icmp ne i32 {status}, 0"));
-        let notified = self.ir.temp(format!("and i1 {failed}, {closed}"));
+        let closed = crate::codegen::channel::closed(self.module, &mut self.ir, &s.error)?;
+        let selected = self.ir.temp(format!("icmp eq i32 {status}, 0"));
+        let notified = self.ir.temp(format!("and i1 {selected}, {closed}"));
         let unexpected = self.ir.fresh("coordination_interrupted");
         self.ir.line(format!(
             "br i1 {notified}, label %{}, label %{unexpected}",

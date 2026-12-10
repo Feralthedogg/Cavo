@@ -228,6 +228,10 @@ impl Context<'_> {
             pending.push((owner, arguments.to_vec(), span));
             return;
         }
+        if let Err(error) = self.prepare_effect_argument_bounds(owner, arguments) {
+            self.error(error.code, error.message, span);
+            return;
+        }
         if self
             .program
             .types

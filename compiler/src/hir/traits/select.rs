@@ -164,13 +164,7 @@ pub fn check_bounds(
     owner: DefId,
     arguments: &[GenericArg],
 ) -> Result<(), SelectionError> {
-    let mut checker = Bounds {
-        program,
-        active: HashSet::new(),
-        satisfied: HashSet::new(),
-        remaining: 4096,
-    };
-    checker.definition(owner, arguments, 0)
+    Bounds::new(program).definition(owner, arguments, 0)
 }
 
 /// Run speculative trait obligations on declaration HIR. Signature bounds,
@@ -197,24 +191,15 @@ pub fn require_trait(
     target: TyId,
     reference: &TraitRef,
 ) -> Result<(), SelectionError> {
-    Bounds {
-        program,
-        active: HashSet::new(),
-        satisfied: HashSet::new(),
-        remaining: 4096,
-    }
-    .obligation(target, reference.clone(), 0)
+    Bounds::new(program).obligation(target, reference.clone(), 0)
 }
 
 pub(super) fn copy(program: &mut Program, target: TyId) -> bool {
-    Bounds {
-        program,
-        active: HashSet::new(),
-        satisfied: HashSet::new(),
-        remaining: 4096,
-    }
-    .copy_type(target, 0)
-    .is_ok()
+    Bounds::new(program).copy_type(target, 0).is_ok()
+}
+
+pub(super) fn assumes_copy(program: &mut Program, target: TyId) -> bool {
+    Bounds::new(program).assumed_copy(target).unwrap_or(false)
 }
 
 pub fn supertraits(
@@ -261,9 +246,20 @@ struct Bounds<'a> {
     program: &'a mut Program,
     active: HashSet<(TyId, TraitRef)>,
     satisfied: HashSet<(TyId, TraitRef)>,
+    transfer: crate::tasks::transfer::Bounds,
     remaining: usize,
 }
-impl Bounds<'_> {
+impl<'a> Bounds<'a> {
+    fn new(program: &'a mut Program) -> Self {
+        Self {
+            program,
+            active: HashSet::new(),
+            satisfied: HashSet::new(),
+            transfer: Default::default(),
+            remaining: 4096,
+        }
+    }
+
     fn definition(
         &mut self,
         owner: DefId,
@@ -356,6 +352,9 @@ impl Bounds<'_> {
         if self.assumed(target, &required)? {
             return Ok(());
         }
+        if let Some(projected) = self.project_associated(target, depth)? {
+            return self.obligation(projected, required, depth + 1);
+        }
         if self.program.traits.iter().any(|trait_| {
             trait_.definition == required.definition
                 && trait_.language_item == Some(LanguageItem::Copy)
@@ -373,7 +372,8 @@ impl Bounds<'_> {
             .and_then(|trait_| trait_.language_item)
             .and_then(crate::tasks::transfer::Property::from_role);
         if let Some(property) = property {
-            crate::tasks::transfer::check_bound(self.program, target, property)
+            self.transfer
+                .check(self.program, target, property)
                 .map_err(|message| error(&message.to_string()))?;
             return self.parents(target, &required, depth + 1);
         }
@@ -426,6 +426,9 @@ impl Bounds<'_> {
                 if self.assumed_copy(target)? {
                     return Ok(());
                 }
+                if let Some(projected) = self.project_associated(target, depth)? {
+                    return self.copy_type(projected, depth + 1);
+                }
                 if crate::tasks::task_arguments(self.program, target).is_some()
                     || has_drop(self.program, target)
                 {
@@ -451,6 +454,29 @@ impl Bounds<'_> {
             }
             _ => Err(error("type has no permission to copy its value")),
         }
+    }
+
+    fn project_associated(
+        &mut self,
+        target: TyId,
+        depth: usize,
+    ) -> Result<Option<TyId>, SelectionError> {
+        let Ty::Named {
+            definition,
+            arguments,
+        } = self.program.types.get(target)
+        else {
+            return Ok(None);
+        };
+        let member = *definition;
+        let Some(selected) = super::associated::select(self.program, member, arguments)? else {
+            return Ok(None);
+        };
+        let arguments = arguments.clone();
+        self.definition(selected.owner, &selected.arguments, depth + 1)?;
+        selected
+            .instantiate(self.program, member, &arguments)
+            .map(Some)
     }
 
     fn implementation(

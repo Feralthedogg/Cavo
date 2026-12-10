@@ -7,18 +7,20 @@ enum Section {
 }
 
 impl Parser<'_> {
-    pub(super) fn module_name(&mut self) -> Parsed<Vec<Name>> {
+    pub(super) fn module_name(&mut self) -> Parsed<(Vec<Name>, Option<Span>)> {
         if self.eat_kw(K::Module) {
-            self.module_path()
+            let start = self.previous;
+            let name = self.module_path()?;
+            Ok((name, Some(self.span_from(start))))
         } else {
-            Ok(Vec::new())
+            Ok((Vec::new(), None))
         }
     }
 
     pub(super) fn module(&mut self) {
-        let name = self.module_name().unwrap_or_else(|()| {
+        let (name, declaration) = self.module_name().unwrap_or_else(|()| {
             self.recover(false);
-            Vec::new()
+            (Vec::new(), None)
         });
         let mut imports = Vec::new();
         let mut items = Vec::new();
@@ -53,6 +55,7 @@ impl Parser<'_> {
         self.ast.modules.push(Module {
             file: self.file,
             name,
+            declaration,
             imports,
             items,
         });

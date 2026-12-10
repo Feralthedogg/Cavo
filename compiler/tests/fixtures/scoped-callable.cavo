@@ -1,0 +1,28 @@
+type Worker = for<'a> fn(&'a mut i32) -> &'a mut i32;
+
+&'a mut i32 increment<'a>(&'a mut i32 value) {
+    *value += 1;
+    return &mut *value;
+}
+
+i32 run(Worker worker) {
+    i32 value = 40;
+    bool admitted = true;
+    scope {
+        match (spawn worker(&mut value)) {
+            .Ok(child) => match (child.join()) {
+                .Ok(joined) => { *joined += 1; },
+                .Err(_) => { return 91; },
+            },
+            .Err(failed) => {
+                admitted = false;
+                auto joined = (move failed.capture)();
+                *joined += 1;
+            },
+        }
+    }
+    if (value != 42) { return 92; }
+    return if (admitted) { 0 } else { 81 };
+}
+
+i32 main() { return run(increment); }

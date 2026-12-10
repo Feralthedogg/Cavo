@@ -28,11 +28,9 @@ impl Emitter<'_, '_> {
                 value, destination, ..
             } => self.checked(value, destination, &labels[0], &labels[1])?,
             mir::Terminator::Bounds { base, index, .. } => self.bounds(base, *index, &labels)?,
-            mir::Terminator::Call { .. } | mir::Terminator::DynCall { .. } => self.call(
-                &self.core.blocks[source].terminator,
-                &labels,
-                self.core.blocks[source].span,
-            )?,
+            mir::Terminator::Call { .. } | mir::Terminator::DynCall { .. } => {
+                self.call(&self.core.blocks[source], &labels)?;
+            }
             mir::Terminator::IteratorNext {
                 iterator,
                 destination,
@@ -127,12 +125,8 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    fn call(
-        &mut self,
-        terminator: &mir::Terminator,
-        labels: &[String],
-        span: Span,
-    ) -> Result<(), Error> {
+    fn call(&mut self, block: &mir::Block, labels: &[String]) -> Result<(), Error> {
+        let terminator = &block.terminator;
         let mir::Terminator::Call {
             callee,
             arguments,
@@ -145,7 +139,7 @@ impl Emitter<'_, '_> {
         };
         if let mir::Operand::Function { definition, .. } = callee {
             if let Some(&role) = self.module.program.hir.contracts.intrinsics.get(definition) {
-                return self.intrinsic(role, arguments, destination, labels, span);
+                return self.intrinsic(role, arguments, destination, labels, block);
             }
             if let Some(name) = self
                 .module

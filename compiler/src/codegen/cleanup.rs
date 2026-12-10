@@ -219,7 +219,7 @@ impl GlueEmitter<'_, '_> {
             });
         }
         let control = self.ir.temp(format!("load ptr, ptr {pointer}, align 1"));
-        let handle = channel::handle(self.module, &mut self.ir, &control)?;
+        let handle = channel::handle(&mut self.ir, &control);
         self.module.runtime_import(
             "cavo_rt_channel_close_role",
             "declare i32 @cavo_rt_channel_close_role(ptr, i32)",
@@ -269,8 +269,8 @@ impl GlueEmitter<'_, '_> {
         // Last endpoint implies no borrowed public operations remain. Closing
         // was acknowledged before total release; scan returns data or EOF even
         // during cleanup cancellation, without parking or publishing waiters.
-        let s = channel::select_one(self.module, &mut self.ir, handle, None, "0")?;
-        let valid = self.ir.temp(format!("icmp eq i32 {}, 0", s.status));
+        let (status, s) = channel::select_receive(self.module, &mut self.ir, handle, "0")?;
+        let valid = self.ir.temp(format!("icmp eq i32 {status}, 0"));
         channel::require(self.module, &mut self.ir, &valid)?;
         let eof = channel::closed(self.module, &mut self.ir, &s.error)?;
         self.ir
@@ -278,12 +278,18 @@ impl GlueEmitter<'_, '_> {
         self.ir.start(&item);
         let valid = self.ir.temp(format!("icmp eq i32 {}, 0", s.error));
         channel::require(self.module, &mut self.ir, &valid)?;
-        self.call(element, &s.value)?;
-        self.require_cleanup_success()?;
-        self.module
-            .runtime_import("cavo_rt_free", "declare void @cavo_rt_free(ptr)")?;
-        self.ir
-            .line(format!("call void @cavo_rt_free(ptr {})", s.value));
+        let ty = self.module.program.analysis.drops.glue[element.0 as usize].ty;
+        if matches!(
+            channel::Payload::for_type(self.module, ty),
+            channel::Payload::Envelope(_)
+        ) {
+            self.call(element, &s.value)?;
+            self.require_cleanup_success()?;
+            self.module
+                .runtime_import("cavo_rt_free", "declare void @cavo_rt_free(ptr)")?;
+            self.ir
+                .line(format!("call void @cavo_rt_free(ptr {})", s.value));
+        }
         self.ir.line(format!("br label %{scan}"));
         self.ir.start(&done);
         Ok(())

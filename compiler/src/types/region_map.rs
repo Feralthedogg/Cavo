@@ -15,10 +15,19 @@ pub(super) fn map_constant(
 ) -> Option<ConstId> {
     Mapper::new(types, map).constant(id, 0)
 }
+
+pub(super) fn map_arguments(
+    types: &mut TypeContext,
+    arguments: Vec<GenericArg>,
+    map: &mut impl FnMut(Region, u16) -> Region,
+) -> Option<Vec<GenericArg>> {
+    Mapper::new(types, map).arguments(arguments, 0)
+}
+
 struct Mapper<'a, F> {
     types: &'a mut TypeContext,
     map: &'a mut F,
-    types_memo: HashMap<(TyId, u16), TyId>,
+    types_memo: RewriteMemo<(TyId, u16), TyId>,
     const_memo: HashMap<(ConstId, u16), ConstId>,
     remaining: usize,
 }
@@ -27,13 +36,13 @@ impl<'a, F: FnMut(Region, u16) -> Region> Mapper<'a, F> {
         Self {
             types,
             map,
-            types_memo: HashMap::new(),
+            types_memo: RewriteMemo::default(),
             const_memo: HashMap::new(),
             remaining: 4096,
         }
     }
     fn ty(&mut self, ty: TyId, depth: u16) -> Option<TyId> {
-        if let Some(&id) = self.types_memo.get(&(ty, depth)) {
+        if let Some(id) = self.types_memo.get((ty, depth)) {
             return Some(id);
         }
         self.remaining = self.remaining.checked_sub(1)?;
@@ -42,7 +51,7 @@ impl<'a, F: FnMut(Region, u16) -> Region> Mapper<'a, F> {
         }
         let value = self.types.get(ty).clone();
         let value = self.shape(value, depth)?;
-        let id = self.types.intern(value);
+        let id = self.types.intern_rewrite(ty, value);
         self.types_memo.insert((ty, depth), id);
         Some(id)
     }

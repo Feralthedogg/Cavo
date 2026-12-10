@@ -212,8 +212,7 @@ impl Context<'_> {
         let target = if path.len() == 1 {
             self.lookup(module, path)
         } else {
-            self.qualified_module(module, &path[..path.len() - 1])
-                .and_then(|target| self.module_lookup.definition(target, path.last()?.symbol))
+            self.qualified_member(module, path).flatten()
         };
         let problem = match target {
             None => "unknown effect name",

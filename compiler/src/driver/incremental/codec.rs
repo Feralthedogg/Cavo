@@ -11,6 +11,9 @@ const MAX_RAW: usize = 8 * 1024 * 1024;
 pub(super) const MAX_FILE: usize = MAX_RAW + 140;
 const MATCH_BYTES: usize = 4;
 const TABLE_BITS: u32 = 12;
+const PACKED: u8 = 1;
+const SOURCE_KEY: u8 = 2;
+const SOURCE_CHECKED: u8 = 4;
 
 pub(super) struct Record {
     pub(crate) interface: Digest,
@@ -23,13 +26,19 @@ impl Record {
         Self::validated(bytes)
     }
 
-    pub fn for_check(bytes: Vec<u8>, key: Digest) -> Option<Self> {
-        if bytes.get(5..37)? != key.0
-            && !(matches!(bytes.get(101), Some(2 | 3)) && bytes.get(102..134)? == key.0)
+    pub fn for_source_key(bytes: Vec<u8>, key: Digest) -> Option<Self> {
+        let flags = *bytes.get(101)?;
+        if bytes.get(5..37)? != key.0 && !(flags & SOURCE_KEY != 0 && bytes.get(102..134)? == key.0)
         {
             return None;
         }
         Self::validated(bytes)
+    }
+
+    pub fn source_check_clean(&self) -> bool {
+        self.bytes
+            .get(101)
+            .is_some_and(|flags| flags & SOURCE_CHECKED != 0)
     }
 
     fn validated(bytes: Vec<u8>) -> Option<Self> {
@@ -45,13 +54,14 @@ impl Record {
     }
 
     pub fn write(key: Digest, interface: &CheckedInterface) -> Option<Vec<u8>> {
-        Self::write_with_source(key, interface, None)
+        Self::write_with_source(key, interface, None, true)
     }
 
     pub fn write_with_source(
         key: Digest,
         interface: &CheckedInterface,
         source: Option<Digest>,
+        source_check_clean: bool,
     ) -> Option<Vec<u8>> {
         let mut raw = Vec::new();
         put_number(&mut raw, interface.headers.len() as u32);
@@ -76,7 +86,17 @@ impl Record {
         bytes.extend_from_slice(&key.0);
         bytes.extend_from_slice(&[0; 32]);
         bytes.extend_from_slice(&interface.digest.0);
-        bytes.push(u8::from(packed.is_some()) | (u8::from(source.is_some()) << 1));
+        let mut flags = 0;
+        if packed.is_some() {
+            flags |= PACKED;
+        }
+        if source.is_some() {
+            flags |= SOURCE_KEY;
+        }
+        if source_check_clean {
+            flags |= SOURCE_CHECKED;
+        }
+        bytes.push(flags);
         if let Some(source) = source {
             bytes.extend_from_slice(&source.0);
         }
@@ -89,8 +109,11 @@ impl Record {
 
     pub fn decode(&self, namespace: &str) -> Option<CheckedInterface> {
         let mut payload = Input(&self.bytes[101..]);
-        let format = payload.take(1)?[0];
-        if matches!(format, 2 | 3) {
+        let flags = payload.take(1)?[0];
+        if flags & !(PACKED | SOURCE_KEY | SOURCE_CHECKED) != 0 {
+            return None;
+        }
+        if flags & SOURCE_KEY != 0 {
             payload.take(32)?;
         }
         let length = payload.number()? as usize;
@@ -98,9 +121,9 @@ impl Record {
             return None;
         }
         let decoded;
-        let raw = match format {
-            0 | 2 if payload.0.len() == length => payload.0,
-            1 | 3 => {
+        let raw = match flags & PACKED {
+            0 if payload.0.len() == length => payload.0,
+            PACKED => {
                 decoded = decompress(payload.0, length)?;
                 &decoded
             }
@@ -190,7 +213,7 @@ fn put_text(output: &mut Vec<u8>, text: &str) {
     output.extend_from_slice(text.as_bytes());
 }
 
-fn compress(bytes: &[u8]) -> Vec<u8> {
+pub(super) fn compress(bytes: &[u8]) -> Vec<u8> {
     let mut table = [u32::MAX; 1 << TABLE_BITS];
     let mut packed = Vec::with_capacity(bytes.len() / 2);
     let mut start = 0;
@@ -250,7 +273,7 @@ fn length(input: &mut Input<'_>, short: usize) -> Option<usize> {
     Some(length)
 }
 
-fn decompress(bytes: &[u8], expected: usize) -> Option<Vec<u8>> {
+pub(super) fn decompress(bytes: &[u8], expected: usize) -> Option<Vec<u8>> {
     let mut input = Input(bytes);
     let mut output = Vec::with_capacity(expected);
     loop {

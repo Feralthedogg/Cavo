@@ -42,23 +42,21 @@ pub(in crate::driver) fn check(
     let receipt = RootCheck::new(&directory, graph);
     let whole_key = whole_key(graph, options.no_std);
     if let Some(mir) = receipt.replay_graph(whole_key, graph, error)? {
+        options.progress.phase("Reusing cached check");
         success(graph, mir, output)?;
         return Ok(Some(0));
     }
-    let standard = if options.no_std {
-        Vec::new()
-    } else {
-        super::native::stdlib::source_interfaces(&directory, root)
-    };
+    let standard = OnceLock::new();
     let mut checker = Checker {
         graph,
+        project: root,
         directory: &directory,
         no_std: options.no_std,
         standard: &standard,
         ready: &[],
     };
     let started = Instant::now();
-    let ready = match checker.packages() {
+    let ready = match checker.packages(&options.progress) {
         Ok(ready) => ready,
         Err(index) => {
             if trace() {
@@ -90,7 +88,8 @@ pub(in crate::driver) fn check(
             )?;
         }
     }
-    let Some(mir) = checker.root(&receipt, error)? else {
+    options.progress.phase("Checking root package");
+    let Some(mir) = checker.root(&receipt, whole_key, error)? else {
         return receipt
             .compile_full(whole_key, options, graph, output, error)
             .map(Some);
@@ -121,9 +120,9 @@ impl RootCheck {
     }
 
     fn read(&self, key: Digest) -> Option<bool> {
-        let bytes = read(&self.path, CheckReceipt::HEADER)?;
+        let bytes = read(&self.path, CheckReceipt::SCOPED_BYTES)?;
         let receipt = CheckReceipt::decode(&bytes)?;
-        (receipt.key == key).then_some(receipt.mir)
+        (receipt.scoped_key.unwrap_or(receipt.key) == key).then_some(receipt.mir)
     }
 
     fn replay_graph(
@@ -151,8 +150,8 @@ impl RootCheck {
         Ok(Some(receipt.mir))
     }
 
-    fn write(&self, key: Digest, mir: bool) {
-        CheckReceipt::write(&self.path, key, mir, "");
+    fn write_clean(&self, key: Digest, mir: bool, scoped_key: Option<Digest>) {
+        CheckReceipt::write_clean(&self.path, key, mir, scoped_key);
     }
 
     fn compile_full(
@@ -183,15 +182,11 @@ impl RootCheck {
     }
 
     fn write_with_warnings(&self, key: Digest, graph: &Graph, mir: bool, warnings: &str) {
-        if warnings.len() > CheckReceipt::MAX_WARNINGS {
-            return;
-        }
-        let key = if warnings.is_empty() {
-            key
+        if warnings.is_empty() {
+            self.write_clean(key, mir, None);
         } else {
-            warning_key(graph, key)
-        };
-        CheckReceipt::write(&self.path, key, mir, warnings);
+            CheckReceipt::write_warnings(&self.path, warning_key(graph, key), mir, warnings);
+        }
     }
 }
 
@@ -199,7 +194,7 @@ fn whole_key(graph: &Graph, no_std: bool) -> Digest {
     let flag = [u8::from(!no_std)];
     let mut fields = graph_fields(graph);
     fields.push(&flag);
-    identity("cavo.checked.graph.v1", &fields)
+    identity("cavo.checked.graph.v2", &fields)
 }
 
 // The rendered diagnostics include the original absolute paths.
@@ -215,20 +210,25 @@ pub(in crate::driver) fn warning_key(graph: &Graph, key: Digest) -> Digest {
     identity("cavo.checked.graph.warnings.v1", &fields)
 }
 
-/// Every package and deferred root template has passed the warning-free
-/// native check by this point. This receipt is for this exact source graph.
-pub(in crate::driver) fn record_native_check(directory: &Path, graph: &Graph, no_std: bool) {
+/// The caller has checked source-level diagnostics in every native unit.
+pub(super) fn record_native_check(directory: &Path, graph: &Graph, no_std: bool) {
     let receipt = RootCheck::new(directory, graph);
     let key = whole_key(graph, no_std);
     let existing = read(&receipt.path, CheckReceipt::MAX_BYTES);
-    if existing
-        .as_deref()
-        .and_then(CheckReceipt::decode)
-        .is_some_and(|cached| !cached.warnings.is_empty() && cached.key == warning_key(graph, key))
-    {
+    let cached = existing.as_deref().and_then(CheckReceipt::decode);
+    if cached.as_ref().is_some_and(|cached| {
+        if cached.warnings.is_empty() {
+            cached.mir && cached.key == key
+        } else {
+            cached.key == warning_key(graph, key)
+        }
+    }) {
         return;
     }
-    receipt.write(key, true);
+    let scoped_key = cached
+        .filter(|cached| cached.mir)
+        .and_then(|cached| cached.scoped_key);
+    receipt.write_clean(key, true, scoped_key);
 }
 
 pub(super) fn write_owned(path: &Path, bytes: &[u8], magic: &[u8]) -> bool {
@@ -266,9 +266,10 @@ impl Checked {
 #[derive(Clone, Copy)]
 struct Checker<'a> {
     graph: &'a Graph,
+    project: &'a Path,
     directory: &'a Path,
     no_std: bool,
-    standard: &'a [Interface],
+    standard: &'a OnceLock<Vec<Interface>>,
     ready: &'a [Option<Checked>],
 }
 
@@ -279,7 +280,10 @@ impl Checker<'_> {
             .expect("checked package dependency")
     }
 
-    fn packages(&self) -> Result<Vec<Option<Checked>>, usize> {
+    fn packages(
+        &self,
+        progress: &crate::progress::Progress,
+    ) -> Result<Vec<Option<Checked>>, usize> {
         let edges: Vec<Vec<_>> = self.graph.packages[..self.graph.root]
             .iter()
             .map(|p| p.dependencies.values().copied().collect())
@@ -287,6 +291,7 @@ impl Checker<'_> {
         if edges.is_empty() {
             return Ok(Vec::new());
         }
+        let batch = progress.batch("Checking dependencies", edges.len());
         let packages =
             super::native::schedule::run(&edges, super::workers(edges.len()), |index, ready| {
                 let started = Instant::now();
@@ -296,36 +301,40 @@ impl Checker<'_> {
                     &self.graph.packages[index].manifest.name,
                     started.elapsed(),
                 );
+                if let Ok(entry) = &result {
+                    batch.completed(entry.record.is_some());
+                }
                 result
             })?;
         Ok(packages.into_iter().map(Some).collect())
     }
 
-    fn root(&self, receipt: &RootCheck, error: &mut dyn Write) -> io::Result<Option<bool>> {
+    fn root(
+        &self,
+        receipt: &RootCheck,
+        whole_key: Digest,
+        error: &mut dyn Write,
+    ) -> io::Result<Option<bool>> {
         let package = &self.graph.packages[self.graph.root];
         let dependencies = self.dependencies(package);
         let key = self.key(package, &dependencies);
         let cached = receipt.read(key);
         let mir = if let Some(mir) = cached {
+            receipt.write_clean(whole_key, mir, Some(key));
             mir
         } else if let Some(warnings) = functions::check(self, &dependencies, error) {
             if warnings.is_empty() {
-                receipt.write(key, true);
+                receipt.write_clean(whole_key, true, Some(key));
             } else {
                 error.write_all(warnings.as_bytes())?;
-                receipt.write_with_warnings(
-                    whole_key(self.graph, self.no_std),
-                    self.graph,
-                    true,
-                    &warnings,
-                );
+                receipt.write_with_warnings(whole_key, self.graph, true, &warnings);
             }
             true
         } else {
             let Some(compilation) = self.check_root(&dependencies, error) else {
                 return Ok(None);
             };
-            self.record_root_check(receipt, key, &compilation, error)?
+            self.record_root_check(receipt, whole_key, key, &compilation, error)?
         };
         if trace() {
             let outcome = if cached.is_some() { "hit" } else { "checked" };
@@ -348,15 +357,25 @@ impl Checker<'_> {
             .join(format!("{}.native.cavi", package.namespace));
         // Native interfaces can retain image-owned implementations. When both
         // views match, the last split build certified callers against this view.
-        let record = [&native_path, &path]
-            .into_iter()
-            .find_map(|path| read(path, MAX_FILE).and_then(|bytes| Record::for_check(bytes, key)));
-        if let Some(record) = record {
-            return Some(Checked {
-                digest: record.interface,
-                record: Some(record),
-                interface: OnceLock::new(),
-            });
+        let mut requires_full_check = false;
+        for candidate in [&native_path, &path] {
+            let Some(record) =
+                read(candidate, MAX_FILE).and_then(|bytes| Record::for_source_key(bytes, key))
+            else {
+                continue;
+            };
+            if record.source_check_clean() {
+                return Some(Checked {
+                    digest: record.interface,
+                    record: Some(record),
+                    interface: OnceLock::new(),
+                });
+            }
+            requires_full_check = true;
+        }
+        if requires_full_check {
+            // The whole-source check will render the package's diagnostics.
+            return None;
         }
         let interface = self.compile(index, &dependencies)?;
         if let Some(bytes) = Record::write(key, &interface) {
@@ -444,18 +463,19 @@ impl Checker<'_> {
     fn record_root_check(
         &self,
         receipt: &RootCheck,
-        key: Digest,
+        whole_key: Digest,
+        scoped_key: Digest,
         compilation: &Compilation,
         error: &mut dyn Write,
     ) -> io::Result<bool> {
         let mir = compilation.mir_analysis.is_some();
         if compilation.warnings.is_empty() {
-            receipt.write(key, mir);
+            receipt.write_clean(whole_key, mir, Some(scoped_key));
         } else {
             for warning in &compilation.warnings {
                 error.write_all(warning.render(&compilation.sources).as_bytes())?;
             }
-            receipt.write_full(whole_key(self.graph, self.no_std), self.graph, compilation);
+            receipt.write_full(whole_key, self.graph, compilation);
         }
         Ok(mir)
     }
@@ -468,7 +488,12 @@ impl Checker<'_> {
         let mut compilation = if self.no_std {
             Compilation::default()
         } else {
-            Compilation::with_interfaces(self.standard.iter().cloned())
+            // A source receipt hit never needs to read the SDK. Misses among
+            // parallel packages share the same standard interfaces.
+            let standard = self.standard.get_or_init(|| {
+                super::native::stdlib::source_interfaces(self.directory, self.project)
+            });
+            Compilation::with_interfaces(standard.iter().cloned())
         };
         for &dependency in dependencies {
             let package = &self.graph.packages[dependency];

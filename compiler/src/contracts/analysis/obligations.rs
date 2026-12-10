@@ -1026,7 +1026,7 @@ impl Engine<'_> {
     fn alias_permission(&self, pointer: &Pointer, write: bool, state: &State) -> Truth {
         let live = &self.context.liveness.before[self.block][self.statement];
         let mut result = Truth::Yes;
-        for &local in live.keys() {
+        for (local, _) in live.iter() {
             if self.context.body.locals[local].kind == LocalKind::Address {
                 continue;
             }

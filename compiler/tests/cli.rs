@@ -644,3 +644,399 @@ fn function_regions_and_reborrows_have_source_backed_reports_and_english_errors(
             .contains("body_checked: false")
     );
 }
+
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new(label: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "cavo-project-test-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn cavoite(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cavoite"));
+        command.current_dir(&self.0);
+        command
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn assert_ok(output: &std::process::Output) {
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn new_binary_package_checks_formats_and_runs_cleanly() {
+    let dir = ScratchDir::new("new-bin");
+    let created = dir.cavoite().args(["new", "my-app"]).output().unwrap();
+    assert_ok(&created);
+    assert!(String::from_utf8_lossy(&created.stdout).contains("created binary package `my_app`"));
+    let manifest = dir.0.join("my-app/Cavo.toml");
+    let main = dir.0.join("my-app/src/main.cavo");
+    assert!(
+        std::fs::read_to_string(&manifest)
+            .unwrap()
+            .contains("name = \"my_app\"")
+    );
+
+    let checked = dir
+        .cavoite()
+        .args(["check", "--manifest-path"])
+        .arg(&manifest)
+        .output()
+        .unwrap();
+    assert_ok(&checked);
+    assert!(
+        checked.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+
+    let formatted = dir
+        .cavoite()
+        .args(["fmt", "--check"])
+        .arg(&main)
+        .output()
+        .unwrap();
+    assert_ok(&formatted);
+    if std::env::var_os("CAVO_LLVM_BIN").is_some() {
+        let ran = dir
+            .cavoite()
+            .args(["run", "--runtime=none", "--manifest-path"])
+            .arg(&manifest)
+            .output()
+            .unwrap();
+        assert_ok(&ran);
+        assert_eq!(String::from_utf8_lossy(&ran.stdout), "hello, my_app\n");
+    }
+}
+
+#[test]
+fn new_library_package_supports_custom_name_checks_and_tests() {
+    let dir = ScratchDir::new("new-lib");
+    let created = dir
+        .cavoite()
+        .args(["new", "--lib", "--name=math_kit", "kit-dir"])
+        .output()
+        .unwrap();
+    assert_ok(&created);
+    let manifest = dir.0.join("kit-dir/Cavo.toml");
+    let lib = dir.0.join("kit-dir/src/lib.cavo");
+    let test = dir.0.join("kit-dir/tests/basic.cavo");
+    assert!(lib.is_file() && test.is_file());
+
+    let checked = dir
+        .cavoite()
+        .args(["check", "--manifest-path"])
+        .arg(&manifest)
+        .output()
+        .unwrap();
+    assert_ok(&checked);
+    assert!(
+        checked.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    assert_ok(
+        &dir.cavoite()
+            .args(["fmt", "--check"])
+            .arg(&lib)
+            .arg(&test)
+            .output()
+            .unwrap(),
+    );
+    assert_ok(
+        &dir.cavoite()
+            .args(["lock", "--manifest-path"])
+            .arg(&manifest)
+            .arg("--offline")
+            .output()
+            .unwrap(),
+    );
+    if std::env::var_os("CAVO_LLVM_BIN").is_some() {
+        let tested = dir
+            .cavoite()
+            .args(["test", "--runtime=none", "--manifest-path"])
+            .arg(&manifest)
+            .output()
+            .unwrap();
+        assert_ok(&tested);
+        assert!(String::from_utf8_lossy(&tested.stdout).contains("test tests/basic.cavo\n  ok"));
+    }
+}
+
+#[test]
+fn init_uses_current_directory_preserves_existing_files_and_supports_lib() {
+    let dir = ScratchDir::new("init");
+    let existing = dir.0.join("sample-app");
+    std::fs::create_dir(&existing).unwrap();
+    std::fs::write(existing.join("README.md"), "keep\n").unwrap();
+
+    let mut init_here = Command::new(env!("CARGO_BIN_EXE_cavoite"));
+    init_here.current_dir(&existing).arg("init");
+    let out = init_here.output().unwrap();
+    assert_ok(&out);
+    assert_eq!(
+        std::fs::read_to_string(existing.join("README.md")).unwrap(),
+        "keep\n"
+    );
+    assert!(
+        std::fs::read_to_string(existing.join("Cavo.toml"))
+            .unwrap()
+            .contains("name = \"sample_app\"")
+    );
+    assert_ok(
+        &dir.cavoite()
+            .args(["check", "--manifest-path"])
+            .arg(existing.join("Cavo.toml"))
+            .output()
+            .unwrap(),
+    );
+
+    let fresh = dir
+        .cavoite()
+        .args(["init", "--lib", "fresh-lib"])
+        .output()
+        .unwrap();
+    assert_ok(&fresh);
+    assert!(dir.0.join("fresh-lib/src/lib.cavo").is_file());
+    assert!(dir.0.join("fresh-lib/tests/basic.cavo").is_file());
+}
+
+#[test]
+fn new_and_init_reject_conflicts_without_leaving_partial_files() {
+    let dir = ScratchDir::new("conflicts");
+    let existing = dir.0.join("taken");
+    std::fs::create_dir(&existing).unwrap();
+    std::fs::write(existing.join("note.txt"), "safe").unwrap();
+    let new_dup = dir.cavoite().args(["new", "taken"]).output().unwrap();
+    assert_eq!(new_dup.status.code(), Some(2));
+    assert!(!existing.join("Cavo.toml").exists());
+
+    let partial = dir.0.join("partial");
+    std::fs::create_dir_all(partial.join("src")).unwrap();
+    std::fs::write(partial.join("src/main.cavo"), "keep").unwrap();
+    let init_dup = dir.cavoite().args(["init", "partial"]).output().unwrap();
+    assert_eq!(init_dup.status.code(), Some(2));
+    assert!(!partial.join("Cavo.toml").exists());
+    assert_eq!(
+        std::fs::read_to_string(partial.join("src/main.cavo")).unwrap(),
+        "keep"
+    );
+
+    let regular = dir.0.join("plain-file");
+    std::fs::write(&regular, "data").unwrap();
+    let init_file = dir.cavoite().args(["init", "plain-file"]).output().unwrap();
+    assert_eq!(init_file.status.code(), Some(2));
+}
+
+#[test]
+fn new_and_init_validate_names_flags_and_help() {
+    let dir = ScratchDir::new("validation");
+    for args in [
+        &["new"][..],
+        &["new", "--bin", "--lib", "app"][..],
+        &["new", "--name", "a", "--name", "b", "app"][..],
+        &["new", "--name", "bad-name", "app"][..],
+        &["new", "--unknown", "app"][..],
+        &["new", "123app"][..],
+        &["new", "match"][..],
+        &["new", "std"][..],
+        &["new", "Self"][..],
+        &["new", "_"][..],
+        &["init", "one", "two"][..],
+    ] {
+        let out = dir.cavoite().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+    }
+    for (args, expected) in [
+        (&["--help"][..], "cavoite new "),
+        (&["--help"][..], "cavoite explain "),
+        (&["new", "--help"][..], "Usage: cavoite new "),
+        (&["init", "-h"][..], "Usage: cavoite init "),
+    ] {
+        let out = dir.cavoite().args(args).output().unwrap();
+        assert_ok(&out);
+        assert!(String::from_utf8_lossy(&out.stdout).contains(expected));
+    }
+}
+
+#[test]
+fn package_commands_discover_manifest_accept_dirs_and_forward_run_args() {
+    let dir = ScratchDir::new("manifest-ux");
+    assert_ok(&dir.cavoite().args(["new", "echo-args"]).output().unwrap());
+    let app = dir.0.join("echo-args");
+    let src = app.join("src/main.cavo");
+    std::fs::write(
+        &src,
+        "module echo_args;\nimport std::env;\nimport std::io;\n\ni32 main() {\n    _ = io::println(f\"argc={env::args_len()}\");\n    return 0;\n}\n",
+    )
+    .unwrap();
+    let run_in = |cwd: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cavoite"))
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert_ok(&run_in(&app, &["check"]));
+    assert_ok(&run_in(&app, &["check", "."]));
+    assert_ok(&run_in(&app.join("src"), &["check"]));
+    assert_ok(&run_in(&dir.0, &["check", "echo-args"]));
+    assert_ok(&run_in(&dir.0, &["check", "echo-args/Cavo.toml"]));
+    assert_ok(&run_in(&dir.0, &["check", "--manifest-path=echo-args"]));
+    assert_ok(&run_in(&app, &["lock", "--offline"]));
+
+    let empty = dir.0.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let missing = run_in(&dir.0, &["check", "empty"]);
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("does not contain Cavo.toml"));
+
+    if std::env::var_os("CAVO_LLVM_BIN").is_some() {
+        let ran = run_in(&app, &["run", "--runtime=none", "--", "alpha", "--beta"]);
+        assert_ok(&ran);
+        assert_eq!(String::from_utf8_lossy(&ran.stdout), "argc=3\n");
+        let dot = run_in(&app, &["run", ".", "--runtime", "none"]);
+        assert_ok(&dot);
+        assert_eq!(String::from_utf8_lossy(&dot.stdout), "argc=1\n");
+        assert_ok(&run_in(&app.join("src"), &["clean"]));
+    }
+}
+
+#[test]
+fn test_command_auto_discovers_manifest_and_filters_by_substring() {
+    if std::env::var_os("CAVO_LLVM_BIN").is_none() {
+        return;
+    }
+    let dir = ScratchDir::new("test-filter");
+    assert_ok(
+        &dir.cavoite()
+            .args(["new", "--lib", "calc"])
+            .output()
+            .unwrap(),
+    );
+    let pkg = dir.0.join("calc");
+    std::fs::write(
+        pkg.join("tests/extra.cavo"),
+        "import calc;\n\ni32 main() {\n    return calc::add(1, 2) - 3;\n}\n",
+    )
+    .unwrap();
+    let run_in = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cavoite"))
+            .current_dir(&pkg)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let only_basic = run_in(&["test", "--runtime=none", "basic"]);
+    assert_ok(&only_basic);
+    let text = String::from_utf8_lossy(&only_basic.stdout);
+    assert!(
+        text.contains("tests/basic.cavo") && !text.contains("tests/extra.cavo"),
+        "{text}"
+    );
+    assert!(
+        text.contains("1 passed, 0 failed (1 filtered out)"),
+        "{text}"
+    );
+
+    let via_flag = run_in(&["test", "--runtime=none", ".", "--filter=extra"]);
+    assert_ok(&via_flag);
+    assert!(String::from_utf8_lossy(&via_flag.stdout).contains("tests/extra.cavo"));
+
+    let none = run_in(&["test", "--runtime=none", "nomatch"]);
+    assert_ok(&none);
+    assert!(String::from_utf8_lossy(&none.stdout).contains("0 passed, 0 failed (2 filtered out)"));
+}
+
+#[test]
+fn fmt_accepts_directories_default_package_and_skips_target() {
+    let dir = ScratchDir::new("fmt-dir");
+    assert_ok(&dir.cavoite().args(["new", "fmt-app"]).output().unwrap());
+    let pkg = dir.0.join("fmt-app");
+    std::fs::write(pkg.join("src/main.cavo"), "i32 main() {\nreturn 0;\n}\n").unwrap();
+    std::fs::create_dir_all(pkg.join("tests")).unwrap();
+    std::fs::write(pkg.join("tests/t.cavo"), "i32 main() {\nreturn 0;\n}\n").unwrap();
+    std::fs::create_dir_all(pkg.join("target")).unwrap();
+    let ignored = "i32 main() {\nreturn 1;\n}\n";
+    std::fs::write(pkg.join("target/ignored.cavo"), ignored).unwrap();
+
+    let run_in = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cavoite"))
+            .current_dir(&pkg)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(run_in(&["fmt", "--check"]).status.code(), Some(1));
+    assert_ok(&run_in(&["fmt", "--write", "."]));
+    assert_ok(&run_in(&["fmt", "--check"]));
+    assert_eq!(
+        std::fs::read_to_string(pkg.join("target/ignored.cavo")).unwrap(),
+        ignored
+    );
+}
+
+#[test]
+fn subcommand_help_flag_symmetry_and_single_command_token() {
+    let dir = ScratchDir::new("flags");
+    for (cmd, expected) in [
+        ("run", "Usage: cavoite run "),
+        ("build", "Usage: cavoite build "),
+        ("test", "Usage: cavoite test "),
+        ("explain", "Usage: cavoite explain "),
+    ] {
+        let out = dir.cavoite().args([cmd, "--help"]).output().unwrap();
+        assert_ok(&out);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains(expected) && !text.contains("contract-diff"),
+            "{text}"
+        );
+    }
+    let spaced_emit = isolated_compiler()
+        .args(["--emit", "tokens"])
+        .arg(sample("math.cavo"))
+        .output()
+        .unwrap();
+    assert_ok(&spaced_emit);
+    assert_eq!(
+        dir.cavoite()
+            .args(["check", "--locked=true"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        dir.cavoite()
+            .args(["build", "--filter", "x", "a.cavo"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+    let explain = dir.cavoite().args(["explain", "check"]).output().unwrap();
+    assert!(!String::from_utf8_lossy(&explain.stderr).contains("Usage: cavoite "));
+}

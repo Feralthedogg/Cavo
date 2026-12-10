@@ -211,42 +211,6 @@ impl<'m, 'p> Emitter<'m, 'p> {
     pub fn error(&self, message: impl Into<String>) -> Error {
         problem(self.core.blocks[0].span, message)
     }
-    pub fn copy(&mut self, destination: &str, source: &str, bytes: u64) -> Result<(), Error> {
-        if bytes == 0 {
-            return Ok(());
-        }
-        self.module.declare(
-            "llvm.memmove.p0.p0.i64",
-            "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1 immarg)".into(),
-        )?;
-        self.ir.line(format!("call void @llvm.memmove.p0.p0.i64(ptr {destination}, ptr {source}, i64 {bytes}, i1 false)"));
-        Ok(())
-    }
-
-    /// A scalar MIR value is initialized in full. Load it before storing so
-    /// overlapping/identical places keep memmove semantics; align 1 also covers
-    /// packed fields. Aggregate padding and wide values stay on the byte path.
-    pub fn copy_value(&mut self, destination: &str, source: &str, ty: TyId) -> Result<(), Error> {
-        let layout = self.module.layout(ty)?;
-        if layout.size == 0 {
-            return Ok(());
-        }
-        if matches!(
-            layout.kind,
-            layout::Kind::Scalar | layout::Kind::Pointer { words: 1 }
-        ) {
-            let scalar = self.module.scalar_type(ty)?;
-            let value = self
-                .ir
-                .temp(format!("load {scalar}, ptr {source}, align 1"));
-            self.ir.line(format!(
-                "store {scalar} {value}, ptr {destination}, align 1"
-            ));
-            Ok(())
-        } else {
-            self.copy(destination, source, layout.size)
-        }
-    }
 }
 
 pub(super) fn iterator_cursor(bytes: u64) -> u64 {

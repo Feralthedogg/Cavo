@@ -11,7 +11,8 @@ pub(super) struct Module<'a> {
     pub managed_x86: bool,
     pub windows: bool,
     pub darwin: bool,
-    pub hardware_fma: bool,
+    pub aarch64_scalar_float: bool,
+    pub inline_atomic_rmw: bool,
     pub io: bool,
     pub c_abi: crate::c_abi::Interface,
     pub program: &'a mono::Program,
@@ -76,6 +77,12 @@ impl<'a> Module<'a> {
         let has_task_locals = crate::task_local::used(&program.mir, &program.hir)
             || (emission.executable && emission.bindings.is_some_and(|b| b.shared_task_context));
         let architecture = triple.split('-').next();
+        // Capturable AArch64 code needs LSE. Apple Silicon guarantees it;
+        // generic Linux AArch64 must still run on CPUs with only LL/SC.
+        let inline_atomic_rmw = runtime == Runtime::None
+            || architecture == Some("x86_64")
+            || (matches!(architecture, Some("aarch64" | "arm64"))
+                && triple.contains("-apple-darwin"));
         Ok(Self {
             has_task_locals,
             has_supervised: if emission.bindings.is_some_and(|b| b.import_reclaim) {
@@ -89,7 +96,8 @@ impl<'a> Module<'a> {
             managed_x86: runtime == Runtime::Llam && architecture == Some("x86_64"),
             windows: triple.contains("windows"),
             darwin: triple.contains("-apple-"),
-            hardware_fma: matches!(architecture, Some("aarch64" | "arm64")),
+            aarch64_scalar_float: matches!(architecture, Some("aarch64" | "arm64")),
+            inline_atomic_rmw,
             io: false,
             c_abi: crate::c_abi::Interface::collect(
                 &program.hir,

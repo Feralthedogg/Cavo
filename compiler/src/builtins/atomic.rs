@@ -145,7 +145,10 @@ pub(crate) fn order_value(
     f: &hir::Function,
     e: hir::ExprId,
 ) -> Option<usize> {
-    let id = definition(f, e)?;
+    order_variant(program, definition(f, e)?)
+}
+
+pub(crate) fn order_variant(program: &hir::Program, id: hir::DefId) -> Option<usize> {
     match program.definitions[id].kind {
         hir::DefinitionKind::Variant { parent, index }
             if Some(parent) == program.atomic_ordering =>

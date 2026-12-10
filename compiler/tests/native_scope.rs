@@ -217,6 +217,58 @@ fn cpu_only_children_and_nested_cancellation_terminate() {
 }
 
 #[test]
+fn scheduled_notify_and_cancel_leave_one_capture_drop() {
+    run(
+        r#"
+        import std::sync;
+        import std::task;
+
+        struct Capture<'a> { &'a mut i32 drops; }
+        impl<'a> Drop for Capture<'a> {
+            @effects(write_memory) @bounded
+            void drop(&mut self) { *self.drops += 1; }
+        }
+
+        void worker(&sync::Mutex<bool> ready, &sync::Condvar changed, Capture capture) {
+            auto guard = ready.lock();
+            *guard.get_mut() = true;
+            changed.notify_all();
+            loop { guard = changed.wait(move guard); }
+        }
+
+        Result<i32, AllocError> exercise(bool notify_first) {
+            auto ready = sync::Mutex::new(false)?;
+            auto changed = sync::Condvar::new()?;
+            i32 drops = 0;
+            bool cancelled = false;
+            scope {
+                auto child = match (spawn worker(&ready, &changed, Capture { drops: &mut drops })) {
+                    .Ok(child) => move child,
+                    .Err(_) => { return Ok(1); }
+                };
+                {
+                    auto guard = ready.lock();
+                    while (!*guard.get()) { guard = changed.wait(move guard); }
+                    if (notify_first) { changed.notify_one(); child.cancel(); }
+                    else { child.cancel(); changed.notify_one(); }
+                }
+                cancelled = match (child.join()) { .Err(.Cancelled) => true, _ => false };
+            }
+            return Ok(if (cancelled && drops == 1) { 0 } else { 2 });
+        }
+
+        i32 main() {
+            for (usize i = 0; i < 32; i += 1) {
+                match (exercise((i & 1) == 0)) { .Ok(0) => {}, _ => { return 1; } }
+            }
+            return 0;
+        }
+        "#,
+        0,
+    );
+}
+
+#[test]
 fn task_handles_and_reference_results_cross_source_calls() {
     run(
         "i32 child() { return 42; } i32 finish<'s>(task::Task<'s, i32> task) { return match (task.join()) { Result::Ok(n) => n, Result::Err(_) => 81 }; } i32 main() { scope { auto a = spawn child(); return match (move a) { Result::Ok(t) => finish(move t), Result::Err(_) => 82 }; } }",

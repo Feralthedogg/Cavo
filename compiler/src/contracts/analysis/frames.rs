@@ -56,7 +56,7 @@ impl Candidates {
         state: &State,
     ) {
         for &index in &self.raw {
-            if !live.contains_key(&index) || !available.contains(index) {
+            if live.get(index).is_none() || !available.contains(index) {
                 continue;
             }
             let local = LocalId(index as u32);

@@ -1,8 +1,56 @@
 use super::effect_arguments::effect_error;
 use super::*;
-use crate::types::CallableEffects;
+use crate::types::{CallableEffects, EffectTerm, GenericArg};
 
 impl Context<'_> {
+    pub(super) fn prepare_drop_effects(&mut self) {
+        let Some(start) = self.drop_effect_cursor else {
+            return;
+        };
+        let types = &self.program.types;
+        let rows = types.effect_rows();
+        if start == rows.len() {
+            return;
+        }
+        self.drop_effect_cursor = Some(rows.len());
+        let descriptors: BTreeSet<_> = rows[start..]
+            .iter()
+            .flat_map(|row| &row.terms)
+            .filter_map(|term| match *term {
+                EffectTerm::Drop(ty) => Some(types.drop_effect_type(ty)),
+                _ => None,
+            })
+            .filter(|&ty| matches!(types.get(ty), Ty::Named { .. }) && !types.has_drop_bound(ty))
+            .collect();
+        if !descriptors.is_empty() {
+            let properties = self.structural();
+            crate::mir::effects::prepare_drop_descriptors(
+                &mut self.program,
+                descriptors,
+                &properties,
+            );
+        }
+    }
+
+    pub(super) fn prepare_effect_argument_bounds(
+        &mut self,
+        owner: DefId,
+        arguments: &[GenericArg],
+    ) -> Result<(), crate::ctfe::Error> {
+        if self.drop_effect_cursor.is_none()
+            || !arguments
+                .iter()
+                .any(|arg| matches!(arg, GenericArg::Effect(_)))
+        {
+            return Ok(());
+        }
+        for (_, row) in self.program.types.effect_constraints(owner) {
+            crate::ctfe::prepare_effect_instance(&mut self.program, row, owner, arguments)?;
+        }
+        self.prepare_drop_effects();
+        Ok(())
+    }
+
     pub(super) fn bind_lifetime_contracts(&mut self) {
         for index in 0..self.program.definitions.len() {
             self.attach_callable_premises(DefId(index as u32));

@@ -1,13 +1,17 @@
 //! Conservative source precheck needed before deferred bodies can be lowered.
 //! Actual MIR effects are analyzed independently after cleanup construction.
 
-use super::{Boundedness, FunctionEffects, InvariantError, Unknown, error, propagate};
+use super::{Boundedness, EffectCall, FunctionEffects, InvariantError, Unknown, error, propagate};
 use crate::{
     diagnostic::{Diagnostic, report},
-    hir::{self, ExprKind as H, StmtKind as S, properties::Properties},
+    hir::{
+        self, ExprKind as H, StmtKind as S,
+        properties::{Properties, Structural},
+    },
     source::Span,
+    types::{EffectRow, EffectTerm, Ty, TyId},
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug)]
 pub struct CleanupError {
@@ -53,7 +57,7 @@ pub(in crate::mir) fn cleanup_candidates_validated(
     program: &mut hir::Program,
 ) -> Result<CleanupCandidates, InvariantError> {
     let properties = Properties::compute(program);
-    prepare_drop_bounds(program, &properties);
+    let bounded_drops = prepare_drop_bounds(program, &properties);
     let mut indices = vec![None; program.definitions.len()];
     for (index, function) in program.functions.iter().enumerate() {
         indices[function.definition.0 as usize] = Some(index);
@@ -66,7 +70,7 @@ pub(in crate::mir) fn cleanup_candidates_validated(
             function,
             &function.body,
             &properties,
-            Mode::Function,
+            Mode::Function(&bounded_drops),
         );
         let (summary, calls) = summarize_source(function, scan, &indices, &properties, program);
         summaries.push(summary);
@@ -102,7 +106,9 @@ pub(in crate::mir) fn cleanup_candidates_validated(
     })
 }
 
-fn prepare_drop_bounds(program: &mut hir::Program, properties: &Properties) {
+type BoundedDrops = BTreeMap<TyId, Vec<hir::DefId>>;
+
+fn prepare_drop_bounds(program: &mut hir::Program, properties: &Properties) -> BoundedDrops {
     let descriptors: BTreeSet<_> = program
         .types
         .effect_rows()
@@ -110,30 +116,103 @@ fn prepare_drop_bounds(program: &mut hir::Program, properties: &Properties) {
         .flat_map(|row| &row.terms)
         .filter_map(|term| {
             if let crate::types::EffectTerm::Drop(ty) = term {
-                Some(*ty)
+                Some(program.types.drop_effect_type(*ty))
             } else {
                 None
             }
         })
         .collect();
+    let checked_drops = checked_drop_envelope(program).is_some();
+    let local_types = program
+        .functions
+        .iter()
+        .flat_map(|function| function.locals.iter().map(|local| local.ty))
+        .filter(|&ty| checked_drops && properties.get(ty).may_drop);
+    let types: BTreeSet<_> = descriptors.iter().copied().chain(local_types).collect();
+    let mut bounded = BTreeMap::new();
+    for ty in types {
+        let mut bound = describe_drop(program, ty, properties);
+        if checked_drops && bound.bounded {
+            bounded.insert(ty, std::mem::take(&mut bound.destructors));
+        }
+        if descriptors.contains(&ty) {
+            register_drop_bound(program, ty, bound, properties);
+        }
+    }
+    bounded
+}
+
+pub(crate) fn prepare_drop_descriptors(
+    program: &mut hir::Program,
+    descriptors: BTreeSet<TyId>,
+    properties: &Structural,
+) {
     for ty in descriptors {
-        if program
-            .types
-            .generic_arguments_concrete(&[crate::types::GenericArg::Type(ty)])
-            == Ok(true)
-        {
-            let effects = concrete_drop_effects(program, ty, properties);
-            program.types.set_drop_bound(ty, effects);
+        if !program.types.has_drop_bound(ty) && describable_drop(program, ty, properties) {
+            let bound = describe_drop(program, ty, properties);
+            program.types.set_drop_bound(ty, bound.row, bound.exact);
         }
     }
 }
 
-fn concrete_drop_effects(
+fn register_drop_bound(
     program: &mut hir::Program,
-    root: crate::types::TyId,
-    properties: &Properties,
-) -> BTreeSet<super::Effect> {
-    let mut effects = BTreeSet::new();
+    ty: TyId,
+    bound: DropBound,
+    properties: &Structural,
+) {
+    if describable_drop(program, ty, properties) {
+        program.types.set_drop_bound(ty, bound.row, bound.exact);
+    }
+}
+
+fn describable_drop(program: &hir::Program, ty: TyId, properties: &Structural) -> bool {
+    match program
+        .types
+        .generic_arguments_concrete(&[crate::types::GenericArg::Type(ty)])
+    {
+        Ok(true) => true,
+        // A generated environment has a known field layout even in a template.
+        // Its owned captures can still contribute symbolic drop(T) terms.
+        Ok(false) => matches!(program.types.get(ty), Ty::Named { definition, .. }
+            if properties.fields(ty).is_some()
+                && program.closures.iter().any(|closure| closure.environment == *definition)),
+        Err(_) => false,
+    }
+}
+
+struct DropBound {
+    row: EffectRow,
+    exact: bool,
+    bounded: bool,
+    destructors: Vec<hir::DefId>,
+}
+
+impl DropBound {
+    fn uncertain(&mut self) {
+        self.row.fixed.extend(conservative_drop_effects());
+        self.exact = false;
+        self.bounded = false;
+    }
+}
+
+/// Describe owned cleanup using declared destructor bounds and structural fields.
+/// MIR analysis still checks the actual cleanup paths and destructor bodies.
+pub(crate) fn drop_effect_row(
+    program: &mut hir::Program,
+    root: TyId,
+    properties: &Structural,
+) -> EffectRow {
+    describe_drop(program, root, properties).row
+}
+
+fn describe_drop(program: &mut hir::Program, root: TyId, properties: &Structural) -> DropBound {
+    let mut bound = DropBound {
+        row: EffectRow::default(),
+        exact: true,
+        bounded: true,
+        destructors: Vec::new(),
+    };
     let mut pending = vec![root];
     let mut seen = std::collections::HashSet::new();
     while let Some(ty) = pending.pop() {
@@ -141,12 +220,12 @@ fn concrete_drop_effects(
             continue;
         }
         if seen.len() > 2048 {
-            effects.extend(conservative_drop_effects());
+            bound.uncertain();
             break;
         }
-        collect_type_drop_effects(program, ty, properties, &mut effects, &mut pending);
+        collect_type_drop_effects(program, ty, properties, &mut bound, &mut pending);
     }
-    effects
+    bound
 }
 
 fn conservative_drop_effects() -> [super::Effect; 3] {
@@ -160,13 +239,14 @@ fn conservative_drop_effects() -> [super::Effect; 3] {
 fn builtin_drop_effects(
     program: &hir::Program,
     ty: crate::types::TyId,
-    effects: &mut BTreeSet<super::Effect>,
+    bound: &mut DropBound,
     pending: &mut Vec<crate::types::TyId>,
 ) -> bool {
     if crate::owned::dynamic_element(program, ty).is_some() {
-        effects.extend(conservative_drop_effects());
+        bound.uncertain();
         return true;
     }
+    let effects = &mut bound.row.fixed;
     if let Some(inner) =
         crate::vector::element(program, ty).or_else(|| crate::owned::element(program, ty))
     {
@@ -208,38 +288,67 @@ fn builtin_drop_effects(
 
 fn collect_type_drop_effects(
     program: &mut hir::Program,
-    ty: crate::types::TyId,
-    properties: &Properties,
-    effects: &mut BTreeSet<super::Effect>,
-    pending: &mut Vec<crate::types::TyId>,
+    ty: TyId,
+    properties: &Structural,
+    bound: &mut DropBound,
+    pending: &mut Vec<TyId>,
 ) {
-    if builtin_drop_effects(program, ty, effects, pending) || !properties.get(ty).may_drop {
+    if builtin_drop_effects(program, ty, bound, pending) || !properties.get(ty).may_drop {
+        return;
+    }
+    if matches!(program.types.get(ty), Ty::Parameter { .. }) {
+        bound.row.terms.insert(EffectTerm::Drop(ty));
         return;
     }
     match hir::traits::select_drop(program, ty) {
-        Ok(Some(selected)) => {
-            if crate::modular::usable(program, selected.definition)
-                && let Some(contract) = program.modular.functions.get(&selected.definition)
-            {
-                effects.extend(&contract.upper);
-            } else {
-                effects.extend(conservative_drop_effects());
-            }
-        }
+        Ok(Some(selected)) => include_destructor(program, ty, &selected, bound),
         Ok(None) => {}
         Err(_) => {
-            effects.extend(conservative_drop_effects());
+            bound.uncertain();
             return;
         }
     }
-    collect_structural_drop_children(program, ty, properties, effects, pending);
+    collect_structural_drop_children(program, ty, properties, bound, pending);
+}
+
+fn include_destructor(
+    program: &mut hir::Program,
+    ty: TyId,
+    selected: &hir::traits::MethodSelection,
+    bound: &mut DropBound,
+) {
+    let Some(contract) = program.modular.functions.get(&selected.definition) else {
+        bound.uncertain();
+        return;
+    };
+    bound.bounded &= contract.cleanup_safe();
+    bound.destructors.push(selected.definition);
+    if contract.inherited_effects {
+        // Inherited effects bound the destructor. Its cleanup still has the
+        // type's symbolic effect at a caller, including in an expected row.
+        bound.row.terms.insert(EffectTerm::Drop(ty));
+        program.types.intern_drop_type_row(ty);
+        return;
+    }
+    bound.exact &= contract.explicit;
+    if let Some(row) = contract.row
+        && let Ok(row) =
+            program
+                .types
+                .substitute_effect_row(row, selected.definition, &selected.type_arguments)
+    {
+        bound.row.union(program.types.effect_row(row));
+    } else {
+        bound.exact &= contract.row.is_none();
+        bound.row.fixed.extend(&contract.upper);
+    }
 }
 
 fn collect_structural_drop_children(
     program: &mut hir::Program,
     ty: crate::types::TyId,
-    properties: &Properties,
-    effects: &mut BTreeSet<super::Effect>,
+    properties: &Structural,
+    bound: &mut DropBound,
     pending: &mut Vec<crate::types::TyId>,
 ) {
     use crate::types::Ty;
@@ -259,7 +368,7 @@ fn collect_structural_drop_children(
                 .find(|item| item.definition == definition)
                 .map(|item| item.variants.clone())
             else {
-                effects.extend(conservative_drop_effects());
+                bound.uncertain();
                 return;
             };
             for variant in variants {
@@ -274,12 +383,12 @@ fn collect_structural_drop_children(
                         .substitute_generics(field, definition, &arguments)
                     {
                         Ok(substituted) => pending.push(substituted),
-                        Err(_) => effects.extend(conservative_drop_effects()),
+                        Err(_) => bound.uncertain(),
                     }
                 }
             }
         }
-        _ => effects.extend(conservative_drop_effects()),
+        _ => bound.uncertain(),
     }
 }
 
@@ -339,7 +448,7 @@ fn summarize_source(
     indices: &[Option<usize>],
     properties: &Properties,
     program: &hir::Program,
-) -> (FunctionEffects, Vec<usize>) {
+) -> (FunctionEffects, Vec<EffectCall>) {
     let mut summary = FunctionEffects::empty(function.definition);
     summary.include(&scan.indirect);
     // Scalar clauses can branch to a fatal trap but cannot poll or call.
@@ -392,12 +501,12 @@ fn summarize_source(
             // Callers use the public upper bound, but the source cleanup gate
             // must still reject an invalid/recursive implementation behind it.
             if let Some(index) = indices[definition.0 as usize] {
-                calls.push(index);
+                calls.push(EffectCall::function(index));
             }
             continue;
         }
         if let Some(index) = indices[definition.0 as usize] {
-            calls.push(index);
+            calls.push(EffectCall::function(index));
         } else {
             summary.bounded = summary.bounded.max(Boundedness::Unknown);
             summary.unknown.insert(Unknown::ExternalCall);
@@ -495,9 +604,9 @@ pub(in crate::mir) fn defer_errors<'a>(
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Function,
+#[derive(Clone, Copy)]
+enum Mode<'a> {
+    Function(&'a BoundedDrops),
     Cleanup,
 }
 enum Work {
@@ -516,7 +625,7 @@ struct Scan {
 struct Walker<'a> {
     program: &'a hir::Program,
     function: &'a hir::Function,
-    mode: Mode,
+    mode: Mode<'a>,
     pending: Vec<Work>,
     seen_statements: Vec<bool>,
     seen_expressions: Vec<bool>,
@@ -531,7 +640,7 @@ impl Scan {
         function: &hir::Function,
         body: &hir::Block,
         facts: &Properties,
-        mode: Mode,
+        mode: Mode<'_>,
     ) -> Self {
         Walker::new(program, function, body, mode, facts).run()
     }
@@ -542,9 +651,19 @@ impl<'a> Walker<'a> {
         program: &'a hir::Program,
         function: &'a hir::Function,
         body: &hir::Block,
-        mode: Mode,
+        mode: Mode<'a>,
         facts: &'a Properties,
     ) -> Self {
+        let calls = match mode {
+            Mode::Function(drops) => function
+                .locals
+                .iter()
+                .filter_map(|local| drops.get(&local.ty))
+                .flatten()
+                .copied()
+                .collect(),
+            Mode::Cleanup => BTreeSet::new(),
+        };
         Self {
             program,
             function,
@@ -560,7 +679,7 @@ impl<'a> Walker<'a> {
             seen_expressions: vec![false; function.expressions.len()],
             seen_places: vec![false; function.expressions.len()],
             scan: Scan {
-                calls: BTreeSet::new(),
+                calls,
                 indirect: FunctionEffects::empty(function.definition),
                 cyclic: false,
                 problem: None,
@@ -618,7 +737,7 @@ impl<'a> Walker<'a> {
                 self.pending.push(Work::Place(*target));
                 self.expression_work(*value);
             }
-            S::Return(value) if self.mode == Mode::Function => {
+            S::Return(value) if matches!(self.mode, Mode::Function(_)) => {
                 if let Some(value) = value {
                     self.expression_work(*value);
                 }
@@ -644,7 +763,7 @@ impl<'a> Walker<'a> {
             S::While { .. } | S::For { .. } | S::ForIn { .. } => self.scan.cyclic = true,
             S::Assume(assumption) => self.expression_work(assumption.predicate),
             S::Empty => {}
-            S::Break | S::Continue if self.mode == Mode::Function => {}
+            S::Break | S::Continue if matches!(self.mode, Mode::Function(_)) => {}
             _ => {
                 return Err(problem(
                     statement.span,
@@ -660,6 +779,17 @@ impl<'a> Walker<'a> {
             return Ok(());
         }
         let expression = &self.function.expressions[id];
+        // Moving a place hands its Drop obligation to the destination. The
+        // source precheck still visits rvalue bases and accounts for local glue.
+        if matches!(self.mode, Mode::Function(_))
+            && let H::Unary {
+                op: crate::syntax::ast::UnaryOp::Move,
+                operand,
+            } = expression.kind
+        {
+            self.pending.push(Work::Place(operand));
+            return Ok(());
+        }
         self.check_drop_type(expression.ty, expression.span)?;
         self.expression_effects(&expression.kind, expression.span)
     }
@@ -815,7 +945,7 @@ impl<'a> Walker<'a> {
             if !contract.bounded {
                 bound.bounded = Boundedness::Unknown;
             }
-            if self.mode == Mode::Cleanup && !bound.cleanup_safe() {
+            if matches!(self.mode, Mode::Cleanup) && !bound.cleanup_safe() {
                 return Err(problem(
                     span,
                     "defer requires a bounded cleanup-safe effect instance",
@@ -856,15 +986,20 @@ impl<'a> Walker<'a> {
         Ok(())
     }
 
-    fn check_drop_type(&self, ty: crate::types::TyId, span: Span) -> Result<(), CleanupError> {
-        let may_drop = self.facts.get(ty).may_drop;
-        if may_drop {
-            return Err(problem(
-                span,
-                "cleanup requires established bounded Drop effects for every temporary and local",
-            ));
+    fn check_drop_type(&mut self, ty: TyId, span: Span) -> Result<(), CleanupError> {
+        if !self.facts.get(ty).may_drop {
+            return Ok(());
         }
-        Ok(())
+        if let Mode::Function(bounded) = self.mode
+            && let Some(destructors) = bounded.get(&ty)
+        {
+            self.scan.calls.extend(destructors.iter().copied());
+            return Ok(());
+        }
+        Err(problem(
+            span,
+            "cleanup requires established bounded Drop effects for every temporary and local",
+        ))
     }
 }
 

@@ -36,7 +36,10 @@ impl TypeContext {
             let Some(GenericArg::Effect(actual)) = arguments.get(index as usize) else {
                 return Err(ConstError::Kind);
             };
-            let expected = self.substitute_effect_row(bound, owner, arguments)?;
+            let expected = match self.effect_row_instance(bound, owner, arguments) {
+                Some(row) => row,
+                None => self.substitute_effect_row(bound, owner, arguments)?,
+            };
             if !self.row_refines(*actual, expected) {
                 return Err(ConstError::Unresolved);
             }
@@ -80,7 +83,10 @@ impl TypeContext {
         seen: &mut BTreeSet<EffectRowId>,
         remaining: &mut usize,
     ) -> BTreeSet<Effect> {
-        if matches!(term, EffectTerm::Drop(_)) {
+        if let EffectTerm::Drop(ty) = term {
+            if let Some(bound) = self.effect_rows.drop_bounds.get(&self.drop_effect_type(ty)) {
+                return bound.upper.clone();
+            }
             return BTreeSet::from([Effect::MemoryWrite, Effect::MemoryFree, Effect::Ffi]);
         }
         let mut allowed = all_effects();

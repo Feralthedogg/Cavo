@@ -9,10 +9,43 @@ enum Lifetime {
 }
 
 impl<R: Reporter> Evaluator<'_, '_, R> {
+    pub(super) fn check_shared_payload_lifetimes(
+        &mut self,
+        frame: &summary::Frame,
+        snapshot: &Snapshot<'_>,
+        state: &State,
+    ) {
+        if !frame.shared_reference_storage {
+            return;
+        }
+        for (anchor, input) in frame.inputs.iter().enumerate() {
+            if !input.shared_payload || snapshot.inputs[anchor].inactive {
+                continue;
+            }
+            let required = self.argument_lifetimes(&snapshot.inputs[anchor].capability, state);
+            if required.is_empty() {
+                continue;
+            }
+            // Shared writable storage fixes its payload lifetime for the call.
+            // Inputs using the same binder must respect that lifetime even when
+            // the heap's reference writes do not have a complete alias summary.
+            for (index, other) in frame.inputs.iter().enumerate() {
+                let actual = &snapshot.inputs[index];
+                if index != anchor
+                    && input.region == other.region
+                    && !actual.inactive
+                    && !actual.capability.unknown
+                {
+                    self.check_argument_outlives(&actual.capability, &required, state);
+                }
+            }
+        }
+    }
+
     pub(super) fn check_lifetime_preconditions(
         &mut self,
         frame: &summary::Frame,
-        snapshot: &Snapshot,
+        snapshot: &Snapshot<'_>,
         state: &State,
     ) {
         let mut remaining = 4096usize;
@@ -34,7 +67,7 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
                     return;
                 }
                 remaining -= 1;
-                self.check_argument_outlives(&snapshot.values[index], &required, state);
+                self.check_argument_outlives(&snapshot.inputs[index].capability, &required, state);
             }
         }
     }
@@ -43,7 +76,7 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
         &mut self,
         frame: &summary::Frame,
         shorter: Region,
-        snapshot: &Snapshot,
+        snapshot: &Snapshot<'_>,
         state: &State,
     ) -> Option<Vec<Lifetime>> {
         if frame.region_outlives(shorter, Region::Static) {
@@ -51,15 +84,16 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
         }
         let mut required = Vec::new();
         for (index, input) in frame.inputs.iter().enumerate() {
-            // A shared input may be shortened for this call. A region stored
-            // behind &mut is invariant and must retain its existing lifetime.
-            let invariant = matches!(&input.storage, summary::Storage::Pointee { input: parent, .. } if frame.inputs[*parent as usize].mutable);
+            // Writable storage fixes its contents' lifetime across calls.
+            let invariant = input.shared_payload
+                || matches!(&input.storage, summary::Storage::Pointee { input: parent, .. } if frame.inputs[*parent as usize].mutable);
             if input.region == shorter && invariant {
-                if snapshot.values[index].unknown {
+                let capability = &snapshot.inputs[index].capability;
+                if capability.unknown {
                     self.finding(FindingKind::CallRegionBound, None);
                     return None;
                 }
-                required.extend(self.argument_lifetimes(&snapshot.values[index], state));
+                required.extend(self.argument_lifetimes(capability, state));
             }
         }
         Some(required)

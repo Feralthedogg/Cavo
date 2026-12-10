@@ -21,7 +21,7 @@ impl Compilation {
     pub(crate) fn with_editor_std(symbols: Option<&Interner>) -> Self {
         let mut compilation = Self {
             symbols: symbols.cloned().unwrap_or_default(),
-            reuse_bundled_tokens: true,
+            reuse_bundled_syntax: true,
             ..Self::default()
         };
         compilation.load_std();
@@ -51,19 +51,18 @@ impl Compilation {
 
     pub(crate) fn load_bundled(&mut self, name: &str, text: &str) {
         let cached = self
-            .reuse_bundled_tokens
-            .then(|| bundled::lexed(name, text))
+            .reuse_bundled_syntax
+            .then(|| bundled::parsed(name, text))
             .flatten();
         let file = match cached {
-            Some(lexed) => self.sources.add_embedded(name, &lexed.source),
+            Some(parsed) => self.sources.add_embedded(name, &parsed.source),
             None => self.sources.add(name, text.into()),
         }
         .unwrap_or_else(|message| panic!("invalid bundled standard library: {message}"));
         self.stdlib_files.insert(file);
         let first = self.ast.items.len();
-        if let Some(lexed) = cached {
-            let tokens = lexed.tokens(file, &mut self.symbols);
-            self.parse_tokens(file, &tokens);
+        if let Some(parsed) = cached {
+            parsed.append(file, &mut self.symbols, &mut self.ast);
         } else {
             self.parse(file);
         }

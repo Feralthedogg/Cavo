@@ -4,7 +4,10 @@
 use super::*;
 use crate::{
     diagnostic::Diagnostic,
-    mir::editor::{Reuse, SpanMap},
+    mir::{
+        editor::{Reuse, SpanMap},
+        references::ProgramReferences,
+    },
     tasks::FramePermissions,
 };
 
@@ -46,8 +49,11 @@ pub(crate) fn analyze(
     symbols: &Interner,
     sources: &SourceMap,
     previous: Option<(&Cache, &Reuse)>,
+    properties: Option<&Properties>,
+    references: &ProgramReferences,
 ) -> Result<Checked, AnalysisError> {
-    let (cache, dirty) = check_memory(mir, hir, symbols, sources, previous)?;
+    let (cache, dirty) =
+        check_memory(mir, hir, symbols, sources, previous, properties, references)?;
     let layout_reused = previous
         .and_then(|(old, _)| old.layouts.as_ref())
         .zip(cache.layouts.as_ref())
@@ -79,6 +85,8 @@ fn check_memory(
     symbols: &Interner,
     sources: &SourceMap,
     previous: Option<(&Cache, &Reuse)>,
+    properties: Option<&Properties>,
+    references: &ProgramReferences,
 ) -> Result<(Cache, Vec<bool>), AnalysisError> {
     let enabled = needs_memory_analysis(hir);
     let previous = previous.filter(|(old, _)| old.memory == enabled);
@@ -87,8 +95,29 @@ fn check_memory(
     let layouts = previous
         .filter(|(_, reuse)| reuse.same_layout_types)
         .and_then(|(old, _)| old.layouts.as_ref());
-    let memory = enabled
-        .then(|| Memory::new(mir, hir, symbols, sources, &[], layouts))
+    let fresh;
+    let properties = match (enabled, properties) {
+        (false, _) => None,
+        (true, Some(properties)) => Some(properties),
+        (true, None) => {
+            fresh = Properties::compute(hir);
+            Some(&fresh)
+        }
+    };
+    let memory = properties
+        .map(|properties| {
+            let dependencies =
+                super::super::trust_dependencies(mir, hir, &[], properties, Some(references))?;
+            Ok::<_, AnalysisError>(Memory::new(
+                mir,
+                hir,
+                symbols,
+                sources,
+                properties,
+                dependencies,
+                layouts,
+            ))
+        })
         .transpose()?;
     let mut cache = Cache {
         memory: enabled,

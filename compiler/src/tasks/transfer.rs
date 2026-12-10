@@ -1,6 +1,10 @@
 //! Auto traits are structural obligations, not promises supplied by their names.
 use crate::{
-    hir::{self, properties::Structural, traits::LanguageItem},
+    hir::{
+        self,
+        properties::{Structural, substitute_field},
+        traits::LanguageItem,
+    },
     types::{Ty, TyId},
 };
 use std::{collections::HashSet, fmt};
@@ -88,26 +92,87 @@ pub(crate) fn check(
     establish(program, properties, ty, property).map(|_| ())
 }
 
-pub(crate) fn check_bound(
-    program: &mut hir::Program,
-    ty: TyId,
-    property: Property,
-) -> Result<(), Failure> {
-    let mut shapes = None;
-    Walk::run(ty, property, |work, target, property| {
-        if matches!(program.types.get(target), Ty::Named { .. }) {
-            shapes
-                .get_or_insert_with(|| Structural::new(program))
-                .resolve_type(program, target);
+/// Declaration indices shared by transfer obligations in one trait proof.
+/// Field substitutions can intern types during that proof.
+#[derive(Default)]
+pub(crate) struct Bounds {
+    declarations: Option<Vec<Option<FieldOwner>>>,
+}
+
+#[derive(Clone, Copy)]
+enum FieldOwner {
+    Record(usize),
+    Enum(usize),
+}
+
+impl Bounds {
+    pub(crate) fn check(
+        &mut self,
+        program: &mut hir::Program,
+        ty: TyId,
+        property: Property,
+    ) -> Result<(), Failure> {
+        Walk::run(ty, property, |work, target, property| {
+            if (Checker { program, work }).step(target, property)? == Step::Fields {
+                let fields = self.fields(program, target).ok_or_else(missing_fields)?;
+                work.pending
+                    .extend(fields.into_iter().map(|ty| (ty, property)));
+            }
+            Ok(())
+        })
+        .map(|_| ())
+    }
+
+    fn fields(&mut self, program: &mut hir::Program, ty: TyId) -> Option<Vec<TyId>> {
+        let Ty::Named {
+            definition,
+            arguments,
+        } = program.types.get(ty)
+        else {
+            return None;
+        };
+        let definition = *definition;
+        let owners = self
+            .declarations
+            .get_or_insert_with(|| field_owners(program));
+        let owner = owners.get(definition.0 as usize)?.as_ref()?;
+        let mut fields: Vec<_> = match *owner {
+            FieldOwner::Record(index) => program.records[index]
+                .fields
+                .iter()
+                .map(|field| field.ty)
+                .collect(),
+            FieldOwner::Enum(index) => program.enums[index]
+                .variants
+                .iter()
+                .flat_map(|&variant| program.variant_payload_types(variant).iter().copied())
+                .collect(),
+        };
+        let arguments = arguments.clone();
+        for field in &mut fields {
+            *field = substitute_field(&mut program.types, *field, definition, &arguments)
+                .unwrap_or(*field);
         }
-        Checker {
-            program,
-            properties: shapes.as_ref(),
-            work,
-        }
-        .step(target, property)
-    })
-    .map(|_| ())
+        Some(fields)
+    }
+}
+
+fn field_owners(program: &hir::Program) -> Vec<Option<FieldOwner>> {
+    let mut owners = vec![None; program.definitions.len()];
+    for (index, record) in program.records.iter().enumerate() {
+        owners[record.definition.0 as usize] = Some(FieldOwner::Record(index));
+    }
+    for (index, enumeration) in program.enums.iter().enumerate() {
+        owners[enumeration.definition.0 as usize] = Some(FieldOwner::Enum(index));
+    }
+    owners
+}
+
+fn missing_fields() -> Failure {
+    Failure::new(
+        FailureKind::Opaque,
+        "the owning type's transfer shape is unavailable",
+    )
 }
 
 pub(crate) fn establish(
@@ -117,13 +182,17 @@ pub(crate) fn establish(
     property: Property,
 ) -> Result<std::collections::BTreeSet<hir::DefId>, Failure> {
     Walk::run(ty, property, |work, target, property| {
-        Checker {
-            program,
-            properties: Some(properties),
-            work,
+        if (Checker { program, work }).step(target, property)? == Step::Fields {
+            work.fields(properties, target, property)?;
         }
-        .step(target, property)
+        Ok(())
     })
+}
+
+#[derive(PartialEq, Eq)]
+enum Step {
+    Done,
+    Fields,
 }
 
 #[derive(Default)]
@@ -155,15 +224,30 @@ impl Walk {
         }
         Ok(work.trusted)
     }
+
+    fn fields(&mut self, shapes: &Structural, ty: TyId, property: Property) -> Result<(), Failure> {
+        if let Some(fields) = shapes.fields(ty) {
+            self.pending.extend(fields.iter().map(|&ty| (ty, property)));
+        } else if let Some(variants) = shapes.enum_variants(ty) {
+            for &variant in variants {
+                let fields = shapes.variant_fields(ty, variant).ok_or_else(|| {
+                    Failure::new(FailureKind::Opaque, "enum transfer shape is unavailable")
+                })?;
+                self.pending.extend(fields.iter().map(|&ty| (ty, property)));
+            }
+        } else {
+            return Err(missing_fields());
+        }
+        Ok(())
+    }
 }
 
 struct Checker<'a> {
     program: &'a hir::Program,
-    properties: Option<&'a Structural>,
     work: &'a mut Walk,
 }
 impl Checker<'_> {
-    fn step(&mut self, ty: TyId, property: Property) -> Result<(), Failure> {
+    fn step(&mut self, ty: TyId, property: Property) -> Result<Step, Failure> {
         match self.program.types.get(ty) {
             Ty::Void
             | Ty::Bool
@@ -191,7 +275,7 @@ impl Checker<'_> {
                     ));
                 }
             }
-            Ty::Named { definition, .. } => self.nominal(ty, *definition, property)?,
+            Ty::Named { definition, .. } => return self.nominal(ty, *definition, property),
             Ty::Dynamic {
                 trait_definition,
                 arguments,
@@ -203,7 +287,7 @@ impl Checker<'_> {
                 ));
             }
         }
-        Ok(())
+        Ok(Step::Done)
     }
 
     fn reference(&mut self, inner: TyId, mutable: bool, property: Property) {
@@ -230,7 +314,7 @@ impl Checker<'_> {
         ty: TyId,
         definition: hir::DefId,
         property: Property,
-    ) -> Result<(), Failure> {
+    ) -> Result<Step, Failure> {
         if self
             .program
             .tasks
@@ -252,7 +336,7 @@ impl Checker<'_> {
                     "a task observation belongs to its original scope and task",
                 ))
             } else {
-                Ok(())
+                Ok(Step::Done)
             };
         }
         if crate::supervised::local(self.program, ty)
@@ -263,70 +347,8 @@ impl Checker<'_> {
                 "a local spawner is bound to its current native-thread domain",
             ));
         }
-        if let Some(element) = crate::supervised::element(self.program, ty) {
-            self.work.pending.push((element, Property::Send));
-            self.work.pending.push((element, Property::TaskTransfer));
-            return Ok(());
-        }
-        if let Some(element) = crate::channel::element(self.program, ty) {
-            self.work.pending.push((element, Property::Send));
-            self.work.pending.push((element, Property::TaskTransfer));
-            if property == Property::SuspendSafe {
-                self.work.pending.push((element, property));
-            }
-            return Ok(());
-        }
-        if let Some((_, element)) = crate::locks::guard(self.program, ty) {
-            if matches!(property, Property::TaskTransfer | Property::SuspendSafe) {
-                return Err(Failure::new(
-                    FailureKind::Identity,
-                    "a mutex guard cannot cross a task-transfer or parking boundary",
-                ));
-            }
-            self.work.pending.push((element, property));
-            return Ok(());
-        }
-        if let Some(element) = crate::locks::element(self.program, ty) {
-            let needed = match property {
-                Property::Send | Property::Sync => Property::Send,
-                Property::TaskTransfer => Property::TaskTransfer,
-                Property::SuspendSafe => Property::SuspendSafe,
-            };
-            self.work.pending.push((element, needed));
-            return Ok(());
-        }
-        if let Some(element) = crate::shared::element(self.program, ty) {
-            // Cross-thread aliases can release T anywhere. Same-thread local
-            // transfer still checks task/drop validity, without granting Send.
-            if matches!(property, Property::Send | Property::Sync) {
-                self.work.pending.push((element, Property::Send));
-                self.work.pending.push((element, Property::Sync));
-            } else {
-                self.work.pending.push((element, property));
-            }
-            return Ok(());
-        }
-        if let Some(element) = crate::cell::element(self.program, ty) {
-            if property == Property::Sync {
-                return Err(Failure::new(
-                    FailureKind::Identity,
-                    "Cell permits non-atomic shared mutation and cannot be Sync",
-                ));
-            }
-            self.work.pending.push((element, property));
-            return Ok(());
-        }
-        if let Some(element) = crate::atomic::element(self.program, ty) {
-            // Only validated scalar atomics gain shared mutation. A containing
-            // record cannot opt an arbitrary shared field into this permission.
-            self.work.pending.push((element, property));
-            return Ok(());
-        }
-        if let Some(element) = crate::owned::element(self.program, ty)
-            .or_else(|| crate::vector::element(self.program, ty))
-        {
-            self.work.pending.push((element, property));
-            return Ok(());
+        if self.check_storage(ty, property)? {
+            return Ok(Step::Done);
         }
         if let Some(trait_) = self
             .program
@@ -342,31 +364,69 @@ impl Checker<'_> {
                 let implementation = self.program.implementations[index].definition;
                 if self.program.tasks.trusted.contains_key(&implementation) {
                     self.work.trusted.insert(implementation);
-                    return Ok(());
+                    return Ok(Step::Done);
                 }
             }
         }
-        let shapes = self.properties.expect("visited nominal transfer type");
-        if let Some(fields) = shapes.fields(ty) {
-            self.work
-                .pending
-                .extend(fields.iter().map(|&ty| (ty, property)));
-        } else if let Some(variants) = shapes.enum_variants(ty) {
-            for &variant in variants {
-                let fields = shapes.variant_fields(ty, variant).ok_or_else(|| {
-                    Failure::new(FailureKind::Opaque, "enum transfer shape is unavailable")
-                })?;
-                self.work
-                    .pending
-                    .extend(fields.iter().map(|&ty| (ty, property)));
+        Ok(Step::Fields)
+    }
+
+    /// Queue the logical contents of compiler-recognized storage.
+    fn check_storage(&mut self, ty: TyId, property: Property) -> Result<bool, Failure> {
+        let pending = &mut self.work.pending;
+        if let Some(element) = crate::supervised::element(self.program, ty) {
+            pending.push((element, Property::Send));
+            pending.push((element, Property::TaskTransfer));
+        } else if let Some(element) = crate::channel::element(self.program, ty) {
+            pending.push((element, Property::Send));
+            pending.push((element, Property::TaskTransfer));
+            if property == Property::SuspendSafe {
+                pending.push((element, property));
             }
+        } else if let Some((_, element)) = crate::locks::guard(self.program, ty) {
+            if matches!(property, Property::TaskTransfer | Property::SuspendSafe) {
+                return Err(Failure::new(
+                    FailureKind::Identity,
+                    "a mutex guard cannot cross a task-transfer or parking boundary",
+                ));
+            }
+            pending.push((element, property));
+        } else if let Some(element) = crate::locks::element(self.program, ty) {
+            let needed = match property {
+                Property::Send | Property::Sync => Property::Send,
+                Property::TaskTransfer => Property::TaskTransfer,
+                Property::SuspendSafe => Property::SuspendSafe,
+            };
+            pending.push((element, needed));
+        } else if let Some(element) = crate::shared::element(self.program, ty) {
+            // Cross-thread aliases can release T anywhere. Same-thread local
+            // transfer still checks task/drop validity, without granting Send.
+            if matches!(property, Property::Send | Property::Sync) {
+                pending.push((element, Property::Send));
+                pending.push((element, Property::Sync));
+            } else {
+                pending.push((element, property));
+            }
+        } else if let Some(element) = crate::cell::element(self.program, ty) {
+            if property == Property::Sync {
+                return Err(Failure::new(
+                    FailureKind::Identity,
+                    "Cell permits non-atomic shared mutation and cannot be Sync",
+                ));
+            }
+            pending.push((element, property));
+        } else if let Some(element) = crate::atomic::element(self.program, ty) {
+            // Only validated scalar atomics gain shared mutation. A containing
+            // record cannot opt an arbitrary shared field into this permission.
+            pending.push((element, property));
+        } else if let Some(element) = crate::owned::element(self.program, ty)
+            .or_else(|| crate::vector::element(self.program, ty))
+        {
+            pending.push((element, property));
         } else {
-            return Err(Failure::new(
-                FailureKind::Opaque,
-                "the owning type's transfer shape is unavailable",
-            ));
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
     }
 
     fn dynamic(

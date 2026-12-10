@@ -1,3 +1,4 @@
+use super::substitute_field;
 use crate::{
     hir,
     types::{Ty, TyId, TypeContext},
@@ -46,7 +47,7 @@ impl Structural {
         properties
     }
 
-    pub(crate) fn new(program: &hir::Program) -> Self {
+    fn new(program: &hir::Program) -> Self {
         let (fields, variant_ranges) = declared_fields(program);
         let mut enum_variants = vec![None; program.definitions.len()];
         for enumeration in &program.enums {
@@ -66,12 +67,6 @@ impl Structural {
             definitions_len: program.definitions.len(),
             implementations_len: program.implementations.len(),
         }
-    }
-
-    /// Transfer obligations query one nominal field shape at a time. Reference
-    /// targets are resolved separately when the solver actually visits them.
-    pub(crate) fn resolve_type(&mut self, program: &mut hir::Program, ty: TyId) {
-        self.resolve(ty, program, &mut Vec::new());
     }
 
     fn covers_items(&self, program: &hir::Program) -> bool {
@@ -243,6 +238,12 @@ impl Structural {
         program: &mut hir::Program,
         active: &mut Vec<TyId>,
     ) -> Option<Shape> {
+        if program.associated.members.contains_key(&definition) {
+            return Some(Shape {
+                may_drop: !hir::traits::assumes_copy(program, ty),
+                ..Shape::UNKNOWN
+            });
+        }
         if crate::owned::dynamic_element(program, ty).is_some() {
             return Some(Shape {
                 may_drop: true,
@@ -289,13 +290,14 @@ impl Structural {
             let declared = self.fields[definition_index]
                 .as_ref()
                 .expect("declared fields")[index];
-            if program.types.nesting(declared) > 128 {
+            let Some(field) =
+                substitute_field(&mut program.types, declared, definition, &arguments)
+            else {
                 result.references = true;
                 result.may_drop = true;
                 fields.push(declared);
                 continue;
-            }
-            let field = program.types.substitute(declared, definition, &arguments);
+            };
             fields.push(field);
             let shape = self.resolve(field, program, active);
             result.references |= shape.references;
@@ -351,11 +353,7 @@ fn declared_fields(program: &hir::Program) -> (DeclaredFields, VariantRanges) {
         let mut payloads = Vec::new();
         for &variant in &enumeration.variants {
             let start = payloads.len();
-            if let Ty::Function { parameters, .. } =
-                program.types.get(program.definitions[variant].ty)
-            {
-                payloads.extend(parameters);
-            }
+            payloads.extend_from_slice(program.variant_payload_types(variant));
             variants[variant.0 as usize] = Some((enumeration.definition, start..payloads.len()));
         }
         fields[enumeration.definition.0 as usize] = Some(payloads);

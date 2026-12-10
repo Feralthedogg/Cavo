@@ -26,12 +26,12 @@ pub(super) fn check(
     c.validate_input_modules()?;
     let names = separate(&mut c, &files, plan)?;
     let started = Instant::now();
-    let checked = c.check_package_interface()?;
+    let checked = c.check_package_interface(None)?;
     timing("check", "root-templates", started.elapsed());
     if !c.warnings.is_empty() {
         return None;
     }
-    c.report_mir_coverage(&checked.mir, &checked.hir);
+    c.report_mir_coverage(&checked.hir);
     let (coverage, pending) =
         Coverage::capture(std::mem::take(&mut c.warnings), &c.sources, sources, plan)?;
     let helpers = prove_helpers(

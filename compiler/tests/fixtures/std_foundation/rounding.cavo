@@ -1,0 +1,48 @@
+import std::math;
+
+@effects() @bounded
+bool exact32(f32 actual, f32 expected) {
+    if (math::is_nan_f32(expected)) { return math::is_nan_f32(actual); }
+    return actual == expected && (expected != 0.0 || 1.0f32 / actual == 1.0f32 / expected);
+}
+
+@effects() @bounded
+bool exact64(f64 actual, f64 expected) {
+    if (math::is_nan(expected)) { return math::is_nan(actual); }
+    return actual == expected && (expected != 0.0 || 1.0 / actual == 1.0 / expected);
+}
+
+@effects() @bounded
+bool rounded32(f32 input, f32 floor, f32 ceil, f32 round, f32 trunc) {
+    return exact32(math::floor_f32(input), floor) && exact32(math::ceil_f32(input), ceil)
+        && exact32(math::round_f32(input), round) && exact32(math::trunc_f32(input), trunc);
+}
+
+@effects() @bounded
+bool rounded64(f64 input, f64 floor, f64 ceil, f64 round, f64 trunc) {
+    return exact64(math::floor(input), floor) && exact64(math::ceil(input), ceil)
+        && exact64(math::round(input), round) && exact64(math::trunc(input), trunc);
+}
+
+i32 main() {
+    if (!rounded32(1.49999988, 1.0, 2.0, 1.0, 1.0)) { return 1; }
+    if (!rounded32(-0.5, -1.0, -0.0, -1.0, -0.0)) { return 2; }
+    if (!rounded32(0.49999997, 0.0, 1.0, 0.0, 0.0)) { return 3; }
+    if (!rounded32(8388607.5, 8388607.0, 8388608.0, 8388608.0, 8388607.0)) { return 4; }
+    if (!rounded32(-1.40129846e-45, -1.0, -0.0, -0.0, -0.0)) { return 5; }
+    if (!rounded64(1.4999999999999998, 1.0, 2.0, 1.0, 1.0)) { return 6; }
+    if (!rounded64(-2.5, -3.0, -2.0, -3.0, -2.0)) { return 7; }
+    if (!rounded64(-0.49999999999999994, -1.0, -0.0, -0.0, -0.0)) { return 8; }
+    if (!rounded64(4503599627370495.5, 4503599627370495.0, 4503599627370496.0, 4503599627370496.0, 4503599627370495.0)) { return 9; }
+    if (!rounded64(5e-324, 0.0, 1.0, 0.0, 0.0)) { return 10; }
+    if (!rounded64(-0.0, -0.0, -0.0, -0.0, -0.0)) { return 11; }
+    f32 inf32 = 1.0 / 0.0;
+    f64 inf64 = -1.0 / 0.0;
+    if (!rounded32(inf32, inf32, inf32, inf32, inf32)) { return 12; }
+    if (!rounded64(inf64, inf64, inf64, inf64, inf64)) { return 13; }
+    f32 nan32 = math::sqrt_f32(-1.0);
+    f64 nan64 = math::sqrt(-1.0);
+    if (!rounded32(nan32, nan32, nan32, nan32, nan32)) { return 14; }
+    if (!rounded64(nan64, nan64, nan64, nan64, nan64)) { return 15; }
+    return 0;
+}

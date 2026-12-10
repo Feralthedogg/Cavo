@@ -53,6 +53,7 @@ impl Body<'_, '_> {
         &mut self,
         owner: DefId,
         slots: &mut generics::GenericSlots<'_>,
+        result_hints: &[Option<GenericArg>],
         span: Span,
     ) {
         for bound in callables::schemas(&self.context.program, owner) {
@@ -66,8 +67,13 @@ impl Body<'_, '_> {
             if *found != bound.definition {
                 continue;
             }
-            let Some(GenericArg::Type(actual)) =
-                slots.inferred.get(*index as usize).copied().flatten()
+            let index = *index as usize;
+            let Some(GenericArg::Type(actual)) = slots
+                .inferred
+                .get(index)
+                .copied()
+                .flatten()
+                .or(result_hints.get(index).copied().flatten())
             else {
                 continue;
             };
@@ -76,7 +82,7 @@ impl Body<'_, '_> {
             else {
                 continue;
             };
-            let Some(actual) = self.context.program.types.open_callable(actual) else {
+            let Some(actual) = self.context.program.types.open_callable_binder(actual) else {
                 continue;
             };
             let Some(pattern) = self.context.program.types.open_callable(bound.signature) else {

@@ -2,12 +2,15 @@ use super::*;
 use crate::build_cache::{collect_worker_results, timing, trace, workers};
 use std::ffi::OsString;
 use std::thread;
+mod image_metadata;
 mod objects;
 mod package;
+mod profiles;
 mod runtime;
 mod shared;
 pub(crate) use objects::{PackageObject, owns_cache_object};
 pub(crate) use package::PackageSession;
+use profiles::{CodegenProfile, IrProfile};
 
 #[derive(Default)]
 struct RuntimeSupport {
@@ -25,6 +28,7 @@ struct RuntimeSupport {
     std_math: bool,
     std_system: bool,
     tls: bool,
+    parallel_tasks: bool,
 }
 
 impl RuntimeSupport {
@@ -44,6 +48,7 @@ impl RuntimeSupport {
             self.std_math,
             self.std_system,
             self.tls,
+            self.parallel_tasks,
         ]
         .into_iter()
         .enumerate()
@@ -67,6 +72,7 @@ impl RuntimeSupport {
             std_math: has(11),
             std_system: has(12),
             tls: has(13),
+            parallel_tasks: has(14),
         }
     }
 }
@@ -164,7 +170,7 @@ fn build_cached(
         runtime: options.runtime,
     });
     let units = incremental.and_then(|config| config.units.as_deref());
-    let (mut objects, support) = match &cache {
+    let (mut objects, mut support) = match &cache {
         Some(cache) => cached_objects(
             tools,
             sdk,
@@ -176,6 +182,11 @@ fn build_cached(
         )?,
         None => program_objects(tools, sdk, &scratch, artifact, options.optimization)?,
     };
+    // External code and shared images can admit tasks beyond this IR.
+    support.parallel_tasks |= !c_objects.is_empty()
+        || !tools.managed_libraries.is_empty()
+        || !artifact.external.is_empty()
+        || !artifact.c_bridge.is_empty();
     objects.extend(c_objects);
     let link = cache.as_ref().map(|cache| LinkCache {
         objects: cache,
@@ -231,10 +242,14 @@ fn program_objects(
     optimization: Optimization,
 ) -> Result<(Vec<PathBuf>, RuntimeSupport), Error> {
     let object = scratch.file("program.o");
+    let total =
+        1 + usize::from(tools.managed_libraries.is_empty() && !artifact.c_bridge.is_empty());
+    let progress = tools.progress.batch("Compiling native objects", total);
     if !tools.managed_libraries.is_empty() {
         let input = input_ir(tools, scratch, artifact)?;
         let mut support = compile_input(tools, sdk, scratch, &input, &object, optimization)?;
         support.io &= artifact.io;
+        progress.completed(false);
         return Ok((vec![object], support));
     }
     let mut support = compile_ir(
@@ -245,6 +260,7 @@ fn program_objects(
         &object,
         optimization,
     )?;
+    progress.completed(false);
     support.io &= artifact.io;
     let mut objects = vec![object];
     if !artifact.c_bridge.is_empty() {
@@ -257,6 +273,7 @@ fn program_objects(
             BridgeKind::Object,
         )?;
         objects.push(bridge);
+        progress.completed(false);
     }
     Ok((objects, support))
 }
@@ -281,52 +298,67 @@ fn compile_input(
     object: &Path,
     optimization: Optimization,
 ) -> Result<RuntimeSupport, Error> {
-    let compile =
-        |profile| compile_input_profile(tools, sdk, scratch, input, object, optimization, profile);
-    match compile(CodegenProfile::Default) {
-        Err(error) if rejected_x86_float_select(tools, &error) => {
-            let started = std::time::Instant::now();
-            let support = compile(CodegenProfile::X86FloatSelect)?;
-            timing(
-                "machine-qualification",
-                "float-select-reselection",
-                started.elapsed(),
-            );
-            Ok(support)
+    let mut profile = CodegenProfile::default();
+    let optimized = if sdk.is_some() && !tools.sanitizer.uses_fibers() {
+        scratch.file("optimized.pre.bc")
+    } else {
+        scratch.file("optimized.ll")
+    };
+    optimize(tools, sdk, input, &optimized, optimization, profile.ir)?;
+    let mut attempt = None::<(&str, std::time::Instant)>;
+    loop {
+        let result = compile_optimized(
+            tools,
+            sdk,
+            scratch,
+            &optimized,
+            object,
+            optimization,
+            profile,
+        );
+        if let Some((name, started)) = attempt {
+            timing("machine-qualification", name, started.elapsed());
         }
-        result => result,
+        let previous_ir = profile.ir;
+        let Err(error) = &result else {
+            return result;
+        };
+        let Some(name) = profile.retry(tools, optimization, error) else {
+            return result;
+        };
+        attempt = Some((name, std::time::Instant::now()));
+        if profile.ir != previous_ir {
+            optimize(tools, sdk, input, &optimized, optimization, profile.ir)?;
+        }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CodegenProfile {
-    Default,
-    X86FloatSelect,
-}
-
-fn compile_input_profile(
+fn compile_optimized(
     tools: &Tools,
     sdk: Option<&sdk::Sdk>,
     scratch: &scratch::Scratch,
-    input: &Path,
+    optimized: &Path,
     object: &Path,
     optimization: Optimization,
     profile: CodegenProfile,
 ) -> Result<RuntimeSupport, Error> {
-    let optimized = scratch.file("optimized.ll");
     let instrument = tools.sanitizer.uses_fibers();
-    optimize(tools, sdk, input, &optimized, optimization, profile)?;
+    let mut input = optimized.to_owned();
+    if let Some(sdk) = sdk.filter(|_| !instrument) {
+        input = scratch.file("optimized.ll");
+        qualify_optimized(tools, sdk, optimized, &input, profile)?;
+    }
     // Default MIR roots include checked std bodies. Only surviving helper
     // calls require I/O linkage, host state or a SIGPIPE policy change.
     let support = retained_support(
-        &std::fs::read_to_string(&optimized)
+        &std::fs::read_to_string(&input)
             .map_err(|error| failure("E-LLVM-TOOL", error.to_string()))?,
     );
-    let input = instrument_ir(tools, sdk, scratch, optimized)?;
+    let input = instrument_ir(tools, sdk, scratch, input)?;
     let qualified;
     let input = if let Some(sdk) = sdk.filter(|_| instrument) {
-        qualified = scratch.file("instrumented-qualified.ll");
-        qualify_optimized(tools, sdk, &input, &qualified)?;
+        qualified = scratch.file("instrumented-qualified.bc");
+        qualify_optimized(tools, sdk, &input, &qualified, profile)?;
         &qualified
     } else {
         &input
@@ -346,7 +378,7 @@ fn instrument_ir(
         Sanitizer::Thread => ("sanitize_thread", "tsan-module,function(tsan)"),
         _ => return Ok(input),
     };
-    let output = scratch.file("instrumented.ll");
+    let output = scratch.file("instrumented.bc");
     // Resolve optimizer-private calling conventions before ASan records
     // function addresses in its stack diagnostics.
     let prepare = if sdk.is_some() {
@@ -357,7 +389,6 @@ fn instrument_ir(
     let mut args = vec![
         format!("--force-attribute={attribute}").into(),
         format!("-passes={prepare}forceattrs,{passes},verify").into(),
-        "-S".into(),
         input.into_os_string(),
         "-o".into(),
         output.as_os_str().into(),
@@ -387,12 +418,17 @@ fn cached_objects(
     cache: &objects::Objects<'_>,
     units: Option<&[codegen::partitions::Unit]>,
 ) -> Result<(Vec<PathBuf>, RuntimeSupport), Error> {
+    let total = units.map_or(1, <[codegen::partitions::Unit]>::len)
+        + usize::from(!artifact.c_bridge.is_empty());
+    let progress = tools.progress.batch("Compiling native objects", total);
     let compile = |name: &str, input: &str| {
-        cache.cached(objects::Unit { name, input }, scratch, |path| {
+        let object = cache.cached(objects::Unit { name, input }, scratch, |path| {
             let unit_scratch = scratch::Scratch::new(&scratch.path)?;
             compile_ir(tools, sdk, &unit_scratch, input, path, optimization)
                 .map(|support| support.bits())
-        })
+        })?;
+        progress.completed(object.cache_hit());
+        Ok(object)
     };
     let mut support = 0;
     let mut objects = Vec::new();
@@ -418,6 +454,7 @@ fn cached_objects(
             BridgeKind::Object,
         )?;
         objects.push(bridge);
+        progress.completed(false);
     }
     let mut support = RuntimeSupport::from_bits(support);
     support.io &= artifact.io;
@@ -480,7 +517,10 @@ fn compile_units(
 fn retained_support(text: &str) -> RuntimeSupport {
     // Emission uses direct calls to these compiler-owned leaves; LLVM cannot
     // synthesize an indirect helper call. Declarations/metadata are not uses.
-    let mut support = RuntimeSupport::default();
+    let mut support = RuntimeSupport {
+        parallel_tasks: uses_task_admission(text),
+        ..RuntimeSupport::default()
+    };
     for line in text.lines().map(str::trim_start) {
         if !line.contains("call ")
             || !(line.starts_with('%')
@@ -508,6 +548,21 @@ fn retained_support(text: &str) -> RuntimeSupport {
     support
 }
 
+fn uses_task_admission(text: &str) -> bool {
+    // Count references even when a managed bridge wraps the call. Scope
+    // and Supervisor both use task-group admission in the pinned ABI.
+    text.split("llam_").skip(1).any(|reference| {
+        [
+            "task_group_spawn",
+            "runtime_spawn",
+            "spawn",
+            "runtime_local_executor_create",
+        ]
+        .iter()
+        .any(|entry| reference.starts_with(entry))
+    })
+}
+
 fn linked_output(
     tools: &Tools,
     sdk: Option<&sdk::Sdk>,
@@ -525,6 +580,7 @@ fn linked_output(
             });
         }
         let output = scratch.file("combined.o");
+        tools.progress.phase("Combining native objects");
         relocatable(tools, &objects, &output)?;
         return Ok(Linked {
             path: Some(output),
@@ -561,6 +617,7 @@ fn link_executable(
     host: &str,
     cache: Option<LinkCache<'_>>,
 ) -> Result<Linked, Error> {
+    tools.progress.phase("Preparing link inputs");
     let output = scratch.file(if cfg!(windows) {
         "program.exe"
     } else {
@@ -582,6 +639,7 @@ fn link_executable(
     )?;
     timing("link-inputs", "ready", started.elapsed());
     if command.key.is_some() && command.key == cache.and_then(|c| c.previous) {
+        tools.progress.phase("Reusing cached link");
         timing("link", "hit", std::time::Duration::ZERO);
         timing("admission", "hit", std::time::Duration::ZERO);
         return Ok(Linked {
@@ -589,12 +647,14 @@ fn link_executable(
             key: command.key,
         });
     }
+    tools.progress.phase("Linking executable");
     let started = std::time::Instant::now();
     tools.invoke("clang", command.args, false)?;
     timing("link", "built", started.elapsed());
     if let Some(sdk) = sdk {
+        tools.progress.phase("Verifying LLAM image");
         let started = std::time::Instant::now();
-        seal_image(sdk, &output)?;
+        seal_image(tools, sdk, &output)?;
         timing("admission", "verified", started.elapsed());
     }
     Ok(Linked {
@@ -612,7 +672,10 @@ pub(super) fn qualified_fixture(
     optimization: Optimization,
     host: &str,
 ) -> Result<PathBuf, Error> {
-    let (objects, support) = program_objects(tools, Some(sdk), scratch, artifact, optimization)?;
+    let (objects, mut support) =
+        program_objects(tools, Some(sdk), scratch, artifact, optimization)?;
+    // Host fixtures can admit their own tasks through the injected C code.
+    support.parallel_tasks = true;
     link_executable(tools, Some(sdk), scratch, &objects, support, host, None)
         .map(|image| image.path.expect("fixtures always link"))
 }
@@ -723,19 +786,14 @@ fn optimize(
     input: &Path,
     output: &Path,
     optimization: Optimization,
-    profile: CodegenProfile,
+    profile: IrProfile,
 ) -> Result<(), Error> {
-    let qualify = sdk.filter(|_| !tools.sanitizer.uses_fibers());
-    let optimized = if qualify.is_some() {
-        output.with_extension("pre.ll")
-    } else {
-        output.into()
-    };
-    // Promote locals used only by loads and stores so facts such as a
-    // masked cast's zero high bits reach the simplifier in debug builds.
-    // The managed pipeline simplifies the resulting CFG after qualification.
-    let debug_passes = match (optimization, qualify.is_some()) {
-        (Optimization::O0, true) => "function(mem2reg,instsimplify),",
+    let qualify = sdk.is_some() && !tools.sanitizer.uses_fibers();
+    // Promote aggregate storage and remove repeated local memory operations
+    // before LLAM emits a PC range for each surviving machine instruction.
+    // Keep the managed debug CFG simplification after qualification.
+    let debug_passes = match (optimization, qualify) {
+        (Optimization::O0, true) => "function(sroa,mem2reg,early-cse,instsimplify),",
         (Optimization::O0, false) => "function(mem2reg,instsimplify,simplifycfg),",
         (Optimization::O2, _) => "",
     };
@@ -746,25 +804,15 @@ fn optimize(
             optimization.llvm()
         )
         .into(),
-        "-S".into(),
-        input.as_os_str().into(),
-        "-o".into(),
-        optimized.as_os_str().into(),
     ];
+    opt_ir_files(&mut args, input, output);
     if sdk.is_some() {
         // Report a large local in its source function. Final machine frames
         // still need checking after inlining, spills and alignment.
         args.push(format!("-inline-max-stacksize={}", super::frames::FRAME_LIMIT).into());
     }
-    if profile == CodegenProfile::X86FloatSelect {
-        // SLP can introduce upper-lane stores that the final verifier rejects
-        // when the DAG combiner cannot combine them with neighboring stores.
-        args.push("-vectorize-slp=false".into());
-    }
+    args.extend(profile.opt_argument().map(OsString::from));
     tools.invoke("opt", args, false)?;
-    if let Some(sdk) = qualify {
-        qualify_optimized(tools, sdk, &optimized, output)?;
-    }
     Ok(())
 }
 
@@ -773,23 +821,33 @@ fn qualify_optimized(
     sdk: &sdk::Sdk,
     input: &Path,
     output: &Path,
+    profile: CodegenProfile,
 ) -> Result<(), Error> {
     // Loading the plugin only for its named pass avoids the automatic
     // OptimizerLast hook and qualifies the module exactly once at O0/O2.
-    tools.invoke(
-        "opt",
-        vec![
-            format!("-load-pass-plugin={}", sdk.plugin().display()).into(),
-            // Remove unreachable guard-leave tails of noreturn foreign calls.
-            "-passes=verify,always-inline,globaldce,llam-managed,simplifycfg,verify".into(),
-            "-S".into(),
-            input.as_os_str().to_owned(),
-            "-o".into(),
-            output.as_os_str().to_owned(),
-        ],
-        true,
-    )?;
+    let mut args = vec![
+        format!("-load-pass-plugin={}", sdk.plugin().display()).into(),
+        format!("-passes={}", profile.qualification_passes()).into(),
+    ];
+    opt_ir_files(&mut args, input, output);
+    tools.invoke("opt", args, true)?;
     Ok(())
+}
+
+fn opt_ir_files(args: &mut Vec<OsString>, input: &Path, output: &Path) {
+    // Keep text for the Rust runtime-support scan. LLVM can read its own
+    // bitcode directly when another external tool is the only consumer.
+    if output
+        .extension()
+        .is_some_and(|extension| extension == "ll")
+    {
+        args.push("-S".into());
+    }
+    args.extend([
+        input.as_os_str().into(),
+        "-o".into(),
+        output.as_os_str().into(),
+    ]);
 }
 
 fn object_file(
@@ -821,7 +879,7 @@ fn object_file(
         ]);
         tools.invoke("llc", args, true)?;
         let started = std::time::Instant::now();
-        run_verifier(sdk, output, Some("--verify-object-if-managed"))?;
+        verify_build_artifact(tools, sdk, output, "--verify-object-if-managed")?;
         timing("object-precheck", "verified", started.elapsed());
     } else {
         let mut args = machine_arguments(tools, input, output, optimization);
@@ -845,6 +903,7 @@ fn qualify_machine(
         format!("-load={}", sdk.plugin().display()).into(),
         "-run-pass=llam-managed-machine".into(),
         "-verify-machineinstrs".into(),
+        "-simplify-mir".into(),
     ]);
     let qualify = |selection: &[&str]| {
         prepare_managed_machine(tools, sdk, input, machine, optimization, selection)?;
@@ -852,7 +911,7 @@ fn qualify_machine(
     };
     // Preserve the ordered comparison and selection when LLAM rejects a
     // combined scalar MIN/MAX instruction.
-    let selection: &[&str] = if profile == CodegenProfile::X86FloatSelect {
+    let selection: &[&str] = if profile.ir == IrProfile::X86FloatSelect {
         &["-combiner-disabled"]
     } else {
         &[]
@@ -875,37 +934,9 @@ fn qualify_machine(
 }
 
 fn rejected_signed_post_load(tools: &Tools, error: &Error) -> bool {
-    matches!(tools.target.split('-').next(), Some("aarch64" | "arm64"))
+    profiles::is_aarch64(&tools.target)
         && tools.selector != InstructionSelector::Global
-        && rejected_machine_opcode(error) == Some("LDRSBWpost")
-}
-
-fn rejected_x86_float_select(tools: &Tools, error: &Error) -> bool {
-    tools.target.starts_with("x86_64-")
-        && tools.selector != InstructionSelector::Global
-        && matches!(
-            rejected_machine_opcode(error),
-            Some(
-                "MINSDrr"
-                    | "MINSDrm"
-                    | "MINSSrr"
-                    | "MINSSrm"
-                    | "MAXSDrr"
-                    | "MAXSDrm"
-                    | "MAXSSrr"
-                    | "MAXSSrm"
-            )
-        )
-}
-
-fn rejected_machine_opcode(error: &Error) -> Option<&str> {
-    if error.code != "E-LLVM-QUALIFICATION" {
-        return None;
-    }
-    let reason = error
-        .message
-        .strip_prefix("LLAM final-machine state is unqualified in ")?;
-    reason.rsplit_once(": ").map(|(_, opcode)| opcode)
+        && profiles::rejected_machine_opcode(error) == Some("LDRSBWpost")
 }
 
 fn prepare_managed_machine(
@@ -918,7 +949,12 @@ fn prepare_managed_machine(
 ) -> Result<(), Error> {
     let mut args = managed_machine_arguments(tools, input, machine, optimization);
     args.extend(selection.iter().map(OsString::from));
-    args.push("-stop-after=unpack-mi-bundles".into());
+    // LLVM omits default-valued MIR fields. Both the frame reader and the
+    // next llc invocation use the omitted fields' LLVM defaults.
+    args.extend([
+        "-stop-after=unpack-mi-bundles".into(),
+        "-simplify-mir".into(),
+    ]);
     tools.invoke("llc", args, true)?;
     let text = std::fs::read_to_string(machine)
         .map_err(|error| failure("E-LLVM-MACHINE", error.to_string()))?;
@@ -1022,8 +1058,26 @@ fn platform_link_flags(target: &str) -> Vec<OsString> {
     }
 }
 
-fn seal_image(sdk: &sdk::Sdk, image: &Path) -> Result<(), Error> {
-    managed_entry_count(&run_verifier(sdk, image, Some("--seal-and-verify"))?).map(|_| ())
+fn seal_image(tools: &Tools, sdk: &sdk::Sdk, image: &Path) -> Result<(), Error> {
+    let report = verify_build_artifact(tools, sdk, image, "--seal-and-verify")?;
+    managed_entry_count(&report).map(|_| ())
+}
+
+fn verify_build_artifact(
+    tools: &Tools,
+    sdk: &sdk::Sdk,
+    artifact: &Path,
+    mode: &str,
+) -> Result<String, Error> {
+    run_verifier(sdk, artifact, Some(mode)).map_err(|mut error| {
+        image_metadata::annotate_section_limit(
+            tools,
+            artifact,
+            sdk.pin.image_metadata_limit(),
+            &mut error,
+        );
+        error
+    })
 }
 
 pub(super) fn check_image(sdk: &sdk::Sdk, image: &Path) -> Result<u64, Error> {

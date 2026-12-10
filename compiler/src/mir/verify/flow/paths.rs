@@ -171,13 +171,10 @@ impl Paths {
     pub fn tag_initialized(&self, node: usize, state: &State) -> bool {
         self.nodes[node]
             .tag
-            .is_some_and(|tag| state.init[tag] == Init::Yes)
+            .is_some_and(|tag| state.init.get(tag) == Init::Yes)
     }
     pub fn initialized(&self, node: usize, state: &State) -> bool {
-        self.nodes[node]
-            .leaves
-            .clone()
-            .all(|index| state.init[index] == Init::Yes)
+        state.init.all_initialized(self.nodes[node].leaves.clone())
     }
     pub fn moved_at(&self, node: usize, state: &State) -> Option<MoveCause> {
         state
@@ -214,10 +211,7 @@ impl Paths {
             .set_range(self.nodes[node].leaves.clone(), Some(cause));
     }
     pub fn may_live(&self, node: usize, state: &State) -> bool {
-        state
-            .init
-            .range(self.nodes[node].leaves.clone())
-            .any(|(_, init)| *init != Init::No)
+        state.init.any_live(self.nodes[node].leaves.clone())
     }
     pub fn may_hold_obligation(&self, node: usize, state: &State) -> bool {
         state
@@ -244,7 +238,7 @@ impl Paths {
     }
     pub fn restore_obligation_from_init(&self, node: usize, state: &mut State) {
         for index in self.nodes[node].leaves.clone() {
-            if state.init[index] != Init::No {
+            if state.init.get(index) != Init::No {
                 state.obligation_live.set(index, true);
             }
         }
@@ -265,7 +259,7 @@ impl Paths {
             return;
         }
         for index in leaves {
-            let current = match (state.init[index], init) {
+            let current = match (state.init.get(index), init) {
                 (Init::Yes, Init::Yes) => Init::Yes,
                 (Init::No, Init::No) => Init::No,
                 _ => Init::Maybe,

@@ -36,7 +36,10 @@ impl Body<'_, '_> {
             );
             return self.add_expr(H::Error, TyId::ERROR, span);
         };
-        let child = self.expression(operand, None);
+        let child = self.expression_at(operand, None, CallBoundary::ScopedChild);
+        if self.type_is_error(self.ty(child)) {
+            return child;
+        }
         let H::Call {
             callee,
             type_arguments,
@@ -61,14 +64,9 @@ impl Body<'_, '_> {
         let Some((task, error, result)) = self.task_providers(span) else {
             return self.add_expr(H::Error, TyId::ERROR, span);
         };
-        let child_signature = self.task_child_signature(
-            callee,
-            &type_arguments,
-            &parameter_types,
-            child_result,
-            span,
-        );
-        let capture_type = self.task_capture(child_signature, &parameter_types, child, span);
+        let Some(capture_type) = self.task_capture(child, span) else {
+            return self.add_expr(H::Error, TyId::ERROR, span);
+        };
         let handle = self.context.program.types.intern(Ty::Named {
             definition: task,
             arguments: vec![GenericArg::Lifetime(region), GenericArg::Type(child_result)],
@@ -201,59 +199,5 @@ impl Body<'_, '_> {
             }
         }
         findings.into_values().collect()
-    }
-
-    fn task_capture(
-        &mut self,
-        callee: TyId,
-        parameters: &[TyId],
-        child: ExprId,
-        span: Span,
-    ) -> TyId {
-        let name = ast::Name {
-            symbol: self.context.definition(self.definition).name,
-            span,
-        };
-        let record = self.context.add_definition(
-            name,
-            self.module,
-            hir::DefinitionKind::Record,
-            ast::Visibility::Private,
-            None,
-        );
-        self.inherit_closure_generics(record, span);
-        let own = self.context.program.types.generic_arguments(record);
-        let fields = std::iter::once(callee)
-            .chain(parameters.iter().copied())
-            .map(|ty| {
-                let ty = self.closure_substitute(ty, self.definition, &own, span);
-                hir::Field {
-                    name: name.symbol,
-                    ty,
-                    visibility: ast::Visibility::Private,
-                    span,
-                }
-            })
-            .collect();
-        let template = self.environment_type(record, record);
-        self.context.program.definitions[record].ty = template;
-        let index = self.context.program.records.len();
-        self.context.program.records.push(hir::Record {
-            definition: record,
-            parameters: self
-                .context
-                .generics
-                .get(&record)
-                .cloned()
-                .unwrap_or_default(),
-            fields,
-        });
-        self.context
-            .record_indices
-            .resize(self.context.program.definitions.len(), None);
-        self.context.record_indices[record.0 as usize] = Some(index);
-        self.context.program.tasks.captures.push(record);
-        self.task_capture_invoker(record, child, span);
-        self.environment_type(record, self.definition)
     }
 }

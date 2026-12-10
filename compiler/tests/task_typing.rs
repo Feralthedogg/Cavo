@@ -122,6 +122,70 @@ fn tasks_require_scope_and_nontransferable_values_are_rejected() {
 }
 
 #[test]
+fn scheduled_task_safety_contracts_reject_the_violation_at_its_source() {
+    let cases = [
+        (
+            "i32 child(&i32 number) { return *number; } void parent() { i32 value = 7; scope { auto task = spawn child(&value); value = 8; } }",
+            "value = 8; }",
+            "} value = 8;",
+            &[("E-BORROW-CONFLICT", "value = 8;")][..],
+        ),
+        (
+            "@effects() void parent(&mut i32 value) { *value = 1; }",
+            "@effects()",
+            "@effects(write_memory)",
+            &[("E-EFFECT-BOUND", "parent"), ("E-EFFECT-REFINE", "parent")][..],
+        ),
+        (
+            "@must_finish struct Ticket {} impl Drop for Ticket { @effects() @bounded void drop(&mut self) {} } impl Ticket { @effects() @bounded @finishes void close(move self) {} } void parent(bool fail) { Ticket ticket = Ticket {}; if (fail) { return; } ticket.close(); }",
+            "if (fail) { return; }",
+            "if (fail) { ticket.close(); return; }",
+            &[("E-RESOURCE-FINISH", "ticket")][..],
+        ),
+        (
+            "@task_bound struct Guard {} void child(Guard item) {} void parent() { scope { Guard guard = Guard {}; auto task = spawn child(move guard); } }",
+            "@task_bound ",
+            "",
+            &[("E-TASK-TRANSFER", "spawn child(move guard)")][..],
+        ),
+    ];
+    for (source, from, to, expected) in cases {
+        let mut rejected = check_with_std(source);
+        assert!(rejected.check_mir().is_none(), "accepted {source}");
+        let mut diagnostics: Vec<_> = rejected
+            .diagnostics
+            .iter()
+            .map(|diagnostic| {
+                let span = diagnostic.primary;
+                (
+                    diagnostic.code,
+                    rejected.sources.file(span.file).slice(span),
+                )
+            })
+            .collect();
+        diagnostics.sort_unstable();
+        assert_eq!(diagnostics, expected, "{:#?}", rejected.diagnostics);
+
+        let mut accepted = check_with_std(&source.replacen(from, to, 1));
+        assert!(
+            accepted.check_mir().is_some(),
+            "{:#?}",
+            accepted.diagnostics
+        );
+    }
+}
+
+fn check_with_std(source: &str) -> Compilation {
+    let mut compilation = Compilation::with_std();
+    let file = compilation
+        .sources
+        .add("safety.cavo", source.into())
+        .unwrap();
+    compilation.parse(file);
+    compilation
+}
+
+#[test]
 fn repeated_transfer_obligations_share_a_source_diagnostic() {
     let mut compilation = parse(
         "ptr<i32> child(ptr<i32> p) { return p; } void f(ptr<i32> p) { scope { auto r = spawn child(p); } }",

@@ -204,6 +204,31 @@ fn obligation_explicit_close_and_abort_satisfy_each_branch() {
 }
 
 #[test]
+fn intrinsic_panic_reaches_only_the_abnormal_resource_cleanup() {
+    let source = format!(
+        "{RESOURCE} void finish(bool fail) {{
+             Ticket ticket = Ticket {{ code: 42 }};
+             if (fail) {{ panic(\"stop\"); }} else {{ _ = ticket.close(); }}
+         }}"
+    );
+    let compilation = check(&source);
+    assert!(
+        compilation.diagnostics.is_empty(),
+        "{:#?}",
+        compilation.diagnostics
+    );
+    let normal_exit = check(&source.replace("panic(\"stop\");", "return;"));
+    assert!(
+        normal_exit
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E-RESOURCE-FINISH"),
+        "{:#?}",
+        normal_exit.diagnostics
+    );
+}
+
+#[test]
 fn obligation_a_move_and_an_early_error_do_not_discharge_the_owner() {
     let compilation = check(&format!(
         r#"

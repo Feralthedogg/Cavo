@@ -5,8 +5,9 @@ mod namespace;
 mod resolve;
 use crate::modular::capsule::Source;
 pub(crate) use crate::source::Offsets;
+pub(crate) use manifest::identifier as is_identifier;
 pub use manifest::{Dependency, Manifest};
-pub(crate) use namespace::MappedSource;
+pub(crate) use namespace::{EditorNamesCache, MappedSource, package_qualifier};
 pub(crate) use resolve::EditorInputs;
 pub use resolve::{Graph, Package};
 use std::path::Path;
@@ -22,7 +23,7 @@ pub fn resolve(path: &Path, locked: bool, offline: bool) -> Result<Graph, String
         resolve::content_digest,
     )?;
     if locked {
-        let actual = resolve::read_bounded(&graph.lock_path, 1024 * 1024)
+        let actual = resolve::read_bounded(&graph.lock_path, 1024 * 1024, None)
             .map_err(|e| format!("--locked requires {}: {e}", graph.lock_path.display()))?;
         if actual != graph.lock_text() {
             return Err("Cavo.lock does not match the resolved package inputs; run `cavoite lock --manifest-path ...`".into());
@@ -59,13 +60,13 @@ impl Graph {
         &'a self,
         test: Option<&'a Source>,
     ) -> Result<Vec<MappedSource<'a>>, String> {
-        namespace::sources(self, test, false)
+        namespace::sources(self, test, None)
     }
     pub(crate) fn validate_namespaces(&self) -> Result<(), String> {
         namespace::validate(self)
     }
     pub(crate) fn package_sources(&self, index: usize) -> Result<Vec<MappedSource<'_>>, String> {
-        namespace::package_sources(self, index, None, false)
+        namespace::package_sources(self, index, None, None)
     }
     pub(crate) fn tests(&self) -> Result<Vec<Source>, String> {
         let package = &self.packages[self.root];
@@ -91,7 +92,12 @@ impl Graph {
 }
 
 impl EditorGraph {
-    pub(crate) fn editor_sources(&self) -> Result<Vec<MappedSource<'_>>, String> {
-        namespace::sources(self, None, true)
+    pub(crate) fn editor_sources(
+        &self,
+        previous: Option<&EditorNamesCache>,
+        current: &mut EditorNamesCache,
+    ) -> Result<Vec<MappedSource<'_>>, String> {
+        let mut editor = namespace::EditorSources { previous, current };
+        namespace::sources(self, None, Some(&mut editor))
     }
 }

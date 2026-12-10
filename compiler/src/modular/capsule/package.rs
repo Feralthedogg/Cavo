@@ -18,6 +18,8 @@ pub(crate) struct CheckedInterface {
 
 pub(crate) struct PackageProof {
     pub image: BTreeSet<DefId>,
+    pub liveness: Option<crate::mir::LivenessSeed>,
+    pub source_check_clean: bool,
     frames: BTreeSet<DefId>,
 }
 
@@ -68,16 +70,22 @@ impl CheckedInterface {
         if !Self::can_separate(compilation, own) {
             return Err("package needs whole-program checking".into());
         }
-        let checked = compilation.check_package_interface().ok_or_else(|| {
-            compilation
-                .diagnostics
-                .first()
-                .map(|diag| format!("package check failed ({}: {})", diag.code, diag.message))
-                .unwrap_or_else(|| "package check failed".into())
-        })?;
+        let mut liveness = matches!(mode, InterfaceCheck::Native { .. })
+            .then(crate::mir::LivenessRecorder::default);
+        let checked = compilation
+            .check_package_interface(liveness.as_mut())
+            .ok_or_else(|| {
+                compilation
+                    .diagnostics
+                    .first()
+                    .map(|diag| format!("package check failed ({}: {})", diag.code, diag.message))
+                    .unwrap_or_else(|| "package check failed".into())
+            })?;
         let hir = checked.hir;
+        let coverage = compilation.mir_coverage_warnings(&hir);
+        let source_check_clean = coverage.is_empty();
         if matches!(mode, InterfaceCheck::Source) {
-            compilation.report_mir_coverage(&checked.mir, &hir);
+            compilation.warnings.extend(coverage);
         }
         let analysis = compilation
             .mir_analysis
@@ -103,7 +111,13 @@ impl CheckedInterface {
         } else {
             BTreeSet::new()
         };
-        let proof = PackageProof { frames, image };
+        let liveness = liveness.and_then(|recorder| recorder.finish(checked.mir));
+        let proof = PackageProof {
+            frames,
+            image,
+            liveness,
+            source_check_clean,
+        };
         let interface = proof.interface(compilation, own, &hir, &BTreeSet::new())?;
         Ok((interface, hir, proof))
     }

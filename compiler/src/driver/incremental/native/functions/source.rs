@@ -5,9 +5,7 @@ use crate::{
     mono::native::Scalar,
     source::Span,
     symbol::Symbol,
-    syntax::ast::{
-        Ast, ExprKind, Function, Item, ItemKind, StmtKind, TypeId, TypeKind, Visibility,
-    },
+    syntax::ast::{Ast, ExprKind, Function, ItemKind, StmtKind, TypeId, TypeKind},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -282,7 +280,7 @@ fn select_bodies(
         let helper = effects
             && entry_file.is_some_and(|root| root != file)
             && !calls.is_empty()
-            && private_value_helper(c, item, f);
+            && module_value_helper(c, f);
         // Introducing a scope activates package-wide task-frame analysis.
         if !(primary || helper)
             || f.constant
@@ -311,12 +309,10 @@ fn select_bodies(
     bodies
 }
 
-fn private_value_helper(c: &Compilation, item: &Item, function: &Function) -> bool {
-    // A separate source file can contain lots of ordinary parsing routines.
-    // These signatures require no aggregate/Drop or task-context ownership in
-    // the root image. The independent unit still checks its full call graph.
-    item.visibility == Visibility::Private
-        && primitive(c, function.result, false)
+fn module_value_helper(c: &Compilation, function: &Function) -> bool {
+    // The parameters admit a closed call frame. The independent verifier
+    // checks the declared return origins, cleanup, and task frames.
+    matches!(c.ast.ty(function.result).kind, TypeKind::Path { .. })
         && function
             .parameters
             .iter()

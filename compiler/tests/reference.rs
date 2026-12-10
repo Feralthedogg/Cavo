@@ -1,11 +1,11 @@
 #[path = "reference/generated.rs"]
 mod generated;
-#[path = "support/reference.rs"]
-mod reference;
+#[path = "reference/scheduling.rs"]
+mod scheduling;
 #[path = "reference/semantic.rs"]
 mod semantic;
 
-use cavo_compiler::{Compilation, mono, native};
+use cavo_compiler::{Compilation, mono, native, reference};
 use reference::{Error, Limits, Machine, Outcome, Stimulus, Value};
 use std::{
     path::{Path, PathBuf},
@@ -94,6 +94,27 @@ fn standard_scalar_intrinsics_match_reference_values() {
     let (compilation, program) = standard_program(source);
     let mut machine = Machine::new(&program, &compilation.symbols);
     assert_eq!(integer(machine.run("main", Vec::new()).unwrap()), 42);
+}
+
+#[test]
+fn integer_float_conversion_agrees_with_ctfe_and_emits_scalar_conversions() {
+    let source = include_str!("fixtures/std_foundation/float_conversion.cavo");
+    let (compilation, mut program) = standard_program(source);
+    let mut machine = Machine::new(&program, &compilation.symbols);
+    assert_eq!(integer(machine.run("main", Vec::new()).unwrap()), 0);
+    let artifact = cavo_compiler::codegen::emit_with_runtime(
+        &mut program,
+        &compilation.symbols,
+        "x86_64-unknown-linux-gnu",
+        native::Runtime::None,
+    )
+    .unwrap();
+    for opcode in ["sitofp", "uitofp"] {
+        assert_eq!(
+            artifact.llvm_ir.matches(&format!("{opcode} i64")).count(),
+            2
+        );
+    }
 }
 
 #[test]

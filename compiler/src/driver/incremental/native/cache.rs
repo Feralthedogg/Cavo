@@ -22,6 +22,7 @@ pub(super) struct PackageUnit {
     pub(super) view: NativeView,
     pub(super) objects: PackageObjects,
     pub(super) instances: BTreeSet<Request>,
+    pub(super) source_check_clean: bool,
 }
 
 pub(super) struct PackageCache {
@@ -54,7 +55,7 @@ impl PackageObjects {
             return None;
         }
         let (&count, data) = data.split_first()?;
-        if usize::from(count) > partitions::root::SLOTS {
+        if usize::from(count) > partitions::package::SLOTS {
             return None;
         }
         let mut remaining = data;
@@ -64,10 +65,10 @@ impl PackageObjects {
             let (entry, rest) = remaining.split_at_checked(33)?;
             remaining = rest;
             let slot = entry[0];
-            if usize::from(slot) >= partitions::root::SLOTS || !slots.insert(slot) {
+            if usize::from(slot) >= partitions::package::SLOTS || !slots.insert(slot) {
                 return None;
             }
-            let name = partitions::root::name(namespace, slot.into());
+            let name = partitions::package::name(namespace, slot.into());
             bodies.push((
                 slot,
                 session.object(&name, Digest(entry[1..].try_into().ok()?))?,
@@ -127,7 +128,7 @@ impl PackageObjects {
     pub(super) fn trace(&self, namespace: &str) {
         self.core.trace(namespace);
         for (slot, body) in &self.bodies {
-            body.trace(&partitions::root::name(namespace, (*slot).into()));
+            body.trace(&partitions::package::name(namespace, (*slot).into()));
         }
     }
 }
@@ -140,8 +141,8 @@ impl PackageCache {
     ) -> Result<Option<PackageUnit>, String> {
         let interface = read(&self.interface, MAX_FILE)
             .and_then(|bytes| Record::read(bytes, self.input))
-            .and_then(|record| record.decode(namespace));
-        if let Some(interface) = interface
+            .and_then(|record| Some((record.decode(namespace)?, record.source_check_clean())));
+        if let Some((interface, source_check_clean)) = interface
             && let Some(record) = Action::read(&self.action, self.key)
             && let Some((objects, instances)) = PackageObjects::load(session, namespace, &record)
         {
@@ -149,15 +150,19 @@ impl PackageCache {
                 view: NativeView::new(interface)?,
                 objects,
                 instances,
+                source_check_clean,
             }));
         }
         Ok(None)
     }
 
     pub(super) fn write(&self, unit: &PackageUnit) {
-        if let Some(bytes) =
-            Record::write_with_source(self.input, &unit.view.interface, self.source_key)
-        {
+        if let Some(bytes) = Record::write_with_source(
+            self.input,
+            &unit.view.interface,
+            self.source_key,
+            unit.source_check_clean,
+        ) {
             write_owned(&self.interface, &bytes, b"CAVI\x01");
             if let Some(action) = unit.objects.action(&unit.instances) {
                 action.write(&self.action, self.key);

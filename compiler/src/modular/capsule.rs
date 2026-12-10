@@ -23,7 +23,7 @@ use crate::{
     },
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Write,
     path::{Component, Path},
 };
@@ -491,23 +491,7 @@ fn certified_removals(
     } else {
         drop_impl_methods(hir)
     };
-    let exportable: std::collections::HashMap<_, _> = hir
-        .definitions
-        .iter()
-        .enumerate()
-        .filter(|(index, definition)| {
-            let id = hir::DefId(*index as u32);
-            definition.kind == hir::DefinitionKind::Function
-                && (definition.visibility == Visibility::Public
-                    || private_files.contains(&definition.span.file))
-                && !drop_methods.contains(&id)
-                && definition
-                    .generic_parameter_kinds
-                    .iter()
-                    .all(|kind| *kind == crate::types::GenericParamKind::Lifetime)
-        })
-        .map(|(index, definition)| (definition.span, hir::DefId(index as u32)))
-        .collect();
+    let exportable = exportable_functions(hir, private_files, &drop_methods);
     let analysis = compilation
         .mir_analysis
         .as_ref()
@@ -530,9 +514,10 @@ fn certified_removals(
         if !frames.contains(&definition) {
             continue;
         }
-        // In package `.cavi` mode, only strip a body if callers can also
-        // summarize the call cleanly from its declared signature alone.
-        if !strict
+        // Task adapters can carry join facts in the body even in a module
+        // capsule. Package objects likewise need an independent declaration.
+        let ty = hir.definitions[definition].ty;
+        if (!strict || crate::mir::borrow::summary::task_adapter(hir, ty))
             && !concrete.contains(&definition)
             && !analysis.borrows.declared_complete.contains(&definition)
         {
@@ -557,6 +542,29 @@ fn certified_removals(
         removals.entry(removed.span.file).or_default().push(removed);
     }
     Ok(removals)
+}
+
+fn exportable_functions(
+    hir: &hir::Program,
+    private_files: &BTreeSet<FileId>,
+    drop_methods: &BTreeSet<hir::DefId>,
+) -> HashMap<crate::source::Span, hir::DefId> {
+    hir.definitions
+        .iter()
+        .enumerate()
+        .filter(|(index, definition)| {
+            let id = hir::DefId(*index as u32);
+            definition.kind == hir::DefinitionKind::Function
+                && (definition.visibility == Visibility::Public
+                    || private_files.contains(&definition.span.file))
+                && !drop_methods.contains(&id)
+                && definition
+                    .generic_parameter_kinds
+                    .iter()
+                    .all(|kind| *kind == crate::types::GenericParamKind::Lifetime)
+        })
+        .map(|(index, definition)| (definition.span, hir::DefId(index as u32)))
+        .collect()
 }
 
 fn excluded_header_methods(compilation: &Compilation) -> BTreeSet<u32> {
@@ -690,7 +698,7 @@ fn export_contract_failure(
 fn header_candidate(
     index: usize,
     item: &crate::syntax::ast::Item,
-    public: &std::collections::HashMap<crate::source::Span, hir::DefId>,
+    public: &HashMap<crate::source::Span, hir::DefId>,
     methods: &BTreeSet<u32>,
 ) -> Option<(hir::DefId, RemovedBody)> {
     let ItemKind::Function(function) = &item.kind else {

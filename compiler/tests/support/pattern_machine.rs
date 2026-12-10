@@ -478,8 +478,14 @@ fn binary(op: BinaryOp, left: Value, right: Value) -> Value {
             Value::Integer(left - right)
         }
         (BinaryOp::Less, Value::Integer(left), Value::Integer(right)) => Value::Bool(left < right),
+        (BinaryOp::LessEqual, Value::Integer(left), Value::Integer(right)) => {
+            Value::Bool(left <= right)
+        }
         (BinaryOp::Greater, Value::Integer(left), Value::Integer(right)) => {
             Value::Bool(left > right)
+        }
+        (BinaryOp::GreaterEqual, Value::Integer(left), Value::Integer(right)) => {
+            Value::Bool(left >= right)
         }
         values => panic!("binary operation outside fixture coverage: {values:?}"),
     }

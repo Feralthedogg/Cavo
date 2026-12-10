@@ -8,7 +8,7 @@ impl Emitter<'_, '_> {
         arguments: &[mir::Operand],
         destination: &mir::Place,
         labels: &[String],
-        span: Span,
+        block: &mir::Block,
     ) -> Result<(), Error> {
         if crate::supervised::intrinsic(role) {
             return self.supervised_intrinsic(role, arguments, destination, labels);
@@ -35,7 +35,13 @@ impl Emitter<'_, '_> {
             return self.cell_intrinsic(role, arguments, destination, &labels[0]);
         }
         if crate::atomic::intrinsic(role) {
-            return self.atomic_intrinsic(role, arguments, destination, &labels[0]);
+            return self.atomic_intrinsic(
+                role,
+                arguments,
+                destination,
+                &labels[0],
+                &block.statements,
+            );
         }
         if crate::sys_io::intrinsic(role) {
             return self.sys_io_intrinsic(role, arguments, destination, labels);
@@ -137,7 +143,9 @@ impl Emitter<'_, '_> {
                 return self.slice_disjoint_mut(arguments, destination, &labels[0]);
             }
             I::SliceRange => return self.slice_range(arguments, destination, &labels[0]),
-            I::Panic | I::Assert => return self.panic_intrinsic(role, arguments, labels, span),
+            I::Panic | I::Assert => {
+                return self.panic_intrinsic(role, arguments, labels, block.span);
+            }
             I::IoWrite | I::IoWriteInteger | I::IoWriteBytes => {
                 return self.io_output(role, arguments, destination, labels);
             }

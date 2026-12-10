@@ -1,0 +1,29 @@
+import std::num;
+
+const f64 SIGNED_MIN = num::i64_to_f64(i64::MIN);
+const f64 SIGNED_ROUNDED = num::i64_to_f64(9007199254740993i64);
+const f64 UNSIGNED_MAX = num::u64_to_f64(u64::MAX);
+const f32 SIGNED_SINGLE = num::i64_to_f32(-9007199791611905i64);
+const f32 UNSIGNED_SINGLE = num::u64_to_f32(9007199791611905u64);
+
+const usize width() {
+    _ = num::i64_to_f64(1i64);
+    return 1;
+}
+
+struct Witness { u8[width()] bytes; }
+
+f64 signed_double(i64 value) { return num::i64_to_f64(value); }
+f64 unsigned_double(u64 value) { return num::u64_to_f64(value); }
+f32 signed_single(i64 value) { return num::i64_to_f32(value); }
+f32 unsigned_single(u64 value) { return num::u64_to_f32(value); }
+
+i32 main() {
+    Witness witness = Witness { bytes: [0u8; 1] };
+    if (SIGNED_MIN != -9223372036854775808.0 || signed_double(i64::MIN) != SIGNED_MIN) { return 1; }
+    if (SIGNED_ROUNDED != 9007199254740992.0 || signed_double(9007199254740993i64) != SIGNED_ROUNDED) { return 2; }
+    if (UNSIGNED_MAX != 18446744073709551616.0 || unsigned_double(u64::MAX) != UNSIGNED_MAX) { return 3; }
+    if (SIGNED_SINGLE != -9007200328482816.0 || signed_single(-9007199791611905i64) != SIGNED_SINGLE) { return 4; }
+    if (UNSIGNED_SINGLE != 9007200328482816.0 || unsigned_single(9007199791611905u64) != UNSIGNED_SINGLE) { return 5; }
+    return witness.bytes[0] as i32;
+}

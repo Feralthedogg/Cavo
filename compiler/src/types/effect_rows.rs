@@ -35,37 +35,87 @@ pub(super) struct Rows {
     values: Vec<EffectRow>,
     ids: HashMap<EffectRow, EffectRowId>,
     pub(super) constraints: HashMap<(DefId, u32), Vec<EffectRowId>>,
-    pub(super) instances: HashMap<(EffectRowId, DefId, Vec<GenericArg>), EffectRowId>,
-    pub(super) drop_bounds: HashMap<TyId, BTreeSet<Effect>>,
+    instances: HashMap<(EffectRowId, DefId, Vec<GenericArg>), EffectRowId>,
+    pub(super) drop_bounds: HashMap<TyId, DropBound>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DropBound {
+    pub(super) upper: BTreeSet<Effect>,
+    exact: Option<EffectRow>,
 }
 
 impl TypeContext {
     pub(crate) fn resolved_effect_row(&self, id: EffectRowId) -> EffectRow {
-        let mut row = self.effect_row(id).clone();
-        row.terms.retain(|term| {
-            if let EffectTerm::Drop(ty) = term
-                && let Some(effects) = self.effect_rows.drop_bounds.get(ty)
-            {
-                row.fixed.extend(effects);
-                false
-            } else {
-                true
+        let source = self.effect_row(id);
+        let mut row = EffectRow {
+            fixed: source.fixed.clone(),
+            ..EffectRow::default()
+        };
+        for &term in &source.terms {
+            match term {
+                EffectTerm::Drop(ty) => {
+                    let ty = self.drop_effect_type(ty);
+                    if self.trivial_drop(ty, 0) {
+                        continue;
+                    }
+                    if let Some(exact) = self
+                        .effect_rows
+                        .drop_bounds
+                        .get(&ty)
+                        .and_then(|bound| bound.exact.as_ref())
+                    {
+                        row.union(exact);
+                    } else {
+                        row.terms.insert(EffectTerm::Drop(ty));
+                    }
+                }
+                other => {
+                    row.terms.insert(other);
+                }
             }
-        });
+        }
         row
     }
-    pub(crate) fn set_drop_bound(&mut self, ty: TyId, bound: BTreeSet<Effect>) {
-        self.effect_rows.drop_bounds.insert(ty, bound);
+    // A length-independent upper row preserves generic refinements when N
+    // specializes to zero. Keep the raw array in its descriptor for CTFE.
+    pub(crate) fn drop_effect_type(&self, mut ty: TyId) -> TyId {
+        for _ in 0..128 {
+            match self.get(ty) {
+                Ty::Array { inner, .. } | Ty::SymbolicArray { inner, .. } => ty = *inner,
+                _ => break,
+            }
+        }
+        ty
+    }
+    pub(crate) fn has_drop_bound(&self, ty: TyId) -> bool {
+        self.effect_rows.drop_bounds.contains_key(&ty)
+    }
+    pub(crate) fn set_drop_bound(&mut self, ty: TyId, row: EffectRow, exact: bool) {
+        self.effect_rows.drop_bounds.remove(&ty);
+        let upper = if row.terms.is_empty() {
+            row.fixed.clone()
+        } else {
+            let id = self.intern_effect_row(row.clone());
+            self.effect_upper(id)
+        };
+        self.effect_rows.drop_bounds.insert(
+            ty,
+            DropBound {
+                upper,
+                exact: exact.then_some(row),
+            },
+        );
     }
     pub(crate) fn parameter_drop_row(&self, owner: DefId, index: u32) -> Option<EffectRowId> {
         let ty = self.interned.indices.get(&Ty::Parameter { owner, index })?;
-        self.effect_rows
-            .ids
-            .get(&EffectRow {
-                fixed: BTreeSet::new(),
-                terms: BTreeSet::from([EffectTerm::Drop(*ty)]),
-            })
-            .copied()
+        self.drop_type_row(*ty)
+    }
+    pub(crate) fn drop_type_row(&self, ty: TyId) -> Option<EffectRowId> {
+        self.effect_rows.ids.get(&owned_drop_row(ty)).copied()
+    }
+    pub(crate) fn intern_drop_type_row(&mut self, ty: TyId) {
+        self.intern_effect_row(owned_drop_row(ty));
     }
     pub fn effect_row(&self, id: EffectRowId) -> &EffectRow {
         &self.effect_rows.values[id.0 as usize]
@@ -167,9 +217,8 @@ impl TypeContext {
             | Ty::Pointer { .. }
             | Ty::Function { .. }
             | Ty::ForAll { .. } => true,
-            Ty::Array { inner, .. } | Ty::SymbolicArray { inner, .. } => {
-                self.trivial_drop(*inner, depth + 1)
-            }
+            // Normalization must still evaluate a symbolic length.
+            Ty::Array { inner, .. } => self.trivial_drop(*inner, depth + 1),
             _ => false,
         }
     }
@@ -205,5 +254,24 @@ impl TypeContext {
             .instances
             .get(&(id, owner, arguments.to_vec()))
             .copied()
+    }
+
+    pub(crate) fn record_effect_row_instance(
+        &mut self,
+        template: EffectRowId,
+        owner: DefId,
+        arguments: &[GenericArg],
+        value: EffectRowId,
+    ) {
+        self.effect_rows
+            .instances
+            .insert((template, owner, arguments.to_vec()), value);
+    }
+}
+
+fn owned_drop_row(ty: TyId) -> EffectRow {
+    EffectRow {
+        fixed: BTreeSet::new(),
+        terms: BTreeSet::from([EffectTerm::Drop(ty)]),
     }
 }

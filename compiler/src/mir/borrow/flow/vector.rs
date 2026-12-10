@@ -86,7 +86,7 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
                 self.vector_pop_value(&stored)
             }
             I::VectorClear | I::VectorClearIter | I::VectorTruncate => {
-                self.observe_drop(&stored.project(&[Key::Element]), element, state);
+                self.observe_drop(&stored.project(&[Key::Element]), element, None, state);
                 if role != I::VectorTruncate {
                     self.store(&target, Value::empty_sequence(), state);
                 }

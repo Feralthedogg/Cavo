@@ -1,6 +1,40 @@
 use super::*;
 
 impl Emitter<'_, '_> {
+    pub(in crate::codegen) fn child_dispatch(
+        &mut self,
+        callee_ty: TyId,
+        argument_count: usize,
+    ) -> Result<String, Error> {
+        let name = format!("@__cavo_task_dispatch_{}", self.module.children);
+        let targets = self.function_targets(callee_ty)?;
+        let arguments = (0..argument_count)
+            .map(|index| format!(", ptr %a{index}"))
+            .collect::<String>();
+        let mut ir = ir::Writer::new();
+        let callee = ir.temp("load ptr, ptr %job, align 1".into());
+        for definition in targets {
+            let function = self.module.function(definition);
+            let matches = ir.temp(format!("icmp eq ptr {callee}, {function}"));
+            let yes = ir.fresh("call");
+            let next = ir.fresh("next");
+            ir.line(format!("br i1 {matches}, label %{yes}, label %{next}"));
+            ir.start(&yes);
+            let status = ir.temp(format!(
+                "call i32 {function}(ptr %context, ptr %out{arguments})"
+            ));
+            ir.line(format!("ret i32 {status}"));
+            ir.start(&next);
+        }
+        self.module.abort(&mut ir)?;
+        let _ = writeln!(
+            self.module.output,
+            "define internal i32 {name}(ptr %context, ptr %out, ptr %job{arguments}) #0 {{\nentry:\n{}{}}}\n",
+            ir.allocations, ir.text,
+        );
+        Ok(name)
+    }
+
     pub(in crate::codegen) fn child_entry(
         &mut self,
         function: &str,

@@ -1,8 +1,6 @@
 //! Import the managed SDK from a checksum-pinned upstream POSIX release.
 
-use super::{
-    BTreeMap, Error, LLAM_RELEASE, NOTICES, Path, SOURCE_FILES, failure, install, publish,
-};
+use super::{BTreeMap, Error, NOTICES, Path, Pin, SOURCE_FILES, failure, install, publish};
 use super::{read, scratch, sha256, validate_llvm_stamp};
 use std::{
     io::Write,
@@ -87,7 +85,7 @@ pub(crate) fn prepare(path: &Path, destination: &Path) -> Result<(), Error> {
     }
     let bytes = read(path, 32 * 1024 * 1024)?;
     archive.verify(&bytes)?;
-    publish(destination, |root, identities| {
+    publish(destination, Pin::Published, |root, identities| {
         archive.populate(&bytes, root, identities)
     })
 }
@@ -98,7 +96,8 @@ impl Archive {
             return Err(failure(
                 "E-LLAM-SDK",
                 format!(
-                    "archive does not match the published LLAM {LLAM_RELEASE} SHA-256 for {}",
+                    "archive does not match the published LLAM {} SHA-256 for {}",
+                    Pin::Published.version().0,
                     self.prefix
                 ),
             ));
@@ -180,7 +179,10 @@ mod tests {
                 .populate(&bytes, &scratch.path, &mut identities)
                 .unwrap();
             for (_, path, expected) in SOURCE_FILES {
-                assert_eq!(identities[path], expected);
+                assert_eq!(
+                    identities[path],
+                    Pin::Published.source_digest(path, expected)
+                );
             }
             assert!(scratch.path.join(archive.shared_library.1).is_file());
             assert_eq!(identities.len(), members(&archive).count());

@@ -7,8 +7,7 @@ use crate::{
     syntax::ast::{Ast, Module, Name, Visibility},
     types::TyId,
 };
-use std::{collections::BTreeSet, sync::OnceLock};
-
+mod imports;
 mod scope;
 use scope::PathScope;
 
@@ -18,6 +17,7 @@ struct NameQuery<'a> {
     qualifier: &'a str,
     prefix: &'a str,
     replacement: Span,
+    path: Span,
     scope: Option<PathScope<'a>>,
 }
 
@@ -49,11 +49,13 @@ impl Workspace {
             return "[]".into();
         };
         let start = end - prefix.len() as u32;
+        let path_start = end - path.len() as u32;
         let query = NameQuery {
             qualifier,
             prefix,
             replacement: Span::new(source.id, start, end),
-            scope: PathScope::resolve(self, cursor.file, end - path.len() as u32, qualifier),
+            path: Span::new(source.id, path_start, end),
+            scope: PathScope::resolve(self, cursor.file, path_start, qualifier),
         };
         // Look up the scope of the token even when the cursor touches the end of an arm.
         let anchor = self
@@ -161,12 +163,7 @@ impl Workspace {
     ) -> BTreeMap<&str, CompletionName> {
         let ast = &self.compilation.ast;
         let symbol = |name: Name| self.compilation.symbols.get(name.symbol);
-        let same_scope = ast.modules.iter().filter(|peer| {
-            peer.name
-                .iter()
-                .map(|name| name.symbol)
-                .eq(module.name.iter().map(|name| name.symbol))
-        });
+        let same_scope = ast.modules.iter().filter(|peer| same_module(peer, module));
         let mut candidates = BTreeMap::new();
         if !qualifier.is_empty() {
             let imported = same_scope.flat_map(|peer| &peer.imports).find(|import| {
@@ -185,7 +182,7 @@ impl Workspace {
                         .map(symbol)
                         .eq(qualifier.split("::"))
             }) {
-                item_names(ast, imported, true, |name, kind| {
+                item_names(ast, imported, Visibility::Public, |name, kind| {
                     let name = symbol(name);
                     if name.starts_with(prefix) {
                         candidates.insert(name, CompletionName::Item(kind));
@@ -195,7 +192,7 @@ impl Workspace {
             return candidates;
         }
         for peer in same_scope {
-            item_names(ast, peer, false, |name, kind| {
+            item_names(ast, peer, Visibility::Private, |name, kind| {
                 let name = symbol(name);
                 if name.starts_with(prefix) {
                     candidates.insert(name, CompletionName::Item(kind));
@@ -262,196 +259,23 @@ fn completion_list(mut items: Vec<String>) -> String {
     )
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Export {
-    namespace: String,
-    name: String,
-    kind: u8,
+fn same_module(left: &Module, right: &Module) -> bool {
+    left.name
+        .iter()
+        .map(|name| name.symbol)
+        .eq(right.name.iter().map(|name| name.symbol))
 }
 
-impl Workspace {
-    fn import_items(
-        &self,
-        module: &Module,
-        source: &SourceFile,
-        query: &NameQuery<'_>,
-    ) -> Vec<String> {
-        let insertion = self.import_point(module, source);
-        if insertion >= query.replacement.start {
-            return Vec::new();
-        }
-        let qualifier = query.qualifier;
-        let prefix = query.prefix;
-        let symbols = &self.compilation.symbols;
-        let imported = |alias| {
-            query.scope.as_ref().map_or_else(
-                || {
-                    module
-                        .imports
-                        .iter()
-                        .filter_map(|import| import.path.last())
-                        .any(|name| symbols.get(name.symbol) == alias)
-                },
-                |scope| scope.has_alias(alias),
-            )
-        };
-        let current = module
-            .name
-            .iter()
-            .map(|name| symbols.get(name.symbol))
-            .collect::<Vec<_>>()
-            .join("::");
-        let additional = range(source, Span::new(source.id, insertion, insertion));
-        let replacement = range(source, query.replacement);
-        let local = self.local_exports(module, &current);
-        let local = local
-            .iter()
-            .map(|export| (export.namespace.as_str(), export.name.as_str(), export.kind));
-        bundled_exports().iter().copied().chain(local).filter_map(|(namespace, name, kind)| {
-            if !name.starts_with(prefix) {
-                return None;
-            }
-            let alias = namespace.rsplit("::").next()?;
-            if imported(alias)
-                || !(qualifier.is_empty() || qualifier == alias || qualifier == namespace)
-            {
-                return None;
-            }
-            let label = format!("{alias}::{name}");
-            let new_text = if qualifier.is_empty() { &label } else { name };
-            let import = format!("{}import {};{}", if insertion == 0 { "" } else { "\n" },
-                namespace, if insertion == 0 { "\n" } else { "" });
-            Some(format!(
-                r#"{{"label":{},"filterText":{},"kind":{},"detail":{},"sortText":{},"textEdit":{{"range":{replacement},"newText":{}}},"additionalTextEdits":[{{"range":{additional},"newText":{}}}]}}"#,
-                quote(&label), quote(name), kind, quote(namespace),
-                quote(&format!("z_{label}")), quote(new_text), quote(&import),
-            ))
-        }).take(MAX_COMPLETIONS + 1).collect()
-    }
-
-    fn import_point(&self, module: &Module, source: &super::SourceFile) -> u32 {
-        if let Some(import) = module.imports.last()
-            && let Some((_, _, span)) = self.original_span(import.span)
-        {
-            return span.end;
-        }
-        if let Some(name) = module.name.last()
-            && let Some((_, _, span)) = self.original_span(name.span)
-            && span.end > 0
-            && let Some(semicolon) = source.text()[span.end as usize..].find(';')
-        {
-            return span.end + semicolon as u32 + 1;
-        }
-        // Preserve the underlying file's original first line, including a BOM
-        // if the compiler accepts it.
-        0
-    }
-
-    fn local_exports(&self, module: &Module, current: &str) -> Vec<Export> {
-        let ast = &self.compilation.ast;
-        let symbols = &self.compilation.symbols;
-        let package = current
-            .split("::")
-            .next()
-            .filter(|p| p.starts_with("__cavo_pkg_"));
-        let mut exports = BTreeSet::new();
-        for other in ast
-            .modules
-            .iter()
-            .filter(|m| self.uri(m.file).is_some() && m.name != module.name)
-        {
-            let mut names = other.name.iter().map(|n| symbols.get(n.symbol));
-            if let Some(package) = package
-                && names.next() != Some(package)
-            {
-                continue;
-            }
-            let namespace = names.collect::<Vec<_>>().join("::");
-            if !namespace.is_empty()
-                && current != namespace
-                && !package.is_some_and(|package| {
-                    current
-                        .strip_prefix(package)
-                        .and_then(|suffix| suffix.strip_prefix("::"))
-                        == Some(namespace.as_str())
-                })
-            {
-                item_names(ast, other, true, |name, kind| {
-                    exports.insert(Export {
-                        namespace: namespace.clone(),
-                        name: symbols.get(name.symbol).into(),
-                        kind,
-                    });
-                });
-            }
-        }
-        exports.into_iter().collect()
-    }
-}
-
-type BundledExport = (&'static str, &'static str, u8);
-
-fn bundled_exports() -> &'static [BundledExport] {
-    const TABLE: &str = include_str!(concat!(env!("OUT_DIR"), "/stdlib-exports.tsv"));
-    static EXPORTS: OnceLock<Vec<BundledExport>> = OnceLock::new();
-    EXPORTS.get_or_init(|| {
-        TABLE
-            .lines()
-            .flat_map(|row| {
-                let mut columns = row.split('\t');
-                let namespace = columns.next().expect("bundled namespace");
-                columns.map(move |item| {
-                    let (name, kind) = item.split_once(':').expect("bundled export record");
-                    (namespace, name, kind.parse().expect("bundled export kind"))
-                })
-            })
-            .collect()
-    })
-}
-
-fn item_names(ast: &Ast, module: &Module, public: bool, mut emit: impl FnMut(Name, u8)) {
+fn item_names(ast: &Ast, module: &Module, visibility: Visibility, mut emit: impl FnMut(Name, u8)) {
     for item in module.items.iter().map(|&id| ast.item(id)) {
         let Some(name) = item.name else { continue };
-        if public && item.visibility != Visibility::Public {
-            continue;
+        let visible = match visibility {
+            Visibility::Private => true,
+            Visibility::Package => item.visibility != Visibility::Private,
+            Visibility::Public => item.visibility == Visibility::Public,
+        };
+        if visible {
+            emit(name, completion_kind::of_item(&item.kind));
         }
-        emit(name, completion_kind::of_item(&item.kind));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bundled_export_index_matches_live_modules() {
-        let mut compilation = crate::Compilation::with_std();
-        for &(module, _, _) in crate::stdlib::IMPORTED {
-            compilation.load_std_module(module);
-        }
-        assert!(
-            compilation.diagnostics.is_empty(),
-            "{:?}",
-            compilation.diagnostics
-        );
-        let mut parsed = BTreeSet::new();
-        let symbols = &compilation.symbols;
-        for module in &compilation.ast.modules {
-            if let [root, leaf] = module.name.as_slice()
-                && symbols.get(root.symbol) == "std"
-            {
-                let namespace = format!("std::{}", symbols.get(leaf.symbol));
-                item_names(&compilation.ast, module, true, |name, kind| {
-                    parsed.insert((namespace.clone(), symbols.get(name.symbol).to_owned(), kind));
-                });
-            }
-        }
-        let indexed = bundled_exports()
-            .iter()
-            .map(|&(namespace, name, kind)| (namespace.to_owned(), name.to_owned(), kind));
-        assert!(
-            parsed.into_iter().eq(indexed),
-            "the bundled index differs from the parsed declarations"
-        );
     }
 }

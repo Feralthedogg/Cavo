@@ -19,11 +19,14 @@ impl<'a> Dependencies<'a> {
         }
     }
 
-    pub(crate) fn for_body(&mut self, body: &Body) -> BTreeSet<hir::DefId> {
+    pub(crate) fn for_places<'body>(
+        &mut self,
+        body: &Body,
+        places: impl Iterator<Item = &'body Place>,
+    ) -> BTreeSet<hir::DefId> {
         let mut dependencies = BTreeSet::new();
-        for block in &body.blocks {
-            if let Terminator::Drop { place, .. } = &block.terminator
-                && let Some(ty) = place_type(body, place, self.hir, self.properties)
+        for place in places {
+            if let Some(ty) = place_type(body, place, self.hir, self.properties)
                 && self.properties.get(ty).may_drop
             {
                 self.extend(ty, &mut dependencies);
@@ -38,24 +41,34 @@ impl<'a> Dependencies<'a> {
             return;
         }
         let selected = methods(ty, self.hir, self.properties);
-        dependencies.extend(selected.iter().flatten().copied());
+        dependencies.extend(
+            selected
+                .iter()
+                .flat_map(|selected| &selected.definitions)
+                .copied(),
+        );
         // Charge one slot per queried type and one per retained method. Large
         // dependency sets can still be used even when there is no cache room.
-        let cost = 1 + selected.as_ref().map_or(0, BTreeSet::len);
+        let cost = 1 + selected
+            .as_ref()
+            .map_or(0, |selected| selected.definitions.len());
         if let Some(remaining) = self.remaining.checked_sub(cost) {
             self.remaining = remaining;
-            self.methods
-                .insert(ty, selected.map(|methods| methods.into_iter().collect()));
+            self.methods.insert(
+                ty,
+                selected.map(|selected| selected.definitions.into_iter().collect()),
+            );
         }
     }
 }
 
-pub(in crate::mir::borrow) fn known(
+pub(in crate::mir::borrow) fn coverage(
     ty: TyId,
     context: &Context<'_>,
-) -> Option<BTreeSet<crate::external::AssumptionId>> {
+) -> Option<(BTreeSet<crate::external::AssumptionId>, bool)> {
+    let selected = methods(ty, context.hir, context.properties)?;
     let mut assumptions = BTreeSet::new();
-    for method in methods(ty, context.hir, context.properties)? {
+    for method in selected.definitions {
         if context.hir.modular.image_drops.contains(&method) {
             continue;
         }
@@ -67,7 +80,7 @@ pub(in crate::mir::borrow) fn known(
         }
         assumptions.extend(&summary.assumptions);
     }
-    Some(assumptions)
+    Some((assumptions, selected.requires_specialization))
 }
 
 pub(in crate::mir::borrow) fn preserves_origins(
@@ -147,8 +160,14 @@ fn scalar_target(
     )
 }
 
-fn methods(ty: TyId, hir: &hir::Program, properties: &Structural) -> Option<BTreeSet<hir::DefId>> {
-    let mut methods = BTreeSet::new();
+#[derive(Default)]
+struct DropMethods {
+    definitions: BTreeSet<hir::DefId>,
+    requires_specialization: bool,
+}
+
+fn methods(ty: TyId, hir: &hir::Program, properties: &Structural) -> Option<DropMethods> {
+    let mut methods = DropMethods::default();
     let mut seen = HashSet::new();
     let mut pending = vec![ty];
     while let Some(ty) = pending.pop() {
@@ -157,6 +176,10 @@ fn methods(ty: TyId, hir: &hir::Program, properties: &Structural) -> Option<BTre
         }
         if seen.len() > 4096 {
             return None;
+        }
+        if matches!(hir.types.get(ty), Ty::Parameter { .. }) {
+            methods.requires_specialization = true;
+            continue;
         }
         if matches!(
             crate::shared::owner(hir, ty),
@@ -168,7 +191,7 @@ fn methods(ty: TyId, hir: &hir::Program, properties: &Structural) -> Option<BTre
             continue;
         }
         if let Some(selection) = hir::traits::select_drop(hir, ty).ok()? {
-            methods.insert(selection.definition);
+            methods.definitions.insert(selection.definition);
         }
         if let Some(Ty::Dynamic {
             trait_definition, ..
@@ -211,7 +234,7 @@ fn methods(ty: TyId, hir: &hir::Program, properties: &Structural) -> Option<BTre
     Some(methods)
 }
 
-fn place_type(
+pub(super) fn place_type(
     body: &Body,
     place: &Place,
     hir: &hir::Program,
@@ -298,8 +321,9 @@ mod tests {
                 .unwrap()
                 .ty;
             let drop = hir::traits::select_drop(&hir, ty).unwrap().unwrap();
+            let references = crate::mir::references::BodyReferences::collect(body);
             assert_eq!(
-                dependencies.for_body(body),
+                dependencies.for_places(body, references.drop_places(body)),
                 BTreeSet::from([drop.definition])
             );
         }

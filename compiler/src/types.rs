@@ -13,10 +13,12 @@ pub use effect_rows::{EffectRow, EffectRowId, EffectTerm};
 pub(crate) use outlives::{RegionObligation, region_outlives};
 mod region_map;
 mod regions;
+mod rewrite_memo;
 pub use consts::{ConstError, ConstId, ConstKind, ConstTerm, ConstValue};
 pub(crate) use editor::{InternReads, TypeCompatibility};
 pub use effects::CallableEffects;
 pub(crate) use effects::ExecutionClass;
+pub(crate) use rewrite_memo::RewriteMemo;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TyId(pub u32);
@@ -228,6 +230,22 @@ impl TypeContext {
         self.record_type_intern(id);
         id
     }
+
+    /// Reuse the canonical ID of an unchanged type and record the same editor
+    /// dependency as interning would. Inactive editor slots also store Error.
+    pub(crate) fn intern_rewrite(&mut self, source: TyId, value: Ty) -> TyId {
+        if self.get(source) != &value {
+            return self.intern(value);
+        }
+        let id = if value == Ty::Error {
+            TyId::ERROR
+        } else {
+            source
+        };
+        self.record_type_intern(id);
+        id
+    }
+
     fn contains_bound(&self, ty: &Ty) -> bool {
         let child = |id: TyId| {
             self.interned
@@ -1125,5 +1143,24 @@ mod tests {
         assert_eq!(fork.intern(ty), new);
         assert_eq!(new.0 as usize, original.values().len());
         assert!(!Arc::ptr_eq(&original.interned, &fork.interned));
+    }
+
+    #[test]
+    fn unchanged_type_rewrites_track_active_entries_and_canonicalize_vacancies() {
+        let mut previous = TypeContext::new();
+        let value = Ty::Array {
+            inner: TyId::BOOL,
+            length: 17,
+        };
+        let id = previous.intern(value.clone());
+        previous.record_editor_interns();
+        assert_eq!(previous.intern_rewrite(id, value.clone()), id);
+        let reads = previous.take_editor_interns();
+
+        let mut editor = previous.editor_context().unwrap();
+        assert_eq!(editor.intern_rewrite(id, Ty::Error), TyId::ERROR);
+        assert!(!reads.are_active(&editor));
+        assert_eq!(editor.intern_rewrite(id, value), id);
+        assert!(reads.are_active(&editor));
     }
 }

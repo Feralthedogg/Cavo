@@ -230,6 +230,57 @@ fn native_atomic_values_and_orders() {
 }
 
 #[test]
+fn native_atomic_rmw_keeps_checked_orders_and_target_requirements() {
+    let mut compilation = compilation(API);
+    let mut program = compilation
+        .check_executable()
+        .unwrap_or_else(|| panic!("{}", diagnostics(&compilation)));
+    for (target, runtime, inline) in [
+        ("arm64-apple-darwin", Runtime::Llam, true),
+        ("x86_64-unknown-linux-gnu", Runtime::Llam, true),
+        ("aarch64-unknown-linux-gnu", Runtime::None, true),
+        ("aarch64-unknown-linux-gnu", Runtime::Llam, false),
+    ] {
+        let ir = cavo_compiler::codegen::emit_with_runtime(
+            &mut program,
+            &compilation.symbols,
+            target,
+            runtime,
+        )
+        .unwrap()
+        .llvm_ir;
+        assert_eq!(
+            ir.contains("call i64 @cavo_rt_atomic_rmw"),
+            !inline,
+            "{target}"
+        );
+        if !inline {
+            assert!(!ir.contains(" = atomicrmw ") && !ir.contains(" = cmpxchg "));
+            continue;
+        }
+        for (instruction, order) in [
+            ("atomicrmw xchg", "acq_rel, align 4"),
+            ("atomicrmw add", "monotonic, align 1"),
+            ("atomicrmw add", "monotonic, align 2"),
+            ("atomicrmw add", "monotonic, align 8"),
+            ("atomicrmw sub", "seq_cst, align 4"),
+            ("atomicrmw and", "acquire, align 4"),
+            ("atomicrmw or", "release, align 4"),
+            ("atomicrmw xor", "acq_rel, align 4"),
+            ("cmpxchg", "seq_cst acquire, align 4"),
+            ("cmpxchg", "acq_rel monotonic, align 4"),
+            ("cmpxchg", "release monotonic, align 1"),
+        ] {
+            assert!(
+                ir.lines()
+                    .any(|line| line.contains(instruction) && line.ends_with(order)),
+                "{target} {runtime:?}: missing {instruction} {order}"
+            );
+        }
+    }
+}
+
+#[test]
 fn atomic_borrows_moves_and_effects_remain_checked() {
     rejects(
         "import std::sync::atomic; i32 main() { auto a = atomic::Atomic::new(1); auto r = &a; auto b = move a; return r.load(atomic::Ordering::Relaxed); }",

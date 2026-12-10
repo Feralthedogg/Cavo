@@ -11,11 +11,38 @@ pub struct AssociatedTypes {
     pub values: BTreeMap<(DefId, DefId), TyId>,
 }
 
+pub(super) struct Selection {
+    pub owner: DefId,
+    pub arguments: Vec<GenericArg>,
+    value: TyId,
+}
+
 pub(crate) fn associated_value(
     program: &mut Program,
     member: DefId,
     arguments: &[GenericArg],
 ) -> Result<Option<TyId>, SelectionError> {
+    if matches!(arguments.first(), Some(GenericArg::Type(ty)) if *ty == TyId::ERROR)
+        && program.associated.members.contains_key(&member)
+    {
+        return Ok(Some(TyId::ERROR));
+    }
+    let Some(selected) = select(program, member, arguments)? else {
+        return Ok(None);
+    };
+    if check_bounds(program, selected.owner, &selected.arguments).is_err() {
+        // A generic projection can remain symbolic until concrete arguments
+        // establish the requirements of the selected implementation.
+        return Ok(None);
+    }
+    selected.instantiate(program, member, arguments).map(Some)
+}
+
+pub(super) fn select(
+    program: &Program,
+    member: DefId,
+    arguments: &[GenericArg],
+) -> Result<Option<Selection>, SelectionError> {
     let Some(&trait_id) = program.associated.members.get(&member) else {
         return Ok(None);
     };
@@ -24,9 +51,6 @@ pub(crate) fn associated_value(
             "associated type requires a Self argument".into(),
         ));
     };
-    if *target == TyId::ERROR {
-        return Ok(Some(TyId::ERROR));
-    }
     let reference = TraitRef {
         definition: trait_id,
         arguments: rest.to_vec(),
@@ -38,21 +62,31 @@ pub(crate) fn associated_value(
     let Some(&value) = program.associated.values.get(&(owner, member)) else {
         return Ok(None);
     };
-    if check_bounds(program, owner, &inferred).is_err() {
-        // In a generic signature a projection can remain symbolic until
-        // the enclosing bounds and concrete arguments become available.
-        return Ok(None);
+    Ok(Some(Selection {
+        owner,
+        arguments: inferred,
+        value,
+    }))
+}
+
+impl Selection {
+    pub(super) fn instantiate(
+        self,
+        program: &mut Program,
+        member: DefId,
+        arguments: &[GenericArg],
+    ) -> Result<TyId, SelectionError> {
+        let mapped = program
+            .types
+            .substitute_generics(self.value, self.owner, &self.arguments)
+            .map_err(|error| SelectionError(error.to_string()))?;
+        if matches!(program.types.get(mapped), Ty::Named { definition, arguments: found }
+            if *definition == member && found == arguments)
+        {
+            return Err(SelectionError(
+                "associated type definition is recursive".into(),
+            ));
+        }
+        Ok(mapped)
     }
-    let mapped = program
-        .types
-        .substitute_generics(value, owner, &inferred)
-        .map_err(|error| SelectionError(error.to_string()))?;
-    if matches!(program.types.get(mapped), Ty::Named { definition, arguments: found }
-        if *definition == member && found == arguments)
-    {
-        return Err(SelectionError(
-            "associated type definition is recursive".into(),
-        ));
-    }
-    Ok(Some(mapped))
 }

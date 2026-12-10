@@ -52,6 +52,16 @@ impl Default for CallableEffects {
 }
 
 impl CallableEffects {
+    pub(crate) fn include_checkpoint(&mut self, types: &mut super::TypeContext) {
+        let effects = [Effect::Poll, Effect::Cancel];
+        self.upper.extend(effects);
+        if let Some(id) = self.row {
+            let mut row = types.effect_row(id).clone();
+            row.fixed.extend(effects);
+            self.row = Some(types.intern_effect_row(row));
+        }
+    }
+
     pub(crate) fn refines(&self, expected: &Self, types: &super::TypeContext) -> bool {
         self.execution == expected.execution
             && types.callable_row_refines(self, expected)

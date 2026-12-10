@@ -41,6 +41,281 @@ fn typed_unknown_callbacks_have_scalar_and_reference_frames() {
 }
 
 #[test]
+fn mutable_places_reborrow_as_shared_for_fixed_and_inferred_arguments() {
+    let source = r#"
+        i32 read(&i32 value) { return *value; }
+        i32 generic_read<T>(&T value) { return 2; }
+        i32 apply(fn(&i32) -> i32 callback, &mut i32 value) {
+            i32 sum = read(value) + generic_read(value) + callback(value);
+            *value = sum;
+            return *value;
+        }
+    "#;
+    established(&analyze(source));
+}
+
+#[test]
+fn shared_argument_reborrow_prevents_overlapping_mutation() {
+    let report = analyze(
+        "void store(&i32 source, &mut i32 target) { *target = *source; }
+         void bad(&mut i32 value) { store(value, value); }",
+    );
+    assert!(
+        report
+            .functions
+            .iter()
+            .any(|f| f.verdict == Verdict::Rejected),
+        "{report:#?}"
+    );
+}
+
+const GENERIC_TAG_READ: &str = r#"
+    pub enum State<T> { Empty, Ready(T) }
+    bool ready<T>(&State<T> state) {
+        return match (*state) { .Empty => false, .Ready(_) => true };
+    }
+"#;
+
+#[test]
+fn generic_tag_reads_only_require_the_receiver_origin() {
+    let read = r#"
+        bool inspect(&i32 value) {
+            State<&i32> state = State::Ready(value);
+            return ready(&state);
+        }
+    "#;
+    for definitions in [
+        GENERIC_TAG_READ.to_owned(),
+        GENERIC_TAG_READ.replace("bool ready", "@effects() @bounded pub bool ready"),
+    ] {
+        established(&analyze(&format!("{definitions}{read}")));
+    }
+
+    let conflicting_write = r#"
+        bool inspect(&mut State<i32> state) {
+            auto view = &*state;
+            *state = State::Empty;
+            return ready(view);
+        }
+    "#;
+    let report = analyze(&format!("{GENERIC_TAG_READ}{conflicting_write}"));
+    assert!(
+        report.functions.iter().any(|function| function
+            .findings
+            .iter()
+            .any(|finding| finding.kind == FindingKind::Conflict)),
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn scalar_queries_do_not_read_opaque_generic_pointee_values() {
+    let source = r#"
+        struct Observed<T> { i32 tag; T item; }
+        i32 read_tag<T>(&Observed<T> value) { return value.tag; }
+        i32 inspect(for<'a> fn(&'a mut Observed<i32>) -> &'a f32 opaque,
+                    &mut Observed<i32> value) {
+            _ = opaque(&mut *value);
+            return read_tag(&*value);
+        }
+    "#;
+    let report = analyze(source);
+    assert_eq!(report.functions.len(), 2, "{report:#?}");
+    assert_eq!(report.functions[0].verdict, Verdict::Established);
+    let caller = &report.functions[1];
+    assert_eq!(caller.verdict, Verdict::Unknown);
+    let [gap] = caller.gaps.as_slice() else {
+        panic!("expected only the opaque call gap, got {caller:#?}");
+    };
+    assert_eq!(gap.kind, GapKind::CallReferenceEffects);
+    assert_eq!(
+        &source[gap.span.start as usize..gap.span.end as usize],
+        "opaque(&mut *value)"
+    );
+}
+
+#[test]
+fn opaque_generic_stores_and_returns_keep_their_coverage_gaps() {
+    let store = analyze(
+        "enum State<T> { Empty, Ready(T) } void clear<T>(&mut State<T> state) { *state = State::Empty; }",
+    );
+    assert!(store.functions.iter().any(|function| {
+        function
+            .gaps
+            .iter()
+            .any(|gap| gap.kind == GapKind::ExternalReferenceStore)
+    }));
+
+    let returned = analyze("T forward<T>(T value) { return move value; }");
+    assert!(returned.functions.iter().any(|function| {
+        function
+            .gaps
+            .iter()
+            .any(|gap| gap.kind == GapKind::ReturnRegion)
+    }));
+}
+
+#[test]
+fn public_generic_instances_complete_their_concrete_reference_frames() {
+    let report = analyze(
+        r#"
+        @lang(copy) pub trait Copy {}
+        enum Entry { Initial, Ready }
+        impl Copy for Entry {}
+        pub struct Slot<T> { T payload; }
+        @effects(*) pub Slot<T> make_slot<T: Copy>(T value) { return Slot { payload: value }; }
+        @effects(*) pub void replace<T: Copy>(&mut Slot<T> slot, T value) { slot.payload = value; }
+
+        i32 inspect() {
+            auto slot = make_slot(Entry::Initial);
+            replace(&mut slot, Entry::Initial);
+            replace(&mut slot, Entry::Ready);
+            return match (slot.payload) { .Initial => 1, .Ready => 0 };
+        }
+        i32 main() { return inspect(); }
+        "#,
+    );
+    assert_eq!(report.functions.len(), 4, "{report:#?}");
+    assert!(
+        report.functions[2..]
+            .iter()
+            .all(|function| function.verdict == Verdict::Established),
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn public_generic_instances_keep_conservative_writes() {
+    let report = analyze(
+        r#"
+        @effects(*) pub void update<'a, T>(&mut &'a i32 slot, &'a i32 value, T tag) {}
+        i32 inspect() {
+            i32 first = 1;
+            i32 second = 2;
+            auto slot = &first;
+            update(&mut slot, &second, 7);
+            second = 42;
+            return *slot;
+        }
+        "#,
+    );
+    assert!(
+        report.functions[1]
+            .findings
+            .iter()
+            .any(|finding| finding.kind == FindingKind::Conflict),
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn public_generic_instances_trace_shared_views_in_by_value_arguments() {
+    let definition = r#"
+        struct View<'a> { &'a i32 value; }
+        @effects(*) pub void consume_view<T>(T view) {}
+        i32 inspect() {
+            i32 value = 7;
+            auto view = View { value: &value };
+    "#;
+    let accepted = analyze(&format!(
+        "{definition} consume_view(move view); value = 42; return value; }}"
+    ));
+    assert_eq!(
+        accepted.functions[1].verdict,
+        Verdict::Established,
+        "{accepted:#?}"
+    );
+    let rejected = analyze(&format!(
+        "{definition} value = 42; consume_view(move view); return value; }}"
+    ));
+    assert!(
+        rejected.functions[1]
+            .findings
+            .iter()
+            .any(|finding| finding.kind == FindingKind::Conflict),
+        "{rejected:#?}"
+    );
+}
+
+#[test]
+fn public_generic_instances_replay_writes_through_captured_unique_views() {
+    let report = analyze(
+        r#"
+        struct View<'a> { &'a mut i32 value; }
+        @effects(*) pub void consume_view<T>(T view) {}
+        void inspect(&mut i32 value) {
+            auto view = View { value: &mut *value };
+            consume_view(move view);
+        }
+        "#,
+    );
+    let caller = &report.functions[1];
+    assert_eq!(caller.verdict, Verdict::Established, "{caller:#?}");
+    let summary = report
+        .summaries
+        .iter()
+        .find(|summary| summary.definition == caller.definition)
+        .unwrap();
+    assert!(summary.accesses.iter().any(|access| access.write));
+    assert!(
+        summary
+            .normal
+            .as_ref()
+            .unwrap()
+            .writes
+            .iter()
+            .any(|write| write.target.input == 0 && write.target.path.is_empty()),
+        "{summary:#?}"
+    );
+}
+
+#[test]
+fn public_generic_instances_preserve_gaps_for_captured_reference_slots() {
+    let report = analyze(
+        r#"
+        struct View<'a, 'b> { &'a mut &'b i32 pointer; }
+        @effects(*) pub void consume_view<T>(T view) {}
+        i32 inspect() {
+            i32 value = 7;
+            auto slot = &value;
+            auto view = View { pointer: &mut slot };
+            consume_view(move view);
+            return *slot;
+        }
+        "#,
+    );
+    let caller = &report.functions[1];
+    assert_eq!(caller.verdict, Verdict::Unknown, "{caller:#?}");
+    assert!(
+        caller
+            .gaps
+            .iter()
+            .any(|gap| gap.kind == GapKind::CallReferenceEffects),
+        "{caller:#?}"
+    );
+}
+
+#[test]
+fn public_generic_instances_keep_declaration_lifetime_preconditions() {
+    let definition = r#"
+        @effects(*) pub void require<'a, 'b, T>(&'a i32 x, &mut &'b i32 slot, T tag)
+            where 'a: 'b { *slot = x; }
+    "#;
+    let caller = "void caller<'a, 'b>(&'a i32 x, &mut &'b i32 slot)";
+    let body = "{ require(x, slot, 7); }";
+    let good = analyze(&format!("{definition} {caller} where 'a: 'b {body}"));
+    assert_eq!(good.functions[1].verdict, Verdict::Established, "{good:#?}");
+    let bad = analyze(&format!("{definition} {caller} {body}"));
+    assert!(
+        bad.functions[1]
+            .findings
+            .iter()
+            .any(|finding| finding.kind == FindingKind::CallRegionBound),
+        "{bad:#?}"
+    );
+}
+
+#[test]
 fn signature_returns_do_not_erase_local_owners_or_active_loans() {
     for source in [
         "&'a i32 bad<'a>(for<'b> fn(&'b i32) -> &'b i32 op) { i32 n = 0; return op(&n); }",
@@ -59,15 +334,33 @@ fn signature_returns_do_not_erase_local_owners_or_active_loans() {
 
 #[test]
 fn missing_structural_return_mapping_is_not_static_evidence() {
-    let report =
-        analyze("i32 f(for<'a> fn(&'a str) -> &'a i32 op, &str text) { return *op(text); }");
-    assert!(
-        report.functions.iter().any(|f| f
-            .gaps
-            .iter()
-            .any(|g| g.kind == GapKind::CallReferenceEffects)),
-        "{report:#?}"
-    );
+    for source in [
+        "i32 f(for<'a> fn(&'a str) -> &'a i32 op, &str text) { return *op(text); }",
+        "i32 f(for<'a> fn(&'a i32, &'a str) -> &'a i32 op, &i32 n, &str text) { return *op(n, text); }",
+    ] {
+        let report = analyze(source);
+        assert!(
+            report.functions.iter().any(|f| f
+                .gaps
+                .iter()
+                .any(|g| g.kind == GapKind::CallReferenceEffects)),
+            "{report:#?}"
+        );
+    }
+}
+
+#[test]
+fn indirect_calls_keep_heterogeneous_return_fields_and_independent_lifetimes() {
+    established(&analyze(
+        r#"
+        struct Lease<'a> { &'a mut i32 value; &'a i64 stamp; }
+        type Worker = for<'a, 'b> fn(Lease<'a>, &'b i64) -> Lease<'a>;
+        Lease<'a> relay<'a>(Worker worker, Lease<'a> lease) {
+            i64 bonus = 1;
+            return worker(move lease, &bonus);
+        }
+    "#,
+    ));
 }
 
 #[test]
@@ -116,6 +409,7 @@ fn variant_joins_and_reference_replacements_keep_active_loans() {
 fn incomplete_generic_shapes_retain_known_local_origins() {
     for source in [
         "T identity<T>(T value) { return move value; } trait Marker {} &'a i32 bad<'a>(&'a i32 input) { i32 local = 1; return identity(&local); }",
+        "@lang(copy) pub trait Copy {} @effects(*) pub T identity<T: Copy>(T value) { return value; } &'a i32 bad<'a>(&'a i32 input) { i32 local = 1; return identity(&local); }",
         "struct Hold<T> { T value; } Hold<T> wrap<T>(T value) { return Hold { value: move value }; } trait Marker {} &'a i32 bad<'a>(&'a i32 input) { i32 local = 1; auto held = wrap(&local); return held.value; }",
     ] {
         let mut compilation = parsed(source);
@@ -336,6 +630,33 @@ fn recursive_components_reach_a_reference_summary_fixed_point() {
             .summaries
             .iter()
             .all(|summary| summary.normal.is_some())
+    );
+}
+
+#[test]
+fn mutually_recursive_calls_propagate_a_late_reference_origin() {
+    let definitions = r#"
+        &'a i32 first<'a>(&'a i32 value, bool done) { return second(value, done); }
+        &'a i32 second<'a>(&'a i32 value, bool done) { return third(value, done); }
+        &'a i32 third<'a>(&'a i32 value, bool done) {
+            if (done) { return value; }
+            return first(value, true);
+        }
+    "#;
+    let caller = "i32 use() { i32 x = 1; auto view = first(&x, false); return *view; }";
+    established(&analyze(&format!("{definitions}{caller}")));
+
+    let caller = caller.replace("return *view", "x = 5; return *view");
+    let report = analyze(&format!("{definitions}{caller}"));
+    assert!(
+        report
+            .functions
+            .last()
+            .unwrap()
+            .findings
+            .iter()
+            .any(|finding| { finding.kind == FindingKind::Conflict }),
+        "{report:#?}"
     );
 }
 

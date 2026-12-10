@@ -19,7 +19,7 @@ pub struct Manifest {
 }
 
 pub(crate) fn read(path: &Path) -> Result<(Manifest, String), String> {
-    let text = super::resolve::read_bounded(path, MANIFEST_BYTES)?;
+    let text = super::resolve::read_bounded(path, MANIFEST_BYTES, None)?;
     let manifest = parse(&text).map_err(|error| format!("{}:{error}", path.display()))?;
     Ok((manifest, text))
 }
@@ -150,7 +150,7 @@ fn dependency(mut fields: BTreeMap<&str, String>) -> Result<Dependency, &'static
     Ok(dependency)
 }
 
-fn identifier(text: &str) -> bool {
+pub(crate) fn identifier(text: &str) -> bool {
     let mut bytes = text.bytes();
     bytes
         .next()

@@ -77,18 +77,86 @@ fn sparse_branch_states_do_not_approve_a_real_reference_conflict() {
     );
 }
 
-#[test]
-fn actual_state_limit_names_the_limiting_body_before_the_caller_gap() {
+fn shared_loans_program(count: usize) -> String {
     let mut source = String::from(
         "i32 main() { return analysis_heavy(); } i32 analysis_heavy() { i32 value = 1; i32 total = 0; ",
     );
-    for index in 0..300 {
-        write!(source, "auto r{index} = &value; ").unwrap();
+    append_shared_loans(&mut source, "value", count);
+    source.push_str("return total; }");
+    source
+}
+
+fn append_shared_loans(source: &mut String, place: &str, count: usize) {
+    for index in 0..count {
+        write!(source, "auto r{index} = &{place}; ").unwrap();
     }
-    for index in 0..300 {
+    for index in 0..count {
         write!(source, "total += *r{index}; ").unwrap();
     }
-    source.push_str("return total; }");
+}
+
+#[test]
+fn shared_snapshots_fit_the_limit_and_still_report_a_conflict() {
+    let source = shared_loans_program(550);
+    let (_, program) = compile(&source);
+    assert!(
+        program.analysis.borrows.functions.iter().all(|function| {
+            function.verdict == Verdict::Established && function.gaps.is_empty()
+        })
+    );
+
+    let source = source.replace("total += *r549;", "value = 2; total += *r549;");
+    let mut compilation = Compilation::with_std();
+    let file = compilation.sources.add("late-write.cavo", source).unwrap();
+    compilation.parse(file);
+    assert!(compilation.check_executable().is_none());
+    let diagnostics = &compilation.diagnostics;
+    assert!(
+        diagnostics.iter().any(|d| d.code == "E-BORROW-CONFLICT")
+            && !diagnostics.iter().any(|d| d.code == "E-FRONTEND-LIMIT"),
+        "{diagnostics:#?}"
+    );
+}
+
+#[test]
+fn mutually_recursive_functions_can_retain_shared_borrow_states() {
+    let mut source = String::from(
+        "struct Vm { i32 value; i32 steps; }\n\
+         i32 first(&mut Vm vm, i32 depth) { i32 total = 0; { ",
+    );
+    append_shared_loans(&mut source, "vm.value", 550);
+    source.push_str(
+        "} vm.steps += total;\n\
+         if (depth == 0) { return vm.steps; } return second(&mut *vm, depth - 1); }\n\
+         i32 second(&mut Vm vm, i32 depth) { return first(&mut *vm, depth); }\n\
+         i32 main() { auto vm = Vm { value: 1, steps: 0 }; return first(&mut vm, 3); }",
+    );
+    let (_, program) = compile(&source);
+    assert!(
+        program.analysis.borrows.functions.iter().all(|function| {
+            function.verdict == Verdict::Established && function.gaps.is_empty()
+        })
+    );
+
+    let source = source.replace("total += *r549;", "vm.value = 2; total += *r549;");
+    let mut compilation = Compilation::with_std();
+    let file = compilation
+        .sources
+        .add("recursive-conflict.cavo", source)
+        .unwrap();
+    compilation.parse(file);
+    assert!(compilation.check_executable().is_none());
+    let diagnostics = &compilation.diagnostics;
+    assert!(
+        diagnostics.iter().any(|d| d.code == "E-BORROW-CONFLICT")
+            && !diagnostics.iter().any(|d| d.code == "E-FRONTEND-LIMIT"),
+        "{diagnostics:#?}"
+    );
+}
+
+#[test]
+fn actual_borrow_limit_names_the_limiting_body_before_the_caller_gap() {
+    let source = shared_loans_program(700);
     let mut compilation = Compilation::default();
     let file = compilation
         .sources

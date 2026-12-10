@@ -436,6 +436,15 @@ impl Flow<'_, '_> {
             self.forget_guarded_captures(&mut state);
         }
         state.forget_guards();
+        if let Terminator::Call {
+            callee: Operand::Function { definition, .. },
+            ..
+        } = exit
+            && self.verifier.program.contracts.intrinsics.get(definition)
+                == Some(&crate::contracts::Intrinsic::Panic)
+        {
+            return Ok(vec![(*panic, state)]);
+        }
         let failure = state.clone();
         self.initialize(destination, &mut state)?;
         Ok(vec![

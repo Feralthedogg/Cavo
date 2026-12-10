@@ -83,7 +83,7 @@ pub Result<u64, io::Error> copy(&str from, &str to) {
 pub Result<Vec<u8>, io::Error> read_bytes(&str name) {
     auto file = File::open(name)?;
     auto buffer = io::Cursor::new(Vec::<u8>::new());
-    io::copy::<effect(io::OsStream), effect(io::GrowingStream)>(&mut file, &mut buffer, None)?;
+    io::copy(&mut file, &mut buffer, None)?;
     file.close()?;
     return Ok(buffer.into_inner());
 }

@@ -178,6 +178,15 @@ impl TypeContext {
     ) -> Option<TyId> {
         super::region_map::map_type(self, ty, map)
     }
+
+    pub(crate) fn map_argument_regions(
+        &mut self,
+        arguments: Vec<GenericArg>,
+        map: &mut impl FnMut(Region) -> Region,
+    ) -> Option<Vec<GenericArg>> {
+        super::region_map::map_arguments(self, arguments, &mut |region, _| map(region))
+    }
+
     pub(super) fn shift_const_regions(
         &mut self,
         id: super::ConstId,
@@ -203,22 +212,34 @@ impl TypeContext {
         (!overflow).then_some(result)
     }
 
-    /// Only the outer binder is opened. Inner binders and the caller's free
-    /// lifetimes keep their scope; no bound placeholder escapes into a call.
+    /// Instantiate a declaration signature, including its inferred elision.
     pub(crate) fn open_callable(&mut self, ty: TyId) -> Option<TyId> {
+        self.open_callable_regions(ty, true)
+    }
+
+    /// Open only the outer binder of a callable whose free regions were
+    /// already fixed by its value (for example, a captured reference).
+    pub(crate) fn open_callable_binder(&mut self, ty: TyId) -> Option<TyId> {
+        self.open_callable_regions(ty, false)
+    }
+
+    fn open_callable_regions(&mut self, ty: TyId, freshen_inferred: bool) -> Option<TyId> {
         let (parameters, inner, opened) = match *self.get(ty) {
             Ty::ForAll { parameters, inner } => (parameters, inner, true),
+            _ if !freshen_inferred => return Some(ty),
             _ => (0, ty, false),
         };
         let replacements: Vec<_> = (0..parameters).map(|_| self.fresh_region()).collect();
         let mut inferred = HashMap::new();
-        for region in self.regions_in(inner)? {
-            if matches!(region, Region::Infer(_)) {
-                inferred.insert(region, self.fresh_region());
+        if freshen_inferred {
+            for region in self.regions_in(inner)? {
+                if matches!(region, Region::Infer(_)) {
+                    inferred.insert(region, self.fresh_region());
+                }
             }
         }
         self.map_regions(inner, &mut |region, nesting| match region {
-            Region::Infer(_) => inferred[&region],
+            Region::Infer(_) if freshen_inferred => inferred[&region],
             Region::Bound { depth, index } if opened && depth == nesting => {
                 replacements.get(index as usize).copied().unwrap_or(region)
             }

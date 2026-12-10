@@ -6,8 +6,17 @@ impl Machine<'_> {
         definition: hir::DefId,
         arguments: Vec<Value>,
     ) -> Result<Outcome> {
+        self.invoke_at(definition, arguments, None)
+    }
+
+    pub(super) fn invoke_at(
+        &mut self,
+        definition: hir::DefId,
+        arguments: Vec<Value>,
+        site: Option<CallSite>,
+    ) -> Result<Outcome> {
         self.tick()?;
-        if let Some(outcome) = self.stimulated(definition, &arguments)? {
+        if let Some(outcome) = self.stimulated(definition, &arguments, site)? {
             return Ok(outcome);
         }
         if self.depth >= self.limits.frames {
@@ -66,6 +75,7 @@ impl Machine<'_> {
         &mut self,
         definition: hir::DefId,
         arguments: &[Value],
+        site: Option<CallSite>,
     ) -> Result<Option<Outcome>> {
         let Some(stimulus) = self.stimuli.get(&definition).cloned() else {
             return Ok(None);
@@ -88,6 +98,7 @@ impl Machine<'_> {
             Stimulus::Return(value) => Outcome::Returned(value),
             Stimulus::Panic => Outcome::Panicked,
             Stimulus::Cancel => Outcome::Cancelled,
+            Stimulus::Park => self.virtual_wait(definition, site)?,
         }))
     }
 

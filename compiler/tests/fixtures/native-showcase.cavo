@@ -5,8 +5,8 @@
 //      scoped tasks with separate work errors, panic and cancellation.
 //   2. Sorting with a table of comparator function pointers.
 //   3. Geometry through trait objects (`&dyn Shape`) and static generics.
-//   4. Statistics on 1000 pseudo-random samples: float math, formatted
-//      output, and a histogram counted by four children in parallel.
+//   4. Statistics on 1000 pseudo-random samples, integer-to-float rounding,
+//      formatted output, and a histogram counted by four children in parallel.
 //   5. Named enum payloads, record/ref/OR/range patterns, conditional let,
 //      Unicode chars, equality, cloning and deterministic non-cryptographic hash.
 //   6. Closure tail expressions, Fn/FnMut/FnOnce bounds, effect rows,
@@ -19,14 +19,15 @@
 //  10. UTF-8 validation and recovery, owned String growth and scalar boundaries,
 //      borrowed interpolation, explicit owned formatting and Debug staging.
 //  11. Atomic shared ownership: Arc clones, Weak upgrades and exact final Drop.
-//  12. Bounded channels, EOF, single-commit select and unselected value recovery.
+//  12. Bounded channels, fallible spawn and join, EOF and single-commit select.
 //  13. Supervisor observations, isolated task-local values and expired deadlines;
 //      a shared ThreadExecutor with owned and borrowed !Send Cell tasks.
 //  14. A Condvar wait, cancellation-specific cleanup and nested scope drain.
 //  15. Dynamic raw memory offsets, initialization, release and slice guards.
 //  16. Owned iteration and borrowed HashMap entries.
 //  17. Parallel updates through two disjoint mutable slice views.
-//  18. UTF-8 indices, line and integer parsing, and partial buffered transfers.
+//  18. UTF-8 indices, line and integer parsing, inferred stream effects and
+//      partial buffered transfers.
 //  19. Explicit completion of a staged write.
 //
 // Section guards implement Drop to record completed sections, and the exit
@@ -74,21 +75,6 @@ u64 next_random(&mut u64 state) {
     x = x ^ (x << 17);
     *state = x;
     return x;
-}
-
-// `as` converts only between integers, so build the float bit by bit.
-f64 to_f64(i64 value) {
-    bool negative = value < 0;
-    i64 zero = 0;
-    u64 magnitude = if (negative) { (zero - value) as u64 } else { value as u64 };
-    f64 result = 0.0;
-    u64 shift = 64;
-    while (shift > 0) {
-        shift -= 1;
-        result = result * 2.0;
-        if (((magnitude >> shift) & 1) == 1) { result = result + 1.0; }
-    }
-    return if (negative) { 0.0 - result } else { result };
 }
 
 f64 sqrt(f64 x) {
@@ -271,12 +257,12 @@ Result<i64, VmError> vm_job(u32 which) {
 @derive(Debug, PartialEq, Eq, Copy)
 enum Outcome { Value(i64), Fault(VmError), Panicked, Cancelled, NotStarted }
 
-Outcome settle<'s>(task::Task<'s, Result<i64, VmError>> t) {
-    return match (task::join_result(move t)) {
+Outcome settle<'s>(task::Task<'s, Result<i64, VmError>> child) {
+    return match (task::join_result(move child)) {
         .Ok(value) => Outcome::Value(value),
-        .Err(task::TaskResultError::Work(error)) => Outcome::Fault(error),
-        .Err(task::TaskResultError::Task(task::TaskError::Panicked)) => Outcome::Panicked,
-        .Err(task::TaskResultError::Task(task::TaskError::Cancelled)) => Outcome::Cancelled
+        .Err(.Work(error)) => Outcome::Fault(error),
+        .Err(.Task(.Panicked)) => Outcome::Panicked,
+        .Err(.Task(.Cancelled)) => Outcome::Cancelled
     };
 }
 
@@ -525,6 +511,16 @@ i32 shape_section() {
 
 // ------------------------------------------- 4. statistics and histogram
 
+const f64 I64_MIN_AS_F64 = num::i64_to_f64(i64::MIN);
+const f64 U64_MAX_AS_F64 = num::u64_to_f64(u64::MAX);
+
+bool integer_float_boundaries() {
+    return I64_MIN_AS_F64 == -9223372036854775808.0
+        && U64_MAX_AS_F64 == 18446744073709551616.0
+        && num::i64_to_f32(-16777217i64) == -16777216.0
+        && num::u64_to_f32(16777219u64) == 16777220.0;
+}
+
 void count_range(&i32[SAMPLES] values, usize from, usize to, &mut u32[BUCKETS] buckets) {
     for (usize i = from; i < to; i += 1) {
         usize bucket = (values[i] / 100) as usize;
@@ -541,11 +537,11 @@ i32 stats_section(&mut u64 seed) {
         values[i] = (next_random(&mut *seed) % 1000) as i32;
         total += values[i] as i64;
     }
-    f64 n = to_f64(SAMPLES as i64);
-    f64 mean = to_f64(total) / n;
+    f64 n = num::u64_to_f64(SAMPLES as u64);
+    f64 mean = num::i64_to_f64(total) / n;
     f64 squares = 0.0;
     for (usize i = 0; i < SAMPLES; i += 1) {
-        f64 d = to_f64(values[i] as i64) - mean;
+        f64 d = num::i64_to_f64(values[i] as i64) - mean;
         squares = squares + d * d;
     }
     f64 deviation = sqrt(squares / n);
@@ -585,6 +581,7 @@ i32 stats_section(&mut u64 seed) {
     check(&mut failures, counted == 1000, "the histogram counts all 1000 samples");
     check(&mut failures, same, "four parallel children agree with the sequential count");
     check(&mut failures, mean > 450.0 && mean < 550.0, "the mean is near the uniform ideal");
+    check(&mut failures, integer_float_boundaries(), "integer limits and halfway values round to the nearest float");
     return failures;
 }
 
@@ -1043,21 +1040,55 @@ i32 shared_section() {
 
 // ------------------------------------------- 12. channels and single commit
 
+enum TaskExampleError { Allocation(AllocError), Admission, Execution(task::TaskError) }
+
+impl From<AllocError> for TaskExampleError {
+    @effects() @bounded
+    TaskExampleError from(AllocError error) { return TaskExampleError::Allocation(error); }
+}
+
+impl From<AllocFailed<bool>> for TaskExampleError {
+    @effects() @bounded
+    TaskExampleError from(AllocFailed<bool> failure) { return TaskExampleError::Allocation(AllocError {}); }
+}
+
+impl<F> From<task::SpawnError<F>> for TaskExampleError {
+    @effects(write_memory, free_memory, ffi)
+    TaskExampleError from(task::SpawnError<F> failure) {
+        // The capture stays with the failure and is dropped here.
+        return TaskExampleError::Admission;
+    }
+}
+
+impl From<task::TaskError> for TaskExampleError {
+    @effects() @bounded
+    TaskExampleError from(task::TaskError error) { return TaskExampleError::Execution(move error); }
+}
+
+impl From<task::TaskResultError<TaskExampleError>> for TaskExampleError {
+    @effects() @bounded
+    TaskExampleError from(task::TaskResultError<TaskExampleError> error) {
+        return match (move error) {
+            .Task(failure) => TaskExampleError::Execution(move failure),
+            .Work(failure) => move failure
+        };
+    }
+}
+
 bool send_sample(channel::Sender<i32> sender) {
     return match (sender.send(42)) { .Ok(_) => true, .Err(_) => false };
 }
 
-Result<void, AllocError> channel_roundtrip(&mut i32 failures) {
+Result<void, TaskExampleError> channel_roundtrip(&mut i32 failures) {
     auto pipe = channel::bounded::<i32>(1)?;
     i32 received = -1;
     bool sent = false;
     scope {
-        auto child = match (spawn send_sample(move pipe.sender)) {
-            .Ok(child) => move child,
-            .Err(_) => { return Err(AllocError {}); }
-        };
+        // This ? propagates a failure to start the child.
+        auto child = spawn send_sample(move pipe.sender)?;
         received = match (pipe.receiver.recv()) { .Some(value) => value, .None => -1 };
-        sent = match (child.join()) { .Ok(value) => value, .Err(_) => false };
+        // Joining consumes the handle and propagates an execution failure.
+        sent = child.join()?;
     }
     bool eof = match (pipe.receiver.recv()) { .None => true, .Some(_) => false };
     check(failures, received == 42 && sent, "a bounded channel transfers a child's value");
@@ -1246,15 +1277,12 @@ void wait_for_cancellation(&sync::Mutex<bool> ready, &sync::Condvar changed,
     }
 }
 
-Result<void, AllocError> cancel_waiter(&sync::Mutex<bool> ready, &sync::Condvar changed,
+Result<void, TaskExampleError> cancel_waiter(&sync::Mutex<bool> ready, &sync::Condvar changed,
     &mut WaitTrace trace) {
     scope {
-        auto waiter = match (spawn wait_for_cancellation(
+        auto waiter = spawn wait_for_cancellation(
             ready, changed, &mut trace.cancel_cleanups, HeapMark { drops: &mut trace.capture_drops }
-        )) {
-            .Ok(task) => move task,
-            .Err(_) => { return Err(AllocError {}); }
-        };
+        )?;
         {
             // The waiter publishes ready while holding the mutex. Acquiring
             // it here observes that the wait has released the guard.
@@ -1270,19 +1298,15 @@ Result<void, AllocError> cancel_waiter(&sync::Mutex<bool> ready, &sync::Condvar 
     return Ok(());
 }
 
-Result<void, AllocError> cancelled_wait_values(&mut i32 failures) {
+Result<void, TaskExampleError> cancelled_wait_values(&mut i32 failures) {
     auto ready = sync::Mutex::new(false)?;
     auto changed = sync::Condvar::new()?;
     WaitTrace trace = WaitTrace { cancel_cleanups: 0, capture_drops: 0 };
-    bool drained = false;
     scope {
-        auto controller = match (spawn cancel_waiter(&ready, &changed, &mut trace)) {
-            .Ok(task) => move task,
-            .Err(_) => { return Err(AllocError {}); }
-        };
-        drained = match (controller.join()) { .Ok(.Ok(_)) => true, _ => false };
+        auto controller = spawn cancel_waiter(&ready, &changed, &mut trace)?;
+        _ = task::join_result(move controller)?;
     }
-    check(failures, drained && trace.cancel_cleanups == 1 && trace.capture_drops == 1,
+    check(failures, trace.cancel_cleanups == 1 && trace.capture_drops == 1,
         "nested scope drain completes the cancel defer and capture Drop once");
     bool mutex_reusable = false;
     {
@@ -1435,6 +1459,29 @@ Result<usize, num::ParseError> sum_hex_lines(&str text) {
     return Ok(total);
 }
 
+@effects(R, W, write_memory, poll, cancel)
+Result<usize, io::Error> copy_exact<effect R, effect W, S, D>(
+    &mut S reader, &mut D writer, &mut [u8] buffer
+) where S: io::Reader<effect(R)>, D: io::Writer<effect(W)> {
+    _ = reader.read_exact(&mut *buffer, None)?;
+    return writer.write_fully(&*buffer, None);
+}
+
+@nosuspend bool inferred_stream_copy() {
+    auto reader = io::reader(b"A\x00\xFF");
+    u8[3] buffer = [0; 3];
+    u8[3] bytes = [0; 3];
+    {
+        auto writer = io::writer(&mut bytes);
+        // The Reader and Writer implementations determine both effect arguments.
+        match (copy_exact(&mut reader, &mut writer, &mut buffer)) {
+            .Ok(3) => {},
+            _ => { return false; },
+        }
+    }
+    return slice::eq_bytes(&bytes, b"A\x00\xFF");
+}
+
 @nosuspend bool buffered_prefix() {
     u8[2] input = [20u8, 22u8];
     auto reader = io::buffered::<1, effect(io::MemoryStream)>(io::reader(&input));
@@ -1468,6 +1515,7 @@ i32 text_section() {
     };
     check(&mut failures, sum == 169 && num::parse_i64("-9223372036854775808", 10) == Ok(i64::MIN),
         "CRLF records and signed integer bounds parse without copying");
+    check(&mut failures, inferred_stream_copy(), "copy_exact infers both stream effects and preserves binary bytes");
     check(&mut failures, buffered_prefix(), "buffered reads and writes report the accepted prefix");
     io::println(f"  parsed hex sum={sum}");
     return failures;

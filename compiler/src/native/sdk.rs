@@ -6,12 +6,13 @@ use crate::external::{
 use std::{collections::BTreeMap, ffi::OsString, io::Read};
 
 mod release;
+mod verification;
 pub(crate) use release::prepare as prepare_archive;
 
-pub const LLAM_RELEASE: &str = "3.1.0";
-pub const LLAM_PUBLIC_ABI: &str = "2.7";
-pub const LLAM_SDK_DIRECTORY: &str = "llam-3.1.0-9f285eb3";
-pub const LLAM_REVISION: &str = "9f285eb35a9dde063dd036d26e4eea7e0afd53e2";
+pub const LLAM_RELEASE: &str = "3.1.1";
+pub const LLAM_PUBLIC_ABI: &str = "2.8";
+pub const LLAM_SDK_DIRECTORY: &str = "llam-3.1.1-642372ac";
+pub const LLAM_REVISION: &str = "642372ace5046b325c48e5c780f427b537f7a1d9";
 /// Usable bytes of `LLAM_STACK_CLASS_DEFAULT` at [`LLAM_REVISION`], excluding
 /// the guard page (`llam_stack_bytes` in src/core/context/stack_sample.c).
 /// Cavo spawns every task, including the root task, with the default class.
@@ -42,7 +43,7 @@ const SOURCE_FILES: [(&str, &str, &str); 7] = [
     (
         "include/llam/runtime.h",
         "include/llam/runtime.h",
-        "sha256:c993ef6e1da10f75014166d63a9accb6ceb19be97114d1edf7dea1be4e97cdc9",
+        "sha256:f319f92cfafec34983c3e7ab476b6bff1e1f6c36e6fcf0cb6615725e81ab8047",
     ),
     (
         "include/llam/managed.h",
@@ -62,7 +63,7 @@ const SOURCE_FILES: [(&str, &str, &str); 7] = [
     (
         "tools/preempt/managed_verify.py",
         "libexec/llam/managed_verify.py",
-        "sha256:cb466f9cd99f9a1471c81d17886e9d64a1fe1f1551f06ccdf1eb8b5534b333b7",
+        "sha256:46d554447212198fdddbfb4a3261b0e9a80afb1522787b19583582e0ffa644fa",
     ),
     (
         "tools/preempt/managed_driver.py",
@@ -113,14 +114,96 @@ const SANITIZER_LIBRARIES: [(Sanitizer, &str, &str); 2] = [
 pub(super) struct Sdk {
     pub root: PathBuf,
     pub identities: BTreeMap<String, String>,
+    pub pin: Pin,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pin {
+    Current,
+    Published,
+}
+
+impl Pin {
+    pub const fn version(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Current => (LLAM_RELEASE, LLAM_REVISION, LLAM_PUBLIC_ABI),
+            Self::Published => ("3.1.0", "9f285eb35a9dde063dd036d26e4eea7e0afd53e2", "2.7"),
+        }
+    }
+
+    pub const fn image_metadata_limit(self) -> u64 {
+        // LLAM metadata_v2.h limits the linked section separately as of 3.1.1.
+        match self {
+            Self::Current => 32 * 1024 * 1024,
+            Self::Published => 8 * 1024 * 1024,
+        }
+    }
+
+    fn source_digest(self, path: &str, current: &'static str) -> &'static str {
+        match (self, path) {
+            (Self::Published, "include/llam/runtime.h") => {
+                "sha256:c993ef6e1da10f75014166d63a9accb6ceb19be97114d1edf7dea1be4e97cdc9"
+            }
+            (Self::Published, "libexec/llam/managed_verify.py") => {
+                "sha256:cb466f9cd99f9a1471c81d17886e9d64a1fe1f1551f06ccdf1eb8b5534b333b7"
+            }
+            _ => current,
+        }
+    }
+
+    fn read(manifest: &mut BTreeMap<String, Json>) -> Option<Self> {
+        let (Json::String(release), Json::String(revision)) =
+            (manifest.remove("runtime")?, manifest.remove("revision")?)
+        else {
+            return None;
+        };
+        if manifest.remove("schema")? != Json::Number(1)
+            || !matches!(manifest.remove("llvm")?, Json::String(value) if value == LLVM_VERSION)
+        {
+            return None;
+        }
+        [Self::Current, Self::Published].into_iter().find(|pin| {
+            let (version, commit, _) = pin.version();
+            release == version && revision == commit
+        })
+    }
+}
+pub fn default_sdk_path(project: Option<&Path>) -> PathBuf {
+    let fallback = match project {
+        Some(root) => root.join("target/cavo-native-sdk").join(LLAM_SDK_DIRECTORY),
+        None => PathBuf::from("target/cavo-native-sdk").join(LLAM_SDK_DIRECTORY),
+    };
+    if fallback.join("cavo-sdk.json").is_file() {
+        return fallback;
+    }
+    if project.is_some() {
+        let cwd_sdk = PathBuf::from("target/cavo-native-sdk").join(LLAM_SDK_DIRECTORY);
+        if cwd_sdk.join("cavo-sdk.json").is_file() {
+            return cwd_sdk;
+        }
+    }
+    executable_sdk_path().unwrap_or(fallback)
+}
+
+fn executable_sdk_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let real = exe.canonicalize().unwrap_or(exe);
+    let parent = real.parent()?.parent()?;
+    [
+        parent.join("sdk"),
+        parent.join("cavo-native-sdk").join(LLAM_SDK_DIRECTORY),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.join("cavo-sdk.json").is_file())
+}
+
 impl Sdk {
     pub fn load(options: &Options) -> Result<Self, Error> {
         let root = options
             .llam_sdk
             .clone()
             .or_else(|| std::env::var_os("CAVO_LLAM_SDK").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("target/cavo-native-sdk").join(LLAM_SDK_DIRECTORY));
+            .unwrap_or_else(|| default_sdk_path(None));
         let sdk = Self::at(&root)?;
         if options.sanitizer.uses_fibers() {
             sdk.library(options.sanitizer)?;
@@ -146,22 +229,19 @@ impl Sdk {
         else {
             return Err(failure("E-LLAM-SDK", "invalid Cavo SDK manifest"));
         };
-        if !matches!(manifest.remove("schema"),Some(Json::Number(1)))
-            || ![("runtime",LLAM_RELEASE),("revision",LLAM_REVISION),("llvm",LLVM_VERSION)]
-                .into_iter().all(|(key,expected)| matches!(manifest.remove(key),Some(Json::String(value)) if value==expected))
-        {
+        let Some(pin) = Pin::read(&mut manifest) else {
             return Err(failure(
                 "E-LLAM-SDK",
                 "SDK release, revision or LLVM producer does not match the pinned profile",
             ));
-        }
+        };
         let Some(Json::Object(files)) = manifest.remove("files") else {
             return Err(failure("E-LLAM-SDK", "SDK content identities are missing"));
         };
         if !manifest.is_empty() {
             return Err(failure("E-LLAM-SDK", "unknown SDK manifest field"));
         }
-        validate_files(&root, &files)?;
+        verification::validate_files(&root, &files, pin)?;
         let identities = files
             .into_iter()
             .filter_map(|(path, value)| match value {
@@ -169,7 +249,11 @@ impl Sdk {
                 _ => None,
             })
             .collect();
-        Ok(Self { root, identities })
+        Ok(Self {
+            root,
+            identities,
+            pin,
+        })
     }
     pub fn plugin(&self) -> PathBuf {
         self.root.join(NATIVE_PLUGIN)
@@ -204,50 +288,6 @@ impl Sdk {
     }
 }
 
-fn validate_files(root: &Path, files: &BTreeMap<String, Json>) -> Result<(), Error> {
-    for (_, path, expected) in SOURCE_FILES {
-        if !matches!(files.get(path),Some(Json::String(value)) if value==expected) {
-            return Err(failure(
-                "E-LLAM-SDK",
-                format!("{path} does not name the pinned release material"),
-            ));
-        }
-    }
-    let paths = SOURCE_FILES
-        .iter()
-        .map(|(_, path, _)| *path)
-        .chain(BINARY_FILES.iter().map(|(_, path)| *path))
-        .chain(["LICENSE"])
-        .chain(
-            SANITIZER_LIBRARIES
-                .iter()
-                .map(|&(_, path, _)| path)
-                .chain(SHARED_LIBRARY.map(|(_, path)| path))
-                .chain(NOTICES)
-                .filter(|path| files.contains_key(*path)),
-        );
-    let mut validated = 0;
-    for path in paths {
-        let Some(Json::String(expected)) = files.get(path) else {
-            return Err(failure(
-                "E-LLAM-SDK",
-                format!("missing SDK file identity: {path}"),
-            ));
-        };
-        if &sha256(&read(&root.join(path), 128 * 1024 * 1024)?).to_string() != expected {
-            return Err(failure(
-                "E-LLAM-SDK",
-                format!("SDK file changed after preparation: {path}"),
-            ));
-        }
-        validated += 1;
-    }
-    if files.len() != validated {
-        return Err(failure("E-LLAM-SDK", "unexpected SDK file identity"));
-    }
-    Ok(())
-}
-
 /// Prepare once from an existing qualified build of the exact release source.
 /// The sibling checkout/build remain read-only; the resulting SDK is relocatable.
 pub fn prepare(source: &Path, build: &Path, destination: &Path) -> Result<(), Error> {
@@ -262,13 +302,19 @@ pub(crate) fn prepare_with_sanitizers(
 ) -> Result<(), Error> {
     if destination.exists() {
         let sdk = Sdk::at(destination)?;
+        if sdk.pin != Pin::Current {
+            return Err(failure(
+                "E-LLAM-SDK",
+                "use a new destination for the current source SDK",
+            ));
+        }
         for &(kind, _) in sanitized_builds {
             sdk.library(kind)?;
         }
         return Ok(());
     }
     source_identity(source, build)?;
-    publish(destination, |root, identities| {
+    publish(destination, Pin::Current, |root, identities| {
         source_material(source, build, root, identities)?;
         for &(kind, build) in sanitized_builds {
             install_sanitizer_archive(source, build, kind, root, identities)?;
@@ -279,6 +325,7 @@ pub(crate) fn prepare_with_sanitizers(
 
 fn publish(
     destination: &Path,
+    pin: Pin,
     populate: impl FnOnce(&Path, &mut BTreeMap<String, String>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let parent = destination
@@ -291,7 +338,7 @@ fn publish(
     populate(&scratch.path, &mut identities)?;
     #[cfg(unix)]
     make_verifier_executable(&scratch.path)?;
-    write_manifest(&scratch, &identities)?;
+    write_manifest(&scratch, &identities, pin)?;
     Sdk::at(&scratch.path)?;
     std::fs::rename(&scratch.path, destination).map_err(|e| failure("E-LLAM-SDK", e.to_string()))
 }
@@ -340,18 +387,20 @@ fn source_material(
 fn write_manifest(
     scratch: &scratch::Scratch,
     identities: &BTreeMap<String, String>,
+    pin: Pin,
 ) -> Result<(), Error> {
     let files = identities
         .iter()
         .map(|(path, digest)| format!("{}:{}", json::quote(path), json::quote(digest)))
         .collect::<Vec<_>>()
         .join(",");
+    let (release, revision, _) = pin.version();
     scratch.write(
         "cavo-sdk.json",
         &format!(
             "{{\"schema\":1,\"runtime\":{},\"revision\":{},\"llvm\":{},\"files\":{{{files}}}}}\n",
-            json::quote(LLAM_RELEASE),
-            json::quote(LLAM_REVISION),
+            json::quote(release),
+            json::quote(revision),
             json::quote(LLVM_VERSION)
         ),
     )?;

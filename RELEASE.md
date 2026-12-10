@@ -1,15 +1,15 @@
 # Install the Cavo 0.1 release candidate
 
-The candidate includes `cavoite`, the LLAM 3.1.0 managed SDK, and prebuilt
+The candidate includes `cavoite`, the pinned LLAM 3.1.1 candidate SDK, and prebuilt
 standard library interfaces and objects. Choose the archive for your system.
 
 | Packaging environment | Archive |
 | --- | --- |
-| macOS 26 arm64 | `cavo-0.1.0-rc.2-macos-arm64.tar.gz` |
-| macOS 26 Intel | `cavo-<version>-macos-x86_64.tar.gz` |
-| Ubuntu 24.04 x86_64 | `cavo-0.1.0-rc.2-linux-x86_64.tar.gz` |
-| Ubuntu 24.04 arm64 | `cavo-0.1.0-rc.2-linux-arm64.tar.gz` |
-| Windows Server 2022 x86_64 | `cavo-<version>-windows-x86_64.zip` |
+| macOS 26 arm64 | `cavo-0.1.0-rc.3-macos-arm64.tar.gz` |
+| macOS 26 Intel | `cavo-0.1.0-rc.3-macos-x86_64.tar.gz` |
+| Ubuntu 24.04 x86_64 | `cavo-0.1.0-rc.3-linux-x86_64.tar.gz` |
+| Ubuntu 24.04 arm64 | `cavo-0.1.0-rc.3-linux-arm64.tar.gz` |
+| Windows Server 2022 x86_64 | `cavo-0.1.0-rc.3-windows-x86_64.zip` |
 
 Install LLVM 23.1.2, Python 3, and a system linker. On macOS, install the Xcode Command
 Line Tools and use the LLVM installation matching the SDK manifest. On
@@ -22,7 +22,7 @@ Download your archive and `SHA256SUMS` into the same directory. Substitute
 your archive name and LLVM installation path in these commands.
 
 ```sh
-archive=cavo-0.1.0-rc.2-macos-arm64.tar.gz
+archive=cavo-0.1.0-rc.3-macos-arm64.tar.gz
 awk -v name="$archive" '$2 == name' SHA256SUMS | shasum -a 256 -c -
 tar -xzf "$archive"
 export CAVO_LLVM_BIN=/absolute/path/to/llvm-23.1.2/bin

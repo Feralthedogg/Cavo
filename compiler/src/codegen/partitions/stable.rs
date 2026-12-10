@@ -107,10 +107,10 @@ pub(crate) fn concrete_arguments(
     Some(result)
 }
 
-pub(super) fn root_instances(
+pub(super) fn source_instances(
     program: &mono::Program,
     symbols: &Interner,
-    root: &str,
+    select: impl Fn(hir::DefId, &str) -> bool,
 ) -> std::vec::IntoIter<(hir::DefId, String)> {
     let hir = &program.hir;
     let synthetic = synthetic_identities(hir, symbols);
@@ -122,7 +122,9 @@ pub(super) fn root_instances(
         .filter_map(|instance| {
             let def = &hir.definitions[instance.key.definition];
             let namespace = hir.modules[def.module].path.first()?;
-            if symbols.get(*namespace) != root || synthetic.contains_key(&instance.key.definition) {
+            if synthetic.contains_key(&instance.key.definition)
+                || !select(instance.definition, symbols.get(*namespace))
+            {
                 return None;
             }
             Some((instance.definition, namer.instance_identity(instance)?))

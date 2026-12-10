@@ -1,13 +1,10 @@
-//! Lex immutable bundled sources once for editor snapshots. Each parse still
-//! owns the file and symbol IDs used in its syntax tree.
+//! Parse immutable bundled sources once for editor snapshots. Each cached file
+//! uses local arena, file and symbol IDs until appended to a compilation.
 use crate::{
-    source::{EmbeddedSource, FileId, Span},
+    source::{EmbeddedSource, FileId},
     stdlib,
     symbol::Interner,
-    syntax::{
-        lexer,
-        token::{Token, TokenKind},
-    },
+    syntax::{ast::Ast, lexer, parser},
 };
 use std::{
     collections::HashMap,
@@ -16,23 +13,16 @@ use std::{
 
 struct Entry {
     text: &'static str,
-    lexed: OnceLock<Option<LexedSource>>,
+    parsed: OnceLock<Option<ParsedSource>>,
 }
 
-pub(super) struct LexedSource {
+pub(super) struct ParsedSource {
     pub(super) source: EmbeddedSource,
-    tokens: Box<[PackedToken]>,
-    kinds: Vec<TokenKind>,
+    ast: Ast,
     names: Vec<Arc<str>>,
 }
 
-struct PackedToken {
-    kind: u32,
-    start: u32,
-    end: u32,
-}
-
-pub(super) fn lexed(name: &str, text: &str) -> Option<&'static LexedSource> {
+pub(super) fn parsed(name: &str, text: &str) -> Option<&'static ParsedSource> {
     static SOURCES: OnceLock<HashMap<&'static str, Entry>> = OnceLock::new();
     let entries = SOURCES.get_or_init(|| {
         stdlib::SOURCES
@@ -44,7 +34,7 @@ pub(super) fn lexed(name: &str, text: &str) -> Option<&'static LexedSource> {
                     name,
                     Entry {
                         text,
-                        lexed: OnceLock::new(),
+                        parsed: OnceLock::new(),
                     },
                 )
             })
@@ -55,77 +45,42 @@ pub(super) fn lexed(name: &str, text: &str) -> Option<&'static LexedSource> {
         return None;
     }
     entry
-        .lexed
-        .get_or_init(|| LexedSource::new(entry.text))
+        .parsed
+        .get_or_init(|| ParsedSource::new(entry.text))
         .as_ref()
 }
 
-impl LexedSource {
+impl ParsedSource {
     fn new(text: &'static str) -> Option<Self> {
         let mut symbols = Interner::default();
         let mut diagnostics = Vec::new();
-        let tokens = lexer::lex_text(FileId(0), text, &mut symbols, &mut diagnostics);
+        let file = FileId(0);
+        let tokens = lexer::lex_text(file, text, &mut symbols, &mut diagnostics);
         if !diagnostics.is_empty() {
             return None;
         }
-        let (tokens, kinds) = pack_tokens(tokens);
+        let mut ast = Ast::default();
+        parser::parse(file, &tokens, &mut symbols, &mut ast, &mut diagnostics);
+        if !diagnostics.is_empty() {
+            return None;
+        }
         Some(Self {
             source: EmbeddedSource::new(text),
-            tokens,
-            kinds,
+            ast,
             names: symbols.into_names(),
         })
     }
 
-    pub(super) fn tokens(&self, file: FileId, symbols: &mut Interner) -> Vec<Token> {
-        // The lexer interns some names without emitting them as symbols (for
-        // example, format helpers). Replay every name in lexical order.
+    pub(super) fn append(&self, file: FileId, symbols: &mut Interner, ast: &mut Ast) {
+        // Replay lexer and parser interning in order, including helper names
+        // that never occur in the resulting syntax.
         let ids: Vec<_> = self
             .names
             .iter()
             .map(|name| symbols.intern_shared(name))
             .collect();
-        let kinds: Vec<_> = self
-            .kinds
-            .iter()
-            .copied()
-            .map(|kind| match kind {
-                TokenKind::Ident(id) => TokenKind::Ident(ids[id.0 as usize]),
-                TokenKind::Lifetime(id) => TokenKind::Lifetime(ids[id.0 as usize]),
-                kind => kind,
-            })
-            .collect();
-        self.tokens
-            .iter()
-            .map(|token| Token {
-                kind: kinds[token.kind as usize],
-                span: Span::new(file, token.start, token.end),
-            })
-            .collect()
+        ast.append_parsed_file(&self.ast, file, &ids);
     }
-}
-
-fn pack_tokens(tokens: Vec<Token>) -> (Box<[PackedToken]>, Vec<TokenKind>) {
-    // Large format specifications and repeated identifiers share a single
-    // token kind. File IDs are supplied by the destination source map.
-    let mut tags = HashMap::new();
-    let mut kinds = Vec::new();
-    let tokens = tokens
-        .into_iter()
-        .map(|token| {
-            let kind = *tags.entry(token.kind).or_insert_with(|| {
-                let next = u32::try_from(kinds.len()).expect("bundled token kind limit");
-                kinds.push(token.kind);
-                next
-            });
-            PackedToken {
-                kind,
-                start: token.span.start,
-                end: token.span.end,
-            }
-        })
-        .collect();
-    (tokens, kinds)
 }
 
 #[cfg(test)]
@@ -134,29 +89,37 @@ mod tests {
     use crate::{Compilation, source::SourceMap};
 
     #[test]
-    fn replay_preserves_lexer_symbols_tokens_and_spans() {
-        let source = "void render<'a>(&'a str payload) {\n    writer.spawn(f\"한글{payload}\");\n}";
-        let mut expected = Interner::default();
-        expected.intern("unrelated");
-        expected.intern("payload");
-        let mut actual = expected.clone();
-        let mut diagnostics = Vec::new();
-        let file = FileId(19);
-        let tokens = lexer::lex_text(file, source, &mut expected, &mut diagnostics);
-        assert!(diagnostics.is_empty());
-        assert_eq!(
-            LexedSource::new(source).unwrap().tokens(file, &mut actual),
-            tokens
-        );
-        assert!(actual.entries().eq(expected.entries()));
+    fn replay_preserves_symbols_spans_and_arena_references() {
+        let source = "void render<'a>(&'a str payload) {\n    writer.print(f\"한글{payload}\");\n}";
+        let mut direct = Compilation::default();
+        let mut cached = Compilation::default();
+        let prefix = "i32 unrelated(i32 x) { return x + 1; }";
+        for compilation in [&mut direct, &mut cached] {
+            compilation.symbols.intern("payload");
+            let file = compilation
+                .sources
+                .add("prior.cavo", prefix.into())
+                .unwrap();
+            compilation.parse(file);
+        }
+        let file = direct.sources.add("format.cavo", source.into()).unwrap();
+        direct.parse(file);
+        let parsed = ParsedSource::new(source).unwrap();
+        let file = cached.sources.add("format.cavo", source.into()).unwrap();
+        parsed.append(file, &mut cached.symbols, &mut cached.ast);
+        assert!(direct.diagnostics.is_empty());
+        assert!(cached.diagnostics.is_empty());
+        assert!(cached.symbols.entries().eq(direct.symbols.entries()));
+        assert_eq!(format!("{:?}", cached.ast), format!("{:?}", direct.ast));
     }
 
     #[test]
     fn embedded_source_does_not_replace_modified_text() {
         let (name, text) = stdlib::SOURCES[0];
-        assert!(lexed(name, "module replacement;").is_none());
-        assert!(LexedSource::new("`").is_none());
-        let compiled = lexed(name, text).unwrap();
+        assert!(parsed(name, "module replacement;").is_none());
+        assert!(ParsedSource::new("`").is_none());
+        assert!(ParsedSource::new("module missing").is_none());
+        let compiled = parsed(name, text).unwrap();
         let mut sources = SourceMap::default();
         let shared = sources.add_embedded(name, &compiled.source).unwrap();
         let shared_again = sources.add_embedded(name, &compiled.source).unwrap();
@@ -200,7 +163,6 @@ mod tests {
                 .map(|file| &file.path)
                 .eq(normal.sources.files().iter().map(|file| &file.path))
         );
-        assert_eq!(editor.ast.items.len(), normal.ast.items.len());
-        assert_eq!(editor.ast.expressions.len(), normal.ast.expressions.len());
+        assert_eq!(format!("{:?}", editor.ast), format!("{:?}", normal.ast));
     }
 }

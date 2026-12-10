@@ -117,7 +117,7 @@ impl Workspace {
         Arc::make_mut(&mut revised.get_mut(uri)?.source)
             .replace_range(original.start as usize..original.end as usize, &text);
         let checked = Workspace::load(&self.anchor, &revised)?;
-        if !checked.checked {
+        if !checked.checked() {
             return None;
         }
         let (_, range) = self.location(span)?;

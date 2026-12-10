@@ -67,6 +67,10 @@ impl Body<'_, '_> {
             });
         match signature {
             Ok(signature) => {
+                let signature = self.normalize_call_type(signature, span);
+                if signature == TyId::ERROR {
+                    return (H::Error, TyId::ERROR);
+                }
                 self.function_value_declaration(definition, arguments, signature, span)
             }
             Err(error) => {

@@ -118,7 +118,9 @@ fn memory_findings(
     sources: &SourceMap,
     external: &[crate::external::SummaryReport],
 ) -> Result<Report, AnalysisError> {
-    let memory = Memory::new(mir, hir, symbols, sources, external, None)?;
+    let properties = Properties::compute(hir);
+    let dependencies = super::trust_dependencies(mir, hir, external, &properties, None)?;
+    let memory = Memory::new(mir, hir, symbols, sources, &properties, dependencies, None);
     let mut report = Report::default();
     for body in &mir.functions {
         memory.check(body, &mut report, None)?;
@@ -130,7 +132,7 @@ fn memory_findings(
 struct Memory<'a> {
     hir: &'a hir::Program,
     symbols: &'a Interner,
-    properties: Properties,
+    properties: &'a Properties,
     layouts: Arc<MemoryLayouts>,
     dependencies: BTreeMap<hir::DefId, BTreeSet<Trust>>,
     call_names: HashMap<Span, &'a str>,
@@ -144,18 +146,17 @@ impl<'a> Memory<'a> {
         hir: &'a mut hir::Program,
         symbols: &'a Interner,
         sources: &'a SourceMap,
-        external: &[crate::external::SummaryReport],
+        properties: &'a Properties,
+        dependencies: BTreeMap<hir::DefId, BTreeSet<Trust>>,
         previous_layouts: Option<&Arc<MemoryLayouts>>,
-    ) -> Result<Self, AnalysisError> {
-        let properties = Properties::compute(hir);
-        let dependencies = super::trust_dependencies(mir, hir, external, &properties)?;
+    ) -> Self {
         let layouts = memory_layouts(mir, hir, symbols, sources, previous_layouts);
         let call_names = source_call_names(hir, sources);
         let has_unions = hir
             .definitions
             .iter()
             .any(|d| d.kind == hir::DefinitionKind::Union);
-        Ok(Self {
+        Self {
             hir,
             symbols,
             properties,
@@ -164,7 +165,7 @@ impl<'a> Memory<'a> {
             call_names,
             purity: RefCell::default(),
             has_unions,
-        })
+        }
     }
 
     fn pure(&self, id: hir::DefId) -> bool {
@@ -181,14 +182,14 @@ impl<'a> Memory<'a> {
         report: &mut Report,
         reads: Option<&RefCell<ReadKeys>>,
     ) -> Result<(), AnalysisError> {
+        if !body_needs_memory_analysis(body, self.hir, self.properties, self.has_unions) {
+            return Ok(());
+        }
         let error = |message| body_error(self.hir, self.symbols, body, message);
         if body.locals.len().saturating_mul(body.blocks.len()) > 2_000_000 {
             return Err(error("contract state budget exceeded".into()));
         }
-        if !body_needs_memory_analysis(body, self.hir, &self.properties, self.has_unions) {
-            return Ok(());
-        }
-        let liveness = crate::mir::borrow::live::Liveness::compute(body, &self.properties)
+        let liveness = crate::mir::borrow::live::Liveness::compute(body, self.properties)
             .ok_or_else(|| error("contract liveness budget exceeded".into()))?;
         let mut offset = 0u64;
         let events = body
@@ -206,7 +207,7 @@ impl<'a> Memory<'a> {
             body,
             hir: self.hir,
             symbols: self.symbols,
-            properties: &self.properties,
+            properties: self.properties,
             events: &events,
             liveness: &liveness,
             memory: self,

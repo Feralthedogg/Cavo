@@ -37,15 +37,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential ca-certificates curl python3 xz-utils zstd liburing-dev libffi-dev libedit-dev libxml2-dev liblzma-dev zlib1g-dev libzstd-dev
+          sudo apt-get install -y --no-install-recommends build-essential ca-certificates curl cmake ninja-build python3 xz-utils zstd liburing-dev libffi-dev libedit-dev libxml2-dev liblzma-dev zlib1g-dev libzstd-dev
       - name: Install Rust
         run: rustup toolchain install 1.95.0 --profile minimal
-      - name: Build the release compiler and prepare the pinned SDK
-        if: runner.os != 'Windows'
-        shell: bash
-        run: bash .github/scripts/native-check.sh prepare-release
-      - name: Checkout pinned LLAM source for UCRT64
-        if: runner.os == 'Windows'
+      - name: Checkout pinned LLAM source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         env:
           GIT_CONFIG_COUNT: "1"
@@ -53,9 +48,13 @@ jobs:
           GIT_CONFIG_VALUE_0: "false"
         with:
           repository: Feralthedogg/LLAM
-          ref: 9f285eb35a9dde063dd036d26e4eea7e0afd53e2 # 3.1.0 / ABI 2.7
+          ref: 642372ace5046b325c48e5c780f427b537f7a1d9 # 3.1.1 candidate / ABI 2.8
           path: target/cavo-ci/llam
           persist-credentials: false
+      - name: Build the release compiler and prepare the pinned SDK
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash .github/scripts/native-check.sh prepare-release
       - name: Install the UCRT64 LLVM toolchain
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2

@@ -78,8 +78,8 @@ fn offending_call(
             &mut summary,
             &mut dependencies,
         )?;
-        for index in dependencies {
-            summary.include(&summaries[index]);
+        for call in dependencies {
+            summary.include_call(&summaries[call.target], call);
         }
         if !summary
             .effects

@@ -206,7 +206,7 @@ fn collect_named_tokens(
             .sources
             .file(field.definition.file)
             .slice(field.definition);
-        emit(span, name, 7, false);
+        emit(span, name, 7, span == field.definition);
     }
 }
 

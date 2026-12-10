@@ -253,6 +253,17 @@ impl Body<'_> {
             ExprKind::IntegerCast(_) | ExprKind::If { .. } | ExprKind::Block { .. } => {
                 self.value_expression(expression)
             }
+            ExprKind::IntegerToFloat(operand) => ensure(
+                matches!(
+                    self.hir.types.get(self.ty(*operand)?),
+                    Ty::Integer { bits: 64, .. }
+                ) && matches!(
+                    self.hir.types.get(expression.ty),
+                    Ty::Float { bits: 32 | 64 }
+                ),
+                "integer-to-float conversion requires a 64-bit integer and a floating-point result",
+                span,
+            ),
             ExprKind::IntegerBound { .. } => ensure(
                 self.hir.types.integer(expression.ty),
                 "integer bound has noninteger type",
@@ -683,6 +694,7 @@ fn children(kind: &ExprKind, span: Span) -> Result<Vec<ExprId>, Error> {
         ExprKind::Block { body, value, .. } => return block_children(body, *value, span),
         ExprKind::Unary { operand, .. }
         | ExprKind::Old(operand)
+        | ExprKind::IntegerToFloat(operand)
         | ExprKind::IntegerCast(operand) => vec![*operand],
         ExprKind::Binary { left, right, .. } => vec![*left, *right],
         ExprKind::Call { arguments, .. } | ExprKind::Array(arguments) => arguments.clone(),

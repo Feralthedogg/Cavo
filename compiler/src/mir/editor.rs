@@ -112,9 +112,13 @@ pub(crate) fn analyze(
     });
     let valid = previous.as_deref().zip(reuse.as_ref().ok());
     let (checks, saved) = check_borrows_and_effects(
-        &pipeline.mir,
+        &pipeline,
         hir,
-        symbols,
+        &crate::mono::Context {
+            symbols,
+            sources,
+            external: &[],
+        },
         &drops.effects,
         valid,
         reuse.as_ref().map_err(|&reason| reason),
@@ -122,7 +126,7 @@ pub(crate) fn analyze(
     )
     .map_err(Failure::Analysis)?;
     let (tail, diagnostics) = tail::check(
-        &pipeline.mir,
+        &pipeline,
         hir,
         symbols,
         sources,
@@ -131,17 +135,14 @@ pub(crate) fn analyze(
     )
     .map_err(Failure::Analysis)?;
     let warnings = if diagnostics.is_empty() {
-        analysis::coverage_warnings(
-            &pipeline.mir,
-            hir,
-            &checks.borrows,
-            &checks.effects,
-            bundled,
-        )
+        analysis::coverage_warnings(hir, &checks.borrows, &checks.effects, bundled)
     } else {
         Vec::new()
     };
-    pipeline.source = std::mem::take(&mut hir.functions);
+    pipeline.save_source(
+        std::mem::take(&mut hir.functions),
+        reuse.as_ref().ok().map(|reuse| reuse.same.as_slice()),
+    );
     *cache = Some(Box::new(Cache {
         pipeline,
         inputs,
@@ -188,14 +189,15 @@ fn elaborate_drops(
 }
 
 fn check_borrows_and_effects(
-    mir: &super::Program,
+    pipeline: &pipeline::Pipeline,
     hir: &mut hir::Program,
-    symbols: &Interner,
+    context: &crate::mono::Context<'_>,
     drops: &drop::editor::EffectInputs,
     previous: Option<(&Cache, &Reuse)>,
     reuse: Result<&Reuse, &str>,
     drop_ms: f64,
 ) -> Result<(Reports, SavedChecks), AnalysisError> {
+    let mir = &pipeline.mir;
     let mut effect_memo = effects::memo::Memo::new(
         previous.map(|(old, reuse)| (&old.checks.effects, reuse, &old.drops.effects)),
     );
@@ -203,7 +205,7 @@ fn check_borrows_and_effects(
     let effects = effects::analyze_inner(
         mir,
         hir,
-        symbols,
+        context.symbols,
         &[],
         Some(effects::Cleanup::Editor(drops)),
         Some(&mut effect_memo),
@@ -213,13 +215,37 @@ fn check_borrows_and_effects(
     let mut borrow_memo =
         borrow::memo::Memo::new(previous.map(|(old, reuse)| (&old.checks.borrow, reuse)));
     let start = Instant::now();
-    let borrows = borrow::analyze_memoized(mir, hir, &[], Some(&mut borrow_memo));
+    let shared = pipeline.reusable_properties(hir);
+    let fresh;
+    let properties = match shared {
+        Some(properties) => &**properties,
+        None => {
+            fresh = hir::properties::Structural::compute(hir);
+            &fresh
+        }
+    };
+    let mut borrows = borrow::analyze_with_properties(
+        mir,
+        hir,
+        context.external,
+        properties,
+        Some(&mut borrow_memo),
+        Some(&pipeline.references),
+    );
+    analysis::refine_borrow_diagnostics(
+        &mut borrows,
+        mir,
+        hir,
+        context,
+        Some(&pipeline.references),
+    )?;
     trace_checks(
         mir.functions.len(),
         reuse,
         &borrow_memo,
         &effect_memo,
         [drop_ms, effect_ms, milliseconds(start.elapsed())],
+        shared.is_some(),
     );
     let saved = SavedChecks {
         borrow: borrow_memo.next.expect("borrow memo keeps editor results"),
@@ -234,6 +260,7 @@ fn trace_checks(
     borrow: &borrow::memo::Memo<'_>,
     effects: &effects::memo::Memo<'_>,
     elapsed: [f64; 3],
+    shared_properties: bool,
 ) {
     if std::env::var_os("CAVO_LSP_TRACE").is_none() {
         return;
@@ -244,7 +271,7 @@ fn trace_checks(
     };
     let [drop, effect, loans] = elapsed;
     eprintln!(
-        "cavo-lsp mir-cache state={state} bodies={bodies} reused={reused} summaries={} loans={} shared_loans={} effect_scans={} effect_updates={} drop_ms={drop:.2} effect_ms={effect:.2} summary_ms={:.2} borrow_ms={loans:.2}",
+        "cavo-lsp mir-cache state={state} bodies={bodies} reused={reused} summaries={} loans={} shared_loans={} effect_scans={} effect_updates={} drop_ms={drop:.2} effect_ms={effect:.2} summary_ms={:.2} borrow_ms={loans:.2} shared_properties={shared_properties}",
         borrow.inferred,
         borrow.checked,
         borrow.shared,

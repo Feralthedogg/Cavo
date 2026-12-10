@@ -34,6 +34,10 @@ impl PackageObject {
         self.key
     }
 
+    pub(super) fn cache_hit(&self) -> bool {
+        self.hit
+    }
+
     pub fn trace(&self, name: &str) {
         if trace() {
             let outcome = if self.hit { "hit" } else { "built" };

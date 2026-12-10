@@ -18,10 +18,52 @@ enum AnalysisPath {
     ExecutionMir,
 }
 
-enum MirCheck {
-    Audit,
-    Plain,
+enum MirCheck<'a> {
+    Shared(MirReport),
     Reference,
+    RecordLiveness(&'a mut mir::LivenessRecorder, MirReport),
+}
+
+#[derive(Clone, Copy)]
+enum MirReport {
+    Diagnostics,
+    // JSON binds the audit to source and MIR through the verification key.
+    Audit,
+    // In-memory reports that leave the checker also bind the exact typed inputs.
+    Detached,
+}
+
+impl MirReport {
+    fn for_output(audit: bool) -> Self {
+        if audit {
+            Self::Audit
+        } else {
+            Self::Diagnostics
+        }
+    }
+
+    fn lifetime(self) -> mir::ReportLifetime {
+        match self {
+            Self::Detached => mir::ReportLifetime::Detached,
+            Self::Diagnostics | Self::Audit => mir::ReportLifetime::Borrowed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EditorStatus {
+    /// Recovered or body-scoped navigation may omit typed bodies.
+    Partial,
+    /// All navigation bodies were typed. MIR may still report errors.
+    Typed,
+    /// The complete analysis finished without errors.
+    Verified,
+}
+
+impl EditorStatus {
+    pub(crate) fn has_complete_types(self) -> bool {
+        matches!(self, Self::Typed | Self::Verified)
+    }
 }
 
 struct CheckedInput {
@@ -42,7 +84,11 @@ impl Compilation {
         let mut input = self.prepare_input_with_report(true)?;
         match input.path {
             AnalysisPath::ExecutionMir => {
-                self.build_mir(&mut input.program, &input.summaries)?;
+                self.analyze_mir(
+                    &mut input.program,
+                    &input.summaries,
+                    MirCheck::Shared(MirReport::Detached),
+                )?;
             }
             AnalysisPath::SourceCfg => {
                 self.check_mir_borrow_budget(&mut input.program, &input.summaries)?;
@@ -53,8 +99,12 @@ impl Compilation {
 
     pub(crate) fn check_semantics(&mut self) -> Option<hir::Program> {
         let mut input = self.prepare_input()?;
-        let mir = self.analyze_mir(&mut input.program, &input.summaries, MirCheck::Plain)?;
-        self.report_mir_coverage(&mir, &input.program);
+        self.analyze_mir(
+            &mut input.program,
+            &input.summaries,
+            MirCheck::Shared(MirReport::Diagnostics),
+        )?;
+        self.report_mir_coverage(&input.program);
         Some(input.program)
     }
 
@@ -116,7 +166,7 @@ impl Compilation {
         self.diagnostics.is_empty().then_some((summaries, path))
     }
 
-    /// Return navigation HIR, the check status and the input body count.
+    /// Return navigation HIR, validation status and the input body count.
     /// The workspace has loaded its standard imports before choosing `full`.
     pub(crate) fn check_editor(
         &mut self,
@@ -124,7 +174,7 @@ impl Compilation {
         full: bool,
         cache: Option<&mut Option<Box<mir::editor::Cache>>>,
         cancel: Option<&AtomicBool>,
-    ) -> Result<(hir::Program, bool, usize), Cancelled> {
+    ) -> Result<(hir::Program, EditorStatus, usize), Cancelled> {
         Cancelled::checkpoint(cancel)?;
         self.warnings.clear();
         self.editor_effects = None;
@@ -153,7 +203,12 @@ impl Compilation {
                 sema::validate_moves(&mut program, &self.ast, &mut self.diagnostics);
             }
             program.functions.retain(navigable);
-            return Ok((program, false, body_count));
+            let status = if bodies.is_none() && self.diagnostics.is_empty() {
+                EditorStatus::Typed
+            } else {
+                EditorStatus::Partial
+            };
+            return Ok((program, status, body_count));
         }
         // Queries need all declarations and only bodies of sources the editor
         // can address. MIR receives the original, complete program.
@@ -166,8 +221,8 @@ impl Compilation {
                 .collect(),
         );
         navigation.types.forget_editor_slots();
-        let checked = self.check_full_editor_program(program, cache, cancel)?;
-        Ok((navigation, checked, body_count))
+        let status = self.check_full_editor_program(program, cache, cancel)?;
+        Ok((navigation, status, body_count))
     }
 
     fn check_full_editor_program(
@@ -175,36 +230,40 @@ impl Compilation {
         program: hir::Program,
         cache: Option<&mut Option<Box<mir::editor::Cache>>>,
         cancel: Option<&AtomicBool>,
-    ) -> Result<bool, Cancelled> {
+    ) -> Result<EditorStatus, Cancelled> {
         Cancelled::checkpoint(cancel)?;
         if !self.validate_hir(&program) {
-            return Ok(false);
+            return Ok(EditorStatus::Partial);
         }
         Cancelled::checkpoint(cancel)?;
         let Some(mut checked) = self.finish_types(program) else {
-            return Ok(false);
+            return Ok(EditorStatus::Partial);
         };
         Cancelled::checkpoint(cancel)?;
         let Some((summaries, _)) = self.prepare_program(&mut checked, false) else {
-            return Ok(false);
+            return Ok(EditorStatus::Partial);
         };
         // MIR analysis takes ownership of the previous verified cache. Once
         // admitted, it finishes and can seed even a newer workspace revision.
         Cancelled::checkpoint(cancel)?;
         let reference = std::env::var_os("CAVO_LSP_FULL_MIR").is_some();
         if let Some(cache) = cache.filter(|_| summaries.is_empty() && !reference) {
-            return Ok(self.check_editor_mir(&mut checked, cache));
+            return Ok(if self.check_editor_mir(&mut checked, cache) {
+                EditorStatus::Verified
+            } else {
+                EditorStatus::Typed
+            });
         }
         let check = if reference {
             MirCheck::Reference
         } else {
-            MirCheck::Plain
+            MirCheck::Shared(MirReport::Diagnostics)
         };
-        let Some(mir) = self.analyze_mir(&mut checked, &summaries, check) else {
-            return Ok(false);
-        };
-        self.report_mir_coverage(&mir, &checked);
-        Ok(true)
+        if self.analyze_mir(&mut checked, &summaries, check).is_none() {
+            return Ok(EditorStatus::Typed);
+        }
+        self.report_mir_coverage(&checked);
+        Ok(EditorStatus::Verified)
     }
 
     fn check_editor_mir(
@@ -270,8 +329,23 @@ impl Compilation {
     /// template reports retain unresolved generic obligations and are not a
     /// certificate for native execution.
     pub fn check_mir(&mut self) -> Option<(hir::Program, mir::Program)> {
+        self.check_mir_with_report(MirReport::Detached)
+    }
+
+    pub(crate) fn check_mir_for_output(
+        &mut self,
+        audit: bool,
+    ) -> Option<(hir::Program, mir::Program)> {
+        self.check_mir_with_report(MirReport::for_output(audit))
+    }
+
+    fn check_mir_with_report(&mut self, report: MirReport) -> Option<(hir::Program, mir::Program)> {
         let mut input = self.prepare_input()?;
-        let mir = self.build_mir(&mut input.program, &input.summaries)?;
+        let mir = self.analyze_mir(
+            &mut input.program,
+            &input.summaries,
+            MirCheck::Shared(report),
+        )?;
         Some((input.program, mir))
     }
 
@@ -282,16 +356,27 @@ impl Compilation {
 
     pub(crate) fn check_package_templates(&mut self) -> Option<hir::Program> {
         let mut input = self.prepare_package()?;
-        self.analyze_mir(&mut input.program, &input.summaries, MirCheck::Plain)?;
+        self.analyze_mir(
+            &mut input.program,
+            &input.summaries,
+            MirCheck::Shared(MirReport::Diagnostics),
+        )?;
         Some(input.program)
     }
 
-    pub(crate) fn check_package_interface(&mut self) -> Option<CheckedPackage> {
+    pub(crate) fn check_package_interface(
+        &mut self,
+        liveness: Option<&mut mir::LivenessRecorder>,
+    ) -> Option<CheckedPackage> {
         let mut input = self.prepare_package()?;
+        let report = MirReport::Diagnostics;
+        let check = liveness.map_or(MirCheck::Shared(report), |recorder| {
+            MirCheck::RecordLiveness(recorder, report)
+        });
         let (mir, frames) = self.inspect_mir(
             &mut input.program,
             &input.summaries,
-            MirCheck::Plain,
+            check,
             |analysis, symbols| analysis.package_frames(symbols),
         )?;
         Some(CheckedPackage {
@@ -304,7 +389,7 @@ impl Compilation {
     pub(crate) fn check_native_function_templates(
         &mut self,
         boundaries: &std::collections::HashSet<source::Span>,
-    ) -> Option<hir::Program> {
+    ) -> Option<(hir::Program, bool)> {
         self.capture_interface_effects = true;
         let mut input = self.prepare_input()?;
         let opaque: std::collections::HashSet<_> = input
@@ -335,19 +420,48 @@ impl Compilation {
                 .filter(|f| live[f.definition.0 as usize])
                 .cloned(),
         );
-        self.analyze_mir(&mut input.program, &input.summaries, MirCheck::Plain)?;
+        self.analyze_mir(
+            &mut input.program,
+            &input.summaries,
+            MirCheck::Shared(MirReport::Diagnostics),
+        )?;
+        let source_check_clean = self.mir_coverage_warnings(&input.program).is_empty();
         // Concrete selection must still see the original impls, implicit
         // drops and generated bodies when specializing the changed callers.
         for id in opaque {
             input.program.modular.imported.remove(&id);
         }
         input.program.functions = full;
-        Some(input.program)
+        Some((input.program, source_check_clean))
     }
 
     pub fn check_monomorphized(&mut self) -> Option<mono::Program> {
-        let mut input = self.prepare_input()?;
-        self.build_mir(&mut input.program, &input.summaries)?;
+        self.check_all_roots(MirReport::Detached, mir::ReportLifetime::Detached)
+    }
+
+    pub(crate) fn check_monomorphized_for_output(&mut self, audit: bool) -> Option<mono::Program> {
+        self.check_all_roots(MirReport::for_output(audit), mir::ReportLifetime::Borrowed)
+    }
+
+    pub(crate) fn check_native_program(
+        &mut self,
+        executable: bool,
+        audit: bool,
+    ) -> Option<mono::Program> {
+        let report = MirReport::for_output(audit);
+        if executable {
+            self.check_entry(report)
+        } else {
+            self.check_all_roots(report, mir::ReportLifetime::Detached)
+        }
+    }
+
+    fn check_all_roots(
+        &mut self,
+        report: MirReport,
+        lifetime: mir::ReportLifetime,
+    ) -> Option<mono::Program> {
+        let (input, liveness) = self.checked_templates(report)?;
         // Bundled implementations are checked source dependencies, not library
         // exports. Instantiate them when a user root references them, otherwise
         // an unused runtime-only std method would force LLAM on a C object.
@@ -359,13 +473,16 @@ impl Compilation {
                     .contains(&input.program.definitions[key.definition].span.file)
             })
             .collect();
-        self.specialize(input, roots)
+        self.specialize(input, roots, liveness.as_ref(), lifetime)
     }
 
     /// Instantiate only the executable entry's reachable graph.
     pub fn check_executable(&mut self) -> Option<mono::Program> {
-        let mut input = self.prepare_input()?;
-        self.build_mir(&mut input.program, &input.summaries)?;
+        self.check_entry(MirReport::Detached)
+    }
+
+    fn check_entry(&mut self, report: MirReport) -> Option<mono::Program> {
+        let (input, liveness) = self.checked_templates(report)?;
         let internal = input.program.internal_definitions();
         let available = mono::default_roots(&input.program);
         let is_main = |definition: &hir::Definition| {
@@ -399,20 +516,48 @@ impl Compilation {
             );
             return None;
         }
-        self.specialize(input, roots)
+        self.specialize(
+            input,
+            roots,
+            liveness.as_ref(),
+            mir::ReportLifetime::Detached,
+        )
+    }
+
+    fn checked_templates(
+        &mut self,
+        report: MirReport,
+    ) -> Option<(CheckedInput, Option<mir::LivenessSeed>)> {
+        let mut input = self.prepare_input()?;
+        let mut recorder = mir::LivenessRecorder::default();
+        let mir = self.analyze_mir(
+            &mut input.program,
+            &input.summaries,
+            MirCheck::RecordLiveness(&mut recorder, report),
+        )?;
+        Some((input, recorder.finish(mir)))
     }
 
     fn specialize(
         &mut self,
         input: CheckedInput,
         roots: Vec<mono::InstanceKey>,
+        liveness: Option<&mir::LivenessSeed>,
+        lifetime: mir::ReportLifetime,
     ) -> Option<mono::Program> {
         let context = mono::Context {
             symbols: &self.symbols,
             sources: &self.sources,
             external: &input.summaries,
         };
-        match mono::instantiate(&input.program, &roots, context, mono::Options::default()) {
+        match mono::instantiate_with_liveness(
+            &input.program,
+            &roots,
+            context,
+            mono::Options::default(),
+            liveness,
+            lifetime,
+        ) {
             Ok(program) => Some(program),
             Err(error) => {
                 self.diagnostics
@@ -420,14 +565,6 @@ impl Compilation {
                 None
             }
         }
-    }
-
-    fn build_mir(
-        &mut self,
-        hir: &mut hir::Program,
-        summaries: &[external::SummaryReport],
-    ) -> Option<mir::Program> {
-        self.analyze_mir(hir, summaries, MirCheck::Audit)
     }
 
     fn check_mir_borrow_budget(
@@ -451,7 +588,7 @@ impl Compilation {
         &mut self,
         hir: &mut hir::Program,
         summaries: &[external::SummaryReport],
-        check: MirCheck,
+        check: MirCheck<'_>,
     ) -> Option<mir::Program> {
         self.inspect_mir(hir, summaries, check, |_, _| ())
             .map(|(mir, ())| mir)
@@ -461,18 +598,17 @@ impl Compilation {
         &mut self,
         hir: &mut hir::Program,
         summaries: &[external::SummaryReport],
-        check: MirCheck,
+        check: MirCheck<'_>,
         inspect: impl FnOnce(&mut mir::BoundAnalysis<'_>, &crate::symbol::Interner) -> T,
     ) -> Option<(mir::Program, T)> {
         let mir = self.checked_mir(hir)?;
-        let borrow_check = match check {
-            MirCheck::Reference => mir::BorrowCheck::Separate,
-            MirCheck::Audit | MirCheck::Plain => mir::BorrowCheck::Shared,
-        };
-        let lifetime = if matches!(check, MirCheck::Audit) {
-            mir::ReportLifetime::Detached
-        } else {
-            mir::ReportLifetime::Borrowed
+        let (borrow_check, report) = match check {
+            MirCheck::Reference => (mir::BorrowCheck::Separate, MirReport::Diagnostics),
+            MirCheck::Shared(report) => (mir::BorrowCheck::Shared, report),
+            MirCheck::RecordLiveness(recorder, report) => (
+                mir::BorrowCheck::Handoff(mir::LivenessHandoff::Record(recorder)),
+                report,
+            ),
         };
         let mut bound = match mir::analyze_bound(
             &mir,
@@ -481,7 +617,7 @@ impl Compilation {
             summaries,
             &self.sources,
             borrow_check,
-            lifetime,
+            report.lifetime(),
         ) {
             Ok(bound) => bound,
             Err(error) => {
@@ -494,7 +630,7 @@ impl Compilation {
         };
         self.contract_audit
             .dependencies(&bound.analysis().contracts, bound.hir(), &self.symbols);
-        if matches!(check, MirCheck::Audit) {
+        if matches!(report, MirReport::Audit | MirReport::Detached) {
             self.contract_context.snapshot = Some(contracts::audit_snapshot(
                 &mir,
                 bound.hir(),
@@ -512,16 +648,22 @@ impl Compilation {
         Some((mir, inspected?))
     }
 
-    pub(crate) fn report_mir_coverage(&mut self, mir: &mir::Program, hir: &hir::Program) {
-        if let Some(analysis) = &self.mir_analysis {
-            self.warnings.extend(mir::coverage_warnings(
-                mir,
-                hir,
-                &analysis.borrows,
-                &analysis.effects,
-                &self.stdlib_files,
-            ));
-        }
+    pub(crate) fn report_mir_coverage(&mut self, hir: &hir::Program) {
+        let warnings = self.mir_coverage_warnings(hir);
+        self.warnings.extend(warnings);
+    }
+
+    pub(crate) fn mir_coverage_warnings(&self, hir: &hir::Program) -> Vec<Diagnostic> {
+        self.mir_analysis
+            .as_ref()
+            .map_or_else(Vec::new, |analysis| {
+                mir::coverage_warnings(
+                    hir,
+                    &analysis.borrows,
+                    &analysis.effects,
+                    &self.stdlib_files,
+                )
+            })
     }
 
     fn checked_mir(&mut self, hir: &mut hir::Program) -> Option<mir::Program> {
@@ -603,10 +745,10 @@ mod editor_tests {
         compilation.parse(file);
         compilation.navigation = Some(sema::Navigation::for_editor([file]));
 
-        let (navigation, checked, bodies) = compilation
+        let (navigation, status, bodies) = compilation
             .check_editor(None, true, Some(&mut None), None)
             .unwrap();
-        assert!(!checked);
+        assert_eq!(status, EditorStatus::Typed);
         assert_eq!(bodies, 2);
         assert_eq!(navigation.functions.len(), 1);
         assert_eq!(navigation.functions[0].body.span.file, file);

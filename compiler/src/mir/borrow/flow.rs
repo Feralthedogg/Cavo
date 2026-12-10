@@ -1,10 +1,12 @@
 use super::*;
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, btree_map::Entry},
     rc::Rc,
 };
 mod active;
 mod admissions;
+mod alternatives;
 mod calls;
 mod capture;
 mod drop_uses;
@@ -12,14 +14,19 @@ pub(super) mod indices;
 mod intrinsics;
 mod io;
 mod owned;
+mod parameters;
 mod slots;
 mod split;
+mod storage;
 mod task_scopes;
 mod vector;
-use super::summary::Step as Key;
+mod writes;
+use super::summary::{Step as Key, signature::ShapeCoverage};
 pub(super) use active::ActiveLoans;
+use active::LoanAvailability;
 pub(super) use capture::CaptureError;
 use slots::{SlotValue, Slots};
+use storage::LiveStorage;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Root {
@@ -60,7 +67,7 @@ struct Value {
     admission_test: Option<admissions::Test>,
     task_fields: BTreeMap<TaskSlot, BTreeSet<Vec<Key>>>,
     task_paths: BTreeMap<TaskSlot, BTreeSet<Vec<Key>>>,
-    parameters: BTreeMap<Vec<Key>, BTreeSet<summary::ParameterOrigin>>,
+    parameters: parameters::Parameters,
     opaque: bool,
     tasks: BTreeSet<TaskSlot>,
     fields: BTreeMap<Vec<Key>, Loans>,
@@ -68,6 +75,16 @@ struct Value {
     functions: BTreeSet<hir::DefId>,
     vtables: BTreeSet<u32>,
 }
+
+fn carries_parameter_origin(ty: &Ty) -> bool {
+    // Scalar facts have their own representation. A primitive cannot carry
+    // a loan, a task handle, a callable or an aggregate's provenance.
+    !matches!(
+        ty,
+        Ty::Void | Ty::Bool | Ty::Char | Ty::Integer { .. } | Ty::Float { .. }
+    )
+}
+
 impl SlotValue for Value {
     const CAN_JOIN_TO_DEFAULT: bool = true;
 
@@ -95,7 +112,7 @@ impl SlotValue for Value {
         changed |= clear_if_diff(&mut self.admission, &other.admission);
         changed |= clear_if_diff(&mut self.admission_test, &other.admission_test);
         changed |= set_or(&mut self.opaque, other.opaque);
-        changed |= merge_set_map(&mut self.parameters, other.parameters);
+        changed |= parameters::merge(&mut self.parameters, other.parameters);
         changed |= extend_set(&mut self.tasks, other.tasks);
         changed |= merge_set_map(&mut self.task_paths, other.task_paths);
         changed |= merge_set_map(&mut self.task_fields, other.task_fields);
@@ -201,7 +218,27 @@ impl Value {
     fn loan_ids(&self) -> impl Iterator<Item = LoanId> + '_ {
         self.fields.values().flatten().copied()
     }
+    fn field_loans<'a>(
+        &self,
+        field: &[Key],
+        loans: &'a Loans,
+    ) -> impl Iterator<Item = (LoanId, LoanAvailability)> + 'a {
+        let availability = if !self.unknown && !self.opaque && field.contains(&Key::TaskResult) {
+            LoanAvailability::PendingJoin
+        } else {
+            LoanAvailability::Accessible
+        };
+        loans.iter().map(move |&loan| (loan, availability))
+    }
     fn project(&self, path: &[Key]) -> Self {
+        // Task projections still recompute the set of carried handles.
+        if path.is_empty()
+            && self.tasks.is_empty()
+            && self.task_paths.is_empty()
+            && self.task_fields.is_empty()
+        {
+            return self.clone();
+        }
         let mut fields: BTreeMap<Vec<Key>, Loans> = BTreeMap::new();
         for (field, loans) in &self.fields {
             if let Some(suffix) = strip_matching_prefix(field, path) {
@@ -230,7 +267,7 @@ impl Value {
             admission: path.is_empty().then_some(self.admission).flatten(),
             admission_test: path.is_empty().then_some(self.admission_test).flatten(),
             fields,
-            parameters: project_parameters(&self.parameters, path),
+            parameters: parameters::project(&self.parameters, path),
             opaque: self.opaque,
             tasks: task_paths.keys().copied().collect(),
             task_paths,
@@ -247,7 +284,7 @@ impl Value {
         if !prefix.contains(&Key::Element) {
             self.variants
                 .extend(value.variants.into_iter().filter_map(|(suffix, variant)| {
-                    (!suffix.contains(&Key::Element) && prefix.len() + suffix.len() <= 128)
+                    must_path_fits(&suffix, prefix.len())
                         .then(|| (prefix.iter().chain(&suffix).copied().collect(), variant))
                 }));
             if self.variants.len() > ORIGIN_LIMIT {
@@ -260,12 +297,7 @@ impl Value {
         self.admission = None;
         self.admission_test = None;
         self.opaque |= value.opaque;
-        for (suffix, origins) in value.parameters {
-            self.parameters
-                .entry(prefix.iter().chain(&suffix).copied().collect())
-                .or_default()
-                .extend(origins);
-        }
+        parameters::insert_at(&mut self.parameters, prefix, value.parameters);
         self.tasks.extend(&value.tasks);
         for (site, paths) in value.task_paths {
             self.task_paths.entry(site).or_default().extend(
@@ -330,13 +362,11 @@ impl Value {
     }
 
     fn write(&mut self, path: &[Key], mut value: Self, update: Update) {
-        let exact = matches!(update, Update::Strong) && path.is_empty();
-        let constant = exact.then_some(value.constant).flatten();
-        let index_parameter = exact.then_some(value.index_parameter).flatten();
-        let index_test = exact.then_some(value.index_test).flatten();
-        let admission = exact.then_some(value.admission).flatten();
-        let admission_test = exact.then_some(value.admission_test).flatten();
         if matches!(update, Update::Strong) {
+            if path.is_empty() {
+                *self = value.for_root_store();
+                return;
+            }
             self.clear(path);
         } else {
             self.empty_sequences
@@ -347,11 +377,20 @@ impl Value {
             value.variants.clear();
         }
         self.insert(path, value);
-        self.constant = constant;
-        self.index_parameter = index_parameter;
-        self.index_test = index_test;
-        self.admission = admission;
-        self.admission_test = admission_test;
+    }
+
+    fn for_root_store(mut self) -> Self {
+        // Exact replacement preserves scalar facts. Apply the same path and
+        // count limits as insertion into an empty value.
+        self.empty_sequences.retain(|path| must_path_fits(path, 0));
+        if self.empty_sequences.len() > ORIGIN_LIMIT {
+            self.empty_sequences.clear();
+        }
+        self.variants.retain(|path, _| must_path_fits(path, 0));
+        if self.variants.len() > ORIGIN_LIMIT {
+            self.variants.clear();
+        }
+        self
     }
 
     fn excludes_variant(&self, path: &[Key]) -> bool {
@@ -389,9 +428,7 @@ impl Value {
         self.empty_sequences.extend(
             sequences
                 .iter()
-                .filter(|suffix| {
-                    !suffix.contains(&Key::Element) && prefix.len() + suffix.len() <= 128
-                })
+                .filter(|suffix| must_path_fits(suffix, prefix.len()))
                 .map(|suffix| prefix.iter().chain(suffix).copied().collect()),
         );
         if self.empty_sequences.len() > ORIGIN_LIMIT {
@@ -427,6 +464,10 @@ impl Value {
         self.tasks.remove(&site);
         self.task_paths.remove(&site);
     }
+}
+
+fn must_path_fits(path: &[Key], prefix_len: usize) -> bool {
+    prefix_len + path.len() <= 128 && !path.contains(&Key::Element)
 }
 
 fn location_subsumes(general: &Location, specific: &Location) -> bool {
@@ -523,31 +564,6 @@ fn project_task_fields(
             (!paths.is_empty()).then_some((*site, paths))
         })
         .collect()
-}
-
-fn project_parameters(
-    parameters: &BTreeMap<Vec<Key>, BTreeSet<summary::ParameterOrigin>>,
-    path: &[Key],
-) -> BTreeMap<Vec<Key>, BTreeSet<summary::ParameterOrigin>> {
-    let mut result: BTreeMap<Vec<Key>, BTreeSet<summary::ParameterOrigin>> = BTreeMap::new();
-    for (field, origins) in parameters {
-        if let Some(suffix) = strip_matching_prefix(field, path) {
-            result
-                .entry(suffix.to_vec())
-                .or_default()
-                .extend(origins.iter().cloned());
-        } else if let Some(suffix) = strip_matching_prefix(path, field) {
-            result
-                .entry(Vec::new())
-                .or_default()
-                .extend(origins.iter().map(|source| {
-                    let mut source = source.clone();
-                    source.path.extend_from_slice(suffix);
-                    source
-                }));
-        }
-    }
-    result
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -659,11 +675,9 @@ pub(super) struct State {
     values: Slots<Value>,
     captures: Slots<Resolved>,
     loans: Slots<LoanState>,
-    // Most MIR edges carry the same storage lifetimes. Detach the set when
-    // StorageLive, StorageDead, or a join changes its contents.
-    live: Rc<BTreeSet<usize>>,
+    live: LiveStorage,
     memory: Slots<Value>,
-    writes: BTreeMap<Location, bool>,
+    writes: writes::Writes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -688,14 +702,14 @@ impl State {
             values: Slots::new(context.body.locals.len()),
             captures: Slots::new(context.body.locals.len()),
             loans: Slots::new(context.loans.len()),
-            live: Rc::default(),
+            live: LiveStorage::default(),
             memory: Slots::new(frame.inputs.len()),
-            writes: BTreeMap::new(),
+            writes: writes::Writes::default(),
         };
         for (index, input) in frame.inputs.iter().enumerate() {
             state.memory[index].parameters.insert(
                 Vec::new(),
-                BTreeSet::from([summary::ParameterOrigin {
+                Rc::from([summary::ParameterOrigin {
                     parameter: input.parameter,
                     path: input.path.iter().copied().chain([Key::Deref]).collect(),
                 }]),
@@ -717,7 +731,7 @@ impl State {
         state
     }
     pub fn merge(&mut self, other: Self) -> bool {
-        let mut changed = self.merge_writes(&other.writes);
+        let mut changed = self.writes.join(&other.writes);
         changed |= retain_set(&mut self.distinct_indices, &other.distinct_indices);
         let before = self.observed_tasks.len();
         // Observation releases a child only when every incoming path joined it.
@@ -734,20 +748,8 @@ impl State {
         changed |= self.values.merge(other.values);
         changed |= self.captures.merge(other.captures);
         changed |= self.loans.merge(other.loans);
-        changed |= self.merge_live_storage(other.live);
+        changed |= self.live.merge(other.live);
         changed
-    }
-
-    fn merge_live_storage(&mut self, incoming: Rc<BTreeSet<usize>>) -> bool {
-        if Rc::ptr_eq(&self.live, &incoming) || incoming.is_subset(&self.live) {
-            return false;
-        }
-        if self.live.is_empty() {
-            self.live = incoming;
-        } else {
-            Rc::make_mut(&mut self.live).extend(incoming.iter().copied());
-        }
-        true
     }
 
     pub fn canonicalize(&mut self) {
@@ -755,21 +757,6 @@ impl State {
         self.captures.canonicalize();
         self.loans.canonicalize();
         self.memory.canonicalize();
-    }
-    fn merge_writes(&mut self, other: &BTreeMap<Location, bool>) -> bool {
-        let mut changed = false;
-        for (location, definite) in &mut self.writes {
-            let joined = *definite && other.get(location).copied().unwrap_or(false);
-            changed |= joined != *definite;
-            *definite = joined;
-        }
-        for location in other.keys() {
-            if !self.writes.contains_key(location) {
-                self.writes.insert(location.clone(), false);
-                changed = true;
-            }
-        }
-        changed
     }
     pub fn bounded(&self) -> bool {
         self.writes.len() <= 1024
@@ -788,7 +775,7 @@ impl State {
         1 + self.values.len()
             + self.loans.len()
             + self.captures.len()
-            + self.live.len()
+            + self.live.units()
             + self.distinct_indices.len()
             + self.memory.capacity()
             + self.task_slots.len()
@@ -797,15 +784,39 @@ impl State {
                 .iter()
                 .map(|origin| 1 + origin.path.len())
                 .sum::<usize>()
-            + self
-                .writes
-                .keys()
-                .map(|location| 1 + location.path.len())
-                .sum::<usize>()
+            + self.writes.weight()
             + self.values.weight()
             + self.memory.weight()
             + self.captures.weight()
             + self.loans.weight()
+    }
+
+    pub fn validated_slot_weight(&self) -> usize {
+        self.values.validated_weight(self.values.len())
+            + self.loans.validated_weight(self.loans.len())
+            + self.captures.validated_weight(self.captures.len())
+            + self.memory.validated_weight(self.memory.capacity())
+    }
+
+    pub fn update_retention(&self, weight: usize, retained: &mut retained::Retained, keep: bool) {
+        let mut owned = weight;
+        owned -= self
+            .values
+            .update_retention(self.values.len(), retained, keep);
+        owned -= self
+            .loans
+            .update_retention(self.loans.len(), retained, keep);
+        owned -= self
+            .captures
+            .update_retention(self.captures.len(), retained, keep);
+        owned -= self
+            .memory
+            .update_retention(self.memory.capacity(), retained, keep);
+        for allocation in [self.live.allocation(), self.writes.allocation()] {
+            retained.update(allocation, keep);
+            owned -= allocation.units;
+        }
+        retained.update_owned(owned, keep);
     }
 }
 
@@ -860,7 +871,28 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
             .expect("borrow access needs pre-operation loans")
     }
     fn gap(&mut self, kind: GapKind) {
-        self.reporter.gap(self.point, kind);
+        self.gap_with_deferral(kind, false);
+    }
+    fn gap_with_deferral(&mut self, kind: GapKind, inherited: bool) {
+        self.reporter.gap(Gap {
+            kind,
+            span: self.point.span,
+            deferred_to_specialization: inherited
+                || (kind == GapKind::CallReferenceEffects && self.at_deferred_call()),
+        });
+    }
+    fn at_deferred_call(&self) -> bool {
+        if self.point.statement.is_some() {
+            return false;
+        }
+        // Concrete checking can supply a summary for these template calls.
+        match &self.context.body.block(self.point.block).terminator {
+            Terminator::DynCall { .. } => true,
+            Terminator::Call { type_arguments, .. } => type_arguments
+                .iter()
+                .any(|argument| !matches!(argument, crate::types::GenericArg::Lifetime(_))),
+            _ => false,
+        }
     }
     fn finding(&mut self, kind: FindingKind, loan: Option<LoanId>) {
         self.reporter.finding(self.point, kind, loan);
@@ -1045,6 +1077,9 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
                 value.unknown = false;
             }
         }
+        if !carries_parameter_origin(self.context.hir.types.get(ty)) {
+            value.parameters.clear();
+        }
         if matches!(self.context.hir.types.get(ty), Ty::Reference { .. })
             && value.fields.is_empty()
             && value.parameters.is_empty()
@@ -1073,16 +1108,10 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
         }
         for target in &resolved.locations {
             if let Root::External(input) = target.root {
-                self.reporter.access(summary::Access {
-                    target: summary::Footprint {
-                        input,
-                        path: target.path.clone(),
-                    },
-                    write: access.exclusive(),
-                });
+                self.external_access(input, &target.path, access);
             }
             if let Root::Local(local) = target.root
-                && !state.live.contains(&(local as usize))
+                && !state.live.contains(local as usize)
             {
                 self.reporter
                     .storage_expired(self.point, None, LocalId(local));
@@ -1125,6 +1154,21 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
         }
         allowed
     }
+
+    fn external_access(&mut self, input: u32, path: &[Key], access: Access) {
+        let write = access.exclusive();
+        if write {
+            self.check_store_coverage(input);
+        }
+        self.reporter.access(summary::Access {
+            target: summary::Footprint {
+                input,
+                path: path.to_vec(),
+            },
+            write,
+        });
+    }
+
     fn check_permissions(&mut self, resolved: &Resolved) -> bool {
         for loan in &resolved.permissions {
             if !self.context.loans[loan.0 as usize].mutable {
@@ -1134,7 +1178,7 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
         }
         true
     }
-    fn check_parent_move(&mut self, value: &Value, state: &State) {
+    fn check_parent_move(&mut self, value: &Value, exact_type: Option<TyId>, state: &State) {
         // A shared descriptor can be moved independently of copies of its
         // loan. Only moving an exclusive parent can invalidate a reborrow.
         let mut parents = value.loans();
@@ -1142,11 +1186,25 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
         if parents.is_empty() {
             return;
         }
+        let alternatives = OnceCell::new();
         for &loan in self.active_loans().ids() {
-            if !state.loans[loan.0 as usize].parents.is_disjoint(&parents) {
-                self.reporter
-                    .finding(self.point, FindingKind::Conflict, Some(loan));
+            let origin = &state.loans[loan.0 as usize];
+            if origin.parents.is_disjoint(&parents) {
+                continue;
             }
+            if let Some(ty) = exact_type
+                && let Some(field) = alternatives
+                    .get_or_init(|| self.field_alternatives(value, ty, state, false))
+                    .get(&loan)
+                && origin
+                    .parents
+                    .intersection(&parents)
+                    .all(|parent| field.contains(parent))
+            {
+                continue;
+            }
+            self.reporter
+                .finding(self.point, FindingKind::Conflict, Some(loan));
         }
     }
 
@@ -1190,7 +1248,8 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
         };
         let target = self.resolve(place, state);
         let allowed = self.check(&target, access, state);
-        let mut value = self.read_value(&target, self.place_type(place), state);
+        let ty = self.place_type(place);
+        let mut value = self.read_value(&target, ty, state);
         if !allowed {
             value.admission = None;
             value.admission_test = None;
@@ -1199,7 +1258,7 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
                 .used(self.point, value.fields.values().flatten().copied());
         }
         if matches!(access, Access::Move) {
-            self.check_parent_move(&value, state);
+            self.check_parent_move(&value, precise(&target).then_some(ty), state);
             clear_value(&target, state);
         }
         value
@@ -1443,34 +1502,58 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
     ) {
         let strong = matches!(update, Update::Strong) && precise(target);
         let update = if strong { Update::Strong } else { Update::Weak };
-        for location in &target.locations {
-            match location.root {
-                Root::Local(local) => {
-                    if local == self.context.body.return_local.0 && location.path.is_empty() {
-                        self.returned_value(&value, state);
-                    }
-                    let old = &mut state.values[local as usize];
-                    if strong {
-                        self.split_entry_fields(location, old);
-                    }
-                    old.write(&location.storage_path(), value.clone(), update);
-                }
-                Root::External(input) => {
-                    self.check_store_region(location, &value, state);
-                    let old = &mut state.memory[input as usize];
-                    if strong {
-                        self.split_entry_fields(location, old);
-                    }
-                    old.write(&location.storage_path(), value.clone(), update);
-                    state
-                        .writes
-                        .entry(location.clone())
-                        .and_modify(|old| *old |= strong)
-                        .or_insert(strong);
-                }
-                Root::Static => self.finding(FindingKind::SharedWrite, None),
+        let mut locations = target.locations.iter();
+        if let Some(last) = locations.next_back() {
+            for location in locations {
+                self.store_at(location, value.clone(), state, update);
             }
+            self.store_at(last, value, state, update);
         }
+    }
+
+    fn store_at(&mut self, location: &Location, value: Value, state: &mut State, update: Update) {
+        match location.root {
+            Root::Local(local) => {
+                if local == self.context.body.return_local.0 && location.path.is_empty() {
+                    self.returned_value(&value, state);
+                }
+                self.update_cell(&mut state.values, local as usize, location, value, update);
+            }
+            Root::External(input) => {
+                self.check_store_region(location, &value, state);
+                self.update_cell(&mut state.memory, input as usize, location, value, update);
+                let strong = matches!(update, Update::Strong);
+                state.writes.record(location, strong);
+            }
+            Root::Static => self.finding(FindingKind::SharedWrite, None),
+        }
+    }
+
+    fn update_cell(
+        &self,
+        cells: &mut Slots<Value>,
+        index: usize,
+        location: &Location,
+        mut value: Value,
+        update: Update,
+    ) {
+        // Applying a callee's summary can project an entry-relative value
+        // directly from the caller's aggregate without a typed MIR read.
+        if !value.parameters.is_empty()
+            && !carries_parameter_origin(self.context.hir.types.get(self.location_type(location)))
+        {
+            value.parameters.clear();
+        }
+        let path = location.storage_path();
+        if matches!(update, Update::Strong) && path.is_empty() {
+            cells.set(index, value.for_root_store());
+            return;
+        }
+        let old = &mut cells[index];
+        if matches!(update, Update::Strong) {
+            self.split_entry_fields(location, old);
+        }
+        old.write(&path, value, update);
     }
 
     fn split_entry_fields(&self, location: &Location, value: &mut Value) {
@@ -1489,27 +1572,30 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
             let Some(&field_ty) = fields.get(field as usize) else {
                 return;
             };
-            if self.context.properties.union(ty) || fields.len() > ORIGIN_LIMIT {
+            if self.context.properties.union(ty) {
                 return;
             }
             let prefix = &location.path[..depth];
-            if value.parameters.len().saturating_add(fields.len()) > ORIGIN_LIMIT {
-                return;
-            }
-            if let Some(sources) = value.parameters.remove(prefix) {
-                for (index, _) in fields.iter().enumerate() {
+            if let Some(sources) = value.parameters.get(prefix).cloned() {
+                let tracked = fields
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &ty)| carries_parameter_origin(self.context.hir.types.get(ty)));
+                if value
+                    .parameters
+                    .len()
+                    .saturating_add(tracked.clone().count())
+                    > ORIGIN_LIMIT
+                {
+                    return;
+                }
+                value.parameters.remove(prefix);
+                for (index, _) in tracked {
                     let step = Key::Field(index as u32);
                     let mut path = prefix.to_vec();
                     path.push(step);
-                    value
-                        .parameters
-                        .entry(path)
-                        .or_default()
-                        .extend(sources.iter().map(|source| {
-                            let mut source = source.clone();
-                            source.path.push(step);
-                            source
-                        }));
+                    let projected = parameters::append_path(&sources, &[step]);
+                    parameters::insert(&mut value.parameters, path, projected);
                 }
             }
             ty = field_ty;
@@ -1521,11 +1607,13 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
             .unwrap();
         let position =
             self.context.sites.parameter_positions[local.0 as usize].expect("parameter position");
+        let ty = self
+            .context
+            .hir
+            .types
+            .get(self.context.body.local(local).ty);
         if matches!(
-            self.context
-                .hir
-                .types
-                .get(self.context.body.local(local).ty),
+            ty,
             Ty::Integer {
                 signed: false,
                 bits: 0
@@ -1534,13 +1622,15 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
         {
             state.values[local.0 as usize].index_parameter = Some(local);
         }
-        state.values[local.0 as usize].parameters.insert(
-            Vec::new(),
-            BTreeSet::from([summary::ParameterOrigin {
-                parameter: position,
-                path: Vec::new(),
-            }]),
-        );
+        if carries_parameter_origin(ty) {
+            state.values[local.0 as usize].parameters.insert(
+                Vec::new(),
+                Rc::from([summary::ParameterOrigin {
+                    parameter: position,
+                    path: Vec::new(),
+                }]),
+            );
+        }
         for (index, input) in frame.inputs.iter().enumerate() {
             if let summary::Storage::Parameter { parameter, path } = &input.storage
                 && *parameter == position
@@ -1549,8 +1639,12 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
                     .insert(path, Value::loan(self.context.sites.inputs[index]));
             }
         }
-        if !frame.complete {
-            self.gap(GapKind::UnknownOrigin);
+        let coverage = frame.input_coverage;
+        if coverage != ShapeCoverage::Complete {
+            self.gap_with_deferral(
+                GapKind::UnknownOrigin,
+                coverage == ShapeCoverage::GenericValue,
+            );
             state.values[local.0 as usize].opaque = true;
         }
     }
@@ -1559,9 +1653,7 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
         let index = local.0 as usize;
         state.values.set(index, Value::default());
         state.captures.set(index, Resolved::default());
-        if state.live.contains(&index) {
-            Rc::make_mut(&mut state.live).remove(&index);
-        }
+        state.live.set(index, false);
     }
     pub fn statement(&mut self, statement: &StatementKind, state: &mut State) {
         match statement {
@@ -1584,9 +1676,7 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
             }
             StatementKind::StorageLive(local) => {
                 let index = local.0 as usize;
-                if !state.live.contains(&index) {
-                    Rc::make_mut(&mut state.live).insert(index);
-                }
+                state.live.set(index, true);
                 state.values.set(index, Value::default());
                 state.captures.set(index, Resolved::default());
             }
@@ -1705,45 +1795,78 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
         let target = self.resolve(place, state);
         self.check(&target, Access::End, state);
         let value = self.read_value(&target, ty, state);
-        self.observe_drop(&value, ty, state);
+        self.observe_drop(&value, ty, Some(&target), state);
         clear_value(&target, state);
     }
 
-    fn observe_drop(&mut self, value: &Value, ty: TyId, state: &mut State) {
-        if self.context.properties.get(ty).may_drop {
-            if let Some(assumptions) = summary::drops::known(ty, self.context) {
-                for assumption in assumptions {
-                    self.reporter.assumption(assumption);
-                }
-            } else {
-                self.gap(GapKind::OpaqueDrop);
+    fn observe_drop(&mut self, value: &Value, ty: TyId, place: Option<&Resolved>, state: &State) {
+        if !self.context.properties.get(ty).may_drop {
+            return;
+        }
+        self.check_drop_coverage(ty);
+        if crate::tasks::task_arguments(self.context.hir, ty).is_some() {
+            // The builtin observation drop leaves the future result in scope ownership.
+            return;
+        }
+        let roots = drop_uses::loans(value, ty, self.context)
+            .filter_map(LoanAvailability::accessible)
+            .collect();
+        let alternatives = place
+            .filter(|place| precise(place))
+            .map_or_else(BTreeMap::new, |_| {
+                self.field_alternatives(value, ty, state, true)
+            });
+        let kind = self.drop_kind(value, ty);
+        for loan in drop_loans(roots, state) {
+            let group = alternatives.get(&loan).copied();
+            if group.is_some_and(|group| group.first() != Some(&loan)) {
+                continue;
             }
-            if crate::tasks::task_arguments(self.context.hir, ty).is_some() {
-                // User destructor summaries are still checked above. The
-                // builtin observation drop does not touch the future result.
-                return;
+            let mut via = ancestors(loan, state);
+            if let Some(group) = group {
+                via.extend(group.iter().copied());
             }
-            let roots = drop_uses::loan_ids(value, ty, self.context).collect();
-            let kind = self.drop_kind(value, ty);
-            for loan in drop_loans(roots, state) {
-                let via = ancestors(loan, state);
-                self.reporter.dropped(self.point, kind, via.iter().copied());
-                let borrowed = Resolved {
-                    locations: state.loans[loan.0 as usize].targets.clone(),
-                    via,
-                    permissions: Loans::from([loan]),
-                    unknown: value.unknown || state.loans[loan.0 as usize].unknown,
-                };
-                // A user destructor can use its retained mutable capabilities.
-                // Treating them as read-only would permit a live shared child
-                // loan to overlap the destructor's writes.
-                let access = if self.context.loans[loan.0 as usize].mutable {
-                    Access::Write
-                } else {
-                    Access::Read
-                };
-                self.check(&borrowed, access, state);
-            }
+            self.check_drop_access(loan, via, kind, value.unknown, state);
+        }
+    }
+
+    fn check_drop_access(
+        &mut self,
+        loan: LoanId,
+        via: Loans,
+        kind: DropKind,
+        unknown: bool,
+        state: &State,
+    ) {
+        self.reporter.dropped(self.point, kind, via.iter().copied());
+        let origin = &state.loans[loan.0 as usize];
+        let borrowed = Resolved {
+            locations: origin.targets.clone(),
+            via,
+            permissions: Loans::from([loan]),
+            unknown: unknown || origin.unknown,
+        };
+        // A user destructor can write through a retained mutable reference.
+        let access = if self.context.loans[loan.0 as usize].mutable {
+            Access::Write
+        } else {
+            Access::Read
+        };
+        self.check(&borrowed, access, state);
+    }
+
+    fn check_drop_coverage(&mut self, ty: TyId) {
+        let Some((assumptions, requires_specialization)) =
+            summary::drops::coverage(ty, self.context)
+        else {
+            self.gap(GapKind::OpaqueDrop);
+            return;
+        };
+        for assumption in assumptions {
+            self.reporter.assumption(assumption);
+        }
+        if requires_specialization {
+            self.gap_with_deferral(GapKind::OpaqueDrop, true);
         }
     }
 
@@ -1785,18 +1908,34 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
         let frame = self.context.summaries.frames[self.context.body.definition.0 as usize]
             .as_ref()
             .unwrap();
-        for requirement in &frame.result {
+        for requirement in &frame.result.paths {
             self.check_requirement(value, requirement, state);
         }
-        if !frame.complete {
-            self.gap(GapKind::ReturnRegion);
+        let coverage = frame.result.coverage;
+        if coverage != ShapeCoverage::Complete {
+            self.gap_with_deferral(
+                GapKind::ReturnRegion,
+                coverage == ShapeCoverage::GenericValue,
+            );
         }
     }
+
+    fn check_store_coverage(&mut self, input: u32) {
+        let frame = self.context.summaries.frames[self.context.body.definition.0 as usize]
+            .as_ref()
+            .unwrap();
+        if !frame.stores[input as usize].is_complete() {
+            self.gap(GapKind::ExternalReferenceStore);
+        }
+    }
+
     fn check_store_region(&mut self, location: &Location, value: &Value, state: &State) {
         self.check_escape(value, state);
         let Root::External(input) = location.root else {
             return;
         };
+        // A summary can apply writes without replaying a syntactic assignment.
+        self.check_store_coverage(input);
         let frame = self.context.summaries.frames[self.context.body.definition.0 as usize]
             .as_ref()
             .unwrap();
@@ -1812,7 +1951,7 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
                 .collect(),
         };
         if let Some(cell) = frame.reference_cell(&target) {
-            for requirement in &frame.stores[cell] {
+            for requirement in &frame.stores[cell].paths {
                 self.check_requirement(value, requirement, state);
             }
         } else if !value.fields.is_empty() {
@@ -1920,10 +2059,10 @@ fn drop_loans(mut result: Loans, state: &State) -> Loans {
     let mut pending: Vec<_> = result.iter().copied().collect();
     while let Some(loan) = pending.pop() {
         for target in &state.loans[loan.0 as usize].targets {
-            let nested = target
-                .stored(state)
-                .map_or_else(Loans::new, |stored| stored.loans());
-            for loan in nested {
+            for loan in target
+                .stored_loans(state)
+                .filter_map(LoanAvailability::accessible)
+            {
                 if result.insert(loan) {
                     pending.push(loan);
                 }

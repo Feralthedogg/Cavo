@@ -5,7 +5,7 @@ use crate::{
     symbol::Symbol,
     types::TyId,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Default)]
 pub(crate) struct Navigation {
@@ -13,8 +13,9 @@ pub(crate) struct Navigation {
     pub fields: HashMap<Span, FieldReference>,
     pub contextual_patterns: HashMap<Span, DefId>,
     pub locals: BTreeMap<Span, LocalReference>,
-    pub shorthands: HashSet<Span>,
+    pub shorthands: HashMap<Span, FieldShorthand>,
     pub module_lookup: ModuleLookup,
+    variant_field_spans: HashMap<DefId, Vec<Span>>,
     source_files: BTreeSet<FileId>,
     file_modules: BTreeMap<FileId, ModuleId>,
     bodies: BTreeMap<FileId, Vec<LexicalBody>>,
@@ -40,6 +41,41 @@ impl Navigation {
         if self.tracks_source(file) {
             self.file_modules.insert(file, module);
         }
+    }
+
+    pub(super) fn declare_variant_fields(
+        &mut self,
+        variant: DefId,
+        fields: impl ExactSizeIterator<Item = (Span, TyId)>,
+    ) {
+        let mut spans = Vec::with_capacity(fields.len());
+        for (span, ty) in fields {
+            spans.push(span);
+            if self.tracks_source(span.file) {
+                self.reference_field(span, span, ty);
+            }
+        }
+        self.variant_field_spans.insert(variant, spans);
+    }
+
+    pub(super) fn reference_variant_field(
+        &mut self,
+        variant: DefId,
+        index: usize,
+        span: Span,
+        ty: TyId,
+    ) {
+        if let Some(&definition) = self
+            .variant_field_spans
+            .get(&variant)
+            .and_then(|spans| spans.get(index))
+        {
+            self.reference_field(span, definition, ty);
+        }
+    }
+
+    pub(super) fn reference_field(&mut self, span: Span, definition: Span, ty: TyId) {
+        self.fields.insert(span, FieldReference { definition, ty });
     }
 
     pub(crate) fn tracks_source(&self, file: FileId) -> bool {
@@ -100,6 +136,12 @@ impl Navigation {
 pub(crate) struct FieldReference {
     pub definition: Span,
     pub ty: TyId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FieldShorthand {
+    Initializer,
+    Pattern,
 }
 
 #[derive(Clone, Copy, Debug)]

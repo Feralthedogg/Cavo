@@ -28,11 +28,7 @@ pub(in crate::driver::incremental) fn source_interfaces(
             read_source_bundle(&PathBuf::from(donor), &mut interfaces);
         } else {
             let sdk = std::env::var_os("CAVO_LLAM_SDK").map_or_else(
-                || {
-                    project
-                        .join("target/cavo-native-sdk")
-                        .join(crate::native::LLAM_SDK_DIRECTORY)
-                },
+                || crate::native::default_sdk_path(Some(project)),
                 PathBuf::from,
             );
             for bundle in installed_source_bundles(&sdk.join("lib/cavo/std")) {

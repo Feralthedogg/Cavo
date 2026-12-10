@@ -4,6 +4,7 @@
 use super::{
     FunctionReport, Program,
     hir::DefId,
+    live::LivenessHandoff,
     summary::{FunctionSummary, Summaries},
 };
 use crate::mir::editor::{Reuse, SpanMap};
@@ -35,6 +36,7 @@ pub(in crate::mir) struct Memo<'a> {
     previous: Option<(&'a Cache, &'a Reuse)>,
     provisional: BTreeMap<DefId, BodyReport>,
     pub next: Option<Cache>,
+    pub(super) liveness: Option<LivenessHandoff<'a>>,
     pub inferred: usize,
     pub checked: usize,
     pub shared: usize,
@@ -99,13 +101,7 @@ impl<'a> Memo<'a> {
             } else {
                 std::mem::take(&mut reads)
             };
-            self.provisional.insert(
-                result.definition,
-                BodyReport {
-                    result,
-                    reads: snapshot,
-                },
-            );
+            self.save_provisional(result, snapshot);
         }
         let Some(next) = &mut self.next else { return };
         // All members start at bottom. Only facts read from outside the SCC
@@ -132,9 +128,19 @@ impl<'a> Memo<'a> {
         );
     }
 
+    pub(super) fn save_provisional(&mut self, result: FunctionReport, reads: Reads) {
+        self.provisional
+            .insert(result.definition, BodyReport { result, reads });
+    }
+
     fn promote(&mut self, definition: DefId, summaries: &Summaries) -> Option<FunctionReport> {
         let mut saved = self.provisional.remove(&definition)?;
-        if !same_reads(&saved.reads, summaries) {
+        // The fixed point may have hit its own budget after drafting a report.
+        if summaries.functions[definition.0 as usize]
+            .as_deref()
+            .is_some_and(|summary| summary.coverage_gap().is_some())
+            || !same_reads(&saved.reads, summaries)
+        {
             return None;
         }
         self.checked += 1;
@@ -247,7 +253,7 @@ mod tests {
         let properties = Structural::compute(&mut hir);
         let mut memo = Memo::new(None);
         let mut summaries =
-            super::super::summary::infer(&program, &hir, &properties, &[], Some(&mut memo));
+            super::super::summary::infer(&program, &hir, &properties, &[], Some(&mut memo), None);
         let leaf = program.functions[0].definition;
         let caller = program.functions[1].definition;
         assert!(
@@ -261,6 +267,40 @@ mod tests {
 
         assert!(memo.promote(caller, &summaries).is_none());
         assert!(memo.promote(leaf, &summaries).is_some());
+    }
+
+    #[test]
+    fn recursive_reports_require_unchanged_reads_and_complete_coverage() {
+        let (mut hir, program) = typed(
+            "
+            i32 first(bool stop) {
+                if (stop) { return 1; }
+                return second(true);
+            }
+            i32 second(bool stop) {
+                if (stop) { return 2; }
+                return first(true);
+            }
+        ",
+        );
+        let properties = Structural::compute(&mut hir);
+        let mut memo = Memo::default();
+        let mut summaries =
+            super::super::summary::infer(&program, &hir, &properties, &[], Some(&mut memo), None);
+        let first = program.functions[0].definition;
+        let second = program.functions[1].definition;
+        assert!(same_reads(&memo.provisional[&first].reads, &summaries));
+        assert!(same_reads(&memo.provisional[&second].reads, &summaries));
+
+        let value = summaries.functions[second.0 as usize].as_mut().unwrap();
+        let value = Arc::make_mut(value);
+        value.complete = false;
+        value.limited = true;
+
+        assert!(!same_reads(&memo.provisional[&first].reads, &summaries));
+        assert!(same_reads(&memo.provisional[&second].reads, &summaries));
+        assert!(memo.promote(first, &summaries).is_none());
+        assert!(memo.promote(second, &summaries).is_none());
     }
 
     #[test]
@@ -291,7 +331,7 @@ mod tests {
         let separate = analyze_memoized(&program, &mut hir.clone(), &[], None);
         let mut memo = Memo::default();
         let shared = analyze_memoized(&program, &mut hir.clone(), &[], Some(&mut memo));
-        assert!(memo.shared > 0 && memo.shared < memo.checked);
+        assert_eq!(memo.shared, memo.checked);
         assert!(memo.next.is_none() && memo.provisional.is_empty());
         assert!(
             shared

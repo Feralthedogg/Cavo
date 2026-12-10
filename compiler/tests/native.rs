@@ -238,7 +238,7 @@ fn aliasing_slices_and_aggregate_moves_preserve_defined_values() {
     )
     .unwrap()
     .llvm_ir;
-    assert!(ir.contains("call void @llvm.memmove."));
+    assert!(ir.contains("load b64,") && ir.contains("store b64 "));
     assert!(!ir.contains("llvm.memcpy") && !ir.contains(" noalias "));
 
     for optimization in [native::Optimization::O0, native::Optimization::O2] {
@@ -247,6 +247,50 @@ fn aliasing_slices_and_aggregate_moves_preserve_defined_values() {
             let result = Command::new(fixture.executable()).output().unwrap();
             assert_eq!(result.status.code(), Some(42), "{optimization:?}");
         }
+        run_standard_managed(AGGREGATE_ALIASES, 42, optimization);
+    }
+}
+
+#[test]
+fn managed_aggregate_copies_preserve_references_padding_and_tail_bytes() {
+    let source = r#"
+        struct Packet<'a> { u8 tag; &'a i32 value; u8[31] bytes; }
+        @packed struct Packed { u8[255] bytes; }
+        struct Large { u8[257] bytes; }
+
+        i32 main() {
+            i32 value = 19;
+            auto packet = Packet { tag: 3, value: &value, bytes: [5u8; 31] };
+            auto moved = move packet;
+            auto packed = Packed { bytes: [7u8; 255] };
+            auto packed_moved = move packed;
+            auto large = Large { bytes: [8u8; 257] };
+            auto large_moved = move large;
+            return *moved.value + (moved.tag as i32) + (moved.bytes[30] as i32)
+                + (packed_moved.bytes[254] as i32) + (large_moved.bytes[256] as i32);
+        }
+    "#;
+    let mut compilation = parsed_standard(source);
+    let mut program = compilation
+        .check_executable()
+        .unwrap_or_else(|| panic!("{:#?}", compilation.diagnostics));
+    let ir = cavo_compiler::codegen::emit(
+        &mut program,
+        &compilation.symbols,
+        "aarch64-unknown-linux-gnu",
+    )
+    .unwrap()
+    .llvm_ir;
+    for ty in ["b128", "b64", "b32", "b16", "b8"] {
+        assert!(ir.contains(&format!("load {ty},")));
+        assert!(ir.contains(&format!("store {ty} ")));
+    }
+    assert!(ir.lines().any(|line| {
+        line.contains("call void @llvm.memmove.") && line.contains("i64 257, i1 false")
+    }));
+
+    for optimization in [native::Optimization::O0, native::Optimization::O2] {
+        run_standard_managed(source, 42, optimization);
     }
 }
 
@@ -295,6 +339,25 @@ fn native_user_drop_and_owned_iteration_reclaim_each_initialized_element_once() 
         "@lang(drop) trait Drop { void drop(&mut self); } struct Mark<'a> { &'a mut i32 counter; } impl<'a> Drop for Mark<'a> { void drop(&mut self) { *self.counter += 1; } } i32 main() { i32 a = 0; i32 b = 0; i32 c = 0; { Mark[3] marks = [Mark { counter: &mut a }, Mark { counter: &mut b }, Mark { counter: &mut c }]; for (auto mark in move marks) { break; } } return a + b + c; }",
         3,
     );
+}
+
+#[test]
+fn native_generic_drop_row_preserves_implicit_cleanup() {
+    let source = r#"
+        struct Mark<'a> { &'a mut i32 count; }
+        impl<'a> Drop for Mark<'a> {
+            void drop(&mut self) { *self.count += 1; }
+        }
+        @effects(drop(T)) @bounded void dispose<T>(T value) {}
+        i32 main() {
+            i32 count = 0;
+            dispose(Mark { count: &mut count });
+            return count;
+        }
+    "#;
+    for optimization in [native::Optimization::O0, native::Optimization::O2] {
+        run_standard_managed(source, 1, optimization);
+    }
 }
 
 #[test]
@@ -391,6 +454,120 @@ fn standard_managed_mutable_slices_heap_ownership_and_pointer_const_execute() {
 #[cfg(unix)]
 fn standard_managed_exit_status_keeps_the_platform_low_byte() {
     run_standard_managed("i32 main() { return 1233; }", 209, native::Optimization::O2);
+}
+
+const CONSUMED_STAMP: &str = r#"
+struct Stamp<'a> { &'a mut i32 count; i32 code; }
+impl<'a> Drop for Stamp<'a> {
+    @effects(write_memory) @bounded void drop(&mut self) { *self.count += 100; }
+}
+
+@effects() @bounded
+i32 borrow_call<F>(&F cb) where F: Fn() -> i32 @effects() @bounded {
+    return cb();
+}
+
+@effects(write_memory, poll, cancel, drop(F)) @bounded
+i32 consume_call<F>(F cb) where F: FnOnce() -> i32 @effects(write_memory) @bounded {
+    return cb();
+}
+
+i32 main() {
+    i32 count = 0;
+    auto stamp = Stamp { count: &mut count, code: 7 };
+    auto cb = [move stamp]() -> i32 @effects() @bounded { return stamp.code; };
+    i32 shared = borrow_call(&cb);
+    i32 consumed = consume_call(move cb);
+    return if (shared == 7 && consumed == 7 && count == 100) { 0 } else { 1 };
+}
+"#;
+
+#[test]
+fn consuming_closure_adapter_drops_the_owned_capture_once() {
+    let missing_drop = CONSUMED_STAMP.replace(
+        "@effects(write_memory, poll, cancel, drop(F))",
+        "@effects(write_memory, poll, cancel)",
+    );
+    let mut compilation = parsed_standard(&missing_drop);
+    assert!(compilation.check_mir().is_none());
+    assert!(
+        compilation
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E-EFFECT-REFINE")
+    );
+
+    let mutable = CONSUMED_STAMP
+        .replace(
+            "auto cb = [move stamp]() -> i32 @effects() @bounded { return stamp.code; };",
+            "i32 calls = 0; auto cb = [move stamp, &mut calls]() -> i32 @effects(write_memory) @bounded { calls += 1; return stamp.code; };",
+        )
+        .replace("borrow_call(&cb)", "cb()")
+        .replace("count == 100", "count == 100 && calls == 2");
+    for optimization in [native::Optimization::O0, native::Optimization::O2] {
+        run_standard_managed(CONSUMED_STAMP, 0, optimization);
+        run_standard_managed(&mutable, 0, optimization);
+    }
+}
+
+const GENERIC_CONSUMED_CAPTURE: &str = r#"
+effect Mutation = effect(write_memory);
+struct Counted<'a> { &'a mut i32 count; }
+impl<'a> Drop for Counted<'a> {
+    @effects(write_memory) @bounded void drop(&mut self) { *self.count += 1; }
+}
+
+@effects(E, drop(F), poll, cancel) @bounded
+i32 consume<F, effect E>(F cb) where F: FnOnce() -> i32 @effects(E) @bounded {
+    return cb();
+}
+
+@effects(E, drop(F)) @bounded
+i32 consume_bounded<F, effect E>(F cb)
+    where F: FnOnce() -> i32 @effects(E) @bounded, E: effect(write_memory) {
+    return cb();
+}
+
+@effects(drop(T), poll, cancel)
+i32 wrap<T>(T captured) {
+    auto cb = [move captured]() -> i32 @effects() @bounded { return 7; };
+    return consume(move cb);
+}
+
+@effects(Mutation) @bounded
+i32 good_bounded(&mut i32 count) {
+    auto fixed = Counted { count: move count };
+    auto cb = [move fixed]() -> i32 @effects() @bounded { return 8; };
+    return consume_bounded(move cb);
+}
+
+i32 main() {
+    i32 count = 0;
+    i32 value = wrap(Counted { count: &mut count });
+    i32 bounded = good_bounded(&mut count);
+    return if (value == 7 && bounded == 8 && count == 2) { 0 } else { 1 };
+}
+"#;
+
+#[test]
+fn generic_consuming_closures_preserve_the_capture_drop_row() {
+    for source in [
+        GENERIC_CONSUMED_CAPTURE.replace("drop(T), poll", "poll"),
+        GENERIC_CONSUMED_CAPTURE
+            .replace("E: effect(write_memory)", "E: effect(write_memory, panic)"),
+    ] {
+        let mut compilation = parsed_standard(&source);
+        assert!(compilation.check_mir().is_none());
+        assert!(
+            compilation
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "E-EFFECT-REFINE")
+        );
+    }
+    for optimization in [native::Optimization::O0, native::Optimization::O2] {
+        run_standard_managed(GENERIC_CONSUMED_CAPTURE, 0, optimization);
+    }
 }
 
 #[test]

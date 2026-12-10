@@ -126,6 +126,30 @@ pub(crate) fn cast(
     Ok(value)
 }
 
+pub(super) fn to_float(
+    types: &TypeContext,
+    value: Value,
+    target: TyId,
+    span: Span,
+) -> Result<Value, Error> {
+    let input = Integer::of(types, value.ty, 64, span)?;
+    if input.bits != 64 {
+        return Err(invalid(span));
+    }
+    let word = input.encode(&value, span)? as u64;
+    let result = match (input.signed, types.get(target)) {
+        (true, Ty::Float { bits: 32 }) => f64::from(word as i64 as f32),
+        (false, Ty::Float { bits: 32 }) => f64::from(word as f32),
+        (true, Ty::Float { bits: 64 }) => word as i64 as f64,
+        (false, Ty::Float { bits: 64 }) => word as f64,
+        _ => return Err(invalid(span)),
+    };
+    Ok(Value {
+        ty: target,
+        kind: ValueKind::FloatBits(result.to_bits()),
+    })
+}
+
 pub(super) fn validate(
     types: &TypeContext,
     value: &Value,
