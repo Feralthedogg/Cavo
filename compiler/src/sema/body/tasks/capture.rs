@@ -191,6 +191,7 @@ impl Body<'_, '_> {
             definition,
             parameters: self.context.generics[&definition].clone(),
             fields,
+            bitfield: None,
         });
         self.context
             .record_indices

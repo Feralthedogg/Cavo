@@ -143,10 +143,13 @@ impl Builder<'_> {
         fields
             .into_iter()
             .map(|field| {
-                self.program
+                let field = self
+                    .program
                     .types
                     .substitute_generics(field, definition, arguments)
-                    .map_err(|error| problem(span, "E-MONO-TYPE", error.to_string()))
+                    .map_err(|error| problem(span, "E-MONO-TYPE", error.to_string()))?;
+                ctfe::normalize_projection(&mut self.program, field, self.options.constants)
+                    .map_err(|error| problem(error.span, error.code, error.message))
             })
             .collect()
     }

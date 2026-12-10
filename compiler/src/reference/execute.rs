@@ -170,7 +170,7 @@ impl Machine<'_> {
         }
     }
 
-    fn constant(&mut self, value: &hir::Constant, ty: TyId) -> Result<Value> {
+    pub(super) fn constant(&mut self, value: &hir::Constant, ty: TyId) -> Result<Value> {
         match value {
             hir::Constant::Integer {
                 magnitude,

@@ -1,5 +1,5 @@
 use super::{Location, retained::Allocation};
-use std::{collections::BTreeMap, rc::Rc};
+use std::{borrow::Cow, collections::BTreeMap, rc::Rc};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Writes(Rc<WriteMap>);
@@ -12,6 +12,21 @@ struct WriteMap {
 
 impl Writes {
     pub fn record(&mut self, location: &Location, definite: bool) {
+        // Summaries describe updates to entry storage. The caller's loan
+        // selects its slice, while callee-local split/window sites do not
+        // name storage and must not compound on recursive calls.
+        let normalized;
+        let (location, definite) = match location.storage_path() {
+            Cow::Borrowed(_) => (location, definite),
+            Cow::Owned(path) => {
+                normalized = Location {
+                    root: location.root,
+                    path,
+                    index: None,
+                };
+                (&normalized, false)
+            }
+        };
         match self.0.locations.get(location) {
             Some(&previous) if definite && !previous => {
                 Rc::make_mut(&mut self.0)
@@ -115,5 +130,26 @@ mod tests {
             [(&first, &false), (&second, &false)]
         );
         assert_eq!(left.iter().next(), Some((&first, &true)));
+    }
+
+    #[test]
+    fn writes_to_nested_views_share_one_weak_storage_update() {
+        let split = |right| Key::Split {
+            body: crate::hir::DefId(0),
+            block: crate::mir::BlockId(3),
+            right,
+        };
+        let view = |path| Location {
+            root: Root::External(0),
+            path,
+            index: None,
+        };
+        let mut writes = Writes::default();
+        writes.record(&view(vec![split(false), Key::Index(1)]), true);
+        writes.record(&view(vec![split(true), split(false), Key::Index(1)]), false);
+        assert_eq!(
+            writes.iter().collect::<Vec<_>>(),
+            [(&view(vec![Key::Element]), &false)]
+        );
     }
 }

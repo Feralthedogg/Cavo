@@ -7,8 +7,8 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 cd -- "$root"
 export CARGO_INCREMENTAL=0 CAVO_NATIVE_REQUIRED=1 CAVO_MANAGED_REQUIRED=1
 export PYTHONDONTWRITEBYTECODE=1
-llam_revision=642372ace5046b325c48e5c780f427b537f7a1d9
-llam_sdk=llam-3.1.1-642372ac
+llam_revision=b57dd8f9fd6ad1bcf99b9be23b670fc3f78ae35a
+llam_sdk=llam-3.1.1-b57dd8f9
 
 fetch_bottle() {
     local name=$1 digest=$2 destination=$3 token
@@ -430,6 +430,8 @@ check_windows_shared() {
 check_windows_io() {
     : "${CAVO_LLAM_SDK:?Prepare the Windows LLAM SDK first}"
     cargo test --workspace --locked --offline --test native_cli managed_build_run_and_doctor_report_real_admission
+    cargo test --workspace --locked --offline --test native_cli managed_run_exports_a_bounded_task_trace
+    cargo test --workspace --locked --offline --test native_incremental unused_search_directories_preserve_the_native_executable
     CAVO_WINDOWS_TEST_CC="$CAVO_LLVM_BIN/gcc.exe" CAVO_WINDOWS_REQUIRE_REPARSE=1 \
         cargo test --workspace --locked --offline --test std_foundation windows_system_services
     check_windows_adapters

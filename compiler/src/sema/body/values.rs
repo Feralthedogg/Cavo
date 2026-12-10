@@ -63,7 +63,7 @@ impl Body<'_, '_> {
         )
     }
 
-    fn conditional_value(
+    pub(super) fn conditional_value(
         &mut self,
         subject: ExprId,
         temporary: LocalId,
@@ -105,7 +105,7 @@ impl Body<'_, '_> {
         )
     }
 
-    fn unit_value(&mut self, span: Span) -> ExprId {
+    pub(super) fn unit_value(&mut self, span: Span) -> ExprId {
         self.add_expr(
             H::BlockValue {
                 body: hir::Block {

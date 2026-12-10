@@ -306,6 +306,7 @@ entry:
   br i1 %invalid, label %abort, label %select
 abort:
   call void @cavo_rt_abort()
+  call void @llvm.ubsantrap(i8 0)
   unreachable
 select:
   %status = call i32 @llam_channel_select(ptr %ops, i64 %count, i64 %deadline, ptr %index)

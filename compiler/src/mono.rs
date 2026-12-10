@@ -278,12 +278,16 @@ fn concrete_layouts(
 ) -> Result<layout::Table, Error> {
     let mut layout_roots = storage_types(mir, hir)?;
     for role in hir.contracts.intrinsics.values() {
-        if let crate::contracts::Intrinsic::Scalar(crate::std_scalar::ScalarOp::LayoutType {
-            ty,
-            ..
-        }) = role
-        {
-            layout_roots.push(*ty);
+        use crate::{contracts::Intrinsic, std_scalar::ScalarOp};
+        match *role {
+            Intrinsic::Scalar(ScalarOp::LayoutType { ty, .. }) => layout_roots.push(ty),
+            Intrinsic::Scalar(ScalarOp::DescribeType { ty, query })
+                if query.needs_layout()
+                    && matches!(hir.types.get(ty), crate::types::Ty::Named { .. }) =>
+            {
+                layout_roots.push(ty);
+            }
+            _ => {}
         }
     }
     layout::compute(hir, target, context.symbols, context.sources, &layout_roots).map_err(|error| {

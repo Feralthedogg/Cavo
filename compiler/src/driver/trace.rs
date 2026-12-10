@@ -53,6 +53,9 @@ pub(super) fn summarize(
         "runtime {}, {} shard(s), {} recorded, {} dropped",
         stats.runtime, stats.shards, stats.events, stats.dropped
     )?;
+    if stats.schema >= 2 {
+        writeln!(output, "child tasks recorded {}", stats.child_spawns)?;
+    }
     for (kind, count) in stats.kinds {
         writeln!(output, "  {kind} {count}")?;
     }
@@ -68,10 +71,12 @@ struct Shard {
 
 struct Stats {
     image: Digest,
+    schema: u64,
     runtime: u64,
     shards: u64,
     events: u64,
     dropped: u64,
+    child_spawns: u64,
     kinds: BTreeMap<String, u64>,
 }
 
@@ -88,18 +93,25 @@ fn read(path: &Path) -> io::Result<Stats> {
     }
     let mut lines = text.lines();
     let mut cavo = record(lines.next())?;
-    cavo.header("cavo")?;
+    if cavo.schema("cavo")? != 1 {
+        return Err(invalid("unsupported image header schema"));
+    }
     let image =
         Digest::parse(&cavo.string("image")?).ok_or_else(|| invalid("bad image identity"))?;
     cavo.finish()?;
     let mut header = record(lines.next())?;
-    header.header("trace")?;
+    let schema = header.schema("trace")?;
+    if !matches!(schema, 1 | 2) {
+        return Err(invalid("unsupported trace schema"));
+    }
     let mut stats = Stats {
         image,
+        schema,
         runtime: header.number("runtime")?,
         shards: header.number("shards")?,
         events: 0,
         dropped: 0,
+        child_spawns: 0,
         kinds: BTreeMap::new(),
     };
     header.finish()?;
@@ -142,10 +154,21 @@ impl Stats {
             return Err(invalid("invalid event sequence"));
         }
         record.number("time_ns")?;
-        record.number("task")?;
+        let task = record.number("task")?;
+        let parent = if self.schema >= 2 {
+            record.number("parent")?
+        } else {
+            0
+        };
         let kind = record.string("kind")?;
-        for field in ["from", "to", "reason"] {
-            record.string(field)?;
+        let from = record.string("from")?;
+        let to = record.string("to")?;
+        record.string("reason")?;
+        if parent != 0 {
+            if task == 0 || task == parent || kind != "state" || from != "NEW" || to != "RUNNABLE" {
+                return Err(invalid("invalid admitted task relationship"));
+            }
+            self.child_spawns += 1;
         }
         record.finish()?;
         if kind.is_empty()
@@ -194,11 +217,11 @@ fn record(line: Option<&str>) -> io::Result<Record> {
 }
 
 impl Record {
-    fn header(&mut self, kind: &str) -> io::Result<()> {
-        if self.string("type")? != kind || self.number("schema")? != 1 {
-            return Err(invalid("unsupported trace schema"));
+    fn schema(&mut self, kind: &str) -> io::Result<u64> {
+        if self.string("type")? != kind {
+            return Err(invalid("unexpected trace header"));
         }
-        Ok(())
+        self.number("schema")
     }
 
     fn number(&mut self, key: &str) -> io::Result<u64> {

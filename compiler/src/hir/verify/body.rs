@@ -133,6 +133,20 @@ pub(super) fn expression(
                     .is_some_and(|source| program.types.integer(source.ty)),
             "integer conversion requires integer types",
         )?,
+        ExprKind::PackedField { storage, range } => require(
+            function.expressions.get_id(*storage).is_some_and(|word| {
+                range.valid(&program.types, word.ty, expression.ty)
+                    && matches!(word.kind, ExprKind::Field { index: 0, .. })
+            }),
+            "invalid bitfield read",
+        )?,
+        ExprKind::PackBits { value, range } => require(
+            function
+                .expressions
+                .get_id(*value)
+                .is_some_and(|field| range.valid(&program.types, expression.ty, field.ty)),
+            "invalid bitfield value",
+        )?,
         ExprKind::CoercePointerConst(value) => require(
             function
                 .expressions

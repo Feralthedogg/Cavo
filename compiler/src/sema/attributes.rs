@@ -11,6 +11,7 @@ impl Context<'_> {
             else {
                 continue;
             };
+            self.check_bitfield_attribute_targets(&self.ast.items[index]);
             let attributes: Vec<_> = self.ast.items[index]
                 .attributes
                 .iter()
@@ -28,6 +29,38 @@ impl Context<'_> {
                         }
                     }
                     Err(error) => self.error(error.code, error.message, error.span),
+                }
+            }
+        }
+    }
+
+    fn check_bitfield_attribute_targets(&mut self, item: &ast::Item) {
+        for attribute in &item.attributes {
+            match self.symbols.get(attribute.name.symbol) {
+                "bitfield" if !matches!(item.kind, ItemKind::Record { .. }) => {
+                    self.error("E-BITFIELD", "@bitfield requires a struct", attribute.span)
+                }
+                "bits" => self.error(
+                    "E-BITFIELD",
+                    "@bits annotates a bitfield member",
+                    attribute.span,
+                ),
+                _ => {}
+            }
+        }
+        if let ItemKind::Enum { variants, .. } = &item.kind {
+            for attribute in variants
+                .iter()
+                .filter_map(|v| v.named_fields.as_ref())
+                .flatten()
+                .flat_map(|field| &field.attributes)
+            {
+                if self.symbols.get(attribute.name.symbol) == "bits" {
+                    self.error(
+                        "E-BITFIELD",
+                        "@bits annotates a bitfield member",
+                        attribute.span,
+                    );
                 }
             }
         }

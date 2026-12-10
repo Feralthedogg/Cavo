@@ -664,7 +664,11 @@ fn prepare(
                 backend::default_sdk_path(Some(root))
             } else {
                 root.join("target/cavo-native-sdk")
-                    .join(backend::LLAM_SDK_DIRECTORY)
+                    .join(if options.native.archive.is_some() {
+                        backend::PUBLISHED_SDK_DIRECTORY
+                    } else {
+                        backend::LLAM_SDK_DIRECTORY
+                    })
             }
         });
     if let Some(prepared) = prepare_sdk_files(&options.native, &destination) {

@@ -11,8 +11,9 @@ pub(crate) use release::prepare as prepare_archive;
 
 pub const LLAM_RELEASE: &str = "3.1.1";
 pub const LLAM_PUBLIC_ABI: &str = "2.8";
-pub const LLAM_SDK_DIRECTORY: &str = "llam-3.1.1-642372ac";
-pub const LLAM_REVISION: &str = "642372ace5046b325c48e5c780f427b537f7a1d9";
+pub const LLAM_SDK_DIRECTORY: &str = "llam-3.1.1-b57dd8f9";
+pub(crate) const PUBLISHED_SDK_DIRECTORY: &str = "llam-3.1.0-9f285eb3";
+pub const LLAM_REVISION: &str = "b57dd8f9fd6ad1bcf99b9be23b670fc3f78ae35a";
 /// Usable bytes of `LLAM_STACK_CLASS_DEFAULT` at [`LLAM_REVISION`], excluding
 /// the guard page (`llam_stack_bytes` in src/core/context/stack_sample.c).
 /// Cavo spawns every task, including the root task, with the default class.
@@ -63,7 +64,7 @@ const SOURCE_FILES: [(&str, &str, &str); 7] = [
     (
         "tools/preempt/managed_verify.py",
         "libexec/llam/managed_verify.py",
-        "sha256:46d554447212198fdddbfb4a3261b0e9a80afb1522787b19583582e0ffa644fa",
+        "sha256:97f15fc7cd301c5533b7c75e72da8ae6f8d25ae0ce49c7a668b4652b42307bbd",
     ),
     (
         "tools/preempt/managed_driver.py",
@@ -169,20 +170,29 @@ impl Pin {
     }
 }
 pub fn default_sdk_path(project: Option<&Path>) -> PathBuf {
-    let fallback = match project {
-        Some(root) => root.join("target/cavo-native-sdk").join(LLAM_SDK_DIRECTORY),
-        None => PathBuf::from("target/cavo-native-sdk").join(LLAM_SDK_DIRECTORY),
+    let relative = Path::new("target/cavo-native-sdk");
+    let roots = || {
+        project
+            .map(|root| root.join(relative))
+            .into_iter()
+            .chain([relative.to_owned()])
     };
-    if fallback.join("cavo-sdk.json").is_file() {
-        return fallback;
+    let find = |name: &str| {
+        roots()
+            .map(|root| root.join(name))
+            .find(|sdk| sdk.join("cavo-sdk.json").is_file())
+    };
+    if let Some(current) = find(LLAM_SDK_DIRECTORY) {
+        return current;
     }
-    if project.is_some() {
-        let cwd_sdk = PathBuf::from("target/cavo-native-sdk").join(LLAM_SDK_DIRECTORY);
-        if cwd_sdk.join("cavo-sdk.json").is_file() {
-            return cwd_sdk;
-        }
-    }
-    executable_sdk_path().unwrap_or(fallback)
+    executable_sdk_path()
+        .or_else(|| find(PUBLISHED_SDK_DIRECTORY))
+        .unwrap_or_else(|| {
+            project
+                .unwrap_or(Path::new(""))
+                .join(relative)
+                .join(LLAM_SDK_DIRECTORY)
+        })
 }
 
 fn executable_sdk_path() -> Option<PathBuf> {

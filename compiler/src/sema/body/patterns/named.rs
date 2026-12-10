@@ -202,6 +202,14 @@ impl Body<'_, '_> {
         if !matches {
             return None;
         }
+        if self.context.program.records[slot].bitfield.is_some() {
+            self.context.error(
+                "E-BITFIELD-PATTERN",
+                "bitfield members must be read as values before pattern matching",
+                span,
+            );
+            return None;
+        }
         if self.context.definition(definition).kind == hir::DefinitionKind::Union {
             self.context.error(
                 "E-MATCH-FIELDS",

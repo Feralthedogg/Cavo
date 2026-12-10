@@ -2,6 +2,7 @@ use super::{body::Emitter, *};
 use crate::std_scalar::{Arithmetic, FloatOp, Overflow, ScalarOp};
 
 mod integer_float;
+mod reflection;
 mod rounding;
 
 impl Emitter<'_, '_> {
@@ -21,8 +22,11 @@ impl Emitter<'_, '_> {
                     layout.size.to_string()
                 }
             }
-            ScalarOp::Size | ScalarOp::Align => {
-                return Err(self.error("layout query was not specialized"));
+            ScalarOp::Size | ScalarOp::Align | ScalarOp::Describe(_) => {
+                return Err(self.error("type query was not specialized"));
+            }
+            ScalarOp::DescribeType { query, ty } => {
+                return self.reflect(query, ty, arguments, destination, normal);
             }
             ScalarOp::EmptySlots => return self.empty_slots(destination, normal),
             ScalarOp::Integer(op, policy) => {

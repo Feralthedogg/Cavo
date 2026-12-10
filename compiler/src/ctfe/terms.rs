@@ -61,6 +61,10 @@ impl<'a> TypeQueries<'a> {
         self.program.types.substitute_generics(ty, owner, arguments)
     }
 
+    pub fn normalize_projection(&mut self, ty: TyId) -> Result<TyId, Error> {
+        super::normalize_projection(self.program, ty, self.limits)
+    }
+
     pub fn substitute_term(
         &mut self,
         term: ConstId,

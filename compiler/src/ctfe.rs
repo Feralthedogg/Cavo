@@ -6,6 +6,7 @@ mod normalize;
 mod terms;
 mod verify;
 
+pub(crate) use normalize::normalize_projection;
 pub use normalize::{check_associated_cycle, normalize_type_constants};
 pub(crate) use normalize::{normalize_effect_row, prepare_call_effects, prepare_effect_instance};
 pub(crate) use terms::TypeQueries;

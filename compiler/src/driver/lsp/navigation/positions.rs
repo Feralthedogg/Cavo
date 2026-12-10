@@ -86,7 +86,7 @@ impl ProgramIndex {
         let fields = program
             .records
             .iter()
-            .flat_map(|record| &record.fields)
+            .flat_map(hir::Record::source_fields)
             .map(|field| (field.span, Declaration::Field(field.ty)));
         Self {
             declarations: Positions::new(

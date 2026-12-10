@@ -26,6 +26,7 @@ pub mod packages;
 mod progress;
 #[doc(hidden)]
 pub mod reference;
+mod reflection;
 pub mod sema;
 pub mod source;
 pub mod stdlib;

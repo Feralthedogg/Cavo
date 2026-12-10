@@ -1108,7 +1108,7 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
         }
         for target in &resolved.locations {
             if let Root::External(input) = target.root {
-                self.external_access(input, &target.path, access);
+                self.external_access(input, target, access);
             }
             if let Root::Local(local) = target.root
                 && !state.live.contains(local as usize)
@@ -1155,7 +1155,7 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
         allowed
     }
 
-    fn external_access(&mut self, input: u32, path: &[Key], access: Access) {
+    fn external_access(&mut self, input: u32, location: &Location, access: Access) {
         let write = access.exclusive();
         if write {
             self.check_store_coverage(input);
@@ -1163,7 +1163,7 @@ impl<'a, 'b, R: Reporter> Evaluator<'a, 'b, R> {
         self.reporter.access(summary::Access {
             target: summary::Footprint {
                 input,
-                path: path.to_vec(),
+                path: location.storage_path().into_owned(),
             },
             write,
         });

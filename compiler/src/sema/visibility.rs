@@ -77,8 +77,7 @@ impl Context<'_> {
             .flat_map(|record| {
                 let parent = self.definition(record.definition).visibility;
                 record
-                    .fields
-                    .iter()
+                    .source_fields()
                     .map(move |field| (field.ty, minimum(parent, field.visibility), field.span))
             })
             .collect();

@@ -1,4 +1,7 @@
-use crate::types::{GenericArg, Ty, TyId, TypeContext};
+use crate::{
+    reflection::Query,
+    types::{GenericArg, Region, Ty, TyId, TypeContext},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arithmetic {
@@ -29,6 +32,8 @@ pub enum ScalarOp {
     Size,
     Align,
     LayoutType { ty: TyId, alignment: bool },
+    Describe(Query),
+    DescribeType { query: Query, ty: TyId },
     EmptySlots,
     LeadingZeros,
     TrailingZeros,
@@ -104,8 +109,13 @@ impl ScalarOp {
                 bits: 64,
             },
             "num_parse_float" => Self::ParseFloat,
+            name if name.starts_with("meta_") => Self::Describe(Query::named(&name[5..])?),
             name => Self::Float(FloatOp::parse(name.strip_prefix("math_")?)?),
         })
+    }
+
+    pub(crate) fn static_text(self) -> bool {
+        matches!(self, Self::Describe(q) | Self::DescribeType { query: q, .. } if q.text())
     }
 }
 
@@ -187,6 +197,35 @@ pub(crate) fn shape(types: &TypeContext, args: &[TyId], result: TyId, op: Scalar
         )
     };
     match (op, args) {
+        (ScalarOp::Describe(query) | ScalarOp::DescribeType { query, .. }, args) => {
+            let usize_ty = |ty| {
+                matches!(
+                    types.get(ty),
+                    Ty::Integer {
+                        signed: false,
+                        bits: 0
+                    }
+                )
+            };
+            let valid_arguments = match args {
+                [] => !query.indexed(),
+                [index] => query.indexed() && usize_ty(*index),
+                _ => false,
+            };
+            valid_arguments
+                && if query.text() {
+                    matches!(
+                        types.get(result),
+                        Ty::Reference {
+                            region: Region::Static,
+                            mutable: false,
+                            inner: TyId::STR
+                        }
+                    )
+                } else {
+                    usize_ty(result)
+                }
+        }
         (ScalarOp::Size | ScalarOp::Align | ScalarOp::LayoutType { .. }, []) => {
             matches!(
                 types.get(result),

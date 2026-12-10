@@ -182,6 +182,59 @@ pub struct Record {
     pub definition: DefId,
     pub parameters: Vec<Symbol>,
     pub fields: Vec<Field>,
+    pub bitfield: Option<Bitfield>,
+}
+impl Record {
+    pub(crate) fn source_fields(&self) -> impl Iterator<Item = &Field> {
+        let ordinary = self
+            .bitfield
+            .is_none()
+            .then_some(&self.fields)
+            .into_iter()
+            .flatten();
+        let packed = self
+            .bitfield
+            .iter()
+            .flat_map(|item| item.fields.iter().map(|(field, _)| field));
+        ordinary.chain(packed)
+    }
+}
+
+/// A packed record has one physical field. These fields are source-level
+/// values and never introduce storage projections or independently lent places.
+#[derive(Clone, Debug)]
+pub struct Bitfield {
+    pub fields: Vec<(Field, BitRange)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitRange {
+    pub offset: u16,
+    pub width: u16,
+}
+
+impl BitRange {
+    pub(crate) fn mask(self) -> u128 {
+        u128::MAX >> (128 - self.width)
+    }
+
+    pub(crate) fn valid(self, types: &TypeContext, word: TyId, field: TyId) -> bool {
+        let unsigned = |ty: TyId| match types.values().get(ty.0 as usize) {
+            Some(Ty::Integer {
+                signed: false,
+                bits: bits @ (8 | 16 | 32 | 64 | 128),
+            }) => *bits,
+            _ => 0,
+        };
+        let width = if field == TyId::BOOL {
+            1
+        } else {
+            unsigned(field)
+        };
+        self.width != 0
+            && self.width <= width
+            && self.offset.saturating_add(self.width) <= unsigned(word)
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Field {
@@ -235,6 +288,18 @@ pub struct Function {
     pub body: Block,
     pub expressions: Vec<Expr>,
     pub statements: Vec<Stmt>,
+}
+impl Function {
+    pub(crate) fn packed_place(&self, mut id: ExprId) -> Option<(ExprId, BitRange)> {
+        for _ in 0..=self.expressions.len() {
+            match self.expressions.get(id.0 as usize)?.kind {
+                ExprKind::Group(inner) => id = inner,
+                ExprKind::PackedField { storage, range } => return Some((storage, range)),
+                _ => return None,
+            }
+        }
+        None
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Local {
@@ -293,6 +358,14 @@ pub enum ExprKind {
     Field {
         base: ExprId,
         index: u32,
+    },
+    PackedField {
+        storage: ExprId,
+        range: BitRange,
+    },
+    PackBits {
+        value: ExprId,
+        range: BitRange,
     },
     Index {
         base: ExprId,

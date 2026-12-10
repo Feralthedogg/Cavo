@@ -8,6 +8,7 @@ use std::{
     collections::{BTreeSet, HashMap},
 };
 
+mod bitfields;
 mod compact_cleanup;
 mod contracts;
 mod deferred;
@@ -596,6 +597,16 @@ impl<'a> Builder<'a> {
                 self.leave(span)?;
             }
             S::Assign { target, op, value } => {
+                if let Some((storage, range)) = self.source.packed_place(*target) {
+                    return self.assign_bits(
+                        storage,
+                        range,
+                        self.source.expressions[target].ty,
+                        *op,
+                        *value,
+                        span,
+                    );
+                }
                 self.enter(span)?;
                 let target_ty = self.source.expressions[target].ty;
                 let place = self.place(*target)?;
@@ -1010,6 +1021,16 @@ impl<'a> Builder<'a> {
                     },
                     span,
                 )
+            }
+            H::PackedField { storage, range } => {
+                let word = self.source.expressions[storage].ty;
+                let bits = self.eval(*storage)?;
+                self.extract_bits(bits, word, ty, *range, span)
+            }
+            H::PackBits { value, range } => {
+                let field = self.source.expressions[value].ty;
+                let bits = self.eval(*value)?;
+                self.pack_bits(bits, field, ty, *range, span)
             }
             H::CoercePointerConst(value) => {
                 let value = self.eval(*value)?;

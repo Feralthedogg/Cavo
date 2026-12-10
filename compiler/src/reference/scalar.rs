@@ -6,7 +6,7 @@ use crate::{
 use arithmetic::{mask, signed_value};
 
 impl Machine<'_> {
-    pub(super) fn scalar_intrinsic(&self, op: S, args: &[Value], ty: TyId) -> Result<Value> {
+    pub(super) fn scalar_intrinsic(&mut self, op: S, args: &[Value], ty: TyId) -> Result<Value> {
         match op {
             S::LayoutType {
                 ty: queried,
@@ -21,6 +21,29 @@ impl Machine<'_> {
                 Ok(Value::bits(ty, value.into()))
             }
             S::Size | S::Align => Err(Error::Undefined("unspecialized layout query")),
+            S::Describe(_) => Err(Error::Undefined("unspecialized reflection query")),
+            S::DescribeType {
+                query,
+                ty: inspected,
+            } => {
+                let values = query
+                    .describe(
+                        inspected,
+                        &self.program.hir,
+                        &self.program.layouts,
+                        self.symbols,
+                    )
+                    .map_err(Error::Unsupported)?;
+                let index = if let [value] = args {
+                    value.unsigned()?
+                } else {
+                    0
+                };
+                let value = usize::try_from(index)
+                    .ok()
+                    .and_then(|index| values.get(index));
+                self.constant(value.unwrap_or(&query.missing()), ty)
+            }
             S::EmptySlots => self.empty_slots(ty),
             S::Integer(operation, policy) => self.policy(operation, policy, args, ty),
             S::IntToFloat { signed, bits } => integer_to_float(&args[0], ty, signed, bits),

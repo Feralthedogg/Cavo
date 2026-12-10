@@ -45,6 +45,14 @@ impl<R: Reporter> Evaluator<'_, '_, R> {
                     self.store(&target, Value::default(), &mut state);
                 }
             }
+            Intrinsic::Scalar(op) if op.static_text() => {
+                value = Value::loan(
+                    self.context
+                        .sites
+                        .static_loan
+                        .expect("reflection static site"),
+                );
+            }
             Intrinsic::Scalar(_) => {}
             Intrinsic::Simd(_) => {
                 for argument in arguments {

@@ -823,6 +823,7 @@ impl<'a> Walker<'a> {
             | H::TryScope { body: operand, .. }
             | H::CoerceArrayToSlice(operand)
             | H::CoercePointerConst(operand)
+            | H::PackBits { value: operand, .. }
             | H::IntegerCast(operand) => self.expression_work(*operand),
             H::Binary { left, right, .. } => {
                 self.expression_work(*left);
@@ -835,6 +836,7 @@ impl<'a> Walker<'a> {
             H::Field { base, .. } | H::VariantField { base, .. } | H::IsVariant { base, .. } => {
                 self.pending.push(Work::Place(*base));
             }
+            H::PackedField { storage, .. } => self.pending.push(Work::Place(*storage)),
             H::Array(values) => self
                 .pending
                 .extend(values.iter().copied().map(Work::Expression)),

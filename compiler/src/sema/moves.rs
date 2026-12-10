@@ -274,6 +274,7 @@ impl Walker<'_> {
             | H::CoerceArrayToSlice(operand)
             | H::CoercePointerConst(operand)
             | H::IntegerCast(operand)
+            | H::PackBits { value: operand, .. }
             | H::Old(operand)
             | H::DynCoerce { value: operand, .. } => self.push(*operand, Use::Value),
             H::Group(value) => self.push(*value, mode),
@@ -281,6 +282,7 @@ impl Walker<'_> {
             H::Field { base, .. } | H::VariantField { base, .. } | H::IsVariant { base, .. } => {
                 self.push(*base, Use::Place)
             }
+            H::PackedField { storage, .. } => self.push(*storage, Use::Place),
             H::Index { base, index } => {
                 self.push(*base, Use::Place);
                 self.push(*index, Use::Value);

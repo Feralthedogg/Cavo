@@ -16,6 +16,37 @@ fn modes_with_runtime(source: &str, runtime: Runtime) {
 }
 
 #[test]
+fn endian_words_preserve_wire_bytes_and_alignment() {
+    let source = r#"
+        import std::endian;
+        import std::mem;
+
+        i32 main() {
+            auto be = endian::Be::<u16>::from_native(0x1234);
+            auto le = endian::Le::<u32>::from_native(0x12345678);
+            auto be_bytes = be.to_bytes();
+            auto le_bytes = le.to_bytes();
+            if (be_bytes[0] != 0x12 || be_bytes[1] != 0x34 ||
+                le_bytes[0] != 0x78 || le_bytes[3] != 0x12) { return 1; }
+
+            auto copy = be;
+            auto negative = endian::Be::<i128>::from_native(i128::MIN);
+            auto signed_bytes = negative.to_bytes();
+            auto decoded = endian::Be::<i128>::from_bytes(signed_bytes);
+            if (decoded.to_native() != i128::MIN ||
+                signed_bytes[0] != 0x80 || signed_bytes[15] != 0 ||
+                copy.to_native() != be.to_native()) { return 2; }
+            if (mem::size_of::<endian::Be<u16>>() != 2 ||
+                mem::align_of::<endian::Le<u32>>() != 1 ||
+                mem::align_of::<endian::Be<i128>>() != 1 ||
+                mem::size_of::<endian::Be<i128>>() != 16) { return 3; }
+            return 42;
+        }
+    "#;
+    modes_with_runtime(source, Runtime::Llam);
+}
+
+#[test]
 fn task_slice_sort_uses_borrowed_halves_until_the_scope_drains() {
     let source = include_str!("../../../examples/design/parallel_sort.cavo");
     for optimization in [Optimization::O0, Optimization::O2] {

@@ -16,6 +16,7 @@ pub(crate) use moves::suggest_copy;
 pub(crate) use moves::validate as validate_moves;
 mod atomic;
 mod attributes;
+mod bitfields;
 mod cell;
 mod channel;
 mod contracts;
@@ -376,7 +377,6 @@ impl Context<'_> {
         self.check_constant_declarations();
         self.check_attribute_constants();
         self.check_enum_discriminants();
-        self.check_assert_declarations();
         self.validate_implementations();
         self.validate_local_snapshots();
         self.validate_cell_cleanup();
@@ -390,6 +390,8 @@ impl Context<'_> {
         self.bind_callable_contracts();
         self.bind_verified_modules();
         self.record_cycles();
+        self.enable_layout_constants();
+        self.check_assert_declarations();
         true
     }
 
@@ -838,7 +840,7 @@ impl Context<'_> {
                     });
                     self.program.definitions[definition].ty = ty;
                     let mut names = HashSet::new();
-                    let fields = fields
+                    let mut checked = fields
                         .iter()
                         .map(|field| {
                             if !names.insert(field.name.symbol) {
@@ -865,11 +867,13 @@ impl Context<'_> {
                             }
                         })
                         .collect();
+                    let bitfield = self.bitfield(definition, item, fields, &mut checked);
                     self.record_indices[definition.0 as usize] = Some(self.program.records.len());
                     self.program.records.push(hir::Record {
                         definition,
                         parameters: self.generics.get(&definition).cloned().unwrap_or_default(),
-                        fields,
+                        fields: checked,
+                        bitfield,
                     });
                     let _ = union; // Field accesses are checked in the contract domain.
                 }

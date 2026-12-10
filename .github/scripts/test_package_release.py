@@ -18,10 +18,12 @@ class PackageTests(unittest.TestCase):
             ("Darwin", "x86_64", "macos-x86_64"),
             ("Darwin", "arm64", "macos-arm64"),
         ]:
-            with self.subTest(system=system, machine=machine):
-                with patch.object(release.platform, "system", return_value=system):
-                    with patch.object(release.platform, "machine", return_value=machine):
-                        self.assertEqual(release.host_target(), expected)
+            with (
+                self.subTest(system=system, machine=machine),
+                patch.object(release.platform, "system", return_value=system),
+                patch.object(release.platform, "machine", return_value=machine),
+            ):
+                self.assertEqual(release.host_target(), expected)
 
     def test_zip_relocates_executable_and_sibling_sdk(self) -> None:
         scratch = release.ROOT / "target"

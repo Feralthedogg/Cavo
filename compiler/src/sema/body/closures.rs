@@ -189,6 +189,7 @@ impl Body<'_, '_> {
                 .cloned()
                 .unwrap_or_default(),
             fields,
+            bitfield: None,
         });
         self.context
             .record_indices

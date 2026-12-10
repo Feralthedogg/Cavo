@@ -217,14 +217,14 @@ def verify_install(bundle: Path, project: Path, env: dict[str, str], windows: bo
 
 
 def write_archive(bundle: Path, archive: Path, windows: bool) -> None:
-    if windows:
-        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as output:
-            for member in sorted(bundle.rglob("*")):
-                if member.is_file():
-                    output.write(member, member.relative_to(bundle.parent).as_posix())
-    else:
+    if not windows:
         with tarfile.open(archive, "w:gz", compresslevel=6) as output:
             output.add(bundle, arcname=bundle.name)
+        return
+    members = (member for member in sorted(bundle.rglob("*")) if member.is_file())
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as output:
+        for member in members:
+            output.write(member, member.relative_to(bundle.parent).as_posix())
 
 
 def extract_archive(archive: Path, relocated: Path, windows: bool) -> None:

@@ -1,0 +1,86 @@
+module std::meta;
+
+import std::mem;
+
+@intrinsic(meta_type_name) @effects() @bounded
+pub &'static str type_name<T>();
+
+@intrinsic(meta_field_count) @effects() @bounded
+usize field_count<T>();
+@intrinsic(meta_field_name) @effects() @bounded
+&'static str field_name<T>(usize index);
+@intrinsic(meta_field_type) @effects() @bounded
+&'static str field_type<T>(usize index);
+@intrinsic(meta_field_byte_offset) @effects() @bounded
+usize field_byte_offset<T>(usize index);
+@intrinsic(meta_field_bit_offset) @effects() @bounded
+usize field_bit_offset<T>(usize index);
+@intrinsic(meta_field_bit_width) @effects() @bounded
+usize field_bit_width<T>(usize index);
+
+@intrinsic(meta_variant_count) @effects() @bounded
+pub usize variant_count<T>();
+@intrinsic(meta_variant_name) @effects() @bounded
+pub &'static str variant_name<T>(usize index);
+@intrinsic(meta_attribute_count) @effects() @bounded
+pub usize attribute_count<T>();
+@intrinsic(meta_attribute_name) @effects() @bounded
+pub &'static str attribute_name<T>(usize index);
+
+@derive(Copy)
+pub struct TypeInfo {
+    pub &'static str name;
+    pub usize size;
+    pub usize alignment;
+    pub usize field_count;
+    pub usize variant_count;
+}
+
+@derive(Copy)
+pub struct FieldInfo {
+    pub &'static str name;
+    pub &'static str type_name;
+    pub usize byte_offset;
+    pub usize bit_offset;
+    pub usize bit_width;
+}
+
+@derive(Copy)
+pub struct Fields<T> {}
+
+@effects() @bounded
+pub TypeInfo type_info<T>() {
+    return TypeInfo {
+        name: type_name::<T>(),
+        size: mem::size_of::<T>(),
+        alignment: mem::align_of::<T>(),
+        field_count: field_count::<T>(),
+        variant_count: variant_count::<T>()
+    };
+}
+
+@effects() @bounded
+pub Fields<T> fields<T>() {
+    return Fields {};
+}
+
+impl<T> Fields<T> {
+    @effects() @bounded
+    pub usize len(&self) {
+        return field_count::<T>();
+    }
+
+    @effects() @bounded
+    pub Option<FieldInfo> at(&self, usize index) {
+        if (index >= field_count::<T>()) {
+            return None;
+        }
+        return Some(FieldInfo {
+            name: field_name::<T>(index),
+            type_name: field_type::<T>(index),
+            byte_offset: field_byte_offset::<T>(index),
+            bit_offset: field_bit_offset::<T>(index),
+            bit_width: field_bit_width::<T>(index)
+        });
+    }
+}

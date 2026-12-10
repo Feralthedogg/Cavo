@@ -1062,6 +1062,9 @@ impl<R: Reporter> Evaluator<'_, R> {
         event: EventId,
         state: &mut State,
     ) {
+        let packed = self.function.packed_place(target);
+        let target = packed.map_or(target, |(word, _)| word);
+        let compound = compound || packed.is_some();
         let target_span = self.expr_span(target);
         let targets = self.place(target, true, state);
         let mut target_valid = true;
@@ -1337,7 +1340,9 @@ impl<R: Reporter> Evaluator<'_, R> {
                     value
                 }
             }
-            H::IntegerCast(inner) => {
+            H::IntegerCast(inner)
+            | H::PackedField { storage: inner, .. }
+            | H::PackBits { value: inner, .. } => {
                 self.eval(*inner, Mode::Value, state);
                 Value::scalar()
             }

@@ -25,6 +25,9 @@ impl Body<'_, '_> {
         if self.type_is_error(target) {
             return Some(self.error_call(arguments, span));
         }
+        if let Some(value) = self.packed_associated_call(target, name, explicit, arguments, span) {
+            return Some(value);
+        }
         if let Ty::Named { definition, .. } = self.type_kind(target)
             && let Some(&variant) = self.context.variants.get(&(*definition, name.symbol))
         {
@@ -238,6 +241,11 @@ impl Body<'_, '_> {
         let target = self.receiver_type(receiver);
         if self.type_is_error(target) {
             return Some(self.error_call(arguments, span));
+        }
+        if let Some(value) =
+            self.packed_method_call(receiver, target, name, explicit, arguments, span)
+        {
+            return Some(value);
         }
         if matches!(self.type_kind(target), Ty::Dynamic { .. }) {
             return Some(self.dynamic_call(receiver, target, name, explicit, arguments, span));

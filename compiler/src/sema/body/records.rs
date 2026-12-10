@@ -74,7 +74,14 @@ impl Body<'_, '_> {
                 definition,
                 instance,
             }) => self.named_target(definition, instance.or(expected), span),
-            Some(Origin::Nominal(origin)) => self.record_target(origin, expected, span),
+            Some(Origin::Nominal(origin)) => {
+                if let Ty::Named { definition, .. } = *self.type_kind(origin.ty)
+                    && let Some(packed) = self.packed_literal(definition, fields, span)
+                {
+                    return packed;
+                }
+                self.record_target(origin, expected, span)
+            }
             None => None,
         };
         let Some(mut construction) = target else {

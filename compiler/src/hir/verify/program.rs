@@ -123,6 +123,22 @@ fn record_metadata(
         )?;
         require(scopes.valid(field.ty), "field has an escaping bound region")?;
     }
+    if let Some(packed) = &record.bitfield {
+        let [word] = record.fields.as_slice() else {
+            return Err(InvariantError(
+                "bitfield must store one backing word".into(),
+            ));
+        };
+        require(record.parameters.is_empty(), "bitfield must be concrete")?;
+        let mut offset = 0;
+        for (field, range) in &packed.fields {
+            require(
+                range.offset == offset && range.valid(&program.types, word.ty, field.ty),
+                "bitfield layout is invalid",
+            )?;
+            offset += range.width;
+        }
+    }
     Ok(())
 }
 

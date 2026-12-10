@@ -22,9 +22,47 @@ pub(super) struct Queries {
     globals: HashSet<DefId>,
     global_types: HashSet<DefId>,
     depth: usize,
+    layouts: Option<HashMap<TyId, (u64, u64)>>,
 }
 
 impl Context<'_> {
+    pub(super) fn enable_layout_constants(&mut self) {
+        self.constant_queries.layouts = Some(HashMap::new());
+    }
+
+    fn constant_layout(&mut self, ty: TyId, span: Span) -> Result<(u64, u64), Error> {
+        let Some(cache) = &self.constant_queries.layouts else {
+            return Err(Error::new(
+                "E-CONST-LAYOUT",
+                "layout is unavailable while defining type declarations",
+                span,
+            ));
+        };
+        if let Some(&known) = cache.get(&ty) {
+            return Ok(known);
+        }
+        let target = crate::layout::TargetLayout::LP64;
+        let layouts =
+            crate::layout::compute(&mut self.program, target, self.symbols, self.sources, &[ty])
+                .map_err(|error| {
+                    Error::new("E-CONST-LAYOUT", error.message, error.span.unwrap_or(span))
+                })?;
+        let layout = layouts.get(ty).ok_or_else(|| {
+            Error::new(
+                "E-CONST-LAYOUT",
+                "no concrete target layout for this type",
+                span,
+            )
+        })?;
+        let value = (layout.size, layout.alignment);
+        self.constant_queries
+            .layouts
+            .as_mut()
+            .expect("enabled")
+            .insert(ty, value);
+        Ok(value)
+    }
+
     pub(super) fn integer_constant(
         &mut self,
         path: &[Name],

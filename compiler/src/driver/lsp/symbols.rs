@@ -256,7 +256,7 @@ fn collect_locals(
         }
     }
     for r in &program.records {
-        for field in r.fields.iter().filter(|field| field.span.file == file) {
+        for field in r.source_fields().filter(|field| field.span.file == file) {
             emit(field.span, symbols.get(field.name), 7, true);
         }
     }

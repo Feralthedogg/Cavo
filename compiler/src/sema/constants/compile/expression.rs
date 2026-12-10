@@ -472,6 +472,23 @@ impl Compiler<'_, '_> {
         if let Some((signed, bits)) = self.context.const_float_conversion(definition) {
             return self.integer_to_float(signed, bits, generics, arguments, span);
         }
+        use crate::{contracts::Intrinsic, std_scalar::ScalarOp};
+        if let Some(Intrinsic::Scalar(op @ (ScalarOp::Size | ScalarOp::Align))) = self
+            .context
+            .program
+            .contracts
+            .intrinsics
+            .get(&definition)
+            .copied()
+        {
+            return self.layout_constant(
+                definition,
+                op == ScalarOp::Align,
+                generics,
+                arguments,
+                span,
+            );
+        }
         let ty = self.context.const_function_type(definition)?;
         let Ty::Function {
             parameters, result, ..
@@ -507,6 +524,46 @@ impl Compiler<'_, '_> {
             result,
             span,
         ))
+    }
+
+    fn layout_constant(
+        &mut self,
+        definition: DefId,
+        alignment: bool,
+        generics: &[ast::GenericArg],
+        arguments: &[ast::ExprId],
+        span: Span,
+    ) -> Result<ExprId, Error> {
+        let generics = self.generic_arguments(definition, generics, span)?;
+        let [GenericArg::Type(ty)] = generics.as_slice() else {
+            return Err(Error::new(
+                "E-CONST-LAYOUT",
+                "layout query requires one concrete type",
+                span,
+            ));
+        };
+        if !arguments.is_empty() {
+            return Err(Error::new(
+                "E-CONST-LAYOUT",
+                "layout query takes no value arguments",
+                span,
+            ));
+        }
+        let (size, align) = self.context.constant_layout(*ty, span)?;
+        let ty = self
+            .context
+            .program
+            .types
+            .builtin("usize")
+            .expect("usize type");
+        let metadata = Value {
+            ty,
+            kind: ctfe::ValueKind::Integer {
+                magnitude: u128::from(if alignment { align } else { size }),
+                negative: false,
+            },
+        };
+        Ok(self.add(ExprKind::Value(metadata), ty, span))
     }
 
     fn integer_to_float(

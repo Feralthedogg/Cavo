@@ -170,6 +170,8 @@ fn expr_children(kind: &ExprKind, visit: &mut dyn FnMut(ExprId)) {
         ExprKind::Field { base, .. }
         | ExprKind::IsVariant { base, .. }
         | ExprKind::VariantField { base, .. } => visit(*base),
+        ExprKind::PackedField { storage, .. } => visit(*storage),
+        ExprKind::PackBits { value, .. } => visit(*value),
         ExprKind::Index { base, index } => {
             visit(*base);
             visit(*index);

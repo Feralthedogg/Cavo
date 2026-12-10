@@ -115,7 +115,7 @@ fn managed_run_exports_a_bounded_task_trace() {
         i32 work(i32 input) { return input + 1; }
         i32 main() {
             i32 result = 0;
-            for (i32 n = 0; n < 300; n += 1) {
+            for (i32 n = 0; n < 1024; n += 1) {
                 scope {
                     match (spawn work(n)) {
                         .Ok(task) => {
@@ -128,7 +128,7 @@ fn managed_run_exports_a_bounded_task_trace() {
                     }
                 }
             }
-            return result - 258;
+            return result - 982;
         }
         "#,
     )
@@ -149,6 +149,17 @@ fn managed_run_exports_a_bounded_task_trace() {
     let path = fixture.0.join(trace);
     let saved = fs::read_to_string(&path).unwrap();
     assert!(saved.contains("\"to\":\"DEAD\""));
+    if saved.lines().nth(1).unwrap().contains("\"schema\":2") {
+        assert!(
+            summary.contains("child tasks recorded ")
+                && !summary.contains("child tasks recorded 0\n")
+        );
+        assert!(saved.lines().any(|event| {
+            event.contains("\"from\":\"NEW\"")
+                && event.contains("\"parent\":")
+                && !event.contains("\"parent\":0,")
+        }));
+    }
     assert!(
         saved
             .lines()
@@ -569,7 +580,7 @@ fn managed_build_run_and_doctor_report_real_admission() {
         "target:",
         "sysroot:",
         &format!("LLAM: {}", native::LLAM_RELEASE),
-        "public ABI: 2.7",
+        &format!("public ABI: {}", native::LLAM_PUBLIC_ABI),
         "managed compiler ABI: 1.0",
         "SDK producer: sha256:",
         "image verifier: sha256:",

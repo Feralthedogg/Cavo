@@ -55,6 +55,19 @@ impl Builder<'_> {
                     alignment: operation == ScalarOp::Align,
                 })
             }
+            Intrinsic::Scalar(ScalarOp::Describe(query)) => {
+                let [GenericArg::Type(ty)] = arguments else {
+                    return Err(problem(
+                        span,
+                        "E-MONO-TYPE",
+                        "reflection needs one concrete type",
+                    ));
+                };
+                let ty =
+                    ctfe::normalize_type_constants(&mut self.program, *ty, self.options.constants)
+                        .map_err(|error| problem(error.span, error.code, error.message))?;
+                Intrinsic::Scalar(ScalarOp::DescribeType { query, ty })
+            }
             role => role,
         };
         self.program.contracts.intrinsics.insert(output, role);

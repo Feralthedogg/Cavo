@@ -1,5 +1,6 @@
 use super::{Context, LoopState, literal, navigation::EditorBody};
 mod atomic;
+mod bitfields;
 mod calls;
 mod comparison;
 mod constants;
@@ -225,6 +226,14 @@ impl<'a, 'b> Body<'a, 'b> {
             operand,
         } = &kind
         {
+            if self.function.packed_place(*operand).is_some() {
+                self.context.error(
+                    "E-BITFIELD-BORROW",
+                    "bitfield members have no separate address",
+                    span,
+                );
+                return self.add_expr(H::Error, TyId::ERROR, span);
+            }
             self.check_reference_alignment(*operand, span);
         }
         if let H::Field { base, .. } = &kind {
@@ -532,7 +541,13 @@ impl<'a, 'b> Body<'a, 'b> {
             StmtKind::Assign { target, op, value } => {
                 let target = self.place_expression(*target);
                 let ty = self.ty(target);
-                let value = self.expression(*value, Some(ty));
+                let source_value = *value;
+                let value = self.expression(source_value, Some(ty));
+                if op.is_none()
+                    && let Some((_, range)) = self.function.packed_place(target)
+                {
+                    self.check_packed_constant(source_value, value, range);
+                }
                 if op.is_some_and(|op| !self.valid_operator(op, ty)) && ty != TyId::ERROR {
                     self.context.error(
                         "E-TYPE-OPERATOR",
@@ -1136,6 +1151,12 @@ impl<'a, 'b> Body<'a, 'b> {
                     } => Some((*definition, arguments.clone())),
                     _ => None,
                 };
+                if let Some((definition, _)) = &nominal
+                    && let Some(record) = self.context.record_indices[definition.0 as usize]
+                    && let Some((kind, ty)) = self.packed_member(record, base, *name)
+                {
+                    return self.add_expr(kind, ty, source.span);
+                }
                 let field = nominal
                     .as_ref()
                     .and_then(|(definition, _)| {
@@ -1364,6 +1385,7 @@ impl<'a, 'b> Body<'a, 'b> {
         match self.expr(id).kind {
             H::Local(local) => self.function.locals[local].mutable,
             H::Group(inner) => self.mutable_place(inner),
+            H::PackedField { storage, .. } => self.mutable_place(storage),
             H::Field { base, .. } | H::Index { base, .. } => match self.type_kind(self.ty(base)) {
                 Ty::Reference { mutable, .. } => *mutable,
                 _ => self.mutable_place(base),

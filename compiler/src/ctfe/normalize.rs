@@ -71,6 +71,19 @@ pub fn normalize_type_constants(
     normalize_with_active(program, ty, limits, HashSet::new())
 }
 
+pub(crate) fn normalize_projection(
+    program: &mut hir::Program,
+    ty: TyId,
+    limits: Limits,
+) -> Result<TyId, Error> {
+    if matches!(program.types.get(ty), Ty::Named { definition, .. }
+        if program.associated.members.contains_key(definition))
+    {
+        return normalize_type_constants(program, ty, limits);
+    }
+    Ok(ty)
+}
+
 pub fn check_associated_cycle(
     program: &mut hir::Program,
     member: hir::DefId,

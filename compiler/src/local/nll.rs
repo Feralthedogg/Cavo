@@ -303,6 +303,9 @@ impl Walker<'_> {
                 compound,
                 ..
             } => {
+                let packed = self.function.packed_place(target);
+                let target = packed.map_or(target, |(word, _)| word);
+                let compound = compound || packed.is_some();
                 if let Some((place, true)) = self.places.direct(self.function, self.program, target)
                     && !compound
                 {
@@ -346,6 +349,8 @@ impl Walker<'_> {
             H::Group(inner)
             | H::CoerceArrayToSlice(inner)
             | H::CoercePointerConst(inner)
+            | H::PackedField { storage: inner, .. }
+            | H::PackBits { value: inner, .. }
             | H::IntegerCast(inner)
             | H::Old(inner) => self.expr(*inner, live)?,
             H::Unary {
