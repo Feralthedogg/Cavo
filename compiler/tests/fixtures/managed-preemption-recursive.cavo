@@ -8,23 +8,23 @@ Sample nested(fn(&atomic::Atomic<usize>, &atomic::Atomic<bool>) -> Sample run,
 
 Sample alternate(&atomic::Atomic<usize> progress, &atomic::Atomic<bool> release) {
     auto value = preemption_kernel(progress, release);
-    value.frame_ok = false;
+    value.total += 5;
     return move value;
 }
 
-Sample stage(&atomic::Atomic<usize> progress, &atomic::Atomic<bool> release) {
-    auto kernel = if (progress.load(atomic::Ordering::Acquire) == 0) { preemption_kernel } else { alternate };
+Sample stage(&atomic::Atomic<usize> progress, &atomic::Atomic<bool> release, bool alternate_target) {
+    auto kernel = if (alternate_target) { alternate } else { preemption_kernel };
     auto value = nested(kernel, 4, progress, release);
     value.total -= 10;
     return move value;
 }
 
-i32 main() {
+i32 verify(bool alternate_target) {
     auto progress = atomic::Atomic::<usize>::new(0);
     auto release = atomic::Atomic::<bool>::new(false);
     i32 status = 85;
     scope {
-        match (spawn stage(&progress, &release)) {
+        match (spawn stage(&progress, &release, alternate_target)) {
             .Ok(task) => {
                 // On one processor the child must start, publish progress and
                 // give the processor back before this task can release it.
@@ -34,7 +34,11 @@ i32 main() {
                 }
                 release.store(true, atomic::Ordering::Release);
                 match (task.join()) {
-                    .Ok(value) => { status = check_sample(seen, &value); },
+                    .Ok(value) => {
+                        auto sample = move value;
+                        if (alternate_target) { sample.total -= 5; }
+                        status = check_sample(seen, &sample);
+                    },
                     _ => { status = 86; }
                 };
             },
@@ -42,4 +46,10 @@ i32 main() {
         }
     }
     return status;
+}
+
+i32 main() {
+    i32 first = verify(false);
+    if (first != 42) { return first; }
+    return verify(true);
 }

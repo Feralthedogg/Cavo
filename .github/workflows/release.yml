@@ -67,9 +67,6 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
-            mingw-w64-ucrt-x86_64-clang
-            mingw-w64-ucrt-x86_64-lld
-            mingw-w64-ucrt-x86_64-llvm
             mingw-w64-ucrt-x86_64-python
       - name: Build the Windows release compiler and SDK
         if: runner.os == 'Windows'

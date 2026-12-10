@@ -40,24 +40,44 @@ fn native_capture_and_restore_of_a_recursive_cpu_task() {
             return;
         };
         let mut recursive = String::new();
+        let mut alternate = String::new();
         let (artifact, kernel) = poll_free_kernel(&image, &source, |ir, program, compilation| {
             recursive = fixture_symbol(program, compilation, "nested");
+            alternate = fixture_symbol(program, compilation, "alternate");
             preserve_recursive_frame(ir, &recursive);
+            preserve_recursive_frame(ir, &alternate);
         });
         let executable = image.qualify(&artifact, &preemption_host());
         check_kernel(&image, &kernel);
-        let ir = std::fs::read_to_string(image.scratch.file("optimized.ll")).unwrap();
-        let managed = format!("{recursive}.llam.body");
-        let body = function_body(&ir, &managed)
-            .or_else(|| function_body(&ir, &recursive))
-            .expect("recursive frame survives optimization");
-        let calls = |function: &str| {
-            body.lines()
-                .any(|line| line.contains("call ") && line.contains(&format!("@{function}(")))
-        };
-        assert!(calls(&recursive) || calls(&managed), "{body}");
-        verify_capture_trials(&image, &executable, 1, 3);
+        check_recursive_call_sites(&image, &recursive, [&kernel, &alternate]);
+        verify_capture_trials(&image, &executable, 2, 3);
     }
+}
+
+fn check_recursive_call_sites(image: &Image, recursive: &str, targets: [&str; 2]) {
+    let ir = std::fs::read_to_string(image.scratch.file("optimized.ll")).unwrap();
+    let managed = format!("{recursive}.llam.body");
+    let body = function_body(&ir, &managed)
+        .or_else(|| function_body(&ir, recursive))
+        .expect("recursive frame survives optimization");
+    let calls = |function: &str| {
+        body.lines()
+            .any(|line| line.contains("call ") && line.contains(&format!("@{function}(")))
+    };
+    assert!(calls(recursive) || calls(&managed), "{body}");
+
+    // The managed producer qualifies a closed function-pointer set as guarded
+    // direct calls. Both runtime choices must survive O2 in the same frame.
+    for target in targets {
+        assert!(
+            calls(target) || calls(&format!("{target}.llam.body")),
+            "missing function-pointer target {target}: {body}"
+        );
+    }
+    assert!(
+        body.contains("icmp eq ptr"),
+        "missing guarded dispatch: {body}"
+    );
 }
 
 fn preserve_recursive_frame(ir: &mut String, name: &str) {
@@ -419,13 +439,7 @@ fn check_poll_free_ir(body: &str) {
 
 fn check_kernel_frame(image: &Image, kernel: &str) {
     let mir = std::fs::read_to_string(image.scratch.file("program.mir")).unwrap();
-    let machine = mir
-        .split("\n---\n")
-        .find(|doc| {
-            doc.lines()
-                .any(|line| line.strip_prefix("name:").map(str::trim) == Some(kernel))
-        })
-        .expect("allocated kernel machine body");
+    let machine = machine_function(&mir, kernel).expect("allocated kernel machine body");
     let frame: usize = machine
         .lines()
         .find_map(|line| line.trim().strip_prefix("stackSize:").map(str::trim))
@@ -436,11 +450,13 @@ fn check_kernel_frame(image: &Image, kernel: &str) {
         .split("type: spill-slot,")
         .skip(1)
         .filter(|record| {
+            // LLVM's compact form omits the empty callee-saved register.
             record
                 .split_once('}')
                 .unwrap()
                 .0
-                .contains("callee-saved-register: ''")
+                .split_once("callee-saved-register:")
+                .is_none_or(|(_, register)| register.trim_start().starts_with("''"))
         })
         .count();
     let optimization = image.compiler.options.optimization;
@@ -453,6 +469,13 @@ fn check_kernel_frame(image: &Image, kernel: &str) {
     }
     assert!(machine.contains("FADDDrr") || machine.contains("ADDSDrr"));
     eprintln!("{optimization:?}: {frame} frame bytes, {spills} allocator spill slots");
+}
+
+fn machine_function<'a>(mir: &'a str, function: &str) -> Option<&'a str> {
+    mir.split("\n---\n").find(|doc| {
+        doc.lines()
+            .any(|line| line.strip_prefix("name:").map(str::trim) == Some(function))
+    })
 }
 
 fn preemption_host() -> String {

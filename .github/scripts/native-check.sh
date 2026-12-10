@@ -77,7 +77,7 @@ prepare_intel_macos_llvm() (
     printf '%s  %s\n' c98bbef08a2b4c2613cd50e9aa9ae7b69b1fe6c16b2c40373bc0ab6116fdf78a "$archive" | shasum -a 256 --check
     tar -xJf "$archive" -C "$work/source" --strip-components=1 \
         llvm-project-23.1.2.src/llvm llvm-project-23.1.2.src/clang \
-        llvm-project-23.1.2.src/cmake llvm-project-23.1.2.src/third-party
+        llvm-project-23.1.2.src/cmake llvm-project-23.1.2.src/third-party llvm-project-23.1.2.src/libc
     # The Intel plugin imports the same shared LLVM ABI as the arm64 SDK.
     cmake -S "$work/source/llvm" -B "$work/build" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_PROJECTS=clang \
@@ -359,6 +359,32 @@ check_link_optimization() {
         cargo test --workspace --locked --offline --test native_cli managed_link_optimizations_keep_qualified_images
 }
 
+prepare_windows_llvm() (
+    if [[ -x /ucrt64/bin/llvm-config.exe && $(/ucrt64/bin/llvm-config.exe --version) == 23.1.6 ]]; then
+        return
+    fi
+    if [[ ${GITHUB_ACTIONS:-} != true ]]; then
+        printf '%s\n' 'Install matching UCRT64 LLVM and Clang 23.1.6 packages.' >&2
+        return 1
+    fi
+    local staging package package_file
+    local -a archives=()
+    mkdir -p -- "$root/target/cavo-ci"
+    staging=$(mktemp -d "$root/target/cavo-ci/ucrt-llvm.XXXXXX")
+    trap 'for package_file in "${archives[@]}"; do rm -f -- "$package_file" "$package_file.sig"; done; rmdir -- "$staging"' EXIT
+    # All six packages come from the same split package build.
+    for package in clang clang-libs lld llvm llvm-libs llvm-tools; do
+        package_file="mingw-w64-ucrt-x86_64-$package-23.1.6-1-any.pkg.tar.zst"
+        archives+=("$staging/$package_file")
+        curl --fail --location --retry 3 "https://repo.msys2.org/mingw/ucrt64/$package_file" \
+            --output "$staging/$package_file"
+        curl --fail --location --retry 3 "https://repo.msys2.org/mingw/ucrt64/$package_file.sig" \
+            --output "$staging/$package_file.sig"
+        pacman-key --verify "$staging/$package_file.sig" "$staging/$package_file"
+    done
+    pacman -U --noconfirm "${archives[@]}"
+)
+
 prepare_windows() {
     local profile=${1:-debug}
     local -a cargo_args=(--workspace --locked --offline)
@@ -368,6 +394,7 @@ prepare_windows() {
     local source="$root/target/cavo-ci/llam" build="$root/target/cavo-ci/llam-build"
     [[ $(git -C "$source" rev-parse HEAD) == 9f285eb35a9dde063dd036d26e4eea7e0afd53e2 ]]
     local sdk
+    prepare_windows_llvm
     CAVO_LLVM_BIN=$(cygpath -am /ucrt64/bin)
     export CAVO_LLVM_BIN
     [[ $("$CAVO_LLVM_BIN/llvm-config.exe" --version) == 23.1.6 ]]
