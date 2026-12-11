@@ -25,7 +25,6 @@ pub(crate) use doctor::diagnose_with_selector;
 pub use doctor::{Doctor, diagnose};
 
 use crate::{codegen, mono, source::Span, symbol::Interner};
-pub(crate) use sdk::PUBLISHED_SDK_DIRECTORY;
 pub use sdk::prepare as prepare_sdk;
 pub(crate) use sdk::prepare_archive as prepare_sdk_archive;
 pub(crate) use sdk::prepare_with_sanitizers as prepare_sdk_with_sanitizers;
@@ -565,10 +564,10 @@ impl Compiler {
                 "native schedules require a managed SDK",
             )
         })?;
-        if sdk.pin == sdk::Pin::Published {
+        if sdk.pin == sdk::Pin::Legacy {
             return Err(failure(
                 "E-SCHEDULE-PROFILE",
-                "native schedules require the candidate SDK",
+                format!("native schedules require LLAM {LLAM_RELEASE} (ABI {LLAM_PUBLIC_ABI})"),
             ));
         }
         self.tools

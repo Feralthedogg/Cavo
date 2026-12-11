@@ -41,6 +41,7 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install 1.95.0 --profile minimal
       - name: Checkout pinned LLAM source
+        if: runner.os == 'Windows'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         env:
           GIT_CONFIG_COUNT: "1"
@@ -48,7 +49,7 @@ jobs:
           GIT_CONFIG_VALUE_0: "false"
         with:
           repository: Feralthedogg/LLAM
-          ref: cdc98ddef8631e0a959cd6cd074b3ae39c37889b # 3.1.1 candidate / ABI 2.8
+          ref: ecfed74d0d00b8448f8b0fd57a1941915f205b57 # v3.1.1 / ABI 2.8
           path: target/cavo-ci/llam
           persist-credentials: false
       - name: Build the release compiler and prepare the pinned SDK

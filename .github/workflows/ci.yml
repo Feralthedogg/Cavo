@@ -93,7 +93,7 @@ jobs:
           GIT_CONFIG_VALUE_0: "false"
         with:
           repository: Feralthedogg/LLAM
-          ref: cdc98ddef8631e0a959cd6cd074b3ae39c37889b # 3.1.1 candidate / ABI 2.8
+          ref: ecfed74d0d00b8448f8b0fd57a1941915f205b57 # v3.1.1 / ABI 2.8
           path: target/cavo-ci/llam
           persist-credentials: false
           clean: false
@@ -110,6 +110,7 @@ jobs:
         shell: bash
         run: bash .github/scripts/native-check.sh prepare
       - name: Qualify the published LLAM SDK
+        id: published-sdk
         if: runner.os != 'Windows'
         shell: bash
         run: bash .github/scripts/native-check.sh check-release-sdk
@@ -118,11 +119,11 @@ jobs:
         shell: bash
         run: bash .github/scripts/native-check.sh check-runtime
       - name: Run the complete debug profile with the managed runtime
-        if: ${{ !cancelled() && steps.native-sdk.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.published-sdk.outcome == 'success' }}
         shell: bash
         run: bash .github/scripts/native-check.sh check-compiler-debug
       - name: Run the complete release profile with the managed runtime
-        if: ${{ !cancelled() && steps.native-sdk.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.published-sdk.outcome == 'success' }}
         shell: bash
         run: bash .github/scripts/native-check.sh check-compiler-release
       - name: Test Cavo under ASan and TSan on LLAM fibers
@@ -130,7 +131,7 @@ jobs:
         shell: bash
         run: bash .github/scripts/native-check.sh check-sanitizers
       - name: Qualify full and ThinLTO and safe link folding
-        if: ${{ !cancelled() && runner.os == 'Linux' && steps.native-sdk.outcome == 'success' }}
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.published-sdk.outcome == 'success' }}
         shell: bash
         run: bash .github/scripts/native-check.sh check-link-optimization
       - name: Install the UCRT64 LLVM toolchain

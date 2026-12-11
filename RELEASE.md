@@ -1,7 +1,8 @@
 # Install the Cavo 0.1 release candidate
 
-The candidate includes `cavoite`, the pinned LLAM 3.1.1 candidate SDK, and prebuilt
-standard library interfaces and objects. Choose the archive for your system.
+The `v0.1.0-rc.3` archives include `cavoite`, the LLAM SDK built from candidate
+commit `cdc98dde`, and prebuilt standard library interfaces and objects.
+Choose the archive for your system.
 
 | Packaging environment | Archive |
 | --- | --- |
@@ -36,6 +37,13 @@ On Linux, `sha256sum -c -` can replace `shasum -a 256 -c -`. The launcher
 selects the bundled SDK. If your LLVM installation or system SDK changes,
 run `cavoite sdk --prebuild-std -o /absolute/path/to/extracted/sdk` to
 regenerate the standard library cache for that toolchain.
+
+## Building the current source
+
+The current source pins the official LLAM 3.1.1 release at `ecfed74d` (ABI 2.8).
+On Linux and macOS, import the matching archive with `cavoite sdk --llam-archive FILE`.
+On Windows UCRT64, build the SDK from the same tagged source with LLVM 23.1.6.
+[LLAM 3.1.1 downloads](https://github.com/Feralthedogg/LLAM/releases/tag/v3.1.1)
 
 ## Windows
 

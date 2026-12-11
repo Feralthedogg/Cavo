@@ -7,8 +7,9 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 cd -- "$root"
 export CARGO_INCREMENTAL=0 CAVO_NATIVE_REQUIRED=1 CAVO_MANAGED_REQUIRED=1
 export PYTHONDONTWRITEBYTECODE=1
-llam_revision=cdc98ddef8631e0a959cd6cd074b3ae39c37889b
-llam_sdk=llam-3.1.1-cdc98dde
+llam_version=3.1.1
+llam_revision=ecfed74d0d00b8448f8b0fd57a1941915f205b57
+llam_sdk=llam-3.1.1-ecfed74d
 
 fetch_bottle() {
     local name=$1 digest=$2 destination=$3 token
@@ -143,11 +144,6 @@ prepare_llvm() {
 }
 
 prepare_sdk() {
-    local profile=${1:-debug}
-    local -a cargo_args=(--workspace --locked --offline)
-    if [[ $profile == release ]]; then
-        cargo_args+=(--release)
-    fi
     local source="$root/target/cavo-ci/llam" build="$root/target/cavo-ci/llam-build"
     [[ $(git -C "$source" rev-parse HEAD) == "$llam_revision" ]]
     cmake -S "$source" -B "$build" -G Ninja \
@@ -159,12 +155,9 @@ prepare_sdk() {
         -DLLAM_MANAGED_TOOLING=required -DLLAM_PREEMPT_TOOLING=off \
         -DLLAM_EXPERIMENTAL_ASYNC_PREEMPT=ON
     cmake --build "$build" --target llam_runtime llam_runtime_shared llam_managed_pass llam_managed_verify --parallel 4
-    cargo build "${cargo_args[@]}"
+    cargo build --workspace --locked --offline
     local sdk="$root/target/cavo-native-sdk/$llam_sdk"
-    "target/$profile/cavoite" sdk --llam-source "$source" --llam-build "$build" -o "$sdk"
-    if [[ $profile == debug ]]; then
-        target/debug/cavoite sdk --prebuild-std -o "$sdk"
-    fi
+    target/debug/cavoite sdk --llam-source "$source" --llam-build "$build" -o "$sdk"
     use_sdk "$sdk"
 }
 
@@ -177,35 +170,41 @@ use_sdk() {
 }
 
 prepare_published_sdk() (
-    local compiler=$1 sdk=$2 asset download platform
+    local compiler=$1 sdk=$2 asset download platform target
     platform=$(uname -s)-$(uname -m)
     case "$platform" in
-        Linux-x86_64) asset=llam-3.1.0-linux-x86_64.tar.xz ;;
-        Linux-aarch64) asset=llam-3.1.0-linux-aarch64.tar.xz ;;
-        Darwin-x86_64) asset=llam-3.1.0-macos-x86_64.tar.xz ;;
-        Darwin-arm64) asset=llam-3.1.0-macos-aarch64.tar.xz ;;
-        *) printf 'No pinned LLAM 3.1.0 release SDK for %s\n' "$platform" >&2; return 1 ;;
+        Linux-x86_64) target=linux-x86_64 ;;
+        Linux-aarch64) target=linux-aarch64 ;;
+        Darwin-x86_64) target=macos-x86_64 ;;
+        Darwin-arm64) target=macos-aarch64 ;;
+        *) printf 'No pinned LLAM %s release SDK for %s\n' "$llam_version" "$platform" >&2; return 1 ;;
     esac
+    asset="llam-$llam_version-$target.tar.xz"
     mkdir -p -- "$root/target/cavo-ci"
     download=$(mktemp -d "$root/target/cavo-ci/llam-download.XXXXXX")
     trap 'rm -f -- "$download/$asset"; rmdir -- "$download"' EXIT
     curl --fail --location --retry 3 --silent --show-error \
-        "https://github.com/Feralthedogg/LLAM/releases/download/v3.1.0/$asset" --output "$download/$asset"
+        "https://github.com/Feralthedogg/LLAM/releases/download/v$llam_version/$asset" --output "$download/$asset"
     "$compiler" sdk --llam-archive "$download/$asset" -o "$sdk"
 )
 
 prepare_release() {
     prepare_llvm
-    prepare_sdk release
+    cargo build --workspace --release --locked --offline
+    local sdk="$root/target/cavo-native-sdk/$llam_sdk"
+    prepare_published_sdk target/release/cavoite "$sdk"
+    use_sdk "$sdk"
 }
 
 check_release_sdk() {
     local sdk="$root/target/cavo-ci/llam-release-sdk"
     prepare_published_sdk target/debug/cavoite "$sdk"
+    target/debug/cavoite sdk --prebuild-std -o "$sdk"
     CAVO_LLAM_SDK="$sdk" smoke
     CAVO_LLAM_SDK="$sdk" CAVO_SHARED_LIBRARY_SDK="$sdk" \
         python3 -B "$root/.github/scripts/bounded.py" --seconds 180 -- \
         cargo test --workspace --locked --offline --test c_abi managed_shared_library_exports_qualified_c_functions
+    use_sdk "$sdk"
 }
 
 smoke() {

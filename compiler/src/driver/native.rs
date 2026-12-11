@@ -664,34 +664,19 @@ fn prepare(
     output: &mut dyn Write,
     error: &mut dyn Write,
 ) -> io::Result<u8> {
-    let prebuild_only = options.native.source.is_none() && options.native.archive.is_none();
-    let destination = options
-        .native
-        .output
-        .clone()
-        .or_else(|| {
-            prebuild_only
-                .then(|| std::env::var_os("CAVO_LLAM_SDK").map(PathBuf::from))
-                .flatten()
-        })
-        .unwrap_or_else(|| {
-            if prebuild_only {
-                backend::default_sdk_path(Some(root))
-            } else {
-                root.join("target/cavo-native-sdk")
-                    .join(if options.native.archive.is_some() {
-                        backend::PUBLISHED_SDK_DIRECTORY
-                    } else {
-                        backend::LLAM_SDK_DIRECTORY
-                    })
-            }
-        });
-    if let Some(prepared) = prepare_sdk_files(&options.native, &destination) {
-        if let Err(problem) = prepared {
-            return report(problem, None, error);
+    let destination = match prepare_sdk_files(&options.native, root) {
+        Ok(Some(destination)) => {
+            writeln!(output, "prepared LLAM SDK: {}", destination.display())?;
+            destination
         }
-        writeln!(output, "prepared LLAM SDK: {}", destination.display())?;
-    }
+        Ok(None) => options
+            .native
+            .output
+            .clone()
+            .or_else(|| std::env::var_os("CAVO_LLAM_SDK").map(PathBuf::from))
+            .unwrap_or_else(|| backend::default_sdk_path(Some(root))),
+        Err(problem) => return report(problem, None, error),
+    };
     if options.native.prebuild_std {
         let settings = backend::Options {
             llam_sdk: Some(destination.clone()),
@@ -715,12 +700,20 @@ fn prepare(
 
 fn prepare_sdk_files(
     native: &options::Native,
-    destination: &Path,
-) -> Option<Result<(), backend::Error>> {
+    root: &Path,
+) -> Result<Option<PathBuf>, backend::Error> {
+    let sdk_directory = root.join("target/cavo-native-sdk");
     if let Some(archive) = native.archive.as_deref() {
-        return Some(backend::prepare_sdk_archive(archive, destination));
+        return backend::prepare_sdk_archive(archive, &sdk_directory, native.output.as_deref())
+            .map(Some);
     }
-    let (source, build) = (native.source.as_deref()?, native.build.as_deref()?);
+    let (Some(source), Some(build)) = (native.source.as_deref(), native.build.as_deref()) else {
+        return Ok(None);
+    };
+    let destination = native
+        .output
+        .clone()
+        .unwrap_or_else(|| sdk_directory.join(backend::LLAM_SDK_DIRECTORY));
     let sanitizers = [
         (backend::Sanitizer::Address, native.address_build.as_deref()),
         (backend::Sanitizer::Thread, native.thread_build.as_deref()),
@@ -728,12 +721,8 @@ fn prepare_sdk_files(
     .into_iter()
     .filter_map(|(kind, path)| path.map(|path| (kind, path)))
     .collect::<Vec<_>>();
-    Some(backend::prepare_sdk_with_sanitizers(
-        source,
-        build,
-        destination,
-        &sanitizers,
-    ))
+    backend::prepare_sdk_with_sanitizers(source, build, &destination, &sanitizers)?;
+    Ok(Some(destination))
 }
 
 fn doctor(

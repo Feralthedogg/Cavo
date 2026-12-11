@@ -11,9 +11,9 @@ pub(crate) use release::prepare as prepare_archive;
 
 pub const LLAM_RELEASE: &str = "3.1.1";
 pub const LLAM_PUBLIC_ABI: &str = "2.8";
-pub const LLAM_SDK_DIRECTORY: &str = "llam-3.1.1-cdc98dde";
-pub(crate) const PUBLISHED_SDK_DIRECTORY: &str = "llam-3.1.0-9f285eb3";
-pub const LLAM_REVISION: &str = "cdc98ddef8631e0a959cd6cd074b3ae39c37889b";
+pub const LLAM_SDK_DIRECTORY: &str = "llam-3.1.1-ecfed74d";
+const LEGACY_SDK_DIRECTORY: &str = "llam-3.1.0-9f285eb3";
+pub const LLAM_REVISION: &str = "ecfed74d0d00b8448f8b0fd57a1941915f205b57";
 /// Usable bytes of `LLAM_STACK_CLASS_DEFAULT` at [`LLAM_REVISION`], excluding
 /// the guard page (`llam_stack_bytes` in src/core/context/stack_sample.c).
 /// Cavo spawns every task, including the root task, with the default class.
@@ -44,7 +44,7 @@ const SOURCE_FILES: [(&str, &str, &str); 7] = [
     (
         "include/llam/runtime.h",
         "include/llam/runtime.h",
-        "sha256:f319f92cfafec34983c3e7ab476b6bff1e1f6c36e6fcf0cb6615725e81ab8047",
+        "sha256:2f87c4eabfe21919de2e0317552158f9770c5639ec1975a8d3d81c789cf85a93",
     ),
     (
         "include/llam/managed.h",
@@ -121,14 +121,21 @@ pub(super) struct Sdk {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pin {
     Current,
-    Published,
+    Legacy,
 }
 
 impl Pin {
     pub const fn version(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Current => (LLAM_RELEASE, LLAM_REVISION, LLAM_PUBLIC_ABI),
-            Self::Published => ("3.1.0", "9f285eb35a9dde063dd036d26e4eea7e0afd53e2", "2.7"),
+            Self::Legacy => ("3.1.0", "9f285eb35a9dde063dd036d26e4eea7e0afd53e2", "2.7"),
+        }
+    }
+
+    const fn directory(self) -> &'static str {
+        match self {
+            Self::Current => LLAM_SDK_DIRECTORY,
+            Self::Legacy => LEGACY_SDK_DIRECTORY,
         }
     }
 
@@ -136,16 +143,16 @@ impl Pin {
         // LLAM metadata_v2.h limits the linked section separately as of 3.1.1.
         match self {
             Self::Current => 32 * 1024 * 1024,
-            Self::Published => 8 * 1024 * 1024,
+            Self::Legacy => 8 * 1024 * 1024,
         }
     }
 
     fn source_digest(self, path: &str, current: &'static str) -> &'static str {
         match (self, path) {
-            (Self::Published, "include/llam/runtime.h") => {
+            (Self::Legacy, "include/llam/runtime.h") => {
                 "sha256:c993ef6e1da10f75014166d63a9accb6ceb19be97114d1edf7dea1be4e97cdc9"
             }
-            (Self::Published, "libexec/llam/managed_verify.py") => {
+            (Self::Legacy, "libexec/llam/managed_verify.py") => {
                 "sha256:cb466f9cd99f9a1471c81d17886e9d64a1fe1f1551f06ccdf1eb8b5534b333b7"
             }
             _ => current,
@@ -163,7 +170,7 @@ impl Pin {
         {
             return None;
         }
-        [Self::Current, Self::Published].into_iter().find(|pin| {
+        [Self::Current, Self::Legacy].into_iter().find(|pin| {
             let (version, commit, _) = pin.version();
             release == version && revision == commit
         })
@@ -186,7 +193,7 @@ pub fn default_sdk_path(project: Option<&Path>) -> PathBuf {
         return current;
     }
     executable_sdk_path()
-        .or_else(|| find(PUBLISHED_SDK_DIRECTORY))
+        .or_else(|| find(LEGACY_SDK_DIRECTORY))
         .unwrap_or_else(|| {
             project
                 .unwrap_or(Path::new(""))
