@@ -7,8 +7,8 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 cd -- "$root"
 export CARGO_INCREMENTAL=0 CAVO_NATIVE_REQUIRED=1 CAVO_MANAGED_REQUIRED=1
 export PYTHONDONTWRITEBYTECODE=1
-llam_revision=b57dd8f9fd6ad1bcf99b9be23b670fc3f78ae35a
-llam_sdk=llam-3.1.1-b57dd8f9
+llam_revision=63291a6380c31d2a6bd470c00f49d6cfaac66f7b
+llam_sdk=llam-3.1.1-63291a63
 
 fetch_bottle() {
     local name=$1 digest=$2 destination=$3 token
@@ -83,7 +83,9 @@ prepare_intel_macos_llvm() (
     # The Intel plugin imports the same shared LLVM ABI as the arm64 SDK.
     cmake -S "$work/source/llvm" -B "$work/build" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_PROJECTS=clang \
+        '-DCMAKE_C_FLAGS_RELEASE=-O1 -DNDEBUG' '-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG' \
         -DLLVM_TARGETS_TO_BUILD=X86 -DLLVM_BUILD_LLVM_DYLIB=ON -DLLVM_LINK_LLVM_DYLIB=ON \
+        -DCLANG_ENABLE_STATIC_ANALYZER=OFF -DCLANG_ENABLE_ARCMT=OFF \
         -DLLVM_INCLUDE_TESTS=OFF -DCLANG_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF \
         -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_LIBXML2=OFF
     cmake --build "$work/build" --parallel 4 --target \
@@ -442,9 +444,10 @@ check_windows_preemption() {
     local build="$root/target/cavo-ci/llam-build"
     cmake --build "$build" --parallel 4 --target \
         test_windows_async_scheduler_oracle test_windows_async_public_oracle
-    "$build/test_windows_async_scheduler_oracle.exe"
-    LLAM_ASYNC_PUBLIC_MODE=valid "$build/test_windows_async_public_oracle.exe"
-    LLAM_ASYNC_PUBLIC_MODE=negatives "$build/test_windows_async_public_oracle.exe"
+    # The legacy oracle declares a skip on processors outside its XSTATE profile.
+    # The production LLAM image tests below still require real capture and restore.
+    ctest --test-dir "$build" --output-on-failure --no-tests=error --verbose \
+        -R '^test_windows_async_(scheduler_oracle|public_(valid|negatives))$'
     cargo test --workspace --locked --offline --lib native_capture_and_restore_of_ -- --test-threads=1
     cargo test --workspace --locked --offline --lib real_native_thread_is_shared_by_parent_and_local_child_across_park
 }
