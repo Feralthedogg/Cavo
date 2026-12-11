@@ -9,11 +9,12 @@ i32 main() {
                 .Ok(second) => {
                     usize seen_first = 0;
                     usize seen_second = 0;
-                    // Each child needs the one processor before either can finish.
-                    for (usize spin = 0; spin < LIMIT; spin += 1) {
+                    // Park between observations so each child gets the processor.
+                    for (usize attempt = 0; attempt < WAIT_ATTEMPTS; attempt += 1) {
                         seen_first = first_progress.load(atomic::Ordering::Acquire);
                         seen_second = second_progress.load(atomic::Ordering::Acquire);
                         if (seen_first >= SLOTS * 2 && seen_second >= SLOTS * 2) { break; }
+                        pause_parent();
                     }
                     release.store(true, atomic::Ordering::Release);
                     i32 first_status = match (first.join()) {

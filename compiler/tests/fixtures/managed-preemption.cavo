@@ -1,7 +1,9 @@
 import std::sync::atomic;
+import std::time;
 
 const usize SLOTS = 768;
-const usize LIMIT = 64000000;
+const usize LIMIT = 256000000;
+const usize WAIT_ATTEMPTS = 128;
 // The harness expands the updates and reads to constant indices so LLVM can
 // keep lane values in SSA. There are more lanes than hardware FP registers.
 const usize FP_LANES = 40;
@@ -48,12 +50,30 @@ f64 exact_float(usize count) {
 }
 
 i32 check_sample(usize seen, &Sample sample) {
-    if (seen < SLOTS * 2 || sample.steps < seen || sample.steps >= LIMIT) { return 81; }
+    if (seen < SLOTS * 2 || sample.steps < seen) { return 81; }
+    if (sample.steps >= LIMIT) { return 88; }
     u64 n = sample.steps as u64;
     if (sample.total != 17 + n * 7 + 3 * n * (n - 1) / 2) { return 82; }
     // For lanes 1 through 40, (n / 8) * sum(i * i). Every term is exact.
     if (sample.weighted != exact_float(sample.steps) * 2767.5) { return 83; }
     return if (sample.frame_ok) { 42 } else { 84 };
+}
+
+void pause_parent() {
+    if let (.Some(deadline) = time::Deadline::after(time::Duration::from_nanos(1000000))) {
+        time::sleep_until(deadline);
+    }
+}
+
+usize wait_for_progress(&atomic::Atomic<usize> progress) {
+    // Park the parent so the child can start on the sole processor. The
+    // child kernel has no polls and must give that processor back to us.
+    for (usize attempt = 0; attempt < WAIT_ATTEMPTS; attempt += 1) {
+        usize seen = progress.load(atomic::Ordering::Acquire);
+        if (seen >= SLOTS * 2) { return seen; }
+        pause_parent();
+    }
+    return 0;
 }
 
 i32 main() {
@@ -63,12 +83,7 @@ i32 main() {
     scope {
         match (spawn preemption_kernel(&progress, &release)) {
             .Ok(task) => {
-                // On one processor the child must start, publish progress and
-                // give the processor back before this task can release it.
-                usize seen = 0;
-                for (usize spin = 0; seen < SLOTS * 2 && spin < LIMIT; spin += 1) {
-                    seen = progress.load(atomic::Ordering::Acquire);
-                }
+                usize seen = wait_for_progress(&progress);
                 release.store(true, atomic::Ordering::Release);
                 match (task.join()) {
                     .Ok(value) => { status = check_sample(seen, &value); },

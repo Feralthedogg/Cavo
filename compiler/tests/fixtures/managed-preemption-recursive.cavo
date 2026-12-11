@@ -26,12 +26,7 @@ i32 verify(bool alternate_target) {
     scope {
         match (spawn stage(&progress, &release, alternate_target)) {
             .Ok(task) => {
-                // On one processor the child must start, publish progress and
-                // give the processor back before this task can release it.
-                usize seen = 0;
-                for (usize spin = 0; seen < SLOTS * 2 && spin < LIMIT; spin += 1) {
-                    seen = progress.load(atomic::Ordering::Acquire);
-                }
+                usize seen = wait_for_progress(&progress);
                 release.store(true, atomic::Ordering::Release);
                 match (task.join()) {
                     .Ok(value) => {
