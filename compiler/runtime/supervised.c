@@ -19,9 +19,6 @@
 #define CONTEXT_DEADLINE_OFFSET 16U
 #define CONTEXT_DOMAIN_OFFSET 24U
 
-extern void *cavo_rt_allocate(uint64_t count, uint64_t size, uint64_t alignment);
-extern void cavo_rt_free(void *pointer);
-
 static _Atomic(cavo_supervisor *) registry[MAX_CONTROLS];
 static _Atomic(uint32_t) sealed = 1;
 static _Atomic(uint64_t) creating;

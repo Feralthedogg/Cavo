@@ -1,3 +1,4 @@
+#include "../../runtime/cavo.h"
 #include "../../runtime/supervised.h"
 #include <assert.h>
 #include <stddef.h>
@@ -15,7 +16,6 @@ extern int32_t cavo_rt_supervised_drain_claim(cavo_supervisor *);
 extern void cavo_rt_supervised_drain_done(cavo_supervisor *,uint32_t);
 extern void *cavo_rt_supervised_handle_release(cavo_supervisor *);
 extern void *cavo_rt_supervised_obs_release(void *);
-_Noreturn void cavo_rt_abort(void){abort();}
 struct record{
     struct record *next;
     unsigned char pad[72];
@@ -58,7 +58,7 @@ static void test_reclaim_and_cap(void)
         assert(cavo_rt_supervised_handle_release(c)==NULL);
         assert(cavo_rt_supervised_obs_release(r)==c);
         free(r);
-        free(c);
+        cavo_rt_free(c);
     }
     /* Concurrent live cap of 1024 must still hold. */
     cavo_supervisor *live[1024];
@@ -69,7 +69,7 @@ static void test_reclaim_and_cap(void)
     assert(cavo_rt_supervised_create((void *)1,NULL)==NULL);
     cavo_supervisor *list=cavo_rt_supervised_seal();
     unsigned sealed_count=0;
-    while(list!=NULL){cavo_supervisor *next=list->next;free(list);list=next;sealed_count++;}
+    while(list!=NULL){cavo_supervisor *next=list->next;cavo_rt_free(list);list=next;sealed_count++;}
     assert(sealed_count==1024);
 }
 
@@ -126,7 +126,7 @@ static void test_create_concurrent_with_seal(void)
         unsigned int sealed = 0;
         while (list != NULL) {
             cavo_supervisor *next = list->next;
-            free(list);
+            cavo_rt_free(list);
             list = next;
             sealed++;
         }
@@ -152,7 +152,7 @@ int main(void)
     assert(cavo_rt_supervised_create((void *)1,NULL)==NULL);
     unsigned count=0;struct record *r=atomic_load(&c->records);
     while(r!=NULL){struct record *next=r->next;free(r);r=next;count++;}
-    assert(count==2000);free(c);
+    assert(count==2000);cavo_rt_free(c);
     test_reclaim_and_cap();
     test_create_concurrent_with_seal();
     return 0;
