@@ -93,7 +93,7 @@ jobs:
           GIT_CONFIG_VALUE_0: "false"
         with:
           repository: Feralthedogg/LLAM
-          ref: 2cff36f231f4350644e0fc5e738db500a9995363 # 3.1.1 candidate / ABI 2.8
+          ref: cdc98ddef8631e0a959cd6cd074b3ae39c37889b # 3.1.1 candidate / ABI 2.8
           path: target/cavo-ci/llam
           persist-credentials: false
           clean: false
@@ -154,6 +154,10 @@ jobs:
         if: ${{ !cancelled() && steps.windows-sdk.outcome == 'success' }}
         shell: msys2 {0}
         run: bash .github/scripts/native-check.sh check-windows-io
+      - name: Verify the legacy Win64 context on supported processors
+        if: ${{ !cancelled() && steps.windows-sdk.outcome == 'success' }}
+        shell: msys2 {0}
+        run: bash .github/scripts/native-check.sh check-windows-legacy-preemption
       - name: Verify Win64 asynchronous capture, restore and thread affinity
         if: ${{ !cancelled() && steps.windows-sdk.outcome == 'success' }}
         shell: msys2 {0}

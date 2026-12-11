@@ -60,7 +60,7 @@ i32 check_sample(usize seen, &Sample sample) {
 }
 
 void pause_parent() {
-    if let (.Some(deadline) = time::Deadline::after(time::Duration::from_nanos(1000000))) {
+    if let .Some(deadline) = time::Deadline::after(time::Duration::from_nanos(1000000)) {
         time::sleep_until(deadline);
     }
 }

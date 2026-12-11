@@ -2,7 +2,7 @@
 #include "supervised.h"
 #include <limits.h>
 #include <stddef.h>
-#include <stdlib.h>
+#include <string.h>
 #if defined(_WIN32)
 #include <windows.h>
 #else
@@ -18,6 +18,9 @@
 #define RECORD_DOMAIN_OFFSET 80U
 #define CONTEXT_DEADLINE_OFFSET 16U
 #define CONTEXT_DOMAIN_OFFSET 24U
+
+extern void *cavo_rt_allocate(uint64_t count, uint64_t size, uint64_t alignment);
+extern void cavo_rt_free(void *pointer);
 
 static _Atomic(cavo_supervisor *) registry[MAX_CONTROLS];
 static _Atomic(uint32_t) sealed = 1;
@@ -76,11 +79,13 @@ void *cavo_rt_supervised_create(void *group, void *executor)
         atomic_fetch_sub_explicit(&creating, 1, memory_order_release);
         return NULL;
     }
-    cavo_supervisor *c = calloc(1, sizeof *c);
+    /* The generated drain releases published controls through cavo_rt_free. */
+    cavo_supervisor *c = cavo_rt_allocate(1, sizeof *c, _Alignof(cavo_supervisor));
     if (c == NULL) {
         atomic_fetch_sub_explicit(&creating, 1, memory_order_release);
         return NULL;
     }
+    memset(c, 0, sizeof *c);
     c->group = group;
     c->executor = executor;
     c->slot_index = UINT32_MAX;
@@ -102,7 +107,7 @@ void *cavo_rt_supervised_create(void *group, void *executor)
             return c;
         }
     }
-    free(c);
+    cavo_rt_free(c);
     atomic_fetch_sub_explicit(&creating, 1, memory_order_release);
     return NULL;
 }

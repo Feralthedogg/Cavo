@@ -7,8 +7,8 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 cd -- "$root"
 export CARGO_INCREMENTAL=0 CAVO_NATIVE_REQUIRED=1 CAVO_MANAGED_REQUIRED=1
 export PYTHONDONTWRITEBYTECODE=1
-llam_revision=2cff36f231f4350644e0fc5e738db500a9995363
-llam_sdk=llam-3.1.1-2cff36f2
+llam_revision=cdc98ddef8631e0a959cd6cd074b3ae39c37889b
+llam_sdk=llam-3.1.1-cdc98dde
 
 fetch_bottle() {
     local name=$1 digest=$2 destination=$3 token
@@ -440,16 +440,18 @@ check_windows_io() {
     check_windows_adapters
 }
 
-check_windows_preemption() {
+check_windows_legacy_preemption() {
     local build="$root/target/cavo-ci/llam-build"
     cmake --build "$build" --parallel 4 --target \
         test_windows_async_scheduler_oracle test_windows_async_public_oracle
-    # The legacy oracle declares a skip on processors outside its XSTATE profile.
-    # The production LLAM image tests below still require real capture and restore.
     ctest --test-dir "$build" --output-on-failure --no-tests=error --verbose \
         -R '^test_windows_async_(scheduler_oracle|public_(valid|negatives))$'
+}
+
+check_windows_preemption() {
     cargo test --workspace --locked --offline --lib native_capture_and_restore_of_ -- --test-threads=1
     cargo test --workspace --locked --offline --lib real_native_thread_is_shared_by_parent_and_local_child_across_park
+    cargo test --workspace --locked --offline --test thread_executor native_ -- --test-threads=1
 }
 
 check_windows_https() (
@@ -503,11 +505,12 @@ case "${1:-}" in
     check-link-optimization) check_link_optimization ;;
     prepare-windows) prepare_windows ;;
     prepare-windows-release) prepare_windows release ;;
-    check-windows) prepare_windows; check_windows_io; check_windows_preemption; check_windows_https; check_windows_shared ;;
+    check-windows) prepare_windows; check_windows_io; check_windows_legacy_preemption; check_windows_preemption; check_windows_https; check_windows_shared ;;
     check-windows-io) check_windows_io ;;
+    check-windows-legacy-preemption) check_windows_legacy_preemption ;;
     check-windows-preemption) check_windows_preemption ;;
     check-windows-https) check_windows_https ;;
     check-windows-shared) check_windows_shared ;;
     smoke) smoke ;;
-    *) printf 'Usage: %s prepare|prepare-release|check-release-sdk|check|check-runtime|check-compiler|check-compiler-debug|check-compiler-release|check-arm64|check-sanitizers|check-link-optimization|prepare-windows|prepare-windows-release|check-windows|check-windows-io|check-windows-preemption|check-windows-https|check-windows-shared|smoke\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s prepare|prepare-release|check-release-sdk|check|check-runtime|check-compiler|check-compiler-debug|check-compiler-release|check-arm64|check-sanitizers|check-link-optimization|prepare-windows|prepare-windows-release|check-windows|check-windows-io|check-windows-legacy-preemption|check-windows-preemption|check-windows-https|check-windows-shared|smoke\n' "$0" >&2; exit 2 ;;
 esac
