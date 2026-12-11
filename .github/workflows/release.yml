@@ -48,7 +48,7 @@ jobs:
           GIT_CONFIG_VALUE_0: "false"
         with:
           repository: Feralthedogg/LLAM
-          ref: 63291a6380c31d2a6bd470c00f49d6cfaac66f7b # 3.1.1 candidate / ABI 2.8
+          ref: 2cff36f231f4350644e0fc5e738db500a9995363 # 3.1.1 candidate / ABI 2.8
           path: target/cavo-ci/llam
           persist-credentials: false
       - name: Build the release compiler and prepare the pinned SDK
