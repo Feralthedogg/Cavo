@@ -1,6 +1,7 @@
 #[path = "support/sync_native.rs"]
 mod support;
 use cavo_compiler::native::Optimization;
+use std::time::Duration;
 use support::{Image, accepts, rejects};
 const LOCAL: &str = r#"
 import std::task;
@@ -117,6 +118,7 @@ i32 main() {
 fn native_thread_executor_reclaims_retired_controls_beyond_concurrent_cap() {
     let image = Image::new();
     if image.build(EXECUTOR_RECLAIM, Optimization::O2) {
-        image.run();
+        // Each of the 1,100 rounds starts and joins a dedicated native thread.
+        image.run_with_timeout(Duration::from_secs(240));
     }
 }

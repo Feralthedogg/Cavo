@@ -103,8 +103,11 @@ impl Image {
         true
     }
     pub fn run(&self) {
+        self.run_with_timeout(Duration::from_secs(20));
+    }
+    pub fn run_with_timeout(&self, timeout: Duration) {
         let mut child = Command::new(self.program()).spawn().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + timeout;
         loop {
             if let Some(s) = child.try_wait().unwrap() {
                 assert_eq!(s.code(), Some(0));
@@ -113,7 +116,7 @@ impl Image {
             if Instant::now() >= deadline {
                 child.kill().unwrap();
                 child.wait().unwrap();
-                panic!("channel program hung");
+                panic!("native fixture exceeded the {timeout:?} deadline");
             }
             std::thread::sleep(Duration::from_millis(5));
         }

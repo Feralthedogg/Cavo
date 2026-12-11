@@ -82,6 +82,7 @@ jobs:
         if: matrix.os == 'macos-26-intel'
         shell: bash
         run: |
+          cargo test --workspace --release --locked --offline --lib --no-run
           CAVO_NATIVE_REQUIRED=1 CAVO_MANAGED_REQUIRED=1 \
             python3 -B .github/scripts/bounded.py --seconds 420 -- \
               cargo test --workspace --release --locked --offline --lib \
