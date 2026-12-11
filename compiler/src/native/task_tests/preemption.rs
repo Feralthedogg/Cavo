@@ -55,7 +55,7 @@ fn native_capture_and_restore_of_a_recursive_cpu_task() {
 }
 
 fn check_recursive_call_sites(image: &Image, recursive: &str, targets: [&str; 2]) {
-    let ir = std::fs::read_to_string(image.scratch.file("optimized.ll")).unwrap();
+    let ir = generated_text(image, "optimized.ll");
     let managed = format!("{recursive}.llam.body");
     let body = function_body(&ir, &managed)
         .or_else(|| function_body(&ir, recursive))
@@ -160,7 +160,7 @@ fn automatic_neon_reduction_preserves_the_managed_result() {
     let executable = image.qualify(&artifact, &fixture_host("", "", ""));
     let result = image.run_qualified(&executable, &[]);
     assert_eq!(result.status.code(), Some(42), "{result:?}");
-    let machine = std::fs::read_to_string(image.scratch.file("program.mir")).unwrap();
+    let machine = generated_text(&image, "program.mir");
     assert!(machine.contains("USHRv") && machine.contains("FADDv2f64"));
 }
 
@@ -243,13 +243,13 @@ fn native_capture_and_restore_of_explicit_simd_state() {
     let source = simd_pressure_fixture();
     let (artifact, kernel) = poll_free_kernel(&image, &source, inline_simd_fixture_operations);
     let executable = image.qualify(&artifact, &preemption_host());
-    let ir = std::fs::read_to_string(image.scratch.file("optimized.ll")).unwrap();
+    let ir = generated_text(&image, "optimized.ll");
     let managed = format!("{kernel}.llam.body");
     let body = function_body(&ir, &managed)
         .or_else(|| function_body(&ir, &kernel))
         .expect("qualified kernel");
     check_poll_free_ir(body);
-    let machine = std::fs::read_to_string(image.scratch.file("program.mir")).unwrap();
+    let machine = generated_text(&image, "program.mir");
     let body = machine
         .split("\n---\n")
         .find(|section| {
@@ -291,7 +291,7 @@ fn simd_pressure_fixture() -> String {
         writeln!(update, "        lanes{i} = simd::add(lanes{i}, simd::Vector::<f64, 2>::from_array([{first}.0 * 0.125, {second}.0 * 0.125]));").unwrap();
         writeln!(sum, "    auto pair{i} = lanes{i}.to_array();\n    weighted += pair{i}[0] * {first}.0;\n    weighted += pair{i}[1] * {second}.0;").unwrap();
     }
-    let source = format!("import std::simd;\n{SOURCE}");
+    let source = format!("import std::simd;\n{SOURCE}").replace("\r\n", "\n");
     let source = replace_once(
         &source,
         "    f64[FP_LANES] lanes = [0.0; FP_LANES];\n",
@@ -309,7 +309,8 @@ fn pressure_fixture() -> String {
         writeln!(updates, "        lanes[{i}] += {weight}.0 * 0.125;").unwrap();
         writeln!(sum, "    weighted += lanes[{i}] * {weight}.0;").unwrap();
     }
-    let source = replace_once(SOURCE, "        // Update FP lanes.\n", &updates);
+    let source = SOURCE.replace("\r\n", "\n");
+    let source = replace_once(&source, "        // Update FP lanes.\n", &updates);
     replace_once(&source, "    // Reduce FP lanes.\n", &sum)
 }
 
@@ -404,7 +405,7 @@ fn function_body<'a>(ir: &'a str, function: &str) -> Option<&'a str> {
 }
 
 fn check_kernel(image: &Image, kernel: &str) {
-    let ir = std::fs::read_to_string(image.scratch.file("optimized.ll")).unwrap();
+    let ir = generated_text(image, "optimized.ll");
     // The SDK can retain a native boundary thunk at the original symbol.
     let managed = format!("{kernel}.llam.body");
     let (kernel, body) = match function_body(&ir, &managed) {
@@ -438,7 +439,7 @@ fn check_poll_free_ir(body: &str) {
 }
 
 fn check_kernel_frame(image: &Image, kernel: &str) {
-    let mir = std::fs::read_to_string(image.scratch.file("program.mir")).unwrap();
+    let mir = generated_text(image, "program.mir");
     let machine = machine_function(&mir, kernel).expect("allocated kernel machine body");
     let frame: usize = machine
         .lines()
@@ -476,6 +477,12 @@ fn machine_function<'a>(mir: &'a str, function: &str) -> Option<&'a str> {
         doc.lines()
             .any(|line| line.strip_prefix("name:").map(str::trim) == Some(function))
     })
+}
+
+fn generated_text(image: &Image, file: &str) -> String {
+    std::fs::read_to_string(image.scratch.file(file))
+        .unwrap()
+        .replace("\r\n", "\n")
 }
 
 fn preemption_host() -> String {

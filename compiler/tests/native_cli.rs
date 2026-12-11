@@ -182,7 +182,11 @@ fn managed_native_schedule_replays_the_checked_transitions() {
     }
     let fixture = Fixture::new();
     let source = r#"
-        i32 child(i32 value) { return value + 1; }
+        i32 child(i32 value) {
+            i32 total = 0;
+            for (i32 n = 0; n < value; n += 1) { total += n; }
+            return 42 + total - 820;
+        }
         i32 main() {
             scope {
                 auto task = match (spawn child(41)) {
@@ -225,6 +229,21 @@ fn managed_native_schedule_replays_the_checked_transitions() {
 
     let receipt = fixture.0.join("record");
     let evidence = fs::read_to_string(&receipt).unwrap();
+    let without_yields = fixture.run(&[
+        "test",
+        "--schedule",
+        "native-record",
+        "--yield-every",
+        "0",
+        "--record-schedule",
+        "without-yields",
+        "app.cavo",
+    ]);
+    assert!(without_yields.status.success(), "{without_yields:?}");
+    let baseline = fs::read_to_string(fixture.0.join("without-yields")).unwrap();
+    let events = |text: &str| text.lines().last().unwrap().parse::<u64>().unwrap();
+    assert!(events(&evidence) > events(&baseline));
+
     let mut lines = evidence.lines().collect::<Vec<_>>();
     let wrong_sequence = format!("sha256:{}", "00".repeat(32));
     lines[4] = &wrong_sequence;
