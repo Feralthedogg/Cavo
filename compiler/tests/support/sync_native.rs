@@ -3,6 +3,7 @@ use cavo_compiler::{
     native::{self, Optimization, Options, OutputKind, Runtime},
 };
 use std::{
+    env::consts::EXE_SUFFIX,
     fs,
     path::PathBuf,
     process::Command,
@@ -49,6 +50,9 @@ impl Image {
         fs::create_dir(&p).unwrap();
         Self(p)
     }
+    pub fn program(&self) -> PathBuf {
+        self.0.join(format!("program{EXE_SUFFIX}"))
+    }
     pub fn build(&self, text: &str, optimization: Optimization) -> bool {
         self.build_runtime(text, Runtime::Llam, optimization)
     }
@@ -65,13 +69,15 @@ impl Image {
                     .join("cavo-native-sdk")
                     .join(native::LLAM_SDK_DIRECTORY)
             });
-        if !llvm.join("llc").is_file()
+        if !llvm.join(format!("llc{EXE_SUFFIX}")).is_file()
             || runtime == Runtime::Llam && !sdk.join("cavo-sdk.json").is_file()
         {
             assert!(
                 std::env::var_os("CAVO_NATIVE_REQUIRED").is_none()
                     && std::env::var_os("CAVO_MANAGED_REQUIRED").is_none(),
-                "required SDK unavailable"
+                "required native tools or SDK unavailable at {} and {}",
+                llvm.display(),
+                sdk.display()
             );
             return false;
         }
@@ -91,13 +97,13 @@ impl Image {
             &c.symbols,
             &o,
             OutputKind::Executable,
-            &self.0.join("program"),
+            &self.program(),
         )
         .unwrap_or_else(|e| panic!("{e:#?}\n{}", p.analysis.borrows.dump()));
         true
     }
     pub fn run(&self) {
-        let mut child = Command::new(self.0.join("program")).spawn().unwrap();
+        let mut child = Command::new(self.program()).spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             if let Some(s) = child.try_wait().unwrap() {

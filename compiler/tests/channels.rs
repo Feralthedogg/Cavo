@@ -66,7 +66,7 @@ fn native_fifo_close_and_original_value() {
 fn native_control_counts_under_thread_contention() {
     let image = Image::new();
     if c_fixture::build(
-        &image.0.join("program"),
+        &image.program(),
         &["runtime/channel.c", "tests/fixtures/channel-runtime.c"],
     ) {
         image.run();

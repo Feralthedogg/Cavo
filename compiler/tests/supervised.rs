@@ -119,7 +119,7 @@ mod c_fixture;
 fn native_registry_lease_publication_and_sealing_under_sanitizers() {
     let image = Image::new();
     if c_fixture::build(
-        &image.0.join("program"),
+        &image.program(),
         &[
             "runtime/supervised.c",
             "runtime/support.c",

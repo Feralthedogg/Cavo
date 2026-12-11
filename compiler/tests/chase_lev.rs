@@ -163,7 +163,7 @@ fn unmodified_example_runs_its_main_and_prints_success() {
             continue;
         }
         let log = image.0.join("stdout");
-        let mut child = Command::new(image.0.join("program"))
+        let mut child = Command::new(image.program())
             .stdout(Stdio::from(fs::File::create(&log).unwrap()))
             .spawn()
             .unwrap();

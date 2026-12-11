@@ -159,7 +159,7 @@ fn test_profiles() -> impl Iterator<Item = (Runtime, Optimization)> {
 }
 
 fn execute_in_image(image: &Image) {
-    let mut child = Command::new(image.0.join("program"))
+    let mut child = Command::new(image.program())
         .current_dir(&image.0)
         .stderr(Stdio::piped())
         .spawn()

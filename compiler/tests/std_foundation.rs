@@ -31,7 +31,7 @@ fn assert_exit(child: &mut Child) {
 }
 
 fn executable(image: &Image) -> Command {
-    let mut command = Command::new(image.0.join("program"));
+    let mut command = Command::new(image.program());
     command.current_dir(&image.0);
     command
 }
@@ -152,7 +152,7 @@ fn recursive_deletion_validates_opened_directory_identity() {
         .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
         .arg(source)
         .arg("-o")
-        .arg(image.0.join("program"))
+        .arg(image.program())
         .output()
         .unwrap();
     assert!(
@@ -281,7 +281,7 @@ fn official_regex() {
          sources = [\"fixture.cavo\"]\n",
     )
     .unwrap();
-    if package_native::build_package(&manifest, &image.0.join("program")) {
+    if package_native::build_package(&manifest, &image.program()) {
         assert_exit(&mut executable(&image).spawn().unwrap());
     }
 }

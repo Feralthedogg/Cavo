@@ -100,7 +100,7 @@ fn a_runtime_assignment_outside_the_bit_width_traps() {
     let image = support::Image::new();
     for level in [Optimization::O0, Optimization::O2] {
         if image.build(&source, level) {
-            let output = std::process::Command::new(image.0.join("program"))
+            let output = std::process::Command::new(image.program())
                 .current_dir(&image.0)
                 .output()
                 .unwrap();

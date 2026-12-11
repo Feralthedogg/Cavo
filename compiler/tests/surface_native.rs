@@ -105,7 +105,7 @@ fn an_out_of_bounds_raw_slice_index_aborts_at_both_optimization_levels() {
     for optimization in [Optimization::O0, Optimization::O2] {
         let image = Image::new();
         if image.build(source, optimization) {
-            let output = std::process::Command::new(image.0.join("program"))
+            let output = std::process::Command::new(image.program())
                 .output()
                 .unwrap();
             assert!(!output.status.success());

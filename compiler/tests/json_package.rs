@@ -51,7 +51,7 @@ impl Drop for Process {
 fn native_json_codec() {
     let image = Image::new();
     let manifest = fixture(&image, include_str!("fixtures/json_package.cavo"));
-    let binary = image.0.join("program");
+    let binary = image.program();
     if package_native::build_package(&manifest, &binary) {
         let status = Process(Command::new(binary).spawn().unwrap()).wait();
         assert!(status.success(), "{status}");
@@ -66,7 +66,7 @@ fn native_json_lines_normalizes_records_before_eof() {
 
     let image = Image::new();
     let manifest = fixture(&image, include_str!("../../examples/json-lines/main.cavo"));
-    let binary = image.0.join("program");
+    let binary = image.program();
     if !package_native::build_package(&manifest, &binary) {
         return;
     }
@@ -197,7 +197,7 @@ mod rest {
     fn native_json_rest() {
         let image = Image::new();
         let manifest = fixture(&image, include_str!("../../examples/json-db/main.cavo"));
-        let binary = image.0.join("program");
+        let binary = image.program();
         if !package_native::build_package(&manifest, &binary) {
             return;
         }

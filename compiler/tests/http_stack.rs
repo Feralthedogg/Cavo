@@ -45,7 +45,7 @@ fn wait_within(child: &mut Child, timeout: Duration) -> ExitStatus {
 fn url_package() {
     let image = Image::new();
     let manifest = package_fixture(&image, include_str!("fixtures/http_stack/url.cavo"));
-    let binary = image.0.join("program");
+    let binary = image.program();
     if build_package(&manifest, &binary) {
         let status = wait(&mut Command::new(binary).spawn().unwrap());
         assert!(status.success(), "{status}");
@@ -56,7 +56,7 @@ fn url_package() {
 fn http_protocol() {
     let image = Image::new();
     let manifest = package_fixture(&image, include_str!("fixtures/http_stack/protocol.cavo"));
-    let binary = image.0.join("program");
+    let binary = image.program();
     if build_package(&manifest, &binary) {
         let status = wait(&mut Command::new(binary).spawn().unwrap());
         assert!(status.success(), "{status}");
@@ -68,7 +68,7 @@ fn http_protocol() {
 fn http_service_client_server() {
     let image = Image::new();
     let manifest = package_fixture(&image, include_str!("fixtures/http_stack/service.cavo"));
-    let binary = image.0.join("program");
+    let binary = image.program();
     if build_package(&manifest, &binary) {
         let status = wait(&mut Command::new(binary).spawn().unwrap());
         assert!(status.success(), "{status}");
@@ -154,7 +154,7 @@ fn http_client_redirect_reuse_and_stale_retry() {
 
     let image = Image::new();
     let manifest = package_fixture(&image, include_str!("fixtures/http_stack/client.cavo"));
-    let binary = image.0.join("program");
+    let binary = image.program();
     if !build_package(&manifest, &binary) {
         return;
     }
@@ -272,7 +272,7 @@ fn http_service_db_demo() {
 
     let image = Image::new();
     let manifest = package_fixture(&image, include_str!("../../examples/http-db/main.cavo"));
-    let binary = image.0.join("program");
+    let binary = image.program();
     if !build_package(&manifest, &binary) {
         return;
     }

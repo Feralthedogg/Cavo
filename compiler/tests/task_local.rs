@@ -172,7 +172,7 @@ fn native_capacity_keeps_old_values_and_reuses_a_vacant_slot() {
 fn native_key_and_node_storage_sanitizers() {
     let image = Image::new();
     if c_fixture::build(
-        &image.0.join("program"),
+        &image.program(),
         &[
             "runtime/task_local.c",
             "tests/fixtures/task-local-runtime.c",

@@ -705,7 +705,7 @@ fn tcp_disconnect_rolls_back_and_acknowledged_commit_survives_process_kill() {
     if !image.build(SERVER, Optimization::O2) {
         return;
     }
-    let binary: PathBuf = image.0.join("program");
+    let binary: PathBuf = image.program();
     let directory = image.0.join("store");
     fs::create_dir(&directory).unwrap();
     let server = Server::start(&binary, Some(&directory));
