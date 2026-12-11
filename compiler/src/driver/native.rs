@@ -232,7 +232,7 @@ pub(super) fn compile(
         return Ok(1);
     };
     if options.mode == Mode::Test {
-        return match test_executable(options, &mut program, &compilation.symbols) {
+        return match test_executable(options, &mut program, compilation, output) {
             Ok(status) => Ok(status),
             Err(problem) => report(problem, Some(compilation), error),
         };
@@ -338,7 +338,8 @@ fn finish(
 fn test_executable(
     options: &options::Options,
     program: &mut crate::mono::Program,
-    symbols: &crate::symbol::Interner,
+    compilation: &Compilation,
+    output: &mut dyn Write,
 ) -> Result<u8, backend::Error> {
     let root =
         project_root(options, None).map_err(|message| native_error("E-NATIVE-PROJECT", message))?;
@@ -347,9 +348,23 @@ fn test_executable(
         .with_progress(&options.progress)
         .with_selector(options.native.selector)
         .with_link_optimization(options.native.link)?;
+    if options.schedule.native() {
+        let test = super::native_schedule::Test {
+            compiler: &compiler,
+            program,
+            symbols: &compilation.symbols,
+            directory: &root,
+            source: super::schedule::input_identity(compilation),
+        };
+        return test.run(&options.schedule, output);
+    }
     compiler
-        .run_temporary(program, symbols, &root)
+        .run_temporary(program, &compilation.symbols, &root)
         .map(status_code)
+}
+
+pub(super) fn schedule_error(error: io::Error) -> backend::Error {
+    native_error("E-NATIVE-SCHEDULE", error.to_string())
 }
 
 fn checked_program(

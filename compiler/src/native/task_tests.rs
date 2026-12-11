@@ -16,10 +16,10 @@ mod executor;
 mod hardening;
 #[path = "task_tests/locks.rs"]
 mod locks;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[path = "task_tests/preemption.rs"]
 mod preemption;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[path = "task_tests/qualification.rs"]
 mod qualification;
 #[cfg(unix)]

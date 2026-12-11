@@ -544,6 +544,92 @@ impl Compiler {
             .status()
             .map_err(|problem| failure("E-NATIVE-RUN", problem.to_string()))
     }
+
+    pub(crate) fn with_schedule_image<T>(
+        &self,
+        program: &mut mono::Program,
+        symbols: &Interner,
+        directory: &Path,
+        yield_every: u32,
+        run: impl FnOnce(&Path, &Path, crate::external::Digest) -> std::io::Result<T>,
+    ) -> Result<T, Error> {
+        if self.options.runtime != Runtime::Llam {
+            return Err(failure(
+                "E-SCHEDULE-PROFILE",
+                "native schedules require LLAM",
+            ));
+        }
+        let sdk = self.sdk()?.ok_or_else(|| {
+            failure(
+                "E-SCHEDULE-PROFILE",
+                "native schedules require a managed SDK",
+            )
+        })?;
+        if sdk.pin == sdk::Pin::Published {
+            return Err(failure(
+                "E-SCHEDULE-PROFILE",
+                "native schedules require the candidate SDK",
+            ));
+        }
+        self.tools
+            .progress
+            .phase("Building a managed schedule test");
+        let artifact =
+            codegen::emit_with_runtime(program, symbols, &self.tools.target, Runtime::Llam)?;
+        managed_frames(program, symbols)?;
+        let scratch = scratch::Scratch::new(directory)?;
+        let host = format!(
+            "#define CAVO_TEST_YIELD_EVERY {yield_every}\n{}",
+            include_str!("../runtime/host.c")
+        );
+        let build = schedule_build_identity(
+            &self.tools,
+            sdk,
+            &artifact,
+            &host,
+            self.options.optimization,
+        )?;
+        let image = pipeline::qualify_with_host(
+            &self.tools,
+            sdk,
+            &scratch,
+            &artifact,
+            self.options.optimization,
+            &host,
+        )?;
+        self.tools.progress.clear();
+        run(&image, &scratch.file("schedule.cavotrace"), build)
+            .map_err(|error| failure("E-NATIVE-SCHEDULE", error.to_string()))
+    }
+}
+
+fn schedule_build_identity(
+    tools: &tools::Tools,
+    sdk: &sdk::Sdk,
+    artifact: &codegen::Artifact,
+    host: &str,
+    optimization: Optimization,
+) -> Result<crate::external::Digest, Error> {
+    let toolchain = tools.schedule_identity().ok_or_else(|| {
+        failure(
+            "E-NATIVE-SCHEDULE",
+            "cannot identify the LLVM tools for this schedule",
+        )
+    })?;
+    let sdk_components = format!("{:?}", sdk.identities);
+    // A scratch path or linker build ID can change between qualified runs.
+    // Bind replay to the compiler inputs before materializing either one.
+    Ok(crate::build_cache::identity(
+        "cavo.native.schedule-build.2",
+        &[
+            &toolchain.0,
+            sdk_components.as_bytes(),
+            optimization.profile().as_bytes(),
+            host.as_bytes(),
+            artifact.llvm_ir.as_bytes(),
+            artifact.c_bridge.as_bytes(),
+        ],
+    ))
 }
 
 /// Checks a sealed managed image without resealing or modifying it.

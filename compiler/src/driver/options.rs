@@ -228,13 +228,21 @@ fn value_option<'a>(
             let mode = take_text(
                 inline,
                 arguments,
-                "--schedule requires systematic or replay",
+                "--schedule requires systematic, replay, native-record or native-replay",
             )?;
             options.schedule.kind = Some(match mode.as_str() {
                 "systematic" => schedule::Kind::Systematic,
                 "replay" => schedule::Kind::Replay,
-                _ => return Err(Error::message("--schedule requires systematic or replay")),
+                "native-record" => schedule::Kind::NativeRecord,
+                "native-replay" => schedule::Kind::NativeReplay,
+                _ => return Err(Error::message("unknown --schedule mode")),
             });
+        }
+        ("--yield-every", _) => {
+            let message = "--yield-every requires an integer from 0 to 1024";
+            let value = take_text(inline, arguments, message)?;
+            options.schedule.yield_every =
+                Some(value.parse().map_err(|_| Error::message(message))?);
         }
         ("--schedule-bound", _) => {
             let message = "--schedule-bound requires a positive integer";

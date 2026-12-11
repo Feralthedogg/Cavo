@@ -41,7 +41,11 @@ static void finalize_io(void)
 #else
 #include <unistd.h>
 #endif
+#ifdef CAVO_TEST_YIELD_EVERY
+#define CAVO_PREEMPT_POLICY LLAM_PREEMPT_POLICY_COOPERATIVE
+#else
 #define CAVO_PREEMPT_POLICY LLAM_PREEMPT_POLICY_ASYNC_REQUIRED
+#endif
 
 /* The native task lowering uses this pinned LP64 prefix, never an inferred C
  * layout. Fail SDK qualification before emitting calls against a changed ABI. */
@@ -165,6 +169,11 @@ static llam_runtime_t *start_managed(void)
     preemption.policy = CAVO_PREEMPT_POLICY;
 #if defined(CAVO_ONE_PORTABLE_WORKER)
     options.worker_count = 1;
+#endif
+#ifdef CAVO_TEST_YIELD_EVERY
+    options.worker_count = 1;
+    options.deterministic = 1;
+    options.forced_yield_every = CAVO_TEST_YIELD_EVERY;
 #endif
     if (llam_runtime_create_managed(&options, sizeof options, &preemption,
                                     sizeof preemption, &runtime) != 0) {

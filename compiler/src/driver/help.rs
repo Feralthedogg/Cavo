@@ -48,7 +48,10 @@ explain  Explain a Cavo diagnostic code.
 --filter PATTERN           Filter package tests by substring (repeatable, test mode).
 --schedule systematic     Explore bounded schedules in the MIR reference evaluator.
 --schedule-bound N        Maximum reference schedules to explore (default 32).
---record-schedule FILE    Save a reference schedule to a new file.
+--schedule native-record  Record task transitions on one cooperative LLAM worker.
+--schedule native-replay  Re-run the same native test and check its transitions.
+--yield-every N           Force native-record to yield every N checkpoints (default 1).
+--record-schedule FILE    Save a schedule to a new file.
 --schedule replay --replay FILE   Replay a reference schedule for the same input.
 --progress=auto|always|never  Control terminal progress output.
 --summary FILE             Load a versioned external summary without trusting it.
@@ -117,6 +120,8 @@ const TEST: &str = concat!(
     "Defaults to the nearest Cavo.toml; non-.cavo words filter test paths.\n\n",
     "Options: --release | -O2 | -O0, --filter PATTERN, --manifest-path FILE|DIR,\n",
     "         --schedule systematic [--schedule-bound N] [--record-schedule FILE],\n",
+    "         --schedule native-record --record-schedule FILE [--yield-every N],\n",
+    "         --schedule native-replay --replay FILE,\n",
     "         --schedule replay --replay FILE,\n",
     "         --locked, --offline, --runtime=llam|none, --llvm-bin DIR,\n",
     "         --llam-sdk DIR, --sanitize=undefined|address|thread,\n",

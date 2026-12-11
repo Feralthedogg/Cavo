@@ -176,6 +176,71 @@ fn managed_run_exports_a_bounded_task_trace() {
 }
 
 #[test]
+fn managed_native_schedule_replays_the_checked_transitions() {
+    if llvm().is_none() || sdk().is_none() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let source = r#"
+        i32 child(i32 value) { return value + 1; }
+        i32 main() {
+            scope {
+                auto task = match (spawn child(41)) {
+                    .Ok(task) => move task,
+                    .Err(_) => { return 1; },
+                };
+                i32 total = 0;
+                for (i32 n = 0; n < 9; n += 1) { total += n; }
+                return match (task.join()) {
+                    .Ok(result) => result + total - 78,
+                    _ => 2,
+                };
+            }
+        }
+        "#;
+    let file = fixture.0.join("app.cavo");
+    fs::write(&file, source).unwrap();
+    let record = [
+        "test",
+        "--schedule",
+        "native-record",
+        "--record-schedule",
+        "record",
+        "app.cavo",
+    ];
+    let replay = [
+        "test",
+        "--schedule",
+        "native-replay",
+        "--replay",
+        "record",
+        "app.cavo",
+    ];
+    let recorded = fixture.run(&record);
+    assert!(recorded.status.success(), "{recorded:?}");
+    assert!(String::from_utf8_lossy(&recorded.stdout).contains("native task transitions"));
+    let replayed = fixture.run(&replay);
+    assert!(replayed.status.success(), "{replayed:?}");
+    assert!(String::from_utf8_lossy(&replayed.stdout).contains("replayed"));
+
+    let receipt = fixture.0.join("record");
+    let evidence = fs::read_to_string(&receipt).unwrap();
+    let mut lines = evidence.lines().collect::<Vec<_>>();
+    let wrong_sequence = format!("sha256:{}", "00".repeat(32));
+    lines[4] = &wrong_sequence;
+    fs::write(&receipt, format!("{}\n", lines.join("\n"))).unwrap();
+    let diverged = fixture.run(&replay);
+    assert!(!diverged.status.success(), "{diverged:?}");
+    assert!(String::from_utf8_lossy(&diverged.stderr).contains("native schedule diverged"));
+
+    fs::write(&receipt, evidence).unwrap();
+    fs::write(&file, source.replace("child(41)", "child(40)")).unwrap();
+    let changed = fixture.run(&replay);
+    assert!(!changed.status.success(), "{changed:?}");
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("source or compiler changed"));
+}
+
+#[test]
 fn managed_native_build_qualifies_alternate_instruction_selectors() {
     if llvm().is_none() || sdk().is_none() {
         return;

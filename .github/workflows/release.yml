@@ -21,7 +21,7 @@ jobs:
   package:
     name: Candidate (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'macos-26-intel' && 120 || 45 }}
+    timeout-minutes: ${{ matrix.os == 'macos-26-intel' && 180 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -78,6 +78,18 @@ jobs:
           python3 -B .github/scripts/bounded.py --seconds 900 -- \
             python3 -B .github/scripts/package-release.py \
             --compiler target/release/cavoite --sdk "$CAVO_LLAM_SDK" --out target/cavo-candidate
+      - name: Verify Intel macOS asynchronous capture, restore and thread affinity
+        if: matrix.os == 'macos-26-intel'
+        shell: bash
+        run: |
+          CAVO_NATIVE_REQUIRED=1 CAVO_MANAGED_REQUIRED=1 \
+            python3 -B .github/scripts/bounded.py --seconds 420 -- \
+              cargo test --workspace --release --locked --offline --lib \
+              native_capture_and_restore_of_ -- --test-threads=1
+          CAVO_NATIVE_REQUIRED=1 CAVO_MANAGED_REQUIRED=1 \
+            python3 -B .github/scripts/bounded.py --seconds 120 -- \
+              cargo test --workspace --release --locked --offline --lib \
+              real_native_thread_is_shared_by_parent_and_local_child_across_park
       - name: Verify the Windows ZIP from a fresh extraction
         if: runner.os == 'Windows'
         shell: msys2 {0}

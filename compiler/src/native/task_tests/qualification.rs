@@ -36,7 +36,7 @@ pub(super) fn fixture_host(before_run: &str, after_join: &str, fixture: &str) ->
 
 impl Image {
     pub(super) fn qualify(&self, artifact: &codegen::Artifact, host: &str) -> PathBuf {
-        pipeline::qualified_fixture(
+        pipeline::qualify_with_host(
             &self.compiler.tools,
             &self.sdk,
             &self.scratch,

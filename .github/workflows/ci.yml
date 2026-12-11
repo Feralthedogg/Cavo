@@ -154,6 +154,10 @@ jobs:
         if: ${{ !cancelled() && steps.windows-sdk.outcome == 'success' }}
         shell: msys2 {0}
         run: bash .github/scripts/native-check.sh check-windows-io
+      - name: Verify Win64 asynchronous capture, restore and thread affinity
+        if: ${{ !cancelled() && steps.windows-sdk.outcome == 'success' }}
+        shell: msys2 {0}
+        run: bash .github/scripts/native-check.sh check-windows-preemption
       - name: Run managed HTTPS with Windows OpenSSL
         if: ${{ !cancelled() && steps.windows-sdk.outcome == 'success' }}
         shell: msys2 {0}

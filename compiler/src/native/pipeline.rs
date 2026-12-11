@@ -663,8 +663,7 @@ fn link_executable(
     })
 }
 
-#[cfg(all(test, unix))]
-pub(super) fn qualified_fixture(
+pub(super) fn qualify_with_host(
     tools: &Tools,
     sdk: &sdk::Sdk,
     scratch: &scratch::Scratch,
@@ -676,8 +675,8 @@ pub(super) fn qualified_fixture(
         program_objects(tools, Some(sdk), scratch, artifact, optimization)?;
     // Host fixtures can admit their own tasks through the injected C code.
     support.parallel_tasks = true;
-    link_executable(tools, Some(sdk), scratch, &objects, support, host, None)
-        .map(|image| image.path.expect("fixtures always link"))
+    let image = link_executable(tools, Some(sdk), scratch, &objects, support, host, None)?;
+    Ok(image.path.expect("explicit host builds always link"))
 }
 
 pub(super) fn llvm_ir(tools: &Tools, artifact: codegen::Artifact) -> Result<String, Error> {

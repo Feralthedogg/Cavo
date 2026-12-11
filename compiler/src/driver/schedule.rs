@@ -19,6 +19,8 @@ const MAX_RECORD_BYTES: u64 = 16 * 1024;
 pub(super) enum Kind {
     Systematic,
     Replay,
+    NativeRecord,
+    NativeReplay,
 }
 
 #[derive(Default)]
@@ -27,16 +29,38 @@ pub(super) struct Request {
     pub bound: Option<usize>,
     pub replay: Option<PathBuf>,
     pub record: Option<PathBuf>,
+    pub yield_every: Option<u32>,
 }
 
 impl Request {
     pub(super) fn validate(&self, mode: Mode, native: bool) -> Result<(), Error> {
-        let auxiliary = self.bound.is_some() || self.requires_one_test();
+        let auxiliary =
+            self.bound.is_some() || self.yield_every.is_some() || self.requires_one_test();
         let message = match self.kind {
             None if auxiliary => "schedule options require --schedule",
             None => return Ok(()),
             Some(_) if mode != Mode::Test => "--schedule requires test mode",
-            Some(_) if native => "reference schedule tests do not accept native build options",
+            Some(_) if native && !self.native() => {
+                "reference schedule tests do not accept native build options"
+            }
+            Some(_)
+                if self.yield_every.is_some() && !matches!(self.kind, Some(Kind::NativeRecord)) =>
+            {
+                "--yield-every requires native-record mode"
+            }
+            Some(Kind::NativeRecord)
+                if self.record.is_none()
+                    || self.replay.is_some()
+                    || self.bound.is_some()
+                    || self.yield_every.is_some_and(|ticks| ticks > 1024) =>
+            {
+                "native-record requires --record-schedule and accepts --yield-every 0..1024"
+            }
+            Some(Kind::NativeReplay)
+                if self.replay.is_none() || self.bound.is_some() || self.record.is_some() =>
+            {
+                "native-replay requires --replay and takes no exploration or recording options"
+            }
             Some(Kind::Systematic) if self.replay.is_some() => "--replay requires replay mode",
             Some(Kind::Systematic)
                 if self
@@ -57,6 +81,10 @@ impl Request {
 
     pub(super) fn requires_one_test(&self) -> bool {
         self.record.is_some() || self.replay.is_some()
+    }
+
+    pub(super) fn native(&self) -> bool {
+        matches!(self.kind, Some(Kind::NativeRecord | Kind::NativeReplay))
     }
 }
 
@@ -154,7 +182,7 @@ fn outcome(result: Result<Outcome, reference::Error>, error: &mut dyn Write) -> 
     Ok(1)
 }
 
-fn input_identity(compilation: &Compilation) -> Digest {
+pub(super) fn input_identity(compilation: &Compilation) -> Digest {
     let mut fields = vec![
         std::env::consts::OS.as_bytes(),
         std::env::consts::ARCH.as_bytes(),

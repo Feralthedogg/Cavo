@@ -21,7 +21,6 @@ i32 main(){
 }
 "#;
 
-#[cfg(unix)]
 #[test]
 fn real_native_thread_is_shared_by_parent_and_local_child_across_park() {
     for o in [Optimization::O0, Optimization::O2] {
@@ -41,16 +40,23 @@ fn affinity_probe(mut artifact: codegen::Artifact) -> codegen::Artifact {
     // has no thread-ID primitive and no new native trust summary.
     artifact.c_bridge.push_str(r#"
      #include <stdint.h>
+     #ifdef _WIN32
+     #include <windows.h>
+     #else
      #include <pthread.h>
+     #endif
      uint64_t cavo_rt_test_thread_id(void *p,uint64_t v,uint64_t e,uint32_t op,uint32_t s,uint32_t f,uint8_t *matched){
        (void)p;(void)v;(void)e;(void)op;(void)s;(void)f;(void)matched;
+     #ifdef _WIN32
+       return (uint64_t)GetCurrentThreadId();
+     #else
        return (uint64_t)(uintptr_t)pthread_self();
+     #endif
      }
    "#);
     artifact
 }
 
-#[cfg(unix)]
 #[test]
 fn affinity_probe_rejects_missing_local_executor_membership() {
     let Some(image) = Image::new(Optimization::O2) else {

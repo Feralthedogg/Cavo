@@ -414,7 +414,7 @@ prepare_windows() {
         -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=clang++ \
         -DLLVM_DIR="$(cygpath -am /ucrt64/lib/cmake/llvm)" \
         -DLLAM_MANAGED_TOOLING=required -DLLAM_PREEMPT_TOOLING=off \
-        -DLLAM_EXPERIMENTAL_ASYNC_PREEMPT=ON
+        -DLLAM_EXPERIMENTAL_ASYNC_PREEMPT=ON -DLLAM_WINDOWS_ASYNC_SCHEDULER_ORACLE=ON
     cmake --build "$build" --target llam_runtime llam_runtime_shared llam_managed_pass llam_managed_verify --parallel 4
     cargo build "${cargo_args[@]}"
     sdk=$(cygpath -am "$root/target/cavo-native-sdk/$llam_sdk")
@@ -431,10 +431,22 @@ check_windows_io() {
     : "${CAVO_LLAM_SDK:?Prepare the Windows LLAM SDK first}"
     cargo test --workspace --locked --offline --test native_cli managed_build_run_and_doctor_report_real_admission
     cargo test --workspace --locked --offline --test native_cli managed_run_exports_a_bounded_task_trace
+    cargo test --workspace --locked --offline --test native_cli managed_native_schedule_replays_the_checked_transitions
     cargo test --workspace --locked --offline --test native_incremental unused_search_directories_preserve_the_native_executable
     CAVO_WINDOWS_TEST_CC="$CAVO_LLVM_BIN/gcc.exe" CAVO_WINDOWS_REQUIRE_REPARSE=1 \
         cargo test --workspace --locked --offline --test std_foundation windows_system_services
     check_windows_adapters
+}
+
+check_windows_preemption() {
+    local build="$root/target/cavo-ci/llam-build"
+    cmake --build "$build" --parallel 4 --target \
+        test_windows_async_scheduler_oracle test_windows_async_public_oracle
+    "$build/test_windows_async_scheduler_oracle.exe"
+    LLAM_ASYNC_PUBLIC_MODE=valid "$build/test_windows_async_public_oracle.exe"
+    LLAM_ASYNC_PUBLIC_MODE=negatives "$build/test_windows_async_public_oracle.exe"
+    cargo test --workspace --locked --offline --lib native_capture_and_restore_of_ -- --test-threads=1
+    cargo test --workspace --locked --offline --lib real_native_thread_is_shared_by_parent_and_local_child_across_park
 }
 
 check_windows_https() (
@@ -488,10 +500,11 @@ case "${1:-}" in
     check-link-optimization) check_link_optimization ;;
     prepare-windows) prepare_windows ;;
     prepare-windows-release) prepare_windows release ;;
-    check-windows) prepare_windows; check_windows_io; check_windows_https; check_windows_shared ;;
+    check-windows) prepare_windows; check_windows_io; check_windows_preemption; check_windows_https; check_windows_shared ;;
     check-windows-io) check_windows_io ;;
+    check-windows-preemption) check_windows_preemption ;;
     check-windows-https) check_windows_https ;;
     check-windows-shared) check_windows_shared ;;
     smoke) smoke ;;
-    *) printf 'Usage: %s prepare|prepare-release|check-release-sdk|check|check-runtime|check-compiler|check-compiler-debug|check-compiler-release|check-arm64|check-sanitizers|check-link-optimization|prepare-windows|prepare-windows-release|check-windows|check-windows-io|check-windows-https|check-windows-shared|smoke\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s prepare|prepare-release|check-release-sdk|check|check-runtime|check-compiler|check-compiler-debug|check-compiler-release|check-arm64|check-sanitizers|check-link-optimization|prepare-windows|prepare-windows-release|check-windows|check-windows-io|check-windows-preemption|check-windows-https|check-windows-shared|smoke\n' "$0" >&2; exit 2 ;;
 esac

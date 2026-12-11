@@ -118,6 +118,26 @@ impl Tools {
             .map_or("default", |linker| linker.options.lto.pipeline())
     }
 
+    pub fn schedule_identity(&self) -> Option<Digest> {
+        let tools = binary_identity(&self.bin, false)?;
+        let mut link_flags = Vec::new();
+        if let Some(linker) = &self.linker {
+            linker.add_link_flags(&mut link_flags);
+        }
+        let configuration = format!(
+            "{}\n{:?}\n{:?}\n{:?}\n{}\n{link_flags:?}",
+            self.target,
+            self.system_flags,
+            self.selector,
+            self.sanitizer.flags(),
+            self.ir_pipeline(),
+        );
+        Some(identity(
+            "cavo.native.schedule-toolchain.1",
+            &[&tools.0, configuration.as_bytes()],
+        ))
+    }
+
     pub fn cache_identity(&self, sdk: Option<&sdk::Sdk>, scope: CacheScope) -> Option<Digest> {
         cache_environment().then_some(())?;
         // Standard objects use the selected LLVM executables and the native

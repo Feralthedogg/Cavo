@@ -15,6 +15,7 @@ pub(crate) mod incremental;
 mod lsp;
 mod modules;
 mod native;
+mod native_schedule;
 mod options;
 pub(crate) mod outputs;
 mod project;
@@ -365,7 +366,7 @@ fn compile_loaded(
     else {
         return Ok(2);
     };
-    let status = if options.schedule.kind.is_some() {
+    let status = if options.schedule.kind.is_some() && !options.schedule.native() {
         options.progress.phase("Checking reference schedules");
         schedule::run(&mut compilation, &options.schedule, output, error)?
     } else if mode.native() {
